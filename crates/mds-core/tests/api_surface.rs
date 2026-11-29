@@ -2352,15 +2352,16 @@ fn lint_types_exist() {
 fn known_lint_rules_and_unknown_detection() {
     use mds::{find_unknown_rule_names, KNOWN_LINT_RULES};
 
-    // AC-224-7: exactly 13 rules.
+    // AC-224-7: exactly 14 rules.
     assert_eq!(
         KNOWN_LINT_RULES.len(),
-        13,
-        "KNOWN_LINT_RULES must have exactly 13 entries"
+        14,
+        "KNOWN_LINT_RULES must have exactly 14 entries"
     );
 
     // AC-224-7: exact sorted contents.
     let expected = [
+        "cross-origin-reference",
         "duplicate-export",
         "duplicate-import",
         "empty-block",

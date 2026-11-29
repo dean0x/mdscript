@@ -20,7 +20,9 @@
 //! | `literal-directive`     | Warn     | C    | Conditional line stays literal text           |
 //! | `insecure-data-origin`  | Warn     | C    | Request map URL with the http scheme          |
 //! | `literal-credential-header` | Warn | C | Credential header set to literal text        |
+//! | `cross-origin-reference` | Warn | C | Secret or effect request uses a value of another origin |
 
+pub(crate) mod cross_origin_reference;
 pub(crate) mod duplicate_export;
 pub(crate) mod duplicate_import;
 pub(crate) mod empty_block;
@@ -43,8 +45,9 @@ pub(crate) mod structural_eq;
 /// is the single source of truth. This does NOT close the *omission* risk — a
 /// new module whose `RULE` is never listed here compiles fine. The mechanical
 /// closure is the bidirectional tier table in `tier.rs` plus an explicit
-/// `ALL_RULE_NAMES.len() == 13` pin in that table's test.
+/// `ALL_RULE_NAMES.len() == 14` pin in that table's test.
 pub(crate) const ALL_RULE_NAMES: &[&str] = &[
+    cross_origin_reference::RULE,
     duplicate_export::RULE,
     duplicate_import::RULE,
     empty_block::RULE,

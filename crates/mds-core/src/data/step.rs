@@ -1169,8 +1169,9 @@ fn response_check() -> Refusal {
 }
 
 /// The origin of the literal URL of a template: the declaration parser keeps the
-/// authority literal, so a failure here is an internal error.
-fn literal_origin(template: &str, mem: &mut MemBudget) -> Result<Origin, MdsError> {
+/// authority literal, so a failure here is an internal error. The lint facts read the
+/// origin of each URL entry with it too.
+pub(crate) fn literal_origin(template: &str, mem: &mut MemBudget) -> Result<Origin, MdsError> {
     let scheme = if template.starts_with("https://") {
         "https://".len()
     } else if template.starts_with("http://") {

@@ -431,6 +431,7 @@ export type RuleSeverity = 'error' | 'warn' | 'info' | 'off';
  * would break configs that name a rule added in a newer binary.
  */
 export type LintRuleName =
+  | 'cross-origin-reference'
   | 'duplicate-export'
   | 'duplicate-import'
   | 'empty-block'
