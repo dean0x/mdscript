@@ -9,6 +9,7 @@ export type {
   CompileOptions,
   CompileResult,
   CompileStepOptions,
+  EffectMethod,
   FetchResponseJson,
   FetchStateJson,
   InitOptions,

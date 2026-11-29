@@ -10,6 +10,7 @@ const SHARED_TYPES = [
   'CompileOptions',
   'CompileResult',
   'CompileStepOptions',
+  'EffectMethod',
   'FetchResponseJson',
   'FetchStateJson',
   'InitOptions',

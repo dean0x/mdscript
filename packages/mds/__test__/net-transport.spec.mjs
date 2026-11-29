@@ -1,7 +1,8 @@
 /**
  * The JS sender of the WASM backend (`dist/net/transport.js`) and the JS round of the
- * driver, on Node. Tests: TP-91, TP-92, TP-110 (JS part), TP-123, TP-124, TP-125, and
- * the secret header and origin checks of the sender (AC-35).
+ * driver, on Node. Tests: TP-91, TP-92, TP-110 (JS part), TP-123, TP-124, TP-125,
+ * TP-132, TP-133 and TP-134 (JS parts), and the secret header and origin checks of the
+ * sender (AC-35).
  *
  * Each listener binds 127.0.0.1:0 in this process, and each name lookup is injected:
  * no test reaches another host. The `fetch` sender runs on the Node `fetch`; no real
@@ -27,7 +28,10 @@ const addon = require('../../../crates/mds-napi/mds-napi.node');
 const CORE = require('../../../crates/mds-napi/__test__/fixtures/step-core.json');
 const wasm = await initWasmNode();
 const limits = readWasmNetLimits(wasm.netLimits());
-const core = { checkNetwork: (network, url, address) => wasm.checkNetwork(network, url, address), limits };
+const core = {
+  checkNetwork: (network, url, address, method) => wasm.checkNetwork(network, url, address, method),
+  limits,
+};
 
 /** The user agent of the Node sender: mds-fetch and the version of the release. */
 const USER_AGENT = `mds-fetch/${require('../package.json').version}`;
@@ -529,6 +533,137 @@ for (const kind of SENDERS) {
       // Control: an equal sender option sends once.
       assert.equal((await send(request, { allow: [server.origin] }, { kind })).status, 200);
       assert.equal(server.connections(), 1);
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// TP-132, TP-133 and TP-134 (JS parts): effect methods and request bodies
+// ---------------------------------------------------------------------------
+
+/** The effect methods: each method other than GET and HEAD. */
+const EFFECT_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+
+/**
+ * One URL entry `a` at `url` with the method `method` and a JSON body that holds the
+ * runtime value `v`. With `envelope`, the template renders the status of the answer.
+ */
+const effectEntry = (url, method, envelope = false) =>
+  `---\ndata:\n  a:\n    url: "${url}"\n    method: ${method}\n    body: {v: '{{v}}'}\n` +
+  `${envelope ? '    envelope: true\n' : ''}---\n${envelope ? '{{a.status}}' : '{{a.n}}'}\n`;
+
+/** The step option of an effect entry: `allow` and the method grant of `method`. */
+const effectStep = (allow, method) => ({ vars: { v: 'abc' }, network: { allow, runKey: RUN_KEY, allowMethods: [method] } });
+
+/** The requests of the first need step of the effect entry `source` on the WASM backend. */
+function effectRequestsOf(source, allow, method) {
+  const step = createWasmBackend(wasm).compileStep(source, effectStep(allow, method));
+  assert.equal(step.kind, 'need');
+  return step.requests;
+}
+
+/**
+ * An HTTP listener on 127.0.0.1:0 that reads the body of each request and keeps its
+ * method, path, content type and body bytes. `handle(req, res)` answers.
+ */
+async function listenBodies(handle = (_req, res) => reply(res)) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const contentType = req.headers['content-type'] ?? null;
+      seen.push({ method: req.method, url: req.url, contentType, body: Buffer.concat(chunks) });
+      handle(req, res);
+    });
+  });
+  return start(server, { seen });
+}
+
+test('TP-134 (JS part): each effect method reaches the listener with its body bytes, equal on the Node, fetch and native senders', async () => {
+  const server = await listenBodies();
+  try {
+    const allow = [server.origin];
+    for (const method of EFFECT_METHODS) {
+      const source = effectEntry(`${server.origin}/a`, method);
+      const sender = { allow, allowMethods: [method] };
+      const [request] = effectRequestsOf(source, allow, method);
+      for (const kind of SENDERS) {
+        assert.equal((await send(request, sender, { kind })).status, 200, `${method} (${kind})`);
+      }
+      const native = addon.compileStep(source, effectStep(allow, method), START);
+      await addon.send(native.requests, sender, START, 5000);
+      const [node, fetch, napi] = server.seen.splice(0);
+      // One assertion: the two JS senders send what the native sender sends.
+      assert.deepEqual({ node, fetch }, { node: napi, fetch: napi }, method);
+      assert.deepEqual(
+        napi,
+        { method, url: '/a', contentType: 'application/json', body: Buffer.from('{"v":"abc"}', 'utf8') },
+        method,
+      );
+    }
+    assert.equal(server.connections(), EFFECT_METHODS.length * 3);
+  } finally {
+    await server.close();
+  }
+});
+
+for (const kind of SENDERS) {
+  test(`TP-133 (JS part, ${kind}): a sender grant with no POST gets method-refused with no lookup or connection, and the step fails at method`, async () => {
+    const server = await listen();
+    try {
+      // The Node sender gets a name to look up, with the injected lookup; the fetch
+      // sender gets the address origin and a counted fetch. No test name reaches DNS.
+      const origin = kind === 'node' ? `http://svc.test:${server.port}` : server.origin;
+      const allow = kind === 'node' ? [origin, server.origin] : [server.origin];
+      const source = effectEntry(`${origin}/a`, 'POST');
+      const [request] = effectRequestsOf(source, allow, 'POST');
+      const lookup = lookupOf(['127.0.0.1']);
+      let fetches = 0;
+      const counted = (...args) => {
+        fetches += 1;
+        return globalThis.fetch(...args);
+      };
+      const refused = await send(request, { allow }, { kind, lookup, fetch: counted });
+      assert.deepEqual(refused, { failed: 'method-refused' });
+      assert.equal(server.connections(), 0, 'a refused method opens no connection');
+      assert.equal(lookup.calls + fetches, 0, 'a refused method gets no lookup and no fetch');
+      const err = thrown(() =>
+        createWasmBackend(wasm).compileStep(source, effectStep(allow, 'POST'), { responses: { [request.id]: refused } }),
+      );
+      assert.equal(err.code, 'mds::network_denied');
+      assert.ok(err.message.endsWith('method: the sender refuses a method that its own grant does not allow'), err.message);
+      // Control: a sender grant with POST sends once.
+      const sent = await send(request, { allow, allowMethods: ['POST'] }, { kind, lookup, fetch: counted });
+      assert.equal(sent.status, 200);
+      assert.equal(server.connections(), 1);
+      assert.equal(lookup.calls + fetches, 1, 'control: the send makes one lookup or one fetch');
+    } finally {
+      await server.close();
+    }
+  });
+
+  test(`TP-132 (JS part, ${kind}): a POST answered 302 is not followed, and the step fails or binds the status`, async () => {
+    // The 302 has a JSON body, so the envelope of the POST can bind it.
+    const server = await listenBodies((req, res) => (req.url === '/r' ? reply(res, '{"n": 3}', { location: '/b' }, 302) : reply(res)));
+    try {
+      const backend = createWasmBackend(wasm, { kind });
+      const network = { allow: [server.origin], allowMethods: ['POST'] };
+      const vars = { v: 'abc' };
+      const failed = await rejection(backend.compileAsync(effectEntry(`${server.origin}/r`, 'POST'), { vars, network }));
+      assert.equal(failed.code, 'mds::network');
+      const requests = () => server.seen.map(({ method, url }) => `${method} ${url}`);
+      assert.deepEqual(requests(), ['POST /r'], 'one POST and no request to the location');
+      if (kind === 'node') {
+        // The Node sender gives the 302 to the core: the envelope binds its status.
+        const bound = await backend.compileAsync(effectEntry(`${server.origin}/r`, 'POST', true), { vars, network });
+        assert.equal(bound.output, '302\n');
+        // Control: a GET with the same 302 follows the location once.
+        assert.equal((await backend.compileAsync(entry(`${server.origin}/r`), { network })).output, '1\n');
+        assert.deepEqual(requests(), ['POST /r', 'POST /r', 'GET /r', 'GET /b']);
+      }
     } finally {
       await server.close();
     }

@@ -3,9 +3,10 @@
  * fetch state.
  *
  * The core makes each network decision. Before a send, this module asks the core
- * (`checkNetwork` of the WASM module) about the origin of the request, about the
- * origin of each secret, and, on Node, about each address of the name lookup. It keeps
- * no allow or address rule of its own.
+ * (`checkNetwork` of the WASM module) about the origin of the request, about its
+ * method, about the origin of each secret, and, on Node, about each address of the name
+ * lookup. It keeps no allow, method or address rule of its own. Each request is sent
+ * once, with its method and its body bytes, and no sender follows a redirect.
  *
  * Two senders share one entry, {@link sendRequest}. The Node sender sends the user
  * agent of the core (`mds-fetch/<version>`, from the WASM `netLimits`). The fetch
@@ -49,7 +50,7 @@ export type LookupFunction = (
  */
 export interface SenderCore {
   /** The WASM `checkNetwork`: `null` when each given check passes, else a failure kind. */
-  checkNetwork(network: unknown, url?: string, address?: { ip: string; port: number }): unknown;
+  checkNetwork(network: unknown, url?: string, address?: { ip: string; port: number }, method?: string): unknown;
   readonly limits: WasmNetLimits;
 }
 
@@ -80,9 +81,10 @@ function failed(kind: TransportFailureKind): FetchResponseJson {
  * `timeout`.
  *
  * Before any lookup or connection, the core checks the URL against the allow list of
- * `network` (`origin-refused`), the WHATWG parse of the URL must give the origin of
- * the request (`protocol`), and each secret header must have its secret in `network`
- * for this origin (`origin-refused`).
+ * `network` (`origin-refused`) and the method against the method grant of `network`
+ * (`method-refused`), the WHATWG parse of the URL must give the origin of the request
+ * (`protocol`), and each secret header must have its secret in `network` for this
+ * origin (`origin-refused`).
  */
 export async function sendRequest(
   request: NetRequest,
@@ -94,6 +96,7 @@ export async function sendRequest(
   const timeoutMs = Math.min(deps.core.limits.requestTimeoutMs, Math.floor(deadline - now()));
   if (!(timeoutMs > 0)) return failed('timeout');
   if (deps.core.checkNetwork(network, request.url) !== null) return failed('origin-refused');
+  if (deps.core.checkNetwork(network, undefined, undefined, request.method) !== null) return failed('method-refused');
   const url = parsedUrl(request);
   if (url === undefined) return failed('protocol');
   const headers = requestHeaders(request, network, deps.core);
@@ -228,9 +231,10 @@ async function fetchBody(
 }
 
 /**
- * The fetch sender: no credentials, no cache, no referrer, CORS mode, no redirect, and a
- * signal that ends the request after `timeoutMs`. It sets no `user-agent`: the browser sends
- * its own, so a GET with no declared header stays a simple cross-origin request.
+ * The fetch sender: the method and the body bytes of the request, no credentials, no
+ * cache, no referrer, CORS mode, no redirect, and a signal that ends the request after
+ * `timeoutMs`. It sets no `user-agent`: the browser sends its own, so a GET with no
+ * declared header stays a simple cross-origin request.
  */
 async function fetchSend(
   request: NetRequest,
@@ -240,10 +244,13 @@ async function fetchSend(
   fetchFunction: typeof fetch,
 ): Promise<FetchResponseJson> {
   const signal = AbortSignal.timeout(timeoutMs);
+  // A copy on its own `ArrayBuffer`: the form that `fetch` takes as a body.
+  const requestBody = request.body === null ? null : new Uint8Array(request.body);
   let response: Response;
   try {
     response = await fetchFunction(request.url, {
       method: request.method,
+      ...(requestBody === null ? undefined : { body: requestBody }),
       headers: withDefaults([['accept', ACCEPT]], headers),
       credentials: 'omit',
       cache: 'no-store',
@@ -392,7 +399,9 @@ export function nodeAgentOptions(): import('node:http').AgentOptions {
 /**
  * The Node sender: one request on a new agent, with the checked lookup, the bundled
  * root certificates, TLS 1.2 or later, the header cap of the core and a timer of
- * `timeoutMs`. It follows no redirect: a 3xx answer goes to the core.
+ * `timeoutMs`. It writes the body bytes of the request with their `content-length`; a
+ * request can not declare that header (the core refuses it). It follows no redirect: a
+ * 3xx answer goes to the core.
  */
 async function nodeSend(
   request: NetRequest,
@@ -420,6 +429,7 @@ async function nodeSend(
     ? { ca: [...(await import('node:tls')).rootCertificates], rejectUnauthorized: true, minVersion: 'TLSv1.2' as const }
     : {};
   const agent = new http.Agent(nodeAgentOptions());
+  const body = request.body;
   const requestHeaderList = withDefaults(
     [
       ['accept', ACCEPT],
@@ -428,6 +438,7 @@ async function nodeSend(
     ],
     headers,
   );
+  if (body !== null) requestHeaderList.push(['content-length', String(body.byteLength)]);
 
   return new Promise<FetchResponseJson>((resolve) => {
     let settled = false;
@@ -490,6 +501,7 @@ async function nodeSend(
     });
     sent.on('error', (error) => finish(failed(errorKind(error))));
     sent.on('response', (response) => readNodeResponse(response, bodyCap, finish, errorKind, () => timedOut));
-    sent.end();
+    if (body === null) sent.end();
+    else sent.end(body);
   });
 }

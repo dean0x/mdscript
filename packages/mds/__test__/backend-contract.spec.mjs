@@ -1099,17 +1099,33 @@ describe('backend contract — network shapes', () => {
   const rawRequest = { ...template, url, headers };
   const need = (request) => ({ kind: 'need', requests: [request], bodyBytesLeft: 1 });
 
+  /** The body cap of a request in these tests: 8 bytes. */
+  const bodyCap = () => 8;
+
   describe('wasmRequest refuses malformed fields', () => {
     const cases = [
       ['refuses a short id', { id: 'a'.repeat(63) }, '"id"'],
       ['refuses a non-hex digit in the id', { id: 'a'.repeat(63) + 'g' }, '"id"'],
-      ['refuses a method other than GET or HEAD', { method: 'POST' }, '"method"'],
+      ['refuses a method that is not a method name', { method: 'TRACE' }, '"method"'],
+      ['refuses a method name in lower case', { method: 'post' }, '"method"'],
       ['refuses headers that are not an array', { headers: {} }, '"headers"'],
       ['refuses a header item that is not an object', { headers: ['text'] }, 'a header must be an object'],
+      ['refuses a body that is not text', { method: 'POST', body: 7 }, '"body"'],
+      ['refuses a body with no padding', { method: 'POST', body: 'YWI' }, '"body"'],
+      ['refuses a body with a character outside base64', { method: 'POST', body: 'YW*=' }, '"body"'],
+      ['refuses a body past the body cap', { method: 'POST', body: 'MDEyMzQ1Njc4' }, '"body"'],
     ];
     for (const [name, fields, detail] of cases) {
-      test(name, () => assertShapeError(() => wasmRequest({ ...rawRequest, ...fields }), detail));
+      test(name, () => assertShapeError(() => wasmRequest({ ...rawRequest, ...fields }, bodyCap), detail));
     }
+  });
+
+  test('wasmRequest takes each of the seven methods, and a body of exactly the cap', () => {
+    for (const method of ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+      assert.equal(wasmRequest({ ...rawRequest, method }, bodyCap).method, method);
+    }
+    const request = wasmRequest({ ...rawRequest, method: 'POST', body: 'MDEyMzQ1Njc=' }, bodyCap);
+    assert.deepEqual(request.body, new Uint8Array([0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37]));
   });
 
   test('WASM step gives a frozen request with only the template fields enumerable', () => {
@@ -1119,8 +1135,27 @@ describe('backend contract — network shapes', () => {
     assert.deepEqual({ ...request }, template);
     assert.equal(request.url, url);
     assert.deepEqual(request.headers, headers);
-    assert.equal(Object.getOwnPropertyDescriptor(request, 'url')?.enumerable, false);
-    assert.equal(Object.getOwnPropertyDescriptor(request, 'headers')?.enumerable, false);
+    assert.equal(request.body, null, 'a request with no body key has no body');
+    for (const key of ['url', 'headers', 'body']) {
+      assert.equal(Object.getOwnPropertyDescriptor(request, key)?.enumerable, false, `${key} is not enumerable`);
+    }
+  });
+
+  test('WASM step reads the body cap from netLimits only for a request with a body', () => {
+    let reads = 0;
+    const netLimits = () => {
+      reads += 1;
+      return { ...Object.fromEntries(WASM_LIMIT_KEYS.map((key) => [key, 8])), userAgent: 'mds-fetch/1.0.0' };
+    };
+    const plain = createWasmBackend({ compileStep: () => need(rawRequest), netLimits }).compileStep('ok');
+    assert.equal(plain.requests[0].body, null);
+    assert.equal(reads, 0, 'a request with no body reads no limit');
+    const withBody = { ...rawRequest, method: 'POST', body: 'MDEyMzQ1Njc=' };
+    const posted = createWasmBackend({ compileStep: () => need(withBody), netLimits }).compileStep('ok');
+    assert.equal(posted.requests[0].body.length, 8);
+    assert.equal(reads, 1, 'a request with a body reads the cap once');
+    const over = { ...withBody, body: 'MDEyMzQ1Njc4' };
+    assertShapeError(() => createWasmBackend({ compileStep: () => need(over), netLimits }).compileStep('ok'), '"body"');
   });
 
   test('native step requires a NetRequest', () => {

@@ -117,12 +117,12 @@ export interface WasmModule {
    */
   compileStep(source: string, options: object, state: unknown): unknown;
   /**
-   * Check a network option with no run key, and with `url` or `address` a request URL
-   * or a resolved address of it. Returns `null` when each check passes, else
-   * `'origin-refused'` or `'address-refused'`. Throws `mds::invalid_options` on a bad
-   * option.
+   * Check a network option with no run key, and with `url`, `address` or `method` a
+   * request URL, a resolved address of it or its method. Returns `null` when each check
+   * passes, else `'origin-refused'`, `'method-refused'` or `'address-refused'`. Throws
+   * `mds::invalid_options` on a bad option.
    */
-  checkNetwork(network: unknown, url?: string, address?: { ip: string; port: number }): unknown;
+  checkNetwork(network: unknown, url?: string, address?: { ip: string; port: number }, method?: string): unknown;
   /** The network limits of the core: the driver limits and the transport caps. */
   netLimits(): unknown;
   default?: (input?: unknown) => Promise<void>;
@@ -549,12 +549,15 @@ function stepOpts(options: object | undefined): object {
 
 /**
  * One WASM step compile of `source` with the WASM step options `options` and the
- * fetch state `state`. Each request of a need step becomes a request object.
+ * fetch state `state`. Each request of a need step becomes a request object. The cap of
+ * a request body comes from `netLimits`, read once and only for a request with a body.
  */
 export function wasmStep(wasmModule: WasmModule, source: string, options: object, state: unknown): StepResult {
   const raw: unknown = wasmModule.compileStep(source, options, state);
   assertResultShape(raw, 'step');
-  return stepResult(raw, wasmRequest);
+  let bodyCap: number | undefined;
+  const cap = (): number => (bodyCap ??= readWasmNetLimits(wasmModule.netLimits()).maxRequestBodyBytes);
+  return stepResult(raw, (request) => wasmRequest(request, cap));
 }
 
 /**
@@ -570,7 +573,10 @@ export async function driveWasm(
 ): Promise<CompileResult> {
   const limits = readWasmNetLimits(wasmModule.netLimits());
   const deps: SendDeps = {
-    core: { checkNetwork: (option, url, address) => wasmModule.checkNetwork(option, url, address), limits },
+    core: {
+      checkNetwork: (option, url, address, method) => wasmModule.checkNetwork(option, url, address, method),
+      limits,
+    },
     kind: transport.kind,
     lookup: transport.lookup,
     fetch: transport.fetch,

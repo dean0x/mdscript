@@ -253,6 +253,13 @@ export interface NetworkSecret {
 }
 
 /**
+ * An effect method: each request method other than GET and HEAD. A request of an
+ * effect method can change data on the server, so it needs the method grant
+ * (`allowMethods`), and it is sent once, with no retry and no redirect.
+ */
+export type EffectMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
+
+/**
  * The network option of a compile: the grant. With no option, nothing is sent. The
  * core checks the option, each request and each response; an option can only narrow
  * what a compile can send.
@@ -291,13 +298,18 @@ export interface CompileStepOptions extends CompileOptions {
   network: StepNetworkOptions;
 }
 
-/** The failure kind of a request that got no HTTP answer, in the fetch state. */
+/**
+ * The failure kind of a request that got no HTTP answer, in the fetch state.
+ * `method-refused` is the answer of a sender whose own method grant does not allow the
+ * method of the request: the sender opens no connection.
+ */
 export type TransportFailureKind =
   | 'timeout'
   | 'connect'
   | 'tls'
   | 'address-refused'
   | 'origin-refused'
+  | 'method-refused'
   | 'body-too-large'
   | 'headers-too-large'
   | 'protocol';
@@ -339,7 +351,7 @@ export type NetRequestHeader =
 export interface NetRequestTemplate {
   /** The request ID: 64 lower-case hex digits. */
   id: string;
-  method: 'GET' | 'HEAD';
+  method: 'GET' | 'HEAD' | EffectMethod;
   /** The URL as declared, with its `{{…}}` text. */
   template: string;
   origin: string;
@@ -347,18 +359,24 @@ export interface NetRequestTemplate {
 
 /**
  * One request of a `need` step. `JSON.stringify` and `util.inspect` give the template
- * form only. `url` (the expanded URL) and `headers` are for the host that sends the
- * request, and are not enumerable: show them to no other sink.
+ * form only. `url` (the expanded URL), `headers` and `body` are for the host that sends
+ * the request, and are not enumerable: show them to no other sink.
  */
 export interface NetRequest {
   readonly id: string;
-  readonly method: 'GET' | 'HEAD';
+  /** The method. Each method other than GET and HEAD is an {@link EffectMethod}. */
+  readonly method: 'GET' | 'HEAD' | EffectMethod;
   readonly template: string;
   readonly origin: string;
   /** The expanded URL to send. */
   readonly url: string;
   /** The headers to send, in declaration order. */
   readonly headers: readonly NetRequestHeader[];
+  /**
+   * The body bytes to send, or `null` for a request with no body. Only a request of an
+   * effect method can have a body. The native backend gives a `Buffer`.
+   */
+  readonly body: Uint8Array | null;
   toJSON(): NetRequestTemplate;
 }
 
