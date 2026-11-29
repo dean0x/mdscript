@@ -174,7 +174,7 @@ pub(crate) fn expand<'v>(
     template: &str,
     target: Target,
     label: FieldLabel<'_>,
-    mut lookup: impl FnMut(&str) -> Result<&'v Value, MdsError>,
+    lookup: &mut dyn FnMut(&str) -> Result<&'v Value, MdsError>,
 ) -> Result<String, MdsError> {
     let mut writer = Writer::new(target);
     for piece in pieces(template) {

@@ -598,7 +598,7 @@ fn derive(
     };
     // The writer can grow its buffer to twice the cap before the cap check refuses.
     mem.charge(Part::Temp, Some(2 * MAX_URL_BYTES))?;
-    let text = encode::expand(&template.url, Target::Url, url_field, |path| {
+    let text = encode::expand(&template.url, Target::Url, url_field, &mut |path| {
         reference(scope, url_field, path)
     })?;
     mem.charge(Part::Temp, Some(text.len()))?;
@@ -649,7 +649,7 @@ fn request_headers(
         let value = match &header.value {
             HeaderSource::Text(text) => {
                 mem.charge(Part::Temp, Some(2 * MAX_HEADER_VALUE_BYTES))?;
-                HeaderValue::Text(encode::expand(text, Target::Header, field, |path| {
+                HeaderValue::Text(encode::expand(text, Target::Header, field, &mut |path| {
                     reference(scope, field, path)
                 })?)
             }

@@ -69,7 +69,7 @@ fn expand_with(
     target: Target,
     values: &HashMap<String, Value>,
 ) -> Result<String, MdsError> {
-    expand(template, target, LABEL, |path| {
+    expand(template, target, LABEL, &mut |path| {
         values
             .get(path)
             .ok_or_else(|| MdsError::undefined_var(path))
@@ -187,7 +187,7 @@ fn each_value_is_inserted_once_and_never_scanned_again() {
         ("x {{a}}", Target::Header, "x {{b}}"),
     ] {
         let lookups = Cell::new(0);
-        let result = expand(template, target, LABEL, |path| {
+        let result = expand(template, target, LABEL, &mut |path| {
             lookups.set(lookups.get() + 1);
             Ok(&values[path])
         });
@@ -199,7 +199,7 @@ fn each_value_is_inserted_once_and_never_scanned_again() {
 #[test]
 fn an_escaped_reference_writes_literal_braces_and_needs_no_lookup() {
     let lookups = Cell::new(0);
-    let result = expand("x \\{{a}} y", Target::Header, LABEL, |_| {
+    let result = expand("x \\{{a}} y", Target::Header, LABEL, &mut |_| {
         lookups.set(lookups.get() + 1);
         Err(MdsError::internal())
     });
@@ -305,7 +305,7 @@ fn other_numbers_null_arrays_and_objects_fail_with_the_type_error_code() {
             );
         }
     }
-    let through_expand = expand("https://a.example/{{v}}", Target::Url, LABEL, |_| {
+    let through_expand = expand("https://a.example/{{v}}", Target::Url, LABEL, &mut |_| {
         Ok(&Value::Null)
     });
     assert_eq!(
@@ -324,7 +324,7 @@ fn the_header_value_cap_admits_exactly_the_cap() {
     };
     let header = |value: &str| {
         let values = one("v", value);
-        expand("Bearer {{v}}", Target::Header, label, |path| {
+        expand("Bearer {{v}}", Target::Header, label, &mut |path| {
             Ok(&values[path])
         })
     };
@@ -342,7 +342,9 @@ fn the_header_value_cap_admits_exactly_the_cap() {
     }
     let literal = format!("{}{{{{v}}}}", "a".repeat(MAX_HEADER_VALUE_BYTES + 1));
     let values = one("v", "");
-    let refused = expand(&literal, Target::Header, label, |path| Ok(&values[path]));
+    let refused = expand(&literal, Target::Header, label, &mut |path| {
+        Ok(&values[path])
+    });
     assert!(
         matches!(refused, Err(MdsError::ResourceLimit { .. })),
         "{refused:?}"
