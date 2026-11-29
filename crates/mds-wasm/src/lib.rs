@@ -1590,3 +1590,15 @@ pub fn preflight_data(bytes: Vec<u8>, display: &str) -> Result<String, JsValue> 
         mds::check_module_bytes(bytes, &display).map_err(mds_error_to_js)
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{COMPILE_KEYS, COMPILE_STEP_KEYS};
+
+    #[test]
+    fn the_step_keys_are_the_compile_keys_then_network() {
+        let compile_key_count = COMPILE_KEYS.len();
+        assert_eq!(COMPILE_STEP_KEYS[..compile_key_count], COMPILE_KEYS);
+        assert_eq!(COMPILE_STEP_KEYS[compile_key_count..], ["network"]);
+    }
+}

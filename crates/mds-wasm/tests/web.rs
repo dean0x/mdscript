@@ -3127,6 +3127,18 @@ fn compile_step_refuses_an_unknown_state_field_or_failure_kind() {
     }
 }
 
+#[wasm_bindgen_test]
+fn compile_step_lists_all_recognised_keys_in_order() {
+    let options = serde_json::json!({ "network": step_network(&["a.example"]), "extra": true });
+    assert_options_error(
+        mds_wasm::compile_step(ONE, to_js_object(&options), to_js_object(&start_state())),
+        concat!(
+            r#"unknown option key "extra"; recognised keys are: "#,
+            "filename, modules, moduleAliases, vars, sourceMap, sourcesContent, network",
+        ),
+    );
+}
+
 /// TP-84 (WASM part): with no network option, no export asks for a request. A plain
 /// `compile` of a URL entry fails with `mds::network_denied`; `compile`, `check` and
 /// `lint` refuse the `network` key as an unknown key; and `compileStep` with no
