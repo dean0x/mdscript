@@ -1,8 +1,8 @@
 ---
 feature: mds-js
 name: "@mdscript/mds universal JS package — option forwarding, backends, published TS types"
-description: "Use when changing the @mdscript/mds JS API, option or result types, the backend contract, or the WASM backend's file and local data pre-scanner. Keywords: compileFile, buildModulesMap, walkData, preflightData."
-keywords: "compileFile, compile, check, checkFile, lint, lintFile, lintVirtual, CompileResult, MarkdownResult, MessagesResult, CheckResult, LintResult, LintDiagnostic, LintFileOptions, CompileFileOptions, assertResultShape, validateBackendMethods, METHOD_KEYS, forwardOpts, assertKnownKeys, getBasePathError, BASEPATH_REJECTORS, BASE_METHODS, NODE_METHODS, WASM_EXPORTS, discriminated union, kind, mds::invalid_backend_result, mds::invalid_options, basePath, synchronous throw, native.ts, wasm.ts, contract.ts, types.ts, node.ts, browser.ts, options.ts, module-scanner.ts, path-chars.ts, sliding-window.ts, slidingWindow, buildModulesMap, ScannerEngine, ImportRecord, preflightModule, scanImportRecords, moduleAliases, aliasKey, aliasRefusal, withImportContext, canonicalFile, findProjectRoot, readAtMost, ReadBudget, MAX_IMPORTS_READ_AHEAD, sanitizeControlCharsWire, escapePathForMessage, isForbiddenPathChar, forbiddenCharMessage, importPathViolation, PathError, openNoFollow, readError, cannotReadError, symlinkError, escapesProjectError, notRegularFileError, closeModule, mds::file_not_found, mds::io, mds::import, mds::resource_limit, O_NOFOLLOW, ELOOP, ENOTDIR, ENAMETOOLONG, EACCES, U-FP, U-SM, U-SW, U-WCF, #265, #408, #414, #417, #418, #424, #427, #428, #432, #479, #483, local data, data:, walkData, locateData, dataRefusals, restoreDataRefusal, dataPathRefusal, dataAliasKey, rootlessDataKeyRefusal, check_key, preflightData, readData, MAX_DATA_FILES, MAX_DATA_BYTES, dataBound, FileIdentity, Located.id, fileChangedError, O_NONBLOCK, data-path-vectors.json, TRIMS_SEGMENTS, #405."
+description: "Use when changing the @mdscript/mds JS API, option or result types, the backend contract, the WASM file and data pre-scanner, or network fetch. Keywords: compileFile, compileAsync, compileStep, runKey, buildModulesMap."
+keywords: "compileFile, compile, check, checkFile, lint, lintFile, lintVirtual, CompileResult, MarkdownResult, MessagesResult, CheckResult, LintResult, LintDiagnostic, LintFileOptions, CompileFileOptions, assertResultShape, validateBackendMethods, METHOD_KEYS, forwardOpts, assertKnownKeys, getBasePathError, BASEPATH_REJECTORS, BASE_METHODS, NODE_METHODS, WASM_EXPORTS, discriminated union, kind, mds::invalid_backend_result, mds::invalid_options, basePath, synchronous throw, native.ts, wasm.ts, contract.ts, types.ts, node.ts, browser.ts, options.ts, module-scanner.ts, path-chars.ts, sliding-window.ts, slidingWindow, buildModulesMap, ScannerEngine, ImportRecord, preflightModule, scanImportRecords, moduleAliases, aliasKey, aliasRefusal, withImportContext, canonicalFile, findProjectRoot, readAtMost, ReadBudget, MAX_IMPORTS_READ_AHEAD, sanitizeControlCharsWire, escapePathForMessage, isForbiddenPathChar, forbiddenCharMessage, importPathViolation, PathError, openNoFollow, readError, cannotReadError, symlinkError, escapesProjectError, notRegularFileError, closeModule, mds::file_not_found, mds::io, mds::import, mds::resource_limit, O_NOFOLLOW, ELOOP, ENOTDIR, ENAMETOOLONG, EACCES, U-FP, U-SM, U-SW, U-WCF, #265, #408, #414, #417, #418, #424, #427, #428, #432, #479, #483, local data, data:, walkData, locateData, dataRefusals, restoreDataRefusal, dataPathRefusal, dataAliasKey, rootlessDataKeyRefusal, check_key, preflightData, readData, MAX_DATA_FILES, MAX_DATA_BYTES, dataBound, FileIdentity, Located.id, fileChangedError, O_NONBLOCK, data-path-vectors.json, TRIMS_SEGMENTS, #405, compileAsync, compileStep, compileFileStep, network, NetworkOptions, StepNetworkOptions, runKey, makeRunKey, NETWORK_KEYS, STEP_NETWORK_KEYS, NETWORK_KEYS_OF, checkNetwork, netLimits, readNetLimits, readWasmNetLimits, DRIVER_LIMIT_KEYS, WASM_LIMIT_KEYS, NAPI_NET_METHODS, NAPI_NET_CLASSES, WASM_NET_EXPORTS, drive, groupRound, roundState, stepResult, START_STATE, driveWasm, wasmStep, WasmTransport, sendRequest, fetchSend, nodeSend, checkedLookup, wasmRequest, addInspectHook, NetRequest, FetchStateJson, FetchResponseJson, TransportFailureKind, StepResult, RemoteInput, remoteInputs, user-agent, mds-fetch, net/driver.ts, net/transport.ts, net/request.ts."
 category: component-patterns
 directories: ["packages/mds/src", "packages/mds/__test__"]
 referencedFiles:
@@ -29,8 +29,14 @@ referencedFiles:
   - packages/mds/__test__/data-scanner.spec.mjs
   - packages/mds/__test__/data.spec.mjs
   - packages/bundler-utils/__test__/data-deps.spec.mjs
+  - packages/mds/src/net/driver.ts
+  - packages/mds/src/net/transport.ts
+  - packages/mds/src/net/request.ts
+  - packages/mds/__test__/net.spec.mjs
+  - packages/mds/__test__/net-transport.spec.mjs
+  - packages/mds/__test__/types/consumer-net.ts
 created: 2026-06-26
-updated: 2026-11-25
+updated: 2026-11-29
 ---
 
 # @mdscript/mds Universal JS Package
@@ -52,9 +58,16 @@ updated: 2026-11-25
 - **KB-AP-14** Do not run only the portable rows of a shared vector table on a platform where the surfaces differ: the platform rows are the ones that can fail there.
 - **KB-AP-15** Do not key a data path with the Windows segment trim: the wasm32 engine has no trim, so a path that only the trim refuses still has an engine key.
 - **KB-AP-16** Do not trust path checks to name the opened file: compare the device and inode of the handle with `Located.id` before a byte is read.
+- **KB-AP-17** Do not put the run key in a log, a message, an error, a request, the fetch state or a result: the driver gives it only to the step compile.
+- **KB-AP-18** Do not set a `user-agent` in the fetch sender: the browser sends its own, and a GET with no declared header stays a simple cross-origin request.
+- **KB-AP-19** Do not add an allow, origin or address rule in JS: the sender asks the core (`checkNetwork`) for each one.
+- **KB-AP-20** Do not copy a network limit or the user agent into this package: read them from `netLimits()` with `readNetLimits` or `readWasmNetLimits`.
+- **KB-AP-21** Do not accept `network` on another method, or `runKey` on a loop driver: a compile with no network option must never send.
+- **KB-AP-22** Do not put a platform error text in the fetch state or a message: map each send error to a `TransportFailureKind`.
+- **KB-AP-23** Do not make `url` or `headers` of a request enumerable, or add them to `toJSON` or the `inspect` hook: only the template form goes out.
 - **KB-INV-1** `compileFile`, `checkFile` and `lintFile` throw every option-validation error synchronously, before any I/O.
 - **KB-INV-2** `assertResultShape` reads no array element (`Array.isArray` only), and the inactive field of a `CompileResult` is absent.
-- **KB-INV-3** `validateBackendMethods` requires exactly the names in `WASM_EXPORTS`, `preflightData` included; the WASM module can export more.
+- **KB-INV-3** `validateBackendMethods` requires exactly the names in `WASM_EXPORTS`, `preflightData` and the step API included; the WASM module can export more.
 - **KB-INV-4** The scan throws no refusal of a new data key: the file stays out of `modules`, the refusal goes in `dataRefusals`, and `compileFile` restores it with `restoreDataRefusal`.
 - **KB-INV-5** Only `compileFile` reads data (`readData` true). `checkFile` and `lintFile` pass false, and their data records are never located.
 - **KB-INV-6** Data reads and module reads use separate read-ahead maps, so a file read by one rule never serves the other.
@@ -62,16 +75,24 @@ updated: 2026-11-25
 - **KB-INV-8** One key never names two files: a second path of a known module or data key must name the same file, or it gets the alias conflict refusal.
 - **KB-INV-9** The scan waits for every read-ahead to settle before it returns or throws.
 - **KB-INV-10** A new import form changes `scan_import_records` and the walk together: the walk must see every path that the engine resolves.
+- **KB-INV-11** `compileAsync`, `compileStep` and `compileFile` throw a bad network option synchronously, before any read or send.
+- **KB-INV-12** One `drive` loop serves both backends: at most `maxRequestsPerCompile` + 1 rounds, one deadline from the first send, and `mds::internal` for a need step with no request.
+- **KB-INV-13** Each `compileAsync` call and each `compileFile` call with `network` makes one new run key and keeps it for every step of that call.
+- **KB-INV-14** Native `send` takes only `NetRequest` instances of the addon; the WASM path makes frozen request objects with `wasmRequest`.
+- **KB-INV-15** The Node sender makes one name lookup for each request, has the core check each address, and connects only to the first address.
 
 ## Overview
 
-`packages/mds/` is the universal JS/TS package. It wraps either the native NAPI addon (Node.js) or the WASM module (browser/WASM Node) behind a unified API. The seven public methods are `compile`, `check`, `compileFile`, `checkFile`, `lint`, `lintFile`, and `lintVirtual`. Option validation is handled in a single table-driven choke point (`util/options.ts`) before any backend call. `compile`/`compileFile` return a discriminated union (`CompileResult = MarkdownResult | MessagesResult`), not a flat string.
+`packages/mds/` is the universal JS/TS package. It wraps either the native NAPI addon (Node.js) or the WASM module (browser/WASM Node) behind a unified API. The nine public methods are `compile`, `compileAsync`, `compileStep`, `check`, `compileFile`, `checkFile`, `lint`, `lintFile`, and `lintVirtual` (both entries export `compileAsync` and `compileStep`; only the Node entry has the file methods). Option validation is handled in a single table-driven choke point (`util/options.ts`) before any backend call. `compile`/`compileFile` return a discriminated union (`CompileResult = MarkdownResult | MessagesResult`), not a flat string.
 
 The WASM backend has no filesystem, so `compileFile`/`checkFile`/`lintFile` on that backend first read the entry file and its transitive imports in JS (`util/module-scanner.ts`, `util/path-chars.ts`, `util/sliding-window.ts`) and hand the engine a virtual module map. For `compileFile`, it also reads the local data files of each module's `data:` entries (#405) by the native data rules, and keeps each data refusal for the compile to give back where native gives it. The pre-scanner mirrors native refusal codes, messages, `help` and spans for the tested cases. Known differences remain below.
 
+URL data entries (#405) are filled from the network by the `net/` modules: `compileAsync`, and `compileFile` with a `network` option, run a round loop of step compiles; `compileStep` gives one step to a host that sends the requests itself. The core makes every network decision. The native backend sends on the sender pool of the addon. The WASM backend sends from JS: `node:https`/`node:http` on the Node entry, `fetch` on the browser entry. See "Network Fetch".
+
 ## Core Responsibilities
 
-- Export all seven public methods and `init`, `getBackend`, `isMdsError` to consumers
+- Export all nine public methods and `init`, `getBackend`, `isMdsError` to consumers
+- Run the network round loop (`net/driver.ts`) for both backends, and send the requests of the WASM backend (`net/transport.ts`)
 - Validate options against per-method key lists (`METHOD_KEYS`) before backend dispatch
 - Reject `basePath` on file-surface methods with purpose-built errors whose messages are byte-identical to napi
 - Validate that the loaded backend exposes the required method names
@@ -89,6 +110,8 @@ All option validation and forwarding flows through `util/options.ts`. This is th
 
 **`assertKnownKeys(options, method)`** — throws `mds::invalid_options` synchronously if `options` contains any key not in `METHOD_KEYS[method]`. Message format matches `format_unknown_keys_error` in `mds-core/src/options.rs` byte-for-byte (enforced by U-OV-14 / U-OV-31 `strictEqual` against the live napi message). **Since #418, the offending key itself is WIRE-escaped with `sanitizeControlCharsWire` (from `path-chars.ts`) before it is quoted into the message** — a key carrying ESC, a bidi override, or another of the 80 forbidden codepoints can no longer inject terminal escapes or forge lines into whatever prints the error; a lone surrogate is shown as-is here (napi receives it decoded to U+FFFD, so the two messages can differ only in that one case). Key ORDER in `METHOD_KEYS` entries is load-bearing because it determines the `recognised keys are: …` list — do not reorder without verifying the napi order matches.
 
+**The `network` key (KB-AP-21).** Only `compileAsync`, `compileStep` and `compileFile` list `network` in `METHOD_KEYS` (the `compile` or `compileFile` keys, then `network`, the order of napi `compileStep` and `compileFileStep`). Every other method refuses it as an unknown key, so no other path can send. `assertKnownKeys` also checks the keys of a `network` object with `NETWORK_KEYS_OF`: `NETWORK_KEYS` (`allow`, `allowImports`, `secrets`, the order of the core list `NetworkKeys::JS`) for the two loop drivers, and `STEP_NETWORK_KEYS` (the same, then `runKey`) for `compileStep`. A loop driver makes its own run key, so a `runKey` there is an unknown key. The message is the core text with the prefix `invalid options: network: ` (U-OV-37 compares it with live napi). A `network` value that is not an object is left to the `checkNetwork` of the backend. U-OV-14, U-OV-24 and U-OV-31 cover all nine methods.
+
 **`BASEPATH_REJECTORS`** — a `ReadonlyMap<MethodName, () => Error>` covering `compileFile`, `checkFile`, `lintFile`, `lintVirtual`. Each entry maps to a purpose-built error factory with a message byte-identical to the corresponding napi parser (`parse_file_opts`, `parse_check_file_opts`, `parse_lint_file_opts`, `parse_lint_virtual_opts` in `crates/mds-napi/src/lib.rs`). Adding a new file-surface method requires adding it to this map — the Map literal makes that a TypeScript error, not a silent omission.
 
 **`getBasePathError(options, method)`** — checks `options.basePath !== undefined` (including explicit `null`) and returns the factory's error when the method is in `BASEPATH_REJECTORS`. The public wrapper calls this AFTER `assertKnownKeys` and throws synchronously.
@@ -102,6 +125,7 @@ Option key lists are hardcoded independently in **four** places: TS `METHOD_KEYS
 | Method | basePath valid? | Rejection mechanism |
 |---|---|---|
 | `compile` | Yes (native) / throws on WASM | WASM: `throwWasmBasePathError()`; native: forwarded |
+| `compileAsync`, `compileStep` | Yes (native) / throws on WASM | Same as compile; the WASM throw comes before the Promise exists |
 | `check` | Yes (native) / throws on WASM | Same as compile |
 | `lint` | Yes (native) / throws on WASM | Same as compile |
 | `compileFile` | Never | `BASEPATH_REJECTORS` — purpose-built error, synchronous |
@@ -111,7 +135,7 @@ Option key lists are hardcoded independently in **four** places: TS `METHOD_KEYS
 
 `tsconfig.base.json` enables `exactOptionalPropertyTypes` (EOPT). The consumer's own flag controls the type check. With EOPT on, `basePath?: never` requires an absent key. With EOPT off, this declaration accepts an explicit `undefined` value. The runtime guard is the primary control in both cases.
 
-For file and virtual methods, `getBasePathError` rejects all `basePath` values except `undefined`, so it also rejects explicit `null`. `forwardOpts` omits nullish values, so the napi addon does not receive `basePath: undefined`. U-OV-29 requires both the native and WASM backends to accept `basePath: undefined` on all seven methods: `compile`, `check`, `lint`, `compileFile`, `checkFile`, `lintFile`, and `lintVirtual`.
+For file and virtual methods, `getBasePathError` rejects all `basePath` values except `undefined`, so it also rejects explicit `null`. `forwardOpts` omits nullish values, so the napi addon does not receive `basePath: undefined`. U-OV-29 requires both the native and WASM backends to accept `basePath: undefined` on seven methods: `compile`, `check`, `lint`, `compileFile`, `checkFile`, `lintFile`, and `lintVirtual`. It does not call `compileAsync` or `compileStep`.
 
 ## Published Types
 
@@ -124,6 +148,8 @@ Branch on `result.kind` to narrow. `output` exists only on `MarkdownResult`; `me
 // { kind: 'markdown', output: '...', messages: [] } (inactive field present)
 export type CompileResult = MarkdownResult | MessagesResult;
 ```
+
+Both arms have an optional `remoteInputs?: RemoteInput[]`, present only when the compile filled one or more URL data entries. A `RemoteInput` is the template form (`module`, `entry`, `template`, `origin`): no expanded URL, no header, no response text. `assertResultShape` checks only that it is an array when present.
 
 ### SourceMapV3.sources ordering
 
@@ -155,7 +181,7 @@ Consumer fixtures pin this invariant: `consumer-node.ts` carries `fix_edits: nul
 
 ### Node.js and browser exports
 
-Both entry points use `public-types.ts` for the shared exports. This list includes `InitOptions` and `LintFileOptions`. The browser entry uses `LintFileOptions` for `lintVirtual`, which does not read files. Only the Node.js entry exports `CompileFileOptions` and `CheckFileOptions`. `export-surface.spec.mjs` checks both export lists.
+Both entry points use `public-types.ts` for the shared exports. This list includes `InitOptions` and `LintFileOptions`. The browser entry uses `LintFileOptions` for `lintVirtual`, which does not read files. Only the Node.js entry exports `CompileFileOptions` and `CheckFileOptions`. `export-surface.spec.mjs` checks both export lists. The shared list also has the network types: `CompileAsyncOptions`, `CompileStepOptions`, `NetworkOptions`, `NetworkSecret`, `StepNetworkOptions`, `StepResult`, `NetRequest`, `NetRequestHeader`, `NetRequestTemplate`, `FetchStateJson`, `FetchResponseJson`, `TransportFailureKind` and `RemoteInput`. `checkNetwork` is a backend method only, not a public export. `consumer-net.ts` is the type fixture of the network API.
 
 Both entries share `CompileOptions`, `CheckOptions`, and `LintOptions`, with `basePath` in each type. The WASM backend rejects a non-null `basePath` in these options at runtime with `mds::invalid_options`.
 
@@ -163,11 +189,11 @@ Both entries share `CompileOptions`, `CheckOptions`, and `LintOptions`, with `ba
 
 ### NapiAddon interface (native.ts)
 
-Covers all seven method names including `lint`, `lintFile`, `lintVirtual`. The lint file surface uses `NapiLintFileOpts = { vars?, rules? }` — no `basePath`. The lint string surface uses `NapiLintOpts = { basePath?, vars?, rules? }`.
+Covers all seven method names including `lint`, `lintFile`, `lintVirtual`. The lint file surface uses `NapiLintFileOpts = { vars?, rules? }` — no `basePath`. The lint string surface uses `NapiLintOpts = { basePath?, vars?, rules? }`. The step API of the addon (`NAPI_NET_METHODS`) is `compileStep`, `compileFileStep`, `send`, `checkNetwork` and `netLimits`, plus the class `NetRequest` (`NAPI_NET_CLASSES`), which JS code can not construct.
 
 ### WasmModule interface (wasm.ts)
 
-Exports `compile`, `check`, `lint`, `lintVirtual`, `scanImportRecords`, `preflightModule`, `preflightData`. `lintFile` is NOT in `WasmModule` — file operations are added via `wrapWithFileOps` in `node.ts`, which reads modules through `buildModulesMap(path, wasmModule, readData)` and then calls `wasmModule.compile`/`check`/`lint` directly with a `modules`/`moduleAliases` option. Only `compileFile` passes `readData = true` (KB-INV-5), and it rethrows a compile error as `restoreDataRefusal(err, dataRefusals)` (KB-INV-4).
+Exports `compile`, `check`, `lint`, `lintVirtual`, `scanImportRecords`, `preflightModule`, `preflightData`, and the step API `WASM_NET_EXPORTS` (`compileStep`, `checkNetwork`, `netLimits`). `lintFile` is NOT in `WasmModule` — file operations are added via `wrapWithFileOps` in `node.ts`, which reads modules through `buildModulesMap(path, wasmModule, readData)` and then calls `wasmModule.compile`/`check`/`lint` directly with a `modules`/`moduleAliases` option. Only `compileFile` passes `readData = true` (KB-INV-5), and it rethrows a compile error as `restoreDataRefusal(err, dataRefusals)` (KB-INV-4).
 
 `compile`/`check`/`lint` on `WasmModule` all accept `moduleAliases?: Record<string, string>` — the keys imports reach a module by other than its own on-disk key (case variants, symlinked-directory spellings). `fileOpts()` and the `lintFile` path in `node.ts` only include this key when `aliases` is non-empty.
 
@@ -198,6 +224,42 @@ The copy sets each key with `Object.defineProperty`, never with `copy[key] =`. S
 ### Node floor of the WASM backend (#483)
 
 The `engines` floor of the JS packages is `>=22.12.0`. `@mdscript/mds-napi` keeps `>=22.0.0`, because the native addon does not load the snippet. The nodejs glue of `mds-wasm` `require`s the snippet, and the snippet is an ES module. Node 22.0 to 22.6 fail at load with `Unexpected token 'export'`. Node 22.12.0 is the first Node 22 release where `require` of an ES module is on by default. CI uses the newest Node 22, so CI cannot show a failure below the floor. The snippet ships in `pkg/`, `pkg-web/` and the packed `dist/node` and `dist/web` folders of `@mdscript/mds-wasm`.
+
+## Network Fetch (`net/driver.ts`, `net/transport.ts`, `net/request.ts`)
+
+The core decides each network question; this package only runs the loop and, for WASM, the sends. With no `network` option (absent, `undefined` or `null`), no method sends (TP-84), and a URL data entry with no runtime value fails with `mds::network_denied` (TP-93).
+
+### Public entry points
+
+- **`compileAsync(source, options?)`**: with no `network`, it gives the `compile` result in a Promise (`(async () => compile(...))()`, so a compile error is a rejection). With `network`, the backend calls `checkNetwork(network)` first (a throw, before the Promise exists), then runs the loop with `compileStep`.
+- **`compileStep(source, options, state?)`**: synchronous, one step. `options.network.runKey` is required. `state` absent means `START_STATE` (`{ responses: {} }`). Native forwards `{}` for no options, so the addon refuses the missing network key, as WASM does.
+- **`compileFile(path, { network })`**: the public wrapper calls `backend.checkNetwork` after the key and `basePath` checks, before any read (KB-INV-11). Native runs the loop with `compileFileStep`. WASM scans the module map once (`prepareFileArgs`), then each round compiles the same map again with `wasmStep` (known limit in `node.ts`), and each step error goes through `restoreDataRefusal`.
+
+### The round loop (`drive`)
+
+`drive(step, round, limits)` (KB-INV-12): each round runs one step with all responses so far. A `done` step ends the loop. A `need` step gives requests; the round sends them and gives the new state. The deadline `compileDeadlineMs` starts at the first send. More than `maxRequestsPerCompile` + 1 rounds, or a need step with no request, gives `mds::internal`, `internal compiler error`. Each step value goes through `assertResultShape(raw, 'step')`, then `stepResult` (a frozen copy, each request read by the backend reader). A round state goes through `roundState` (it must have a `responses` object).
+
+- **Native round**: `addon.send(requests, network, state, deadlineMs)` on the sender pool of the addon. `nativeRequest` refuses any request that is not an `instanceof addon.NetRequest` (KB-INV-14).
+- **WASM round** (`driveWasm`, `groupRound`): groups of `maxParallelSends`, each group with `Promise.all`, its answers added in request order. Each send gets a body share of `min(maxResponseBytes, floor(left / group size))`. A `body-too-large` answer at a share below `maxResponseBytes` throws the Rust round driver text, `mds::resource_limit`, `resource limit exceeded: response bodies exceed <total> bytes per compile` (TP-123).
+
+### The run key (KB-AP-17, KB-INV-13)
+
+`makeRunKey()` gives 32 random bytes from `globalThis.crypto.getRandomValues` as 64 lower-case hex digits; with no random source it throws `mds::internal` and nothing is sent. The loop puts the key only in the network option of the step compile (`{ ...network, runKey }`). The sender, `checkNetwork` and `addon.send` get `network` with no run key. The request IDs of a compile depend on the key, so a host of `compileStep` keeps one key for every step of one compile. TP-89 (both backends) checks that no request list, `inspect` form, state, result, error message, `help` or stack holds a secret value or a run key, with controls that find the planted values in the options.
+
+### Requests (`net/request.ts`, KB-AP-23)
+
+A request has the enumerable template form `id`, `method`, `template`, `origin`; `url` (the expanded URL) and `headers` are not enumerable, and only the sender reads them. `toJSON` and the `util.inspect` hook (`Symbol.for('nodejs.util.inspect.custom')`, so the module imports no Node module) give the template form. A secret header holds only its descriptor (`name`, `secret`, `prefix`), never the value. `wasmRequest` checks the WASM need form (an `id` of 64 hex digits, `GET` or `HEAD`, a `headers` array) and throws `mds::invalid_backend_result` with the field name only, never the value. For native, `addInspectHook` adds the hook to `addon.NetRequest.prototype` once at backend creation.
+
+### The JS sender (`sendRequest`, WASM backend only)
+
+Before any lookup or connection (KB-AP-19): no time left gives `timeout`; the core checks the URL against the allow list (`origin-refused`); the WHATWG parse must give an `http`/`https` URL with no user part and the origin of the request (`protocol`); each secret header must have an own `network.secrets` entry whose origin the core accepts for the URL (`origin-refused`, nothing sent). The value goes in as `prefix + value`. Each platform error becomes a `TransportFailureKind` (KB-AP-22). The `accept` header is `application/json, application/yaml, text/plain`.
+
+- **`fetch` (browser entry, the default of `createWasmBackend`)**: `credentials: 'omit'`, `cache: 'no-store'`, `referrerPolicy: 'no-referrer'`, `mode: 'cors'`, `redirect: 'error'`, `AbortSignal.timeout`. It sets no `user-agent` (KB-AP-18; TP-91 fetch pins it). An opaque answer is `protocol` and its body is not read. The body is read to the cap, then `body-too-large`.
+- **`node` (WASM backend on the Node entry, `NODE_TRANSPORT`)**: `node:https`/`node:http` load with `import()` only in this sender, so the browser entry can load the module. A new `Agent({ keepAlive: false })` for each request (no environment proxy, TP-124), `tls.rootCertificates`, TLS 1.2 or later, `maxHeaderSize` from the core, `accept-encoding: identity`, and the core `userAgent` (`mds-fetch/<version>`, TP-91 node). It follows no redirect: a 3xx answer goes to the core. `checkedLookup` (KB-INV-15) allows one lookup, refuses an error, no address or more than `maxResolvedAddrs`, has the core check each address (one refused address refuses the request, `address-refused`), and gives only the first address (`autoSelectFamily: false`). An IP host has no lookup, so the core checks it before the connect (TP-92, TP-125).
+
+### Limits from the core (KB-AP-20)
+
+`netLimits()` of each backend gives the limits; this package keeps no copy. `readNetLimits(value, keys)` requires each key to be a positive safe integer, else `mds::invalid_backend_result`. Native reads `DRIVER_LIMIT_KEYS` once per backend. WASM reads `WASM_LIMIT_KEYS` (the driver keys, `maxResponseHeaderBytes`, `maxResolvedAddrs`, `maxResponseBodyBytesPerCompile`) and `userAgent` with `readWasmNetLimits`, which also requires the form `<product>/<version>`. U-BC22a compares the live limits of both backends with the core fixture.
 
 ## WASM-backend File Pre-scanner (`util/module-scanner.ts`, `util/path-chars.ts`, `util/sliding-window.ts`)
 
@@ -305,27 +367,35 @@ Tests for this must use `assert.throws` (not `assert.rejects`) — a regression 
 
 `lintVirtual` is synchronous (no I/O), so this distinction does not apply to it.
 
+`compileAsync` is also a non-`async` function that returns a Promise (KB-INV-11). An unknown key (also an unknown `network` key), `basePath` on WASM and a bad network option (`checkNetwork`) all throw synchronously. `compileFile` with `network` throws a bad network option synchronously too. `compileStep` is synchronous, so every error throws. TP-130 pins the three methods.
+
 ## Method Manifests in contract.ts
 
 ```typescript
 export const BASE_METHODS = ['compile', 'check', 'lint'] as const;
 export const NODE_METHODS = ['compileFile', 'checkFile', 'lintFile'] as const;
+export const NAPI_NET_METHODS = ['compileStep', 'compileFileStep', 'send', 'checkNetwork', 'netLimits'] as const;
+export const NAPI_NET_CLASSES = ['NetRequest'] as const;
+export const WASM_NET_EXPORTS = ['compileStep', 'checkNetwork', 'netLimits'] as const;
 export const WASM_EXPORTS = [
   ...BASE_METHODS,
   'lintVirtual',
   'scanImportRecords',
   'preflightModule',
   'preflightData',
+  ...WASM_NET_EXPORTS,
 ] as const;
 ```
 
 `BASE_METHODS` now includes `lint` (base backends share it), and `NODE_METHODS` now includes `lintFile`. `WASM_EXPORTS` no longer lists the old path-only `scanImports` export — it requires `scanImportRecords`, `preflightModule` and `preflightData` instead, the three calls the file pre-scanner actually makes (U-BC3 and U-WB17 pin the list); the WASM module MAY export more (e.g. the engine's own `scanImports` still exists), but only the names in `WASM_EXPORTS` are required by `validateBackendMethods`.
 
-`createNativeBackend` validates `[...BASE_METHODS, ...NODE_METHODS]` plus `lintVirtual`. Missing method throws a plain `Error` (not `mds::` coded) naming the missing method.
+`createNativeBackend` validates `[...BASE_METHODS, ...NODE_METHODS, ...NAPI_NET_METHODS, ...NAPI_NET_CLASSES]`. Missing method throws a plain `Error` (not `mds::` coded) naming the missing method (U-BC14g for a step export). A WASM module with no step export is refused at load (U-BC3d). U-BC3b and U-BC3c check the step lists against the live addon and WASM module.
 
 ## assertResultShape — O(1) shallow validator
 
 - `kind='compile'`: branches on `result.kind`; asserts `output` is string or `messages` is array; asserts the **inactive field is absent**; asserts `warnings`/`dependencies` are arrays
+- `kind='compile'` also: an optional `remoteInputs` must be an array when present
+- `kind='step'`: `done` requires a `result` of the `compile` shape; `need` requires a `requests` array and a safe integer `bodyBytesLeft` of 0 or more (U-BC21, U-BC21a)
 - `kind='check'`: only asserts `warnings` is array
 - `kind='lint'`: asserts `files` is array, `truncated` is boolean, `version` is number
 - PERF-04 constraint: uses only `Array.isArray()` — never accesses array elements. A Proxy must observe zero numeric-index reads.
@@ -349,6 +419,13 @@ export const WASM_EXPORTS = [
 - **KB-AP-14 Running only the portable rows of a shared vector table on a platform where the surfaces differ** — on Windows, native trims segments and the wasm32 engine does not, so the `windows` rows of `data-path-vectors.json` are the ones that can fail there. A suite of portable rows only passes on Windows and proves nothing. Run the platform rows on their platform with a control row that reads a file, and skip them elsewhere with a reason.
 - **KB-AP-15 Keying a data path with the Windows segment trim** — a path that only native's trim refuses then gets no key and no kept refusal; the engine looks up its key, and the compile shows the raw `is not in the virtual module map` error instead of native's `node_modules segments are not allowed`.
 - **KB-AP-16 Trusting path checks to name the opened file** — `lstat`, `realpath` and the post-open checks inspect the path, not the handle; a directory swapped and swapped back around the open passes them while the handle holds another file. Validate and open the same representation, and never reach a file through a key that a lossy step made. See "File identity".
+- **KB-AP-17 Putting the run key where a person or a tool can read it** — the request IDs of a compile depend on the run key, and the key must stay with the host that made it. `drive` gives it only to the step compile; the sender and `addon.send` get `network` with no `runKey`. A new log line, error text, request field or state field that holds the key or the options object breaks TP-89. Make one key for each call with `makeRunKey`; never reuse a key across calls.
+- **KB-AP-18 Setting a `user-agent` in `fetchSend`** — the browser sends its own user agent. A declared header can make a cross-origin GET need a preflight request, which a data server may not answer. Only the Node sender sends the core `userAgent`. The header comment at the top of `transport.ts` says both senders send it; the code and TP-91 (fetch) say the fetch sender does not.
+- **KB-AP-19 Writing an allow, origin or address rule in the JS sender** — the rules then differ from native. `sendRequest` and `checkedLookup` call the core `checkNetwork` with the URL, with `{ allow: [secret.origin] }` for each secret, and with `{ ip, port }` for each address. Add a new rule in the core.
+- **KB-AP-20 Copying a network limit or the user agent into TS** — a copy drifts from the core with no failure. `readNetLimits` and `readWasmNetLimits` read them live and refuse a missing or broken value, so the loop never runs with no bound.
+- **KB-AP-21 Accepting `network` on another method, or `runKey` on a loop driver** — a method that accepts `network` with no loop can not send it, and a caller run key on a loop driver would replace the key of the call. `METHOD_KEYS` and `NETWORK_KEYS_OF` refuse both as unknown keys (TP-99, TP-130, U-OV-37).
+- **KB-AP-22 Putting a platform error text in the fetch state** — the state form has failure kinds only, and the text of a platform error differs by platform and release. `fetchSend`, `nodeSend` and `checkedLookup` map each error to a `TransportFailureKind`; a lookup refusal carries its kind in the `LOOKUP_FAILURE` symbol, not in text.
+- **KB-AP-23 Showing `url` or `headers` of a request** — the expanded URL can hold runtime values. Keep both non-enumerable, and keep `toJSON` and the `inspect` hook to the template form.
 
 ## Gotchas
 
@@ -372,6 +449,12 @@ export const WASM_EXPORTS = [
 - **KB-INV-4: The restore key is engine text.** `dataFileNotFoundMessage` and `rootlessDataKeyRefusal` copy Rust messages byte for byte. If Rust changes either text, `restoreDataRefusal` misses and WASM shows the raw engine error; only the differentials catch it.
 - **KB-INV-7: A read-ahead can read a data file past a bound.** A test that counts `preflightData` calls must allow reads that started before the bound. The byte-bound test asserts the data keys in `modules` and the kept refusals, not the reads.
 - **KB-INV-3: A stale `pkg/` hides data records.** Before #405 the Rust binding filtered them out; with an old `crates/mds-wasm/pkg/`, the scan reads no data and the data tests fail. Rebuild `pkg/` after a pull.
+- **KB-INV-3: A stale `pkg/` or `.node` addon has no step API.** `createWasmBackend` load and `createNativeBackend` refuse a module or addon with no `compileStep`, `checkNetwork` or `netLimits` (and, native, `compileFileStep`, `send`, `NetRequest`). Rebuild both before the network tests.
+- **KB-INV-11: `compileAsync` with no `network` is still asynchronous.** It wraps `compile` in an async function, so a compile error is a rejection there and a throw from `compile`.
+- **KB-INV-12: The JS body share is per group.** A host of `compileStep` that sends in parallel must give each send a share of `bodyBytesLeft`; `groupRound` is the model. Native ignores the `bodyBytesLeft` of the round, because the addon applies it.
+- **KB-INV-14: A native step takes no WASM request.** `nativeRequest` refuses any request that is not an `addon.NetRequest`, so a plain object or a WASM request fails with `mds::invalid_backend_result`.
+- **The WASM `compileFile` loop scans once.** A module file that changes between rounds is not read again; each round compiles the first map. `node.ts` names it a known limit.
+- **The browser sender needs CORS.** A data server must allow CORS; a redirect fails (`redirect: 'error'`), and a secret in the compile options is visible to the user of the page (README).
 
 ## Key Files
 
@@ -379,15 +462,21 @@ export const WASM_EXPORTS = [
 - `packages/mds/src/public-types.ts` — shared type and value exports for both entries
 - `packages/mds/__test__/export-surface.spec.mjs` — source export lists and runtime value exports
 - `packages/mds/src/util/options.ts` — `METHOD_KEYS`, `forwardOpts`, `assertKnownKeys` (now WIRE-escapes unknown keys), `getBasePathError`, `BASEPATH_REJECTORS`, `MethodName`
-- `packages/mds/src/backend/contract.ts` — `BASE_METHODS`, `NODE_METHODS`, `WASM_EXPORTS`, `ResultKind`, `assertResultShape`, `validateBackendMethods`
-- `packages/mds/src/backend/native.ts` — `NapiAddon` interface, `createNativeBackend` (with per-method depth-in-defense basePath guards)
-- `packages/mds/src/backend/wasm.ts` — `WasmModule` interface, `ImportRecord`, `createWasmBackend`, `fileOpts`, WASM basePath error
-- `packages/mds/src/node.ts` — `wrapWithFileOps`, all seven public functions, type re-exports
-- `packages/mds/src/browser.ts` — browser-safe re-exports; no file operations
+- `packages/mds/src/backend/contract.ts` — `BASE_METHODS`, `NODE_METHODS`, `WASM_EXPORTS`, the step API lists, `ResultKind`, `assertResultShape`, `validateBackendMethods`, `readNetLimits`, `readWasmNetLimits`, `makeShapeError`
+- `packages/mds/src/backend/native.ts` — `NapiAddon` interface, `createNativeBackend` (with per-method depth-in-defense basePath guards), `nativeNet` (native step and loop)
+- `packages/mds/src/backend/wasm.ts` — `WasmModule` interface, `ImportRecord`, `createWasmBackend`, `fileOpts`, WASM basePath error, `WasmTransport`, `wasmStep`, `driveWasm`
+- `packages/mds/src/node.ts` — `wrapWithFileOps`, all nine public functions, `NODE_TRANSPORT`, type re-exports
+- `packages/mds/src/browser.ts` — browser-safe re-exports and `compileAsync`/`compileStep` (fetch sender); no file operations
+- `packages/mds/src/net/driver.ts` — `drive`, `groupRound`, `makeRunKey`, `stepResult`, `roundState`, `START_STATE`: the round loop of both backends
+- `packages/mds/src/net/transport.ts` — `sendRequest`, the fetch and Node senders, `checkedLookup`, `now`: the JS sender of the WASM backend
+- `packages/mds/src/net/request.ts` — `wasmRequest`, `addInspectHook`: request objects in template form
+- `packages/mds/__test__/net.spec.mjs` — TP-84, TP-89, TP-93, TP-94, TP-96, TP-99, TP-116, TP-118, TP-119, TP-121, TP-130: the network API on both backends and both entries
+- `packages/mds/__test__/net-transport.spec.mjs` — TP-91, TP-92, TP-110, TP-123, TP-124, TP-125, AC-35: the JS senders against local listeners
+- `packages/mds/__test__/types/consumer-net.ts` — type-level cases of the network API for both entries
 - `packages/mds/src/util/module-scanner.ts` — `buildModulesMap`, `ScannerEngine`, `normalizeVirtualKey`, `PathError`, `findProjectRoot`, `canonicalFile`, `openNoFollow`, `readAtMost`, `cannotReadError`, `readError`, `symlinkError`, `escapesProjectError`, `notRegularFileError`, `closeModule`, `aliasRefusal`, `withImportContext` (WASM-backend file pre-scanner); data pre-scan: `walkData`, `locateData`, `dataPathRefusal`, `dataAliasKey`, `rootlessDataKeyRefusal`, `restoreDataRefusal`, `MAX_DATA_FILES`, `MAX_DATA_BYTES`, `FileIdentity`, `fileChangedError`
 - `packages/mds/src/util/path-chars.ts` — JS mirror of the #265 forbidden-path-character rule; `sanitizeControlCharsWire`, `escapePathForMessage`, `isForbiddenPathChar`, `forbiddenCharMessage`, `importPathViolation`
 - `packages/mds/src/util/sliding-window.ts` — `slidingWindow`, the read-ahead concurrency generator
-- `packages/mds/__test__/options-validation.spec.mjs` — U-OV-1..U-OV-36; option validation, basePath forwarding, synchronous-throw contract, byte-identical message parity
+- `packages/mds/__test__/options-validation.spec.mjs` — U-OV-1..U-OV-37; option validation (network keys included), basePath forwarding, synchronous-throw contract, byte-identical message parity
 - `packages/mds/__test__/scanner.spec.mjs` — U-S11–16, U-SM3–65, U-SW1–4; the native-vs-WASM pre-scanner differential
 - `packages/mds/__test__/data-scanner.spec.mjs` — the native-vs-WASM data pre-scanner differential and the shared data path table
 - `packages/mds/__test__/data.spec.mjs` — TP-15, TP-19, TP-52 JS arms: data through the public API on both backends
@@ -405,8 +494,8 @@ Project rules that shape this area, stated in words:
 
 - **Shared option types**: both entries share the string-surface option types; WASM refuses `basePath` at runtime (AC-P3-20: `basePath` is a POSITIVE case in `consumer-browser.ts`).
 - **One enforcement point**: an alternate path must not bypass a check of the primary path (backend basePath guards, `forwardOpts`, the aggregate-size guard after native's checks, data path rules before `preflightData`).
-- **No vacuous tests**: a test that asserts only absence, or never reaches the guarded path, passes vacuously (U-OV-22, U-OV-14/U-OV-31, U-SM43/46/47 controls, the read control of each data refusal test).
-- **Compare surfaces with each other**: goldens per surface prove no parity; the differentials (U-SM21, U-SM32, U-SM37, U-WCF12–15, `data-scanner.spec.mjs`) compare with live native.
+- **No vacuous tests**: a test that asserts only absence, or never reaches the guarded path, passes vacuously (U-OV-22, U-OV-14/U-OV-31, U-SM43/46/47 controls, the read control of each data refusal test). The network tests follow it: TP-89 first finds the planted values in the options and checks that each call reached its listener; TP-84 has a control that sends once with the option.
+- **Compare surfaces with each other**: goldens per surface prove no parity; the differentials (U-SM21, U-SM32, U-SM37, U-WCF12–15, `data-scanner.spec.mjs`) compare with live native. For the network API, TP-116 compares the request IDs, request lists and output of the two backends and of `compileAsync`, and U-OV-37 and TP-92 compare codes and messages with live napi. TP-94 checks one fixed output on each surface, so it alone proves no parity.
 - **Census every message site**: the path-escaping fixes (#265, #408) cover every message helper in `module-scanner.ts`/`path-chars.ts`.
 - **A bound limits only what it counts, where it runs** (KB-INV-7). **Validate and open the same file** (KB-AP-16).
 - **Rebuild `crates/mds-wasm/pkg/`** before a differential; a stale `pkg/` runs an older engine.
