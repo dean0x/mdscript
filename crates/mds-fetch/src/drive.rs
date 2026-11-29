@@ -121,16 +121,26 @@ impl Driver {
     /// `mds::resource_limit` when the run would send more than [`MAX_REQUESTS_PER_RUN`]
     /// requests.
     pub fn reserve(&self, count: usize) -> Result<(), MdsError> {
-        self.sent
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |before| {
-                before
-                    .checked_add(count)
-                    .filter(|&total| total <= MAX_REQUESTS_PER_RUN)
-            })
-            .map(|_| ())
-            .map_err(|_| MdsError::ResourceLimit {
-                message: format!("one run sends at most {MAX_REQUESTS_PER_RUN} requests"),
-            })
+        let mut before = self.sent.load(Ordering::SeqCst);
+        // A failed compare_exchange means the count rose. The run cap bounds those rises.
+        for _ in 0..=MAX_REQUESTS_PER_RUN {
+            let Some(total) = before
+                .checked_add(count)
+                .filter(|&total| total <= MAX_REQUESTS_PER_RUN)
+            else {
+                break;
+            };
+            match self
+                .sent
+                .compare_exchange(before, total, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(()),
+                Err(current) => before = current,
+            }
+        }
+        Err(MdsError::ResourceLimit {
+            message: format!("one run sends at most {MAX_REQUESTS_PER_RUN} requests"),
+        })
     }
 }
 
