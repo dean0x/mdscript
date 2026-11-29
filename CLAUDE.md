@@ -12,7 +12,8 @@ cargo deny --locked --config deny.toml check advisories licenses bans sources  #
 # Windows local twin — clippy only (cannot link/run). Windows tests run only in the
 # `rust-windows` CI job (`Rust — clippy, test (windows-latest)`):
 rustup target add x86_64-pc-windows-msvc
-cargo clippy -p mds-core -p mds-cli --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+# mds-cli is not in the local twin: it builds mds-fetch, whose ring C build needs the MSVC headers. The rust-windows CI job covers it.
+cargo clippy -p mds-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 npm ci && npm run build -w @mdscript/mds-wasm && npm run build --workspaces --if-present
 # The native addon is NOT built by `--workspaces` (its script is `build:native`, not
 # `build`); needs the Rust toolchain. Without it @mdscript/mds silently falls back to WASM.
@@ -48,7 +49,7 @@ See @RELEASING.md for the full runbook.
 - Workspace panic strategy must stay `unwind` — catch_unwind at the JS/Python FFI boundary requires it
 - `mds-wasm/Cargo.toml` has explicit (non-inherited) license/repo fields because older wasm-pack parsers fail on workspace inheritance
 - Linux cross-builds: only x86_64-gnu uses napi `--use-napi-cross`; aarch64-gnu uses the apt cross gcc; both musl legs now cross-compile with `napi build … -x` (cargo-zigbuild 0.23.0, pinned via SHA-pinned `taiki-e/install-action` placed before `Swatinem/rust-cache`; `-x` cannot combine with `--use-napi-cross`; `--use-napi-cross` has no musl toolchain and napi forces `-C target-feature=-crt-static` on musl so the host gcc would silently link glibc — v0.1.0–v0.3.0 shipped a glibc-linked linux-x64-musl addon). release.yml gates every musl artifact with readelf, and both addons are load-tested on `node:22-alpine` before publish.
-- `cargo publish -p mds-cli --dry-run` fails locally because mds-cli has a path+version dep on mds-core — this is expected; CI publishes mds-core first
+- `cargo publish -p mds-cli --dry-run` fails locally because mds-cli has path+version deps on mds-core and mds-fetch — this is expected; CI publishes mds-core, then mds-fetch, then mds-cli
 - `scripts/verify-napi-names.mjs` (A3 gate) is critical — if the hand-written `crates/mds-napi/index.js` loader drifts from generated platform packages, the universal package silently fails to load native binaries at runtime
 - Stale `.node` files silently serve old behavior — `crates/mds-napi/` can hold multiple addon vintages (`mds-napi.node` from `build:native`, platform-suffixed `mds-napi.<triple>.node` from `napi build --platform`), and the test harness loads the base `mds-napi.node` by name. After any Rust change, rebuild with `npm run build:native -w @mdscript/mds-napi` or the suite exercises an old binary (PF-035)
 - Stale WASM is the same trap: `@mdscript/mds`'s Node WASM backend loads `crates/mds-wasm/pkg/` FIRST (`packages/mds/src/backend/wasm.ts`), the directory `scripts/build-wasm.sh` (the WASM-size measurement: CI's commands, with `-- --config profile.release.codegen-units=1`, #491) writes — not `packages/mds-wasm/dist/`. A bare `wasm-pack build crates/mds-wasm --target nodejs --out-dir pkg` loads too, but without the codegen setting it builds a larger binary than the release, so never read its size against the CI limit. After any Rust change, rebuild `pkg/` from the current tree before `npm test`
