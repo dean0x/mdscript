@@ -139,12 +139,27 @@ export const METHOD_KEYS: Readonly<Record<MethodName, readonly string[]>> = {
  * The keys of a {@link NetworkOptions}, in the order of the core list
  * (`NetworkKeys::JS`): the `recognised keys are:` list of an unknown network key.
  */
-export const NETWORK_KEYS: readonly string[] = keysOf<NetworkOptions>({ allow: true, allowImports: true, secrets: true });
+export const NETWORK_KEYS: readonly string[] = keysOf<NetworkOptions>({
+  allow: true,
+  allowImports: true,
+  secrets: true,
+  allowMethods: true,
+  repeatedBuild: true,
+  allowRepeatedMethods: true,
+  strictOrigins: true,
+});
 
-/** The keys of a {@link StepNetworkOptions}: {@link NETWORK_KEYS}, then `runKey`. */
+/** The count of grant keys (`allow`, `allowImports`, `secrets`) before `runKey` in the core list. */
+const KEYS_BEFORE_RUN_KEY = 3;
+
+/**
+ * The keys of a {@link StepNetworkOptions}, in the order of the core list: the grant
+ * keys of {@link NETWORK_KEYS}, then `runKey`, then its method and origin keys.
+ */
 export const STEP_NETWORK_KEYS: readonly string[] = [
-  ...NETWORK_KEYS,
+  ...NETWORK_KEYS.slice(0, KEYS_BEFORE_RUN_KEY),
   ...keysOf<Omit<StepNetworkOptions, keyof NetworkOptions>>({ runKey: true }),
+  ...NETWORK_KEYS.slice(KEYS_BEFORE_RUN_KEY),
 ];
 
 /**

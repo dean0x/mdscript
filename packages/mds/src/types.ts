@@ -271,6 +271,32 @@ export interface NetworkOptions {
   allowImports?: boolean | undefined;
   /** At most 16 host secrets, by the name that a template header names. */
   secrets?: Readonly<Record<string, NetworkSecret>> | undefined;
+  /**
+   * The method grant: 0 to 5 effect methods, each named once. GET and HEAD need no
+   * grant, so the list can not name them. With no grant, a request of an effect method
+   * fails with `mds::network_denied`. An effect method is allowed only in the entry
+   * module, and an effect request is sent once, after the other requests of its level.
+   */
+  allowMethods?: readonly EffectMethod[] | undefined;
+  /**
+   * The mark of a repeated build: a host that compiles the same template again and
+   * again (a watch or a dev server) sets it. In a repeated build, an effect method also
+   * needs `allowRepeatedMethods`. A compile with a network session (`session`) always
+   * has the mark.
+   */
+  repeatedBuild?: boolean | undefined;
+  /**
+   * The separate grant of the effect methods in a repeated build. With a network
+   * session, an unchanged effect request gets its recorded answer and is not sent again.
+   */
+  allowRepeatedMethods?: boolean | undefined;
+  /**
+   * The strict origin option: a request with a secret header or an effect method fails
+   * with `mds::network_denied` when it references a runtime value or a URL entry of
+   * another origin. `false` when absent; the lint rule `cross-origin-reference` reports
+   * the same references.
+   */
+  strictOrigins?: boolean | undefined;
 }
 
 /**
@@ -476,6 +502,7 @@ export type LintRuleName =
  * and lint continues — unknown names are ignored by the engine after the warning.
  */
 export const LINT_RULE_NAMES: readonly LintRuleName[] = [
+  'cross-origin-reference',
   'duplicate-export',
   'duplicate-import',
   'empty-block',

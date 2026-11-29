@@ -38,7 +38,8 @@ import {
   init,
   getBackend,
 } from '../dist/node.js';
-import { assertKnownKeys, METHOD_KEYS, forwardOpts } from '../dist/util/options.js';
+import { assertKnownKeys, METHOD_KEYS, NETWORK_KEYS, STEP_NETWORK_KEYS, forwardOpts } from '../dist/util/options.js';
+import { createWasmBackend, initWasmNode } from '../dist/backend/wasm.js';
 import { FORBIDDEN_PATH_CODEPOINTS, escapeText } from './helpers.mjs';
 import * as os from 'node:os';
 import * as fs from 'node:fs';
@@ -1045,6 +1046,52 @@ describe('options-validation', () => {
     assert.equal(thrownMessage(() => compileFile('/nonexistent.mds', { network: withKey })), napiKey);
     assert.equal(thrownMessage(() => compileAsync('', { network: withKey })), napiKey);
     assert.ok(!napiKey.includes(RUN_KEY), 'the message shows no run key');
+  });
+
+  // ── the method grant (TP-131) ──────────────────────────────────────────────
+
+  test('U-OV-38: the network manifests hold the effect keys in core order, and a bad method grant throws at once on both backends (TP-131)', async () => {
+    const effectKeys = ['allowMethods', 'repeatedBuild', 'allowRepeatedMethods', 'strictOrigins'];
+    assert.deepEqual([...NETWORK_KEYS], ['allow', 'allowImports', 'secrets', ...effectKeys]);
+    assert.deepEqual([...STEP_NETWORK_KEYS], ['allow', 'allowImports', 'secrets', 'runKey', ...effectKeys]);
+
+    const wasm = createWasmBackend(await initWasmNode());
+    const RUN_KEY = 'cd'.repeat(32);
+    const network = (allowMethods) => ({ allow: ['api.example'], allowMethods });
+    const surfaces = (allowMethods) => [
+      ['node compileFile', () => compileFile('/nonexistent.mds', { network: network(allowMethods) })],
+      ['node compileAsync', () => compileAsync('', { network: network(allowMethods) })],
+      ['node compileStep', () => compileStep('', { network: { ...network(allowMethods), runKey: RUN_KEY } })],
+      ['wasm compileAsync', () => wasm.compileAsync('', { network: network(allowMethods) })],
+      ['wasm compileStep', () => wasm.compileStep('', { network: { ...network(allowMethods), runKey: RUN_KEY } })],
+    ];
+    const grammar = 'expected POST, PUT, PATCH, DELETE or OPTIONS';
+    const cases = [
+      [['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'POST'], 'network.allowMethods: a method grant has at most 5 methods'],
+      [['POST', 'GET'], 'network.allowMethods: GET and HEAD need no method grant'],
+      [['PUT', 'PUT'], 'network.allowMethods: a method grant names a method twice'],
+      [['POST', 'TRACE'], `network.allowMethods[1]: ${grammar}`],
+      [['post'], `network.allowMethods[0]: ${grammar}`],
+      ['POST', 'network.allowMethods must be an array, got string'],
+    ];
+    for (const [allowMethods, text] of cases) {
+      for (const [name, fn] of surfaces(allowMethods)) {
+        // assert.throws: the error comes before any Promise exists.
+        assert.throws(
+          fn,
+          (err) => err.code === 'mds::invalid_options' && err.message === `invalid options: ${text}`,
+          `${name}: ${text}`,
+        );
+      }
+    }
+    // Control: POST alone passes the option check on each surface. A source with no
+    // entry sends nothing; the file compile gets to the read, which finds no file.
+    const [file, ...sources] = surfaces(['POST']);
+    await assert.rejects(file[1](), { code: 'mds::file_not_found' }, file[0]);
+    for (const [name, fn] of sources) {
+      const result = await fn();
+      assert.ok(result.kind === 'markdown' || result.kind === 'done', name);
+    }
   });
 
   // ── prototype-chain safety (issue #18 regression prevention) ─────────────
