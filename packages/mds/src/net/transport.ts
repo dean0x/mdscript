@@ -98,7 +98,7 @@ export async function sendRequest(
   const headers = requestHeaders(request, network, deps.core);
   if (headers === undefined) return failed('origin-refused');
   if (deps.kind === 'node') return nodeSend(request, url, network, headers, bodyCap, timeoutMs, deps);
-  return fetchSend(request, headers, bodyCap, timeoutMs, deps.core.limits.userAgent, deps.fetch ?? globalThis.fetch);
+  return fetchSend(request, headers, bodyCap, timeoutMs, deps.fetch ?? globalThis.fetch);
 }
 
 /**
@@ -227,15 +227,15 @@ async function fetchBody(
 }
 
 /**
- * The fetch sender: the user agent `userAgent`, no credentials, no cache, no referrer,
- * CORS mode, no redirect, and a signal that ends the request after `timeoutMs`.
+ * The fetch sender: no credentials, no cache, no referrer, CORS mode, no redirect, and a
+ * signal that ends the request after `timeoutMs`. It sets no `user-agent`: the browser sends
+ * its own, so a GET with no declared header stays a simple cross-origin request.
  */
 async function fetchSend(
   request: NetRequest,
   headers: ReadonlyArray<readonly [string, string]>,
   bodyCap: number,
   timeoutMs: number,
-  userAgent: string,
   fetchFunction: typeof fetch,
 ): Promise<FetchResponseJson> {
   const signal = AbortSignal.timeout(timeoutMs);
@@ -243,13 +243,7 @@ async function fetchSend(
   try {
     response = await fetchFunction(request.url, {
       method: request.method,
-      headers: withDefaults(
-        [
-          ['accept', ACCEPT],
-          ['user-agent', userAgent],
-        ],
-        headers,
-      ),
+      headers: withDefaults([['accept', ACCEPT]], headers),
       credentials: 'omit',
       cache: 'no-store',
       referrerPolicy: 'no-referrer',

@@ -1373,17 +1373,17 @@ in `step_tests.rs`.
 
 The strict URL parser then reads the expanded URL. A request carries the method, the URL, the
 `accept` format and the headers in declaration order. Every sender adds
-`User-Agent: mds-fetch/<version>` and `Accept: application/json, application/yaml, text/plain`:
-the Rust sender of `mds-fetch` (the CLI, napi and Python) and the JS sender of `@mdscript/mds`
-(the browser `fetch` sender and the Node sender). A browser can drop or replace the
-`User-Agent` header. The Rust sender and the Node sender also add `Accept-Encoding: identity`.
-The `fetch` sender leaves that header to the platform ("Known limits" below). The JS sender gets
-the `User-Agent` text from the WASM `netLimits` (`net_limits_are_the_core_constants` in
+`Accept: application/json, application/yaml, text/plain`. The Rust sender of `mds-fetch` (the CLI,
+napi and Python) and the Node sender of `@mdscript/mds` also add `User-Agent: mds-fetch/<version>`.
+The browser `fetch` sender sets no `User-Agent`: the browser sends its own, so a cross-origin GET
+with no declared header needs no OPTIONS request first. The Rust sender and the Node sender also add
+`Accept-Encoding: identity`. The `fetch` sender leaves that header to the platform ("Known limits"
+below). The Node sender gets the `User-Agent` text from the WASM `netLimits` (`net_limits_are_the_core_constants` in
 `crates/mds-wasm/tests/web.rs`). Tests: `a_request_sends_the_fixed_and_the_declared_headers` in
 `crates/mds-fetch/tests/plain.rs`; in `packages/mds/__test__/net-transport.spec.mjs`, 'TP-91
 (node): the listener gets the user agent mds-fetch and the version of the release' and 'TP-91
-(fetch): fetch gets the user agent mds-fetch and the version of the release' for the
-`User-Agent` value of the JS senders, and 'TP-91 (node): no cookie and no referer go out, …' and
+(fetch): the fetch sender sets no user agent, so the browser sends its own' for the
+`User-Agent` header of the JS senders, and 'TP-91 (node): no cookie and no referer go out, …' and
 'TP-91 (fetch): no cookie and no referer go out, …' for their `Accept` and `Accept-Encoding`
 values.
 

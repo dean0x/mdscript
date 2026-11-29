@@ -238,16 +238,18 @@ test('TP-91 (node): the listener gets the user agent mds-fetch and the version o
   }
 });
 
-test('TP-91 (fetch): fetch gets the user agent mds-fetch and the version of the release', async () => {
+test('TP-91 (fetch): the fetch sender sets no user agent, so the browser sends its own', async () => {
   const [request] = requestsOf(entry('https://api.example/a'), ['api.example']);
-  const userAgents = [];
+  const seen = [];
   const fetch = async (_url, init) => {
-    userAgents.push(new Headers(init.headers).get('user-agent'));
+    const headers = new Headers(init.headers);
+    seen.push({ userAgent: headers.get('user-agent'), accept: headers.get('accept') });
     return { type: 'basic', status: 200, headers: new Headers(), body: null };
   };
   const answer = await send(request, { allow: ['api.example'] }, { kind: 'fetch', fetch });
   assert.equal(answer.status, 200);
-  assert.deepEqual(userAgents, [USER_AGENT]);
+  // Control: the same double sees the fixed accept header, so it reads the headers that go out.
+  assert.deepEqual(seen, [{ userAgent: null, accept: 'application/json, application/yaml, text/plain' }]);
 });
 
 // ---------------------------------------------------------------------------
