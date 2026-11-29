@@ -290,27 +290,63 @@ test('TP-94 (JS part): compileAsync renders on the Node and browser entries with
   }
 });
 
+test('compileAsync renders the HEAD envelope on all three surfaces', { timeout: 5000 }, async () => {
+  const methods = [];
+  const server = await listen((req, res) => {
+    methods.push(req.method);
+    if (req.method !== 'HEAD') {
+      res.writeHead(202, { 'content-type': 'application/json', 'content-length': 4, connection: 'close' });
+      res.end('null');
+      return;
+    }
+    res.writeHead(202, { 'content-length': 100, connection: 'close' });
+    res.end();
+  });
+  try {
+    const source = `---\ndata:\n  a: {url: "${server.origin}/a", method: HEAD, envelope: true}\n---\n` +
+      '{{a.status}} {{a.headers.content_length}}\n@if a.body == null:\nnull body\n@else:\nbody is not null\n@end\n';
+    const network = { allow: [server.origin] };
+    for (const [index, [name, compileAsync]] of ASYNC_SURFACES.entries()) {
+      const result = await compileAsync(source, { network });
+      assert.equal(methods[index], 'HEAD', name);
+      assert.equal(result.output, '202 100\nnull body\n', name);
+    }
+    assert.equal(server.connections(), ASYNC_SURFACES.length);
+  } finally {
+    await server.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // TP-89: no sink shows a secret value or the run key
 // ---------------------------------------------------------------------------
 
 /** A backend whose step calls are seen: each run key and each fetch state. */
-function seenBackend(kind) {
+function seenBackend(kind, t) {
   const seen = { keys: [], states: [] };
   const watch = (stepCall) => (input, options, state) => {
     seen.keys.push(options?.network?.runKey);
     seen.states.push(state);
     return stepCall(input, options, state);
   };
-  const backend =
-    kind === 'native'
-      ? createNativeBackend({ ...addon, compileStep: watch(addon.compileStep), NetRequest: addon.NetRequest })
-      : createWasmBackend({ ...wasm, compileStep: watch(wasm.compileStep) }, { kind: 'node' });
-  return { backend, seen };
+  if (kind === 'native') {
+    const backend = createNativeBackend({
+      ...addon,
+      compileStep: watch(addon.compileStep),
+      compileFileStep: watch(addon.compileFileStep),
+      NetRequest: addon.NetRequest,
+    });
+    return { backend, seen };
+  }
+  // The Node file wrapper uses this same WASM module, not the backend below.
+  const compileStep = wasm.compileStep;
+  wasm.compileStep = watch(compileStep);
+  t.after(() => { wasm.compileStep = compileStep; });
+  return { backend: createWasmBackend(wasm, { kind: 'node' }), seen };
 }
 
 for (const kind of ['native', 'wasm']) {
-  test(`TP-89 (JS part, ${kind}): no request list, inspect form, state, result or error shows a secret value or the run key`, async () => {
+  test(`TP-89 (JS part, ${kind}): no request list, inspect form, state, result or error shows a secret value or the run key`, async (t) => {
     const plain = await listen();
     const notTls = await listenNotTls();
     try {
@@ -323,7 +359,7 @@ for (const kind of ['native', 'wasm']) {
         `---\ndata:\n  a:\n    url: "${secretOrigin}/items/{{id}}"\n    headers:\n` +
         "      Authorization: {secret: TOKEN, prefix: 'Bearer '}\n---\n{{a.n}}\n";
       const stepOptions = { vars: { id: '7' }, network: { allow, secrets, runKey: RUN_KEY } };
-      const { backend, seen } = seenBackend(kind);
+      const { backend, seen } = seenBackend(kind, t);
 
       const need = backend.compileStep(secretSource, stepOptions);
       const [request] = need.requests;
@@ -578,6 +614,46 @@ test('TP-118: compileFile with the network option runs the loop on both backends
   }
 });
 
+/** Load a separate Node entry with the WASM file backend. */
+async function wasmFileEntry() {
+  const previous = process.env.MDS_BACKEND;
+  process.env.MDS_BACKEND = 'wasm';
+  try {
+    const entry = await import('../dist/node.js?wasm');
+    await entry.init();
+    assert.equal(entry.getBackend(), 'wasm');
+    return entry;
+  } finally {
+    if (previous === undefined) delete process.env.MDS_BACKEND;
+    else process.env.MDS_BACKEND = previous;
+  }
+}
+
+for (const kind of ['native', 'wasm']) {
+  test(`${kind}: compileFile keeps one fresh key per call`, async (t) => {
+    const server = await listen();
+    t.after(() => server.close());
+    const dir = project({ 'main.mds': entry(`${server.origin}/a`) });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { backend, seen } = seenBackend(kind, t);
+    const fileBackend = kind === 'wasm' ? await wasmFileEntry() : backend;
+    const main = path.join(dir, 'main.mds');
+    const network = { allow: [server.origin] };
+    const keysByCall = [];
+    for (let call = 0; call < 2; call += 1) {
+      const result = await fileBackend.compileFile(main, { network });
+      assert.ok(result.output === '1\n', 'the file compile renders the response');
+      const keys = seen.keys.splice(0);
+      assert.ok(keys.length === 2, 'each file compile has a need step and a done step');
+      assert.ok(keys.every((key) => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key)), 'each step has a run key');
+      assert.ok(keys[0] === keys[1], 'the steps of one call use the same run key');
+      keysByCall.push(keys[0]);
+    }
+    assert.ok(keysByCall[0] !== keysByCall[1], 'each call uses a new run key');
+    assert.deepEqual(server.paths, ['/a', '/a']);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // TP-119: the errors of the core
 // ---------------------------------------------------------------------------
@@ -590,31 +666,39 @@ function withServer(core, server, label = '<source>') {
   };
 }
 
-test('TP-119 (JS part): an unlisted host gives network_denied and a silent listener gives mds::network, with the messages of the core', async () => {
+function assertErrorParity(nativeError, wasmError, fixture, server, label) {
+  const native = errorForm(nativeError);
+  const wasm = errorForm(wasmError);
+  assert.deepEqual(native, withServer(fixture, server, '<source>'), label);
+  assert.deepEqual(wasm, withServer(fixture, server, 'input.mds'), label);
+  assert.deepEqual({ ...wasm, message: wasm.message.replace('"input.mds", entry ', '"<source>", entry ') }, native, label);
+}
+
+test('TP-119 (JS part): denied and timeout errors match the core on both backends', async () => {
   const silent = await listenSilent();
   try {
     const source = entry(`${silent.origin}/a`);
-    const unlisted = { allow: [`http://127.0.0.1:${silent.port + 1}`] };
+    const unlisted = { allow: ['http://127.0.0.1:1'] };
     const nativeDenied = await rejection(node.compileAsync(source, { network: unlisted }));
-    const denied = CORE.outputs.denied;
-    assert.deepEqual(errorForm(nativeDenied), withServer(denied, silent));
-    const wasmDenied = await rejection(wasmNode.compileAsync(source, { network: unlisted }));
-    assert.equal(wasmDenied.code, denied.code);
-    assert.equal(wasmDenied.help, denied.help);
+    for (const [name, compileAsync] of ASYNC_SURFACES.slice(1)) {
+      const wasmDenied = await rejection(compileAsync(source, { network: unlisted }));
+      assertErrorParity(nativeDenied, wasmDenied, CORE.outputs.denied, silent, name);
+    }
     assert.equal(silent.connections(), 0);
 
     // The JS sender answers a silent listener with the fixed failure kind.
     const network = { allow: [silent.origin] };
-    const need = browser.compileStep(source, { network: { ...network, runKey: RUN_KEY } });
+    const options = { network: { ...network, runKey: RUN_KEY } };
+    const need = browser.compileStep(source, options);
+    assert.equal(need.kind, 'need');
     const core = { checkNetwork: (n, u, a) => wasm.checkNetwork(n, u, a), limits: readWasmNetLimits(wasm.netLimits()) };
     for (const kind of ['node', 'fetch']) {
       const answer = await sendRequest(need.requests[0], network, now() + 300, 1000, { core, kind });
       assert.deepEqual(answer, { failed: 'timeout' }, kind);
-      const timedOut = thrown(() => browser.compileStep(source, { network: { ...network, runKey: RUN_KEY } }, answerEach(need, answer)));
-      const napi = thrown(() => addon.compileStep(source, { network: { ...network, runKey: RUN_KEY } }, answerEach(need, answer)));
-      assert.equal(timedOut.code, 'mds::network');
-      assert.ok(timedOut.message.endsWith('the request timed out'), timedOut.message);
-      assert.deepEqual(errorForm(napi), withServer(CORE.outputs.refusals.timeout, silent));
+      const state = answerEach(need, answer);
+      const wasmTimeout = thrown(() => browser.compileStep(source, options, state));
+      const napiTimeout = thrown(() => addon.compileStep(source, options, state));
+      assertErrorParity(napiTimeout, wasmTimeout, CORE.outputs.refusals.timeout, silent, kind);
     }
     assert.equal(silent.connections(), 2);
   } finally {
