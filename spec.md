@@ -228,7 +228,7 @@ too. An allow list or a secret list past its cap is a host input error: `mds bui
 `the_core_body_cap_binds_at_the_cap_and_fails_one_byte_over` and
 `response_bodies_count_against_the_data_total_of_a_compile` in `crates/mds-core/src/data/`,
 `the_run_cap_refuses_request_513`, `each_send_reads_at_most_its_share_of_the_bytes_left` and
-`a_body_past_its_share_fails_with_the_body_total_error` in `crates/mds-cli/src/build/net.rs`, and
+`a_body_past_its_share_fails_with_the_body_total_error` in `crates/mds-fetch/tests/drive.rs`, and
 `the_body_cap_passes_at_the_cap_and_fails_one_byte_over`,
 `response_headers_past_the_cap_fail`, `a_lookup_answer_past_the_cap_fails` and
 `a_silent_server_times_out_at_the_narrowed_deadline` in `crates/mds-fetch/tests/plain.rs`.

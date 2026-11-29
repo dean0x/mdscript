@@ -2,8 +2,10 @@
 //!
 //! [`Fetcher`] sends each [`mds::Request`] of a step compile and gives the
 //! [`mds::Response`] that the host adds to the [`mds::FetchState`] of the next step.
-//! This crate holds the HTTP, TLS and root list crates, so `mds-core` and `mds-wasm`
-//! depend on none of them.
+//! [`Driver`] runs the step compiles of one run to the end over the sender, under the run
+//! cap, one deadline per compile and the body share of each send; [`send_round`] sends
+//! one round for a host that runs its own loop. This crate holds the HTTP, TLS and root
+//! list crates, so `mds-core` and `mds-wasm` depend on none of them.
 //!
 //! The sender keeps these rules:
 //! - It checks the origin of each request against its own allow list with
@@ -34,10 +36,12 @@ use std::fmt;
 
 use mds::RunKey;
 
+mod drive;
 mod resolve;
 mod send;
 mod tls;
 
+pub use drive::{add_group, body_share, send_round, Driver};
 pub use resolve::{Lookup, SystemLookup};
 pub use rustls::pki_types::CertificateDer;
 pub use send::Fetcher;

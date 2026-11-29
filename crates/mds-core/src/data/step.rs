@@ -33,6 +33,8 @@
 //! - JSON form messages: `wire.rs` builds every message of the state, need and network
 //!   option forms. A message names a field, with a key that the host wrote wire-escaped,
 //!   and shows no value, no request ID and no run key.
+//! - The round driver of mds-fetch: its run cap message names the limit only, and each
+//!   other error that it gives comes from the core.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;
