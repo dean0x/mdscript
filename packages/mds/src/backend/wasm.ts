@@ -2,18 +2,28 @@ import type {
   BackendType,
   CheckOptions,
   CheckResult,
+  CompileAsyncOptions,
   CompileFileOptions,
   CompileOptions,
   CompileResult,
+  CompileStepOptions,
+  FetchStateJson,
   InitOptions,
   LintFileOptions,
   LintOptions,
   LintResult,
   MdsBaseBackend,
   MdsErrorSpan,
+  NetworkOptions,
+  StepNetworkOptions,
+  StepResult,
 } from '../types.js';
-import { assertResultShape, validateBackendMethods, WASM_EXPORTS } from './contract.js';
+import { assertResultShape, readNetLimits, validateBackendMethods, WASM_EXPORTS, WASM_LIMIT_KEYS } from './contract.js';
 import { forwardOpts } from '../util/options.js';
+import { drive, groupRound, makeRunKey, START_STATE, stepResult } from '../net/driver.js';
+import { wasmRequest } from '../net/request.js';
+import { sendRequest } from '../net/transport.js';
+import type { LookupFunction, SendDeps, SenderKind } from '../net/transport.js';
 
 /**
  * An import path of a module as the engine's `scanImportRecords` reports it: the path
@@ -512,23 +522,119 @@ function throwWasmBasePathError(): never {
   throw err;
 }
 
+// ---------------------------------------------------------------------------
+// Step API and round driver
+// ---------------------------------------------------------------------------
+
+/**
+ * The sender of a WASM backend: `fetch` (the browser entry) or `node` (the Node entry),
+ * with the test-only replacements of the name lookup and of `fetch`. The public API
+ * has no such option.
+ */
+export interface WasmTransport {
+  readonly kind: SenderKind;
+  /** Test only: the name lookup of the Node sender. */
+  readonly lookup?: LookupFunction | undefined;
+  /** Test only: the `fetch` of the fetch sender. */
+  readonly fetch?: typeof fetch | undefined;
+}
+
+/** The sender of the browser entry. */
+const FETCH_TRANSPORT: WasmTransport = Object.freeze({ kind: 'fetch' });
+
+/** The options of a WASM step compile: the defaults of `compile`, then `options`. */
+function stepOpts(options: object | undefined): object {
+  return { filename: DEFAULT_COMPILE_OPTS.filename, modules: DEFAULT_COMPILE_OPTS.modules, ...options };
+}
+
+/**
+ * One WASM step compile of `source` with the WASM step options `options` and the
+ * fetch state `state`. Each request of a need step becomes a request object.
+ */
+export function wasmStep(wasmModule: WasmModule, source: string, options: object, state: unknown): StepResult {
+  const raw: unknown = wasmModule.compileStep(source, options, state);
+  assertResultShape(raw, 'step');
+  return stepResult(raw, wasmRequest);
+}
+
+/**
+ * Run the round driver of the WASM backend for the loop network option `network`:
+ * `step` runs one step compile with the run key option, and the JS sender of
+ * `transport` sends each round. The run key is new for each call.
+ */
+export async function driveWasm(
+  wasmModule: WasmModule,
+  transport: WasmTransport,
+  network: NetworkOptions,
+  step: (stepNetwork: StepNetworkOptions, state: FetchStateJson) => StepResult,
+): Promise<CompileResult> {
+  const limits = readNetLimits(wasmModule.netLimits(), WASM_LIMIT_KEYS);
+  const deps: SendDeps = {
+    core: { checkNetwork: (option, url, address) => wasmModule.checkNetwork(option, url, address), limits },
+    kind: transport.kind,
+    lookup: transport.lookup,
+    fetch: transport.fetch,
+  };
+  const stepNetwork: StepNetworkOptions = { ...network, runKey: makeRunKey() };
+  return drive(
+    (state) => step(stepNetwork, state),
+    groupRound((request, bodyCap, deadline) => sendRequest(request, network, deadline, bodyCap, deps), limits),
+    limits,
+  );
+}
+
 /**
  * Create a WASM backend instance from a pre-initialized WasmModule.
  *
  * Synchronous factory — mirrors createNativeBackend(addon) pattern.
- * Returns MdsBaseBackend (compile, check, lint, lintVirtual, getBackend)
- * without file operations.
+ * Returns MdsBaseBackend (compile, compileAsync, compileStep, checkNetwork, check,
+ * lint, lintVirtual, getBackend) without file operations.
  * File operations (compileFile, checkFile, lintFile) are added in node.ts
  * via wrapWithFileOps().
+ *
+ * `transport` is the sender of `compileAsync`: `fetch` by default (the browser
+ * entry); the Node entry gives `node`.
  */
-export function createWasmBackend(wasmModule: WasmModule): MdsBaseBackend {
+export function createWasmBackend(
+  wasmModule: WasmModule,
+  transport: WasmTransport = FETCH_TRANSPORT,
+): MdsBaseBackend {
+  function compile(source: string, options?: CompileOptions): CompileResult {
+    // Reject basePath rather than silently ignoring it (avoids PF-004).
+    if (options?.basePath != null) throwWasmBasePathError();
+    const result: unknown = wasmModule.compile(source, compileOpts(options));
+    assertResultShape(result, 'compile');
+    return result as CompileResult;
+  }
+
   return {
-    compile(source: string, options?: CompileOptions): CompileResult {
-      // Reject basePath rather than silently ignoring it (avoids PF-004).
+    compile,
+
+    compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
+      // Each option error throws here, before the Promise exists.
       if (options?.basePath != null) throwWasmBasePathError();
-      const result: unknown = wasmModule.compile(source, compileOpts(options));
-      assertResultShape(result, 'compile');
-      return result as CompileResult;
+      const network = options?.network;
+      if (network == null) return (async () => compile(source, options))();
+      wasmModule.checkNetwork(network);
+      const forwarded = forwardOpts(options, 'compileAsync');
+      return driveWasm(wasmModule, transport, network, (stepNetwork, state) =>
+        wasmStep(wasmModule, source, stepOpts({ ...forwarded, network: stepNetwork }), state),
+      );
+    },
+
+    compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {
+      // Reject basePath rather than silently ignoring it.
+      if (options?.basePath != null) throwWasmBasePathError();
+      return wasmStep(
+        wasmModule,
+        source,
+        stepOpts(forwardOpts(options, 'compileStep')),
+        state === undefined ? START_STATE : state,
+      );
+    },
+
+    checkNetwork(network: unknown): void {
+      wasmModule.checkNetwork(network);
     },
 
     check(source: string, options?: CheckOptions): CheckResult {

@@ -45,6 +45,14 @@
 //!   a secret header, never a value. The `url`, `headers` and `value` getters are for a
 //!   host that sends the request itself. A value of the `network` or `state` keyword that
 //!   does not convert fails with fixed text that names the keyword only.
+//! - The `@mdscript/mds` request object of the WASM backend: `toJSON` and the Node
+//!   `inspect` hook give the template form, and `url` and `headers` are not enumerable.
+//!   The package adds the same `inspect` hook to the napi `NetRequest`.
+//! - The `@mdscript/mds` sender: each platform error becomes a failure kind of the state
+//!   form, and no platform error text enters the state or a message.
+//! - The `@mdscript/mds` round driver: its body total message names the limit only, and
+//!   each other error that it gives comes from the core. It makes the run key and gives
+//!   it to no sink.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;

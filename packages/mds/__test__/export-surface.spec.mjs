@@ -40,7 +40,17 @@ const SHARED_TYPES = [
 const NODE_ONLY_TYPES = ['CheckFileOptions', 'CompileFileOptions'];
 const INTERNAL_TYPES = ['MdsBaseBackend', 'MdsNodeBackend'];
 const SHARED_VALUES = ['LINT_RULE_NAMES', 'isMdsError'];
-const SHARED_FUNCTIONS = ['_resetForTesting', 'check', 'compile', 'getBackend', 'init', 'lint', 'lintVirtual'];
+const SHARED_FUNCTIONS = [
+  '_resetForTesting',
+  'check',
+  'compile',
+  'compileAsync',
+  'compileStep',
+  'getBackend',
+  'init',
+  'lint',
+  'lintVirtual',
+];
 const NODE_FUNCTIONS = [...SHARED_FUNCTIONS, 'checkFile', 'compileFile', 'lintFile'];
 const BROWSER_FUNCTIONS = [...SHARED_FUNCTIONS, '_initWithModuleForTesting'];
 const SHARED_RE_EXPORT = '* from public-types';

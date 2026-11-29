@@ -608,6 +608,22 @@ export interface InitOptions {
  */
 export interface MdsBaseBackend {
   compile(source: string, options?: CompileOptions): CompileResult;
+  /**
+   * Compile with the round driver: with `network`, send the requests of the URL data
+   * entries and compile again until the result is done. With no `network`, the result
+   * of `compile`. An option error throws before the Promise is returned.
+   */
+  compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult>;
+  /**
+   * One step compile with the fetch state `state` (the start state when `undefined`).
+   * Each error throws.
+   */
+  compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult;
+  /**
+   * Check the network option of a loop driver (no run key). Throws
+   * `mds::invalid_options` on a bad option.
+   */
+  checkNetwork(network: unknown): void;
   check(source: string, options?: CheckOptions): CheckResult;
   /**
    * Lint an MDS source string.

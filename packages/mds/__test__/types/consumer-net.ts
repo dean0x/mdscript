@@ -106,3 +106,28 @@ void _stepOptions; void _browserNetwork; void _browserStep;
 void _noAllow; void _secretNoOrigin; void _stepNoKey; void _stepNoNetwork;
 void _compileNetwork; void _checkNetwork; void _lintNetwork;
 void _state; void _badFailure; void _badBody;
+
+// ── The public functions of both entries ──────────────────────────────────────
+
+declare const nodeApi: typeof import('../../dist/node.js');
+declare const browserApi: typeof import('../../dist/browser.js');
+
+const _nodeAsync: Promise<import('../../dist/node.js').CompileResult> = nodeApi.compileAsync('', { network: _network });
+const _nodeAsyncPlain: Promise<import('../../dist/node.js').CompileResult> = nodeApi.compileAsync('');
+const _nodeFile: Promise<import('../../dist/node.js').CompileResult> = nodeApi.compileFile('a.mds', { network: _network });
+const _nodeStart: StepResult = nodeApi.compileStep('', _stepOptions);
+const _nodeResume: StepResult = nodeApi.compileStep('', _stepOptions, _state);
+const _browserAsync: Promise<browser.CompileResult> = browserApi.compileAsync('', { network: _network });
+const _browserStepResult: browser.StepResult = browserApi.compileStep('', _stepOptions, _state);
+
+// @ts-expect-error — compileStep needs its options
+void nodeApi.compileStep('');
+// @ts-expect-error — the step network option needs the run key
+void browserApi.compileStep('', { network: _network });
+// @ts-expect-error — compile takes no network option
+void nodeApi.compile('', { network: _network });
+// @ts-expect-error — the browser compile takes no network option
+void browserApi.compile('', { network: _network });
+
+void _nodeAsync; void _nodeAsyncPlain; void _nodeFile; void _nodeStart; void _nodeResume;
+void _browserAsync; void _browserStepResult;

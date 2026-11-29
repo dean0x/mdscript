@@ -28,6 +28,8 @@ import {
   compile,
   check,
   compileFile,
+  compileAsync,
+  compileStep,
   checkFile,
   lint,
   lintFile,
@@ -287,7 +289,7 @@ describe('options-validation', () => {
 
   // ── message-parity: wrapper format matches backend format (all 7 methods) ──
 
-  test('U-OV-14: wrapper error message is byte-identical to napi for all seven methods (avoids PF-007)', async () => {
+  test('U-OV-14: wrapper error message is byte-identical to napi for all nine methods (avoids PF-007)', async () => {
     // Hard-fail if native addon not available — a silently-passing skip is exactly
     // how parity regressions survive undetected (PF-007: per-surface goldens each
     // lock in their own value, defeating cross-surface parity).
@@ -316,6 +318,17 @@ describe('options-validation', () => {
         name: 'compileFile',
         wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),
         addonFn:   () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE),
+      },
+      {
+        // The loop driver and the step function take the step list of napi.
+        name: 'compileAsync',
+        wrapperFn: () => compileAsync('', BAD_OPT),
+        addonFn:   () => addon.compileStep('', BAD_OPT, START_STATE),
+      },
+      {
+        name: 'compileStep',
+        wrapperFn: () => compileStep('', BAD_OPT),
+        addonFn:   () => addon.compileStep('', BAD_OPT, START_STATE),
       },
       {
         name: 'checkFile',
@@ -510,7 +523,7 @@ describe('options-validation', () => {
 
   // ── forwarding drift guard: spy addon (AC-P3-04 / AC-P3-05) ──────────────
 
-  test('U-OV-24: all 7 methods forward exactly the accepted keys to the backend (AC-P3-04, AC-P3-05)', async () => {
+  test('U-OV-24: all 9 methods forward exactly the accepted keys to the backend (AC-P3-04, AC-P3-05)', async () => {
     // No requireNativeAddon() here: the backend under test is a spy object injected
     // directly into createNativeBackend(), making this test fully environment-independent.
     // Adding requireNativeAddon() would couple the highest-value drift-guard test to
@@ -539,7 +552,7 @@ describe('options-validation', () => {
       compileFileStep: (_p, opts)   => { lastOpts = opts; return { kind: 'done', result: compileResult }; },
       send:         () => Promise.resolve({ responses: {} }),
       checkNetwork: () => null,
-      netLimits:    () => ({}),
+      netLimits:    () => ({ requestTimeoutMs: 1, compileDeadlineMs: 1, maxParallelSends: 1, maxRequestsPerCompile: 1, maxResponseBytes: 1 }),
       NetRequest:   class NetRequest {},
     };
 
@@ -612,7 +625,21 @@ describe('options-validation', () => {
       {
         name: 'compileFile',
         call: () => be.compileFile('/any.mds', fullOpts('compileFile')),
+        // With `network`, compileFile runs the round driver: the step call gets the
+        // forwarded keys and the network option with the run key of the driver.
         expected: fullOpts('compileFile'),
+        runKey: true,
+      },
+      {
+        name: 'compileAsync',
+        call: () => be.compileAsync('', fullOpts('compileAsync')),
+        expected: fullOpts('compileAsync'),
+        runKey: true,
+      },
+      {
+        name: 'compileStep',
+        call: () => be.compileStep('', fullOpts('compileStep')),
+        expected: fullOpts('compileStep'),
       },
       {
         name: 'checkFile',
@@ -636,12 +663,18 @@ describe('options-validation', () => {
       },
     ];
 
-    for (const { name, call, expected } of cases) {
+    for (const { name, call, expected, runKey } of cases) {
       lastOpts = undefined;
       await call();
+      let want = expected;
+      if (runKey) {
+        // The driver adds its own run key to the network option of each step.
+        assert.match(lastOpts?.network?.runKey ?? '', /^[0-9a-f]{64}$/, `${name}: the driver gives a run key`);
+        want = { ...expected, network: { ...expected.network, runKey: lastOpts.network.runKey } };
+      }
       assert.deepStrictEqual(
         lastOpts,
-        expected,
+        want,
         `${name}: forwarded options must be deep-equal to the expected key subset`,
       );
     }
@@ -893,7 +926,7 @@ describe('options-validation', () => {
 
   // ── plural-form message parity (AC-P3-17 / U-OV-31) ─────────────────────
 
-  test('U-OV-31: wrapper error message is byte-identical to napi for multiple-unknown-key form, all 7 methods (AC-P3-17)', async () => {
+  test('U-OV-31: wrapper error message is byte-identical to napi for multiple-unknown-key form, all 9 methods (AC-P3-17)', async () => {
     // Hard-fail without addon — same rationale as U-OV-14 (avoids PF-013).
     const addon = require('@mdscript/mds-napi');
 
@@ -904,6 +937,8 @@ describe('options-validation', () => {
       { name: 'compile',     wrapperFn: () => compile('', BAD_OPT),                               addonFn: () => addon.compile('', BAD_OPT) },
       { name: 'check',       wrapperFn: () => check('', BAD_OPT),                                 addonFn: () => addon.check('', BAD_OPT) },
       { name: 'compileFile', wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),            addonFn: () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE) },
+      { name: 'compileAsync', wrapperFn: () => compileAsync('', BAD_OPT),                         addonFn: () => addon.compileStep('', BAD_OPT, START_STATE) },
+      { name: 'compileStep', wrapperFn: () => compileStep('', BAD_OPT),                           addonFn: () => addon.compileStep('', BAD_OPT, START_STATE) },
       { name: 'checkFile',   wrapperFn: () => checkFile('/nonexistent.mds', BAD_OPT),              addonFn: () => addon.checkFile('/nonexistent.mds', BAD_OPT) },
       { name: 'lint',        wrapperFn: () => lint('', BAD_OPT),                                   addonFn: () => addon.lint('', BAD_OPT) },
       { name: 'lintFile',    wrapperFn: () => lintFile('/nonexistent.mds', BAD_OPT),               addonFn: () => addon.lintFile('/nonexistent.mds', BAD_OPT) },
@@ -980,7 +1015,7 @@ describe('options-validation', () => {
       );
       // compileFile throws before any read: the file does not exist.
       assert.equal(thrownMessage(() => compileFile('/nonexistent.mds', { network })), napiLoop, 'compileFile');
-      assert.equal(thrownMessage(() => assertKnownKeys({ network }, 'compileAsync')), napiLoop, 'compileAsync');
+      assert.equal(thrownMessage(() => compileAsync('', { network })), napiLoop, 'compileAsync');
 
       // The step function takes the run key: the list of napi compileStep.
       const napiStep = thrownMessage(() => addon.compileStep('', { network: stepNetwork }, START_STATE));
@@ -988,7 +1023,7 @@ describe('options-validation', () => {
         napiStep.startsWith(`invalid options: network: unknown option ${listed}; recognised keys are: allow, allowImports, secrets, runKey`),
         `napi names the key — got ${JSON.stringify(napiStep)}`,
       );
-      assert.equal(thrownMessage(() => assertKnownKeys({ network: stepNetwork }, 'compileStep')), napiStep, 'compileStep');
+      assert.equal(thrownMessage(() => compileStep('', { network: stepNetwork })), napiStep, 'compileStep');
     }
 
     // A nested key with U+0000: napi refuses the value, and the wrapper refuses the
@@ -1005,6 +1040,7 @@ describe('options-validation', () => {
     const withKey = { allow: ['api.example'], runKey: RUN_KEY };
     const napiKey = thrownMessage(() => addon.checkNetwork(withKey));
     assert.equal(thrownMessage(() => compileFile('/nonexistent.mds', { network: withKey })), napiKey);
+    assert.equal(thrownMessage(() => compileAsync('', { network: withKey })), napiKey);
     assert.ok(!napiKey.includes(RUN_KEY), 'the message shows no run key');
   });
 

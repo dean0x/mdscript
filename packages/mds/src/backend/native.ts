@@ -3,23 +3,37 @@ import type {
   CheckFileOptions,
   CheckOptions,
   CheckResult,
+  CompileAsyncOptions,
   CompileFileOptions,
   CompileOptions,
   CompileResult,
+  CompileStepOptions,
+  FetchStateJson,
   LintFileOptions,
   LintOptions,
   LintResult,
   MdsNodeBackend,
+  NetRequest,
+  NetworkOptions,
+  StepNetworkOptions,
+  StepResult,
 } from '../types.js';
 import { forwardOpts, getBasePathError } from '../util/options.js';
 import {
   assertResultShape,
+  makeShapeError,
+  readNetLimits,
   validateBackendMethods,
   BASE_METHODS,
+  DRIVER_LIMIT_KEYS,
   NAPI_NET_CLASSES,
   NAPI_NET_METHODS,
   NODE_METHODS,
 } from './contract.js';
+import type { NetLimits } from './contract.js';
+import { drive, makeRunKey, roundState, START_STATE, stepResult } from '../net/driver.js';
+import { addInspectHook } from '../net/request.js';
+import { now } from '../net/transport.js';
 
 /** Options forwarded to the napi addon for source-string compile (accepts basePath). */
 type NapiCompileOpts = {
@@ -79,7 +93,40 @@ interface NapiAddon {
   /** The network limits of the core. */
   netLimits(): unknown;
   /** The request class of a need step. JS code can not construct it. */
-  NetRequest: { readonly prototype: object };
+  NetRequest: abstract new (...args: never[]) => object;
+}
+
+/**
+ * The step API of a native backend: the step compiles, the option check, and the round
+ * driver with the sender pool of the addon.
+ */
+function nativeNet(addon: NapiAddon): {
+  step(raw: unknown): StepResult;
+  drive(network: NetworkOptions, step: (stepNetwork: StepNetworkOptions, state: FetchStateJson) => unknown): Promise<CompileResult>;
+} {
+  let limits: NetLimits | undefined;
+  const nativeRequest = (raw: unknown): NetRequest => {
+    // `send` takes only the requests that a step of the addon made.
+    if (!(raw instanceof addon.NetRequest)) throw makeShapeError('request', 'a request must be a NetRequest');
+    return raw as NetRequest;
+  };
+  const step = (raw: unknown): StepResult => {
+    assertResultShape(raw, 'step');
+    return stepResult(raw, nativeRequest);
+  };
+  return {
+    step,
+    async drive(network, compileStep) {
+      limits ??= readNetLimits(addon.netLimits(), DRIVER_LIMIT_KEYS);
+      const stepNetwork: StepNetworkOptions = { ...network, runKey: makeRunKey() };
+      return drive(
+        (state) => step(compileStep(stepNetwork, state)),
+        async (requests, state, _bodyBytesLeft, deadline) =>
+          roundState(await addon.send(requests, network, state, Math.max(0, Math.floor(deadline - now())))),
+        limits,
+      );
+    },
+  };
 }
 
 /**
@@ -100,12 +147,39 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
     [...BASE_METHODS, ...NODE_METHODS, ...NAPI_NET_METHODS, ...NAPI_NET_CLASSES],
     'native addon',
   );
+  // The napi request class gives the template form to `toJSON`; `util.inspect` gets
+  // the same form through this hook.
+  addInspectHook(addon.NetRequest.prototype);
+  const net = nativeNet(addon);
+
+  function compile(source: string, options?: CompileOptions): CompileResult {
+    const result: unknown = addon.compile(source, forwardOpts(options, 'compile'));
+    assertResultShape(result, 'compile');
+    return result as CompileResult;
+  }
 
   return {
-    compile(source: string, options?: CompileOptions): CompileResult {
-      const result: unknown = addon.compile(source, forwardOpts(options, 'compile'));
-      assertResultShape(result, 'compile');
-      return result as CompileResult;
+    compile,
+
+    compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
+      const network = options?.network;
+      if (network == null) return (async () => compile(source, options))();
+      // A bad network option throws here, before the Promise exists.
+      addon.checkNetwork(network);
+      const forwarded = forwardOpts(options, 'compileAsync');
+      return net.drive(network, (stepNetwork, state) =>
+        addon.compileStep(source, { ...forwarded, network: stepNetwork }, state),
+      );
+    },
+
+    compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {
+      // `{}` for no options: the addon then refuses the missing network key, as WASM does.
+      const opts = forwardOpts(options, 'compileStep') ?? {};
+      return net.step(addon.compileStep(source, opts, state === undefined ? START_STATE : state));
+    },
+
+    checkNetwork(network: unknown): void {
+      addon.checkNetwork(network);
     },
 
     check(source: string, options?: CheckOptions): CheckResult {
@@ -123,7 +197,14 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
         const bpErr = getBasePathError(options, 'compileFile');
         if (bpErr != null) throw bpErr;
       }
-      const result: unknown = await addon.compileFile(path, forwardOpts(options, 'compileFile'));
+      const forwarded = forwardOpts(options, 'compileFile');
+      const network = options?.network;
+      if (network != null) {
+        return net.drive(network, (stepNetwork, state) =>
+          addon.compileFileStep(path, { ...forwarded, network: stepNetwork }, state),
+        );
+      }
+      const result: unknown = await addon.compileFile(path, forwarded);
       assertResultShape(result, 'compile');
       return result as CompileResult;
     },
