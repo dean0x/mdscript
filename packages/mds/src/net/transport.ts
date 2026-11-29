@@ -7,9 +7,10 @@
  * origin of each secret, and, on Node, about each address of the name lookup. It keeps
  * no allow or address rule of its own.
  *
- * Two senders share one entry, {@link sendRequest}. Both send the user agent of the
- * core (`mds-fetch/<version>`, from the WASM `netLimits`); a browser can drop or
- * replace it.
+ * Two senders share one entry, {@link sendRequest}. The Node sender sends the user
+ * agent of the core (`mds-fetch/<version>`, from the WASM `netLimits`). The fetch
+ * sender sets none, so the browser sends its own, and a GET with no declared header
+ * stays a simple cross-origin request.
  * - `fetch`, for the browser: no credentials, no cache, no referrer, no redirect.
  * - `node`, for the WASM backend on Node: `node:https` or `node:http` with a new
  *   agent for each request (no environment proxy, no kept connection), the bundled root
@@ -383,6 +384,11 @@ function readNodeResponse(
   });
 }
 
+/** Options for the Node agent of one request. */
+export function nodeAgentOptions(): import('node:http').AgentOptions {
+  return { keepAlive: false };
+}
+
 /**
  * The Node sender: one request on a new agent, with the checked lookup, the bundled
  * root certificates, TLS 1.2 or later, the header cap of the core and a timer of
@@ -413,7 +419,7 @@ async function nodeSend(
   const tlsOptions = secure
     ? { ca: [...(await import('node:tls')).rootCertificates], rejectUnauthorized: true, minVersion: 'TLSv1.2' as const }
     : {};
-  const agent = new http.Agent({ keepAlive: false });
+  const agent = new http.Agent(nodeAgentOptions());
   const requestHeaderList = withDefaults(
     [
       ['accept', ACCEPT],

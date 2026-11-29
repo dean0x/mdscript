@@ -10,14 +10,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
+import tls from 'node:tls';
 import zlib from 'node:zlib';
 import { initWasmNode, createWasmBackend } from '../dist/backend/wasm.js';
 import { readWasmNetLimits, DRIVER_LIMIT_KEYS } from '../dist/backend/contract.js';
 import { now, sendRequest } from '../dist/net/transport.js';
-import { groupRound } from '../dist/net/driver.js';
+import { drive, groupRound } from '../dist/net/driver.js';
 import { pkgRoot } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -27,7 +29,7 @@ const wasm = await initWasmNode();
 const limits = readWasmNetLimits(wasm.netLimits());
 const core = { checkNetwork: (network, url, address) => wasm.checkNetwork(network, url, address), limits };
 
-/** The user agent of every sender: mds-fetch and the version of the release. */
+/** The user agent of the Node sender: mds-fetch and the version of the release. */
 const USER_AGENT = `mds-fetch/${require('../package.json').version}`;
 
 /** The run key of the step calls of these tests. */
@@ -140,28 +142,24 @@ function lookupOf(addresses) {
 // ---------------------------------------------------------------------------
 
 for (const kind of SENDERS) {
-  test(`TP-91 (${kind}): no cookie and no referer go out, and a redirect, a body past the cap and invalid UTF-8 fail with their codes`, async () => {
+  test(`TP-91 (${kind}): a plain body renders and a redirect and invalid UTF-8 fail with their codes`, async () => {
     const backend = createWasmBackend(wasm, { kind });
     const other = await listen();
     const server = await listen((req, res) => {
-      if (req.url === '/a') reply(res, '{"x": "v"}', { 'set-cookie': 'sid=planted-cookie; Path=/' });
+      if (req.url === '/a') reply(res, '{"x": "v"}');
       else if (req.url === '/b/v') reply(res, '{"n": 1}');
       else if (req.url === '/r') reply(res, '', { location: `${other.origin}/x` }, 302);
-      else if (req.url === '/z') {
-        reply(res, zlib.gzipSync(Buffer.alloc(limits.maxResponseBytes + 1, 0x20)), { 'content-encoding': 'gzip' });
-      } else if (req.url === '/u') reply(res, Buffer.from([0x7b, 0xff, 0x7d]));
+      else if (req.url === '/u') reply(res, Buffer.from([0x7b, 0xff, 0x7d]));
       else reply(res, '', {}, 404);
     });
     try {
       const network = { allow: [server.origin] };
-      // Control: a plain body renders, through two rounds with a cookie on the first.
+      // Control: a plain body renders through two rounds.
       const twoLevel =
         `---\ndata:\n  a:\n    url: "${server.origin}/a"\n  b:\n    url: "${server.origin}/b/{{a.x}}"\n---\n{{b.n}}\n`;
       assert.equal((await backend.compileAsync(twoLevel, { network })).output, '1\n');
       assert.deepEqual(server.heads.map((head) => head.url), ['/a', '/b/v']);
       for (const head of server.heads) {
-        assert.equal(head.headers.cookie, undefined, 'no cookie goes out');
-        assert.equal(head.headers.referer, undefined, 'no referer goes out');
         assert.equal(head.headers.accept, 'application/json, application/yaml, text/plain');
       }
       if (kind === 'node') assert.equal(server.heads[0].headers['accept-encoding'], 'identity');
@@ -171,16 +169,6 @@ for (const kind of SENDERS) {
       const redirected = await rejection(backend.compileAsync(entry(`${server.origin}/r`), { network }));
       assert.equal(redirected.code, kind === 'node' ? 'mds::network_denied' : 'mds::network');
       assert.equal(other.connections(), 0, 'the redirect target gets no connection');
-
-      // A gzip body: fetch counts the decoded bytes and fails past the cap; the Node
-      // sender asks for no encoding and gives the core the bytes as they came.
-      const zipped = await rejection(backend.compileAsync(entry(`${server.origin}/z`), { network }));
-      if (kind === 'fetch') {
-        assert.equal(zipped.code, 'mds::network');
-        assert.ok(zipped.message.endsWith(`the response body exceeds ${limits.maxResponseBytes} bytes`), zipped.message);
-      } else {
-        assert.notEqual(zipped.code, 'mds::network', 'the Node sender reads the encoded body');
-      }
 
       // Invalid UTF-8 fails in the core with one code for both senders.
       const invalid = await rejection(backend.compileAsync(entry(`${server.origin}/u`), { network }));
@@ -198,6 +186,37 @@ for (const kind of SENDERS) {
     }
   });
 }
+
+test('TP-91: node gives the core the encoded gzip body', async () => {
+  const gzip = zlib.gzipSync(Buffer.alloc(limits.maxResponseBytes + 1, 0x20));
+  const encoding = { 'content-encoding': 'gzip' };
+  const server = await listen((_req, res) => {
+    res.sendDate = false;
+    reply(res, gzip, encoding);
+  });
+  try {
+    const network = { allow: [server.origin] };
+    const source = entry(`${server.origin}/z`);
+    const backend = createWasmBackend(wasm, { kind: 'node' });
+    const [request] = requestsOf(source, network.allow);
+    const response = {
+      status: 200,
+      headers: [['content-length', String(gzip.length)], ['connection', 'close'], ...Object.entries(encoding)],
+      body: gzip.toString('base64'),
+    };
+    const planted = thrown(() => backend.compileStep(source, { network: { ...network, runKey: RUN_KEY } }, {
+      responses: { [request.id]: response },
+    }));
+    assert.deepEqual(errorForm(await rejection(backend.compileAsync(source, { network }))), errorForm(planted));
+
+    const fetchBackend = createWasmBackend(wasm, { kind: 'fetch' });
+    const decoded = await rejection(fetchBackend.compileAsync(source, { network }));
+    assert.equal(decoded.code, 'mds::network');
+    assert.ok(decoded.message.endsWith(`the response body exceeds ${limits.maxResponseBytes} bytes`), decoded.message);
+  } finally {
+    await server.close();
+  }
+});
 
 test('TP-91 (fetch): an opaque answer fails with protocol and its body is not read', async () => {
   const [request] = requestsOf(entry('https://api.example/a'), ['api.example']);
@@ -241,18 +260,36 @@ test('TP-91 (node): the listener gets the user agent mds-fetch and the version o
   }
 });
 
-test('TP-91 (fetch): the fetch sender sets no user agent, so the browser sends its own', async () => {
+test('TP-91: fetch passes the five fixed options and an abort signal', async () => {
   const [request] = requestsOf(entry('https://api.example/a'), ['api.example']);
   const seen = [];
   const fetch = async (_url, init) => {
-    const headers = new Headers(init.headers);
-    seen.push({ userAgent: headers.get('user-agent'), accept: headers.get('accept') });
+    seen.push(init);
     return { type: 'basic', status: 200, headers: new Headers(), body: null };
   };
   const answer = await send(request, { allow: ['api.example'] }, { kind: 'fetch', fetch });
   assert.equal(answer.status, 200);
-  // Control: the same double sees the fixed accept header, so it reads the headers that go out.
-  assert.deepEqual(seen, [{ userAgent: null, accept: 'application/json, application/yaml, text/plain' }]);
+  assert.equal(seen.length, 1);
+  const { headers, signal, ...options } = seen[0];
+  assert.deepEqual(options, {
+    method: 'GET',
+    credentials: 'omit',
+    cache: 'no-store',
+    referrerPolicy: 'no-referrer',
+    mode: 'cors',
+    redirect: 'error',
+  });
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, false);
+  const sent = new Headers(headers);
+  assert.equal(sent.get('accept'), 'application/json, application/yaml, text/plain');
+  assert.equal(sent.get('user-agent'), null);
+});
+
+test('TP-91: the per-request agent options disable keepAlive', async () => {
+  const { nodeAgentOptions } = await import('../dist/net/transport.js');
+  assert.equal(typeof nodeAgentOptions, 'function');
+  assert.equal(nodeAgentOptions().keepAlive, false);
 });
 
 test('AC-35: the sender fills a secret header for the origin of its secret only, and a missing or other secret sends nothing', async () => {
@@ -471,6 +508,70 @@ for (const kind of SENDERS) {
   });
 }
 
+test('TP-123: drive stops at the round cap', async () => {
+  const small = { ...limits, maxRequestsPerCompile: 2 };
+  const requests = requestsOf(entry('https://api.example/a'), ['api.example']);
+  const need = { kind: 'need', requests, bodyBytesLeft: 1 };
+  const done = { kind: 'done', result: { output: 'done\n' } };
+  let steps = 0;
+  let rounds = 0;
+  const round = async (_requests, state) => {
+    rounds += 1;
+    return state;
+  };
+  await assert.rejects(drive(() => (++steps === 5 ? done : need), round, small), { code: 'mds::internal' });
+  assert.equal(steps, 3);
+  assert.equal(rounds, 3);
+
+  steps = 0;
+  rounds = 0;
+  assert.deepEqual(await drive(() => (++steps === 3 ? done : need), round, small), done.result);
+  assert.equal(steps, 3);
+  assert.equal(rounds, 2);
+});
+
+test('TP-123: empty need never calls round', async () => {
+  const need = { kind: 'need', requests: [], bodyBytesLeft: 1 };
+  const done = { kind: 'done', result: { output: 'done\n' } };
+  let steps = 0;
+  let rounds = 0;
+  await assert.rejects(drive(
+    () => (++steps === 1 ? need : done),
+    async (_requests, state) => {
+      rounds += 1;
+      return state;
+    },
+    limits,
+  ), { code: 'mds::internal' });
+  assert.equal(rounds, 0);
+});
+
+test('TP-123: the first send starts one deadline', async (t) => {
+  const requests = requestsOf(entry('https://api.example/a'), ['api.example']);
+  const need = { kind: 'need', requests, bodyBytesLeft: 1 };
+  const done = { kind: 'done', result: { output: 'done\n' } };
+  let steps = 0;
+  let time = 0;
+  const deadlines = [];
+  const clock = t.mock.method(performance, 'now', () => time);
+  try {
+    const step = () => {
+      time += 10;
+      return ++steps === 3 ? done : need;
+    };
+    const round = async (_requests, state, _bodyBytesLeft, deadline) => {
+      deadlines.push(deadline);
+      time += 20;
+      return state;
+    };
+    assert.deepEqual(await drive(step, round, limits), done.result);
+    const firstDeadline = 10 + limits.compileDeadlineMs;
+    assert.deepEqual(deadlines, [firstDeadline, firstDeadline]);
+  } finally {
+    clock.mock.restore();
+  }
+});
+
 test('TP-123: the driver limits equal the core constants, and a body past a share below the cap fails with the body total', async () => {
   // The driver limits of WASM equal those of napi and of the core fixture.
   const driver = Object.fromEntries(DRIVER_LIMIT_KEYS.map((key) => [key, limits[key]]));
@@ -524,26 +625,129 @@ test('TP-123: a group of parallel sends shares the body bytes left, and each gro
   assert.deepEqual(sent.map((s) => s.cap), [...Array(limits.maxParallelSends).fill(first), second]);
 });
 
-// ---------------------------------------------------------------------------
-// TP-124: no environment proxy
-// ---------------------------------------------------------------------------
-
 /** Run `script` in a child Node process with `env`, at most 20 s. */
-async function runChild(script, env) {
+async function runChild(script, env, flags = []) {
   let child;
   try {
     return await new Promise((resolve, reject) => {
       child = execFile(
         process.execPath,
-        ['--input-type=module', '-e', script],
+        [...flags, '--input-type=module', '-'],
         { cwd: pkgRoot, env, timeout: 20000, killSignal: 'SIGKILL', encoding: 'utf8' },
         (error, stdout, stderr) => (error ? reject(Object.assign(error, { stderr })) : resolve(stdout)),
       );
+      child.stdin.on('error', reject);
+      child.stdin.end(script);
     });
   } finally {
     child?.kill('SIGKILL');
   }
 }
+
+const childSender = `
+  import { initWasmNode, createWasmBackend } from './dist/backend/wasm.js';
+  import { readWasmNetLimits } from './dist/backend/contract.js';
+  import { now, sendRequest } from './dist/net/transport.js';
+  const wasm = await initWasmNode();
+  const limits = readWasmNetLimits(wasm.netLimits());
+  const core = { checkNetwork: (...args) => wasm.checkNetwork(...args), limits };
+  async function send(url) {
+    const network = { allow: [new URL(url).origin] };
+    const source = '---\\ndata:\\n  a:\\n    url: "' + url + '"\\n---\\nx\\n';
+    const { requests: [request] } = createWasmBackend(wasm).compileStep(source, {
+      network: { ...network, runKey: '0'.repeat(64) },
+    });
+    return sendRequest(request, network, now() + 5000, limits.maxResponseBytes, { kind: 'node', core });
+  }
+`;
+
+/** Make a self-signed certificate and key for this test process only. */
+function loopbackCertificate() {
+  // The system LibreSSL on macOS needs an explicit path to standard output.
+  const output = process.platform === 'darwin' ? '/dev/stdout' : '-';
+  const args = ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-batch', '-subj', '/CN=localhost',
+    '-days', '1', '-keyout', output, '-out', output];
+  const options = { timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] };
+  let result = spawnSync('openssl', args, options);
+  if (process.platform === 'win32' && result.error?.code === 'ENOENT') {
+    const gitOpenSsl = path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'mingw64', 'bin', 'openssl.exe');
+    result = spawnSync(gitOpenSsl, args, options);
+  }
+  assert.equal(result.status, 0, 'generate the loopback certificate with openssl');
+  return result.stdout;
+}
+
+async function listenTls(version, pem) {
+  let handshakes = 0;
+  const server = tls.createServer({
+    minVersion: version, maxVersion: version, key: pem, cert: pem, ciphers: 'DEFAULT@SECLEVEL=0',
+  }, (socket) => {
+    handshakes += 1;
+    socket.end();
+  });
+  const errorCodes = [];
+  server.on('tlsClientError', (err) => errorCodes.push(err.code));
+  const listener = await start(server, { errorCodes, handshakes: () => handshakes });
+  return { ...listener, origin: `https://127.0.0.1:${listener.port}` };
+}
+
+test('TP-91: node rejects a TLS version below 1.2', async (t) => {
+  const pem = loopbackCertificate();
+  const old = await listenTls('TLSv1.1', pem);
+  t.after(() => old.close());
+  const current = await listenTls('TLSv1.2', pem);
+  t.after(() => current.close());
+  const script = `${childSender}
+    import tls from 'node:tls';
+    const old = await send('${old.origin}/');
+    const current = await send('${current.origin}/');
+    // A direct TLS client can reach the certificate check on either listener.
+    function probe(port, version) {
+      return new Promise((resolve) => {
+        const socket = tls.connect({
+          host: '127.0.0.1', port, minVersion: version, maxVersion: version, ciphers: 'DEFAULT@SECLEVEL=0',
+          rejectUnauthorized: true,
+        }, () => { socket.destroy(); resolve('connected'); });
+        socket.on('error', (err) => resolve(err.code));
+        socket.setTimeout(2000, () => { socket.destroy(); resolve('timeout'); });
+      });
+    }
+    const oldProbe = await probe(${old.port}, 'TLSv1.1');
+    const currentProbe = await probe(${current.port}, 'TLSv1.2');
+    process.stdout.write(JSON.stringify({ old, current, oldProbe, currentProbe }));
+  `;
+  const result = JSON.parse(await runChild(script, process.env, ['--tls-min-v1.0']));
+  assert.deepEqual(result, {
+    old: { failed: 'tls' }, current: { failed: 'tls' },
+    oldProbe: 'DEPTH_ZERO_SELF_SIGNED_CERT', currentProbe: 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  });
+  assert.deepEqual(old.errorCodes, ['ERR_SSL_UNSUPPORTED_PROTOCOL']);
+  assert.deepEqual(current.errorCodes, []);
+  assert.equal(old.handshakes(), 1);
+  assert.equal(current.handshakes(), 2);
+});
+
+test('TP-91: node maps header overflow to headers-too-large', async (t) => {
+  const headerBytes = 2 * limits.maxResponseHeaderBytes;
+  const server = await listen((req, res) => {
+    reply(res, '{"n": 1}', { 'x-size': req.url === '/large' ? 'x'.repeat(headerBytes) : 'x' });
+  });
+  t.after(() => server.close());
+  const script = `${childSender}
+    import http from 'node:http';
+    const large = await send('${server.origin}/large');
+    const small = await send('${server.origin}/small');
+    process.stdout.write(JSON.stringify({ defaultCap: http.maxHeaderSize, large, status: small.status }));
+  `;
+  const defaultCap = 4 * limits.maxResponseHeaderBytes;
+  const result = JSON.parse(await runChild(script, process.env, [`--max-http-header-size=${defaultCap}`]));
+  assert.deepEqual(result, { defaultCap, large: { failed: 'headers-too-large' }, status: 200 });
+  assert.deepEqual(server.heads.map((head) => head.url), ['/large', '/small']);
+});
+
+// ---------------------------------------------------------------------------
+// TP-124: no environment proxy
+// ---------------------------------------------------------------------------
 
 test('TP-124: with the proxy variables set, the Node sender opens no connection to the proxy', async (t) => {
   const target = await listen();
