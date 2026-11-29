@@ -812,3 +812,86 @@ test('TP-89 (napi part) and the run key: no request list, state, result or error
     await notTls.close();
   }
 });
+
+/** An HTTP listener on 127.0.0.1:0 that answers each path of `bodies` with HTTP 200 and keeps the paths. */
+async function listenPaths(bodies) {
+  const paths = [];
+  const server = http.createServer((req, res) => {
+    paths.push(req.url);
+    const body = bodies[req.url];
+    if (body === undefined) {
+      res.writeHead(404, { 'content-length': 0, connection: 'close' });
+      res.end();
+    } else {
+      answer(res, body);
+    }
+  });
+  return start(server, { paths });
+}
+
+test('TP-96 (napi part): a response value in a next URL that gets 404 is absent from the error and the request lists', async () => {
+  const MARKER = 'marker-from-response-405';
+  const first = await listenPaths({ '/a': `{"x": "${MARKER}"}` });
+  const second = await listenPaths({});
+  try {
+    const template = `${second.origin}/b/{{a.x}}`;
+    const source = `---\ndata:\n  a:\n    url: "${first.origin}/a"\n  b:\n    url: "${template}"\n---\n{{b.n}}\n`;
+    const options = { network: stepNetwork([first.origin, second.origin]) };
+    const sender = { allow: [first.origin, second.origin] };
+    const firstNeed = compileStep(source, options, START);
+    const afterA = await send(firstNeed.requests, sender, START, DEADLINE_MS);
+    const secondNeed = compileStep(source, options, afterA);
+    const afterB = await send(secondNeed.requests, sender, afterA, DEADLINE_MS);
+    const err = thrown(() => compileStep(source, options, afterB));
+    // Check for the value first, with fixed messages. The URL getter holds the value,
+    // so the request texts below leave it out.
+    const texts = [
+      `${err.message} ${err.help ?? ''} ${err.stack ?? ''}`,
+      JSON.stringify(secondNeed),
+      util.inspect(secondNeed, { depth: null }),
+    ];
+    for (const text of texts) assert.equal(text.includes(MARKER), false, 'a sink shows no response value');
+    assert.equal(err.code, 'mds::network');
+    assert.ok(err.message.includes(`URL "${template}"`), 'the error names the URL template');
+    assert.ok(err.message.endsWith('the server answered with HTTP status 404'), 'the error names the status');
+    // Control: the request object and the second listener hold the value.
+    assert.equal(secondNeed.requests[0].url, `${second.origin}/b/${MARKER}`);
+    assert.deepEqual(second.paths, [`/b/${MARKER}`]);
+    assert.deepEqual(first.paths, ['/a']);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test('TP-116 (napi part): start and resume give equal request IDs and request lists, and the output of the sent run', async () => {
+  const server = await listenPaths({ '/user': '{"id": "u1"}', '/users/u1/repos': '{"count": 3}' });
+  try {
+    const source =
+      '---\ndata:\n' +
+      `  user:\n    url: "${server.origin}/user"\n` +
+      `  repos:\n    url: "${server.origin}/users/{{user.id}}/repos"\n` +
+      '---\n{{repos.count}}\n';
+    const options = { network: stepNetwork([server.origin]) };
+    const sent = await runSteps(source, options, { allow: [server.origin] });
+    assert.equal(sent.result.output, '3\n');
+    assert.deepEqual(server.paths, ['/user', '/users/u1/repos']);
+
+    const form = (step) => step.requests.map((r) => ({ ...r.toJSON(), url: r.url, headers: r.headers }));
+    const first = compileStep(source, options, START);
+    assert.deepEqual(form(first), form(compileStep(source, options, START)));
+    assert.deepEqual(first.requests.map((r) => r.url), [`${server.origin}/user`]);
+    const afterUser = answerEach(first, ok('{"id": "u1"}'));
+    const second = compileStep(source, options, afterUser);
+    assert.deepEqual(form(second), form(compileStep(source, options, afterUser)));
+    assert.deepEqual(second.requests.map((r) => r.url), [`${server.origin}/users/u1/repos`]);
+    const state = { responses: { ...afterUser.responses, ...answerEach(second, ok('{"count": 3}')).responses } };
+    const done = compileStep(source, options, state);
+    assert.equal(done.kind, 'done');
+    // The planted start and resume path gives the result of the sent run, field for field.
+    assert.deepEqual(done.result, sent.result);
+    assert.equal(server.connections(), 2);
+  } finally {
+    await server.close();
+  }
+});
