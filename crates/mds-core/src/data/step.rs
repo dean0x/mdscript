@@ -315,8 +315,9 @@ pub enum Step {
 /// The network state of one step compile.
 pub(crate) struct StepCtx {
     /// The engine that binds a URL entry. A compile reaches the engine through this
-    /// pointer only, and only [`StepCtx::new`] sets it. So a build that never starts a
-    /// step compile, such as the WASM build, keeps none of the engine code.
+    /// pointer only, and only [`StepCtx::new`] sets it. So a build that calls no step
+    /// entry point keeps none of the engine code. The WASM build calls one
+    /// (`compileStep`), so it keeps the engine.
     bind: BindFn,
     policy: Arc<NetworkPolicy>,
     key: Arc<RunKey>,

@@ -4,6 +4,11 @@
 //! All compilation runs against an in-memory virtual filesystem — no
 //! OS file access occurs inside the WASM boundary.
 //!
+//! The step API of URL data entries is [`compile_step`] (`compileStep`), with
+//! [`check_network`] (`checkNetwork`) and [`net_limits`] (`netLimits`) for a host
+//! sender. No export sends a request: the host sends the requests of a step and gives
+//! the responses to the next step.
+//!
 //! ## Error codes
 //!
 //! Errors thrown at the WASM boundary carry a `code` property. Codes that
@@ -614,23 +619,28 @@ fn parse_options(options: JsValue) -> Result<ParsedOptions, JsValue> {
     // SAFETY: we verified options.is_object() above.
     let obj: js_sys::Object = options.unchecked_into();
 
-    reject_unknown_wasm_keys(
-        &obj,
-        &[
-            "filename",
-            "modules",
-            "moduleAliases",
-            "vars",
-            "sourceMap",
-            "sourcesContent",
-        ],
-    )?;
+    reject_unknown_wasm_keys(&obj, &COMPILE_KEYS)?;
+    read_compile_options(&obj)
+}
 
-    let filename = extract_filename(&obj)?;
-    let extra_modules = extract_modules(&obj)?;
-    let module_aliases = extract_module_aliases(&obj)?;
-    let vars = extract_vars(&obj)?;
-    let compile_opts = extract_compile_options_wasm(&obj)?;
+/// The keys of the `compile` options. The `network` key is not one of them: a plain
+/// compile never opens the network.
+const COMPILE_KEYS: [&str; 6] = [
+    "filename",
+    "modules",
+    "moduleAliases",
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+];
+
+/// Read the `compile` options of `obj`, whose keys the caller has checked.
+fn read_compile_options(obj: &js_sys::Object) -> Result<ParsedOptions, JsValue> {
+    let filename = extract_filename(obj)?;
+    let extra_modules = extract_modules(obj)?;
+    let module_aliases = extract_module_aliases(obj)?;
+    let vars = extract_vars(obj)?;
+    let compile_opts = extract_compile_options_wasm(obj)?;
 
     Ok(ParsedOptions {
         filename,
@@ -640,6 +650,94 @@ fn parse_options(options: JsValue) -> Result<ParsedOptions, JsValue> {
         source_map: compile_opts.source_map,
         include_sources_content: compile_opts.include_sources_content,
     })
+}
+
+// ── Step options ──────────────────────────────────────────────────────────────
+
+/// The keys of the `compileStep` options: the `compile` keys and `network`.
+const COMPILE_STEP_KEYS: [&str; 7] = [
+    "filename",
+    "modules",
+    "moduleAliases",
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "network",
+];
+
+/// Read a step input, the network option or the fetch state, as JSON. The value is read
+/// once, through `plain_copy`, as `vars` is. A value that does not convert fails with
+/// fixed text: the network option holds secret values and the run key, and the text of
+/// the converter can show a value.
+fn step_json(value: &JsValue, field: &str) -> Result<serde_json::Value, JsValue> {
+    let copy = plain_copy(value, field)?;
+    serde_wasm_bindgen::from_value(copy)
+        .map_err(|_| options_error(&format!("invalid {field}: a value is not a JSON value")))
+}
+
+/// Parse the JS options of `compileStep`: the `compile` options and the network option,
+/// which is required. The network option is the grant, with the run key of the compile
+/// ([`mds::RunKeyRule::Required`]); the core parses it, in the JS spelling.
+fn parse_step_options(options: JsValue) -> Result<(ParsedOptions, mds::FetchContext), JsValue> {
+    let missing = || options_error("options needs the key \"network\"");
+    if options.is_null() || options.is_undefined() {
+        return Err(missing());
+    }
+    if !options.is_object() || js_sys::Array::is_array(&options) {
+        return Err(options_error("options must be a plain object"));
+    }
+    // SAFETY: we verified options.is_object() above.
+    let obj: js_sys::Object = options.unchecked_into();
+    reject_unknown_wasm_keys(&obj, &COMPILE_STEP_KEYS)?;
+
+    let network = get_prop_js(&obj, "network");
+    if network.is_null() || network.is_undefined() {
+        return Err(missing());
+    }
+    let network = mds::NetworkOptions::from_json(
+        &step_json(&network, "options.network")?,
+        mds::NetworkKeys::JS,
+        mds::RunKeyRule::Required,
+    )
+    .map_err(mds_error_to_js)?;
+    let (policy, key) = network.into_parts();
+    // The required rule gives a run key or an error. No run key is never a default key.
+    let key = key.ok_or_else(|| options_error("options.network needs the key \"runKey\""))?;
+    Ok((
+        read_compile_options(&obj)?,
+        mds::FetchContext::new(policy, key),
+    ))
+}
+
+/// The failure kind of the state form for an origin that the allow list refuses.
+const ORIGIN_REFUSED: &str = "origin-refused";
+
+/// The failure kind of the state form for an address in a refused range.
+const ADDRESS_REFUSED: &str = "address-refused";
+
+/// Whether `url` is URL text that the strict parser of the core accepts, with an origin
+/// in the allow list of `policy`. Each other value is refused.
+fn origin_allowed(policy: &mds::NetworkPolicy, url: &JsValue) -> bool {
+    url.as_string()
+        .and_then(|text| mds::CheckedUrl::parse(&text).ok())
+        .is_some_and(|url| policy.check_allow_list(&url.origin()).is_ok())
+}
+
+/// Whether `address` is `{ip, port}` that the address check of `policy` passes: IP
+/// address text and an integer port from 0 to 65535. Each other value is refused.
+fn address_allowed(policy: &mds::NetworkPolicy, address: &JsValue) -> bool {
+    socket_address(address).is_some_and(|address| policy.check_address(address).is_ok())
+}
+
+/// The socket address of `{ip, port}`, or `None` for each other value.
+fn socket_address(value: &JsValue) -> Option<std::net::SocketAddr> {
+    if !value.is_object() {
+        return None;
+    }
+    let obj: &js_sys::Object = value.unchecked_ref();
+    let ip: std::net::IpAddr = get_prop_js(obj, "ip").as_string()?.parse().ok()?;
+    let port: u16 = serde_wasm_bindgen::from_value(get_prop_js(obj, "port")).ok()?;
+    Some(std::net::SocketAddr::new(ip, port))
 }
 
 // ── Lint options ──────────────────────────────────────────────────────────────
@@ -953,6 +1051,139 @@ pub fn compile(source: &str, options: JsValue) -> Result<JsValue, JsValue> {
 
         build_canonical_js(result)
     }))
+}
+
+/// One step compile of an MDS template with URL data entries: the start and the resume
+/// of the step API ([`mds::compile_step_virtual_fs`]).
+///
+/// Each call is a fresh compile. It derives every request again, runs every check
+/// again and binds the responses of `state`. A host sends each request of a `need`
+/// step, adds each response under its request ID, and calls again with the same
+/// options until the step is `done`.
+///
+/// ## Arguments
+///
+/// - `source`: MDS template source text.
+/// - `options`: the [`compile`] options and `network`, which is required:
+///   `{ allow, allowImports?, secrets?, runKey }` ([`mds::NetworkOptions::from_json`],
+///   JS spelling). `runKey` is 64 lower-case hex digits: the caller makes one random
+///   key for each compile and keeps it for every step of that compile. Never log it.
+/// - `state`: the fetch state, `{ responses: {} }` at the start
+///   ([`mds::FetchState::from_json`]).
+///
+/// ## Returns
+///
+/// The step form ([`mds::Step::to_canonical_json`]):
+/// `{ kind: "need", requests: [...], bodyBytesLeft }` or `{ kind: "done", result }`,
+/// where `result` has the shape of a [`compile`] result. The request list is for the
+/// sender only: it holds the expanded URL, and a secret header as its descriptor.
+///
+/// On failure, throws a JS `Error` with the same structure as [`compile`]. A bad
+/// network option or state is `mds::invalid_options`, and its message shows no value.
+///
+/// ## Example (JavaScript)
+///
+/// ```js
+/// const source = '---\ndata:\n  user: https://api.example/user\n---\nHi {{user.name}}!\n';
+/// // runKey: 64 lower-case hex digits from a random source, one for each compile.
+/// const options = { network: { allow: ['api.example'], runKey } };
+/// const step = compileStep(source, options, { responses: {} });
+/// console.log(step.kind); // "need"
+/// ```
+#[wasm_bindgen(js_name = "compileStep")]
+pub fn compile_step(source: &str, options: JsValue, state: JsValue) -> Result<JsValue, JsValue> {
+    check_source_size(source)?;
+
+    // Owned String required so the closure satisfies UnwindSafe.
+    let source = source.to_string();
+
+    catch_panic(AssertUnwindSafe(move || {
+        let (opts, ctx) = parse_step_options(options)?;
+        let state =
+            mds::FetchState::from_json(&step_json(&state, "state")?).map_err(mds_error_to_js)?;
+        let compile_opts = mds::CompileOptions::default()
+            .with_source_map(opts.source_map)
+            .with_include_sources_content(opts.include_sources_content);
+        let modules = build_modules(source, &opts.filename, opts.extra_modules)?;
+        let fs = virtual_fs(modules, opts.module_aliases)?;
+        let step =
+            mds::compile_step_virtual_fs(fs, &opts.filename, opts.vars, compile_opts, &ctx, &state)
+                .map_err(mds_error_to_js)?;
+
+        to_js(&step.to_canonical_json(&state))
+    }))
+}
+
+/// Check a request of a step against a network option, as a host sender does before it
+/// sends: the second check of the sender.
+///
+/// `network` is a network option with no `runKey` ([`mds::RunKeyRule::Refused`]). With
+/// `url`, the check runs the strict URL parser of the core and the allow-list check
+/// ([`mds::NetworkPolicy::check_allow_list`]). With `address` (`{ ip, port }`, an
+/// address of a name lookup), it runs the address check
+/// ([`mds::NetworkPolicy::check_address`]). The URL is checked first.
+///
+/// ## Returns
+///
+/// `null` when each given check passes. Otherwise the failure kind of the state form:
+/// `"origin-refused"` for the URL, or `"address-refused"` for the address. A `url` that
+/// is not URL text that the parser accepts, and an `address` that is not
+/// `{ ip, port }` with IP address text and an integer port, are refused. The host
+/// answers the request with `{ failed: <kind> }` and opens no connection. With no
+/// `url` and no `address`, the call checks the option only.
+///
+/// On a bad option, throws `mds::invalid_options`, as [`compile_step`] does.
+///
+/// ## Example (JavaScript)
+///
+/// ```js
+/// const network = { allow: ['api.example'] };
+/// checkNetwork(network, 'https://api.example/user'); // null
+/// checkNetwork(network, 'https://other.example/'); // "origin-refused"
+/// checkNetwork(network, undefined, { ip: '10.0.0.1', port: 443 }); // "address-refused"
+/// ```
+#[wasm_bindgen(js_name = "checkNetwork")]
+pub fn check_network(network: JsValue, url: JsValue, address: JsValue) -> Result<JsValue, JsValue> {
+    catch_panic(AssertUnwindSafe(move || {
+        let network = mds::NetworkOptions::from_json(
+            &step_json(&network, "network")?,
+            mds::NetworkKeys::JS,
+            mds::RunKeyRule::Refused,
+        )
+        .map_err(mds_error_to_js)?;
+        let given = |value: &JsValue| !value.is_null() && !value.is_undefined();
+        if given(&url) && !origin_allowed(network.policy(), &url) {
+            return Ok(JsValue::from_str(ORIGIN_REFUSED));
+        }
+        if given(&address) && !address_allowed(network.policy(), &address) {
+            return Ok(JsValue::from_str(ADDRESS_REFUSED));
+        }
+        Ok(JsValue::NULL)
+    }))
+}
+
+/// The network limits of the core, for a host driver of [`compile_step`], so that the
+/// host keeps no copy of them:
+/// `{ requestTimeoutMs, compileDeadlineMs, maxParallelSends, maxRequestsPerCompile,
+/// maxResponseBytes }` ([`mds::REQUEST_TIMEOUT`], [`mds::COMPILE_DEADLINE`],
+/// [`mds::MAX_PARALLEL_SENDS`], [`mds::MAX_REQUESTS_PER_COMPILE`],
+/// [`mds::MAX_RESPONSE_BYTES`]).
+#[wasm_bindgen(js_name = "netLimits")]
+pub fn net_limits() -> JsValue {
+    let limits = js_sys::Object::new();
+    let number = |key: &str, value: f64| set_prop(&limits, key, &JsValue::from_f64(value));
+    number("requestTimeoutMs", mds::REQUEST_TIMEOUT.as_millis() as f64);
+    number(
+        "compileDeadlineMs",
+        mds::COMPILE_DEADLINE.as_millis() as f64,
+    );
+    number("maxParallelSends", mds::MAX_PARALLEL_SENDS as f64);
+    number(
+        "maxRequestsPerCompile",
+        mds::MAX_REQUESTS_PER_COMPILE as f64,
+    );
+    number("maxResponseBytes", mds::MAX_RESPONSE_BYTES as f64);
+    limits.into()
 }
 
 /// Check (validate) an MDS template source string without rendering output.

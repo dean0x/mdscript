@@ -1434,7 +1434,7 @@ fn each_redirect_status_runs_the_hop_checks() {
 }
 
 /// The names that only the step engine may use. A use outside the engine files links
-/// engine code into a build that never starts a step compile, such as the WASM build.
+/// engine code into a build that calls no step entry point.
 const ENGINE_NAMES: [&str; 12] = [
     "StepCtx::new",
     "bind_with_engine",
@@ -1671,8 +1671,9 @@ fn source_files(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
 }
 
 /// Resolver code reaches the step engine only through the `StepCtx.bind` pointer, so a
-/// build that never starts a step compile keeps no engine code. The scan pins the code
-/// shape; the WASM size limit of CI stays the measure of the linked code.
+/// build that calls no step entry point keeps no engine code. The scan pins the code
+/// shape. The WASM build calls a step entry point, so it keeps the engine, and the WASM
+/// size limit of CI measures the linked code.
 #[test]
 fn code_outside_the_engine_reaches_it_through_the_bind_pointer_only() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
