@@ -143,22 +143,22 @@ pub enum TransportFailure {
     Protocol,
 }
 
+// The size texts of `TransportFailure::kind` name these two caps. A cap change stops the
+// build until its text changes too.
+const _: () = assert!(MAX_RESPONSE_BYTES == 10_485_760 && MAX_RESPONSE_HEADER_BYTES == 16_384);
+
 impl TransportFailure {
     /// The fixed text of the failure. It never holds response text.
-    fn kind(self) -> String {
+    fn kind(self) -> &'static str {
         match self {
-            TransportFailure::Timeout => "the request timed out".into(),
-            TransportFailure::Connect => "the connection failed".into(),
-            TransportFailure::Tls => "the TLS handshake failed".into(),
-            TransportFailure::Protocol => "the response is not valid HTTP".into(),
-            TransportFailure::BodyTooLarge => {
-                format!("the response body exceeds {MAX_RESPONSE_BYTES} bytes")
-            }
-            TransportFailure::HeadersTooLarge => {
-                format!("the response headers exceed {MAX_RESPONSE_HEADER_BYTES} bytes")
-            }
-            TransportFailure::AddressRefused => ADDRESS_REFUSED.reason().into(),
-            TransportFailure::OriginRefused => SENDER_REFUSED.reason().into(),
+            TransportFailure::Timeout => "the request timed out",
+            TransportFailure::Connect => "the connection failed",
+            TransportFailure::Tls => "the TLS handshake failed",
+            TransportFailure::Protocol => "the response is not valid HTTP",
+            TransportFailure::BodyTooLarge => "the response body exceeds 10485760 bytes",
+            TransportFailure::HeadersTooLarge => "the response headers exceed 16384 bytes",
+            TransportFailure::AddressRefused => ADDRESS_REFUSED.reason(),
+            TransportFailure::OriginRefused => SENDER_REFUSED.reason(),
         }
     }
 }
@@ -744,7 +744,7 @@ fn follow(
             Response::Failed(TransportFailure::OriginRefused) => {
                 return Err(label.refused(SENDER_REFUSED, None));
             }
-            Response::Failed(failure) => return Err(label.network(&failure.kind())),
+            Response::Failed(failure) => return Err(label.network(failure.kind())),
             Response::Http {
                 status,
                 headers,
@@ -755,11 +755,11 @@ fn follow(
             sum.checked_add(name.len())?.checked_add(value.len() + 4)
         });
         if header_bytes.is_none_or(|bytes| bytes > MAX_RESPONSE_HEADER_BYTES) {
-            return Err(label.network(&TransportFailure::HeadersTooLarge.kind()));
+            return Err(label.network(TransportFailure::HeadersTooLarge.kind()));
         }
         // The body cap applies to every status, a redirect answer too.
         if u64::try_from(body.len()).map_or(true, |len| len > MAX_RESPONSE_BYTES) {
-            return Err(label.network(&TransportFailure::BodyTooLarge.kind()));
+            return Err(label.network(TransportFailure::BodyTooLarge.kind()));
         }
         let bound = match status {
             301 | 302 | 303 | 307 | 308 => {
