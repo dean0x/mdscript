@@ -3223,3 +3223,65 @@ fn sender_check_api_exists() {
         _ => panic!("unexpected failure kind"),
     }
 }
+
+/// #405: the JSON forms of the step API are reachable from the crate root: the state
+/// form, the need form and the network option with the key spelling of each surface. A
+/// match on `RunKeyRule` needs a wildcard arm, as a new rule may be added.
+#[test]
+fn wire_form_api_exists() {
+    type Json = serde_json::Value;
+    let from: fn(&Json) -> Result<mds::FetchState, MdsError> = mds::FetchState::from_json;
+    let to: fn(&mds::FetchState) -> Json = mds::FetchState::to_json;
+    let need: fn(mds::Step, &mds::FetchState) -> Json = mds::Step::to_canonical_json;
+    let parse: fn(
+        &Json,
+        mds::NetworkKeys,
+        mds::RunKeyRule,
+    ) -> Result<mds::NetworkOptions, MdsError> = mds::NetworkOptions::from_json;
+    let state = from(&serde_json::json!({"responses": {}})).unwrap();
+    assert_eq!(to(&state), serde_json::json!({"responses": {}}));
+
+    let hex = "0123456789abcdef".repeat(4);
+    for (keys, option) in [
+        (
+            mds::NetworkKeys::JS,
+            serde_json::json!({"allow": ["a.example"], "runKey": hex}),
+        ),
+        (
+            mds::NetworkKeys::PYTHON,
+            serde_json::json!({"allow": ["a.example"], "run_key": hex}),
+        ),
+    ] {
+        let options = parse(&option, keys, mds::RunKeyRule::Required).unwrap();
+        let _: &mds::NetworkPolicy = options.policy();
+        assert!(options.run_key().is_some());
+        let (policy, key): (mds::NetworkPolicy, Option<mds::RunKey>) = options.into_parts();
+        let ctx = mds::FetchContext::new(policy, key.unwrap());
+        let fs = mds::VirtualFs::new(HashMap::from([(
+            "main.mds".to_string(),
+            "Hi!\n".to_string(),
+        )]));
+        let step = mds::compile_step_virtual_fs(
+            fs,
+            "main.mds",
+            None,
+            mds::CompileOptions::default(),
+            &ctx,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(need(step, &state)["kind"], "done");
+    }
+    let driver = parse(
+        &serde_json::json!({"allow": ["a.example"]}),
+        mds::NetworkKeys::JS,
+        mds::RunKeyRule::Refused,
+    )
+    .unwrap();
+    assert!(driver.run_key().is_none());
+    let _: mds::NetworkPolicy = driver.into_policy();
+    match mds::RunKeyRule::Refused {
+        mds::RunKeyRule::Required => panic!("unexpected rule"),
+        other => assert_eq!(other, mds::RunKeyRule::Refused),
+    }
+}

@@ -1157,7 +1157,9 @@ impl MdsError {
     }
 
     /// Construct a spanless refusal of the host input to a step compile. Pass fixed prose
-    /// as `reason`, never text that a host or a server supplies.
+    /// as `reason`, never text that a host or a server supplies. The one exception is a
+    /// key name that the host wrote, wire-escaped, as the JSON forms of the step API name
+    /// an unknown key or a secret name. A value never shows.
     pub fn invalid_options(reason: &str) -> Self {
         Self::InvalidOptions {
             message: reason.to_owned(),

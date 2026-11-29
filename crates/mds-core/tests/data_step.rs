@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use serde_json::{json, Map};
+
 use mds::{
     AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NativeFs,
     NetworkPolicy, Request, RequestId, Response, RunKey, Step, TransportFailure, VirtualFs,
@@ -225,6 +227,54 @@ fn an_origin_refused_answer_is_denied_at_the_allow_list_layer() {
 
     let result = done(step(main, &ctx, &answered(&requests, r#"{"n": 1}"#)));
     assert_eq!(result.into_markdown().unwrap(), "1\n");
+}
+
+/// The base64 text of the body `{"n": 1}`.
+const N_ONE: &str = "eyJuIjogMX0=";
+
+/// TP-78 and TP-90: a host runs the compile through the JSON forms only. A state whose
+/// response key is an entry name fails with one message that does not show the key, and
+/// so does a state with an options field. Control: the exact hex keys of the need form
+/// complete with the expected output, and an identical resume gives the same result.
+#[test]
+fn a_host_runs_the_compile_through_the_json_forms() {
+    let ctx = context(&["a.example", "b.example"]);
+    let start = FetchState::from_json(&json!({"responses": {}})).unwrap();
+    let need = step(TWO, &ctx, &start).unwrap().to_canonical_json(&start);
+    assert_eq!(need["kind"], "need");
+    let answer = json!({"status": 200, "headers": [], "body": N_ONE});
+    let mut responses = Map::new();
+    for request in need["requests"].as_array().unwrap() {
+        let id = request["id"].as_str().unwrap();
+        responses.insert(id.to_owned(), answer.clone());
+    }
+    assert_eq!(responses.len(), 2);
+    let state = json!({ "responses": responses });
+
+    let mut named = Map::new();
+    named.insert("a".to_owned(), answer.clone());
+    let err = FetchState::from_json(&json!({ "responses": named })).unwrap_err();
+    assert_eq!(code(&err), "mds::invalid_options");
+    assert_eq!(
+        err.to_string(),
+        "invalid options: the fetch state holds a key that is not a request ID"
+    );
+    let mut options = state.clone();
+    options["options"] = json!({"allow": ["c.example"]});
+    let err = FetchState::from_json(&options).unwrap_err();
+    assert_eq!(code(&err), "mds::invalid_options");
+    assert_eq!(
+        err.to_string(),
+        r#"invalid options: the fetch state: unknown option key "options"; recognised keys are: responses"#
+    );
+
+    let parsed = FetchState::from_json(&state).unwrap();
+    let first = step(TWO, &ctx, &parsed).unwrap().to_canonical_json(&parsed);
+    let again = FetchState::from_json(&parsed.to_json()).unwrap();
+    let second = step(TWO, &ctx, &again).unwrap().to_canonical_json(&again);
+    assert_eq!(first, second);
+    assert_eq!(first["kind"], "done");
+    assert_eq!(first["result"]["output"], "11\n");
 }
 
 /// The value depth cap of the data values.

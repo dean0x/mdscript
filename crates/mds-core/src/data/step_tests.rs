@@ -1651,7 +1651,12 @@ fn code_outside_the_engine_reaches_it_through_the_bind_pointer_only() {
             .map(|(_, text)| text.as_str())
             .unwrap_or_else(|| panic!("the walk must read {path}"))
     };
-    for path in ["data/step.rs", "resolver/process.rs", "lib.rs"] {
+    for path in [
+        "data/step.rs",
+        "data/wire.rs",
+        "resolver/process.rs",
+        "lib.rs",
+    ] {
         assert!(!read(path).is_empty(), "{path} must hold code");
     }
     let module_scope = code_only(read("resolver/module_scope.rs"));

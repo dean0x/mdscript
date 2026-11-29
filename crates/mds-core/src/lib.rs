@@ -73,6 +73,7 @@ pub use data::request::{
 };
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
+pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
 pub use formatter::{format_str, format_str_named, format_str_with};
 pub use fs::{
     check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, EntryPin,

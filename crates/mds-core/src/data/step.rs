@@ -11,7 +11,8 @@
 //! # Sinks of request text
 //!
 //! The expanded URL, a header value, a secret value and response text reach no sink but
-//! the needed [`Request`] list, which is for the sender only. Each other sink has one
+//! the needed [`Request`] list, which is for the sender only. Its JSON form, the need
+//! form of [`Step::to_canonical_json`], is the same list. Each other sink has one
 //! builder:
 //!
 //! - Error messages: [`request_label`] builds every message about a request
@@ -29,6 +30,9 @@
 //!   files only.
 //! - Lint JSON: the data rules read the declarations, never a response, and name the
 //!   entry and the header name, never a value.
+//! - JSON form messages: `wire.rs` builds every message of the state, need and network
+//!   option forms. A message names a field, with a key that the host wrote wire-escaped,
+//!   and shows no value, no request ID and no run key.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;
@@ -278,6 +282,11 @@ impl FetchState {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.responses.is_empty()
+    }
+
+    /// Each request ID and its response, for the JSON form of the state.
+    pub(crate) fn responses(&self) -> impl Iterator<Item = (&RequestId, &Response)> {
+        self.responses.iter()
     }
 }
 
