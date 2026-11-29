@@ -54,7 +54,12 @@ fn refusal_help(layer: crate::Layer) -> &'static str {
             "to reach an address in a refused range, add its exact IP address and port to the allow list"
         }
         Layer::ResponseCheck => "the server sent back the value of a host secret; the response is not used",
-        Layer::Method => "use a GET or HEAD request",
+        Layer::Method => {
+            "allow the method with the method grant of the host, in a request of the entry module"
+        }
+        Layer::RepeatedBuild => {
+            "a build that compiles again sends an effect method only with the separate grant of the host for repeated builds"
+        }
     }
 }
 

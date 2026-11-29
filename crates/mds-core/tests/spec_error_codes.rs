@@ -334,3 +334,35 @@ fn documented_rejects_a_code_not_in_the_section() {
         "negative control failed: a bogus code must not read as documented"
     );
 }
+
+/// The `mds::network_denied` row of the registry names the check of each policy layer.
+/// Control: the same row without one check name gives exactly that name as missing.
+#[test]
+fn the_network_denied_row_names_every_policy_layer() {
+    let section = error_codes_section(&read_spec_md()).expect("spec error registry");
+    let row = section
+        .lines()
+        .find(|line| line.starts_with("| `mds::network_denied` |"))
+        .expect("spec error row");
+    let layers = [
+        mds::Layer::AllowList,
+        mds::Layer::ImportOptIn,
+        mds::Layer::UrlParser,
+        mds::Layer::RedirectCheck,
+        mds::Layer::SecretBinding,
+        mds::Layer::TransportAddress,
+        mds::Layer::ResponseCheck,
+        mds::Layer::Method,
+        mds::Layer::RepeatedBuild,
+    ];
+    let missing = |row: &str| -> Vec<&'static str> {
+        layers
+            .iter()
+            .map(|layer| layer.name())
+            .filter(|name| !row.contains(&format!("`{name}`")))
+            .collect()
+    };
+    assert_eq!(missing(row), Vec::<&str>::new(), "the row names each check");
+    let cut = row.replace("`repeated-build`", "");
+    assert_eq!(missing(&cut), ["repeated-build"], "positive control");
+}

@@ -597,9 +597,9 @@ fn derive(
     let literal = literal_origin(&template.url, mem)?;
     mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
     let label = request_label(node, template, &literal);
-    let method = ctx
-        .policy
-        .check_method(template.method)
+    let method = template.method;
+    ctx.policy
+        .check_method(method)
         .map_err(|refusal| label.refused(refusal, None))?;
     let blocked = template.refs.iter().any(|path| {
         let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);

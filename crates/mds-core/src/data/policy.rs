@@ -1,5 +1,6 @@
 //! The network policy of data requests: the host allow list and its narrowing, the import
-//! opt-in, the host secrets, the address table and the redirect rules.
+//! opt-in, the host secrets, the method grant, the repeated-build mark, the address table
+//! and the redirect rules.
 //!
 //! The network is off until a host builds a [`NetworkPolicy`]. The core checks every
 //! request against it, and a policy can only narrow. A refusal is a fixed [`Refusal`]
@@ -9,10 +10,10 @@ use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use super::decl::{is_credential_header, DeclaredMethod};
+use super::decl::is_credential_header;
 use super::request::Method;
 use super::url::{self, CheckedUrl, Host, Origin, Scheme};
-use crate::limits::{MAX_ALLOW_ITEMS, MAX_REDIRECTS, MAX_SECRETS};
+use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 use crate::parser::is_valid_identifier;
 
 /// The check that refused a request.
@@ -35,13 +36,17 @@ pub enum Layer {
     TransportAddress,
     /// A response holds a secret value.
     ResponseCheck,
-    /// The request method is not one that this release sends.
+    /// An effect method is not in the method grant of the host, or a module other than
+    /// the entry module declares it.
     Method,
+    /// An effect method in a repeated build needs the separate grant of the host.
+    RepeatedBuild,
 }
 
 impl Layer {
     /// The check's name: `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
-    /// `secret-binding`, `transport-address`, `response-check` or `method`.
+    /// `secret-binding`, `transport-address`, `response-check`, `method` or
+    /// `repeated-build`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -53,6 +58,7 @@ impl Layer {
             Layer::TransportAddress => "transport-address",
             Layer::ResponseCheck => "response-check",
             Layer::Method => "method",
+            Layer::RepeatedBuild => "repeated-build",
         }
     }
 }
@@ -118,6 +124,12 @@ pub enum PolicyError {
     TooManySecrets,
     /// Two secrets have the same name.
     DuplicateSecret,
+    /// A method grant has more than 5 methods.
+    TooManyMethods,
+    /// A method grant holds GET or HEAD, which need no grant.
+    MethodNeedsNoGrant,
+    /// A method grant names one method twice.
+    DuplicateMethod,
 }
 
 impl fmt::Display for PolicyError {
@@ -135,6 +147,11 @@ impl fmt::Display for PolicyError {
             PolicyError::SecretScheme => f.write_str("a secret origin must use https"),
             PolicyError::TooManySecrets => write!(f, "a policy has at most {MAX_SECRETS} secrets"),
             PolicyError::DuplicateSecret => f.write_str("two secrets have the same name"),
+            PolicyError::TooManyMethods => {
+                write!(f, "a method grant has at most {MAX_ALLOW_METHODS} methods")
+            }
+            PolicyError::MethodNeedsNoGrant => f.write_str("GET and HEAD need no method grant"),
+            PolicyError::DuplicateMethod => f.write_str("a method grant names a method twice"),
         }
     }
 }
@@ -154,6 +171,9 @@ pub enum NarrowError {
     ImportsNotAllowed,
     /// The narrower list breaks a list rule.
     Policy(PolicyError),
+    /// The method at `index` of the narrower method grant is not in the method grant of
+    /// the wider policy.
+    MethodNotAllowed { index: usize },
 }
 
 impl fmt::Display for NarrowError {
@@ -167,6 +187,10 @@ impl fmt::Display for NarrowError {
                 f.write_str("the import opt-in is not in the wider policy")
             }
             NarrowError::Policy(error) => error.fmt(f),
+            NarrowError::MethodNotAllowed { index } => write!(
+                f,
+                "method {index} is not in the method grant of the wider policy"
+            ),
         }
     }
 }
@@ -329,7 +353,9 @@ impl Secret {
     }
 }
 
-/// The network grant of a host: the allow list, the import opt-in and the host secrets.
+/// The network grant of a host: the allow list, the import opt-in, the host secrets, the
+/// method grant, the repeated-build mark with its separate grant, and the strict origin
+/// option.
 ///
 /// This type is `#[non_exhaustive]`: obtain policies from [`NetworkPolicy::new`].
 #[non_exhaustive]
@@ -338,11 +364,19 @@ pub struct NetworkPolicy {
     items: Vec<AllowItem>,
     imports: bool,
     secrets: Vec<Secret>,
+    /// The effect methods that the host allows: at most `MAX_ALLOW_METHODS`, each once.
+    methods: Vec<Method>,
+    /// The host compiles the same templates more than once.
+    repeated: bool,
+    /// The separate grant of effect methods in a repeated build.
+    repeated_methods: bool,
+    /// The strict origin option.
+    strict: bool,
 }
 
 impl NetworkPolicy {
-    /// A policy that allows the origins of `items` (1 to 64 items), with no import opt-in
-    /// and no secret.
+    /// A policy that allows the origins of `items` (1 to 64 items), with no import opt-in,
+    /// no secret, no effect method, no repeated-build mark and no strict origin option.
     #[must_use = "a policy can be refused"]
     pub fn new(items: Vec<AllowItem>) -> Result<Self, PolicyError> {
         check_item_count(items.len())?;
@@ -350,7 +384,46 @@ impl NetworkPolicy {
             items,
             imports: false,
             secrets: Vec::new(),
+            methods: Vec::new(),
+            repeated: false,
+            repeated_methods: false,
+            strict: false,
         })
+    }
+
+    /// Set the method grant: the effect methods that a request can send. GET and HEAD
+    /// need no grant. The checks bind in this order: more than 5 methods, then GET or
+    /// HEAD in the list, then a method that the list names twice. An empty list is legal
+    /// and grants no effect method.
+    #[must_use = "a method grant can be refused"]
+    pub fn with_methods(self, methods: Vec<Method>) -> Result<Self, PolicyError> {
+        check_methods(&methods)?;
+        Ok(Self { methods, ..self })
+    }
+
+    /// Mark the policy as the policy of a repeated build: the host compiles the same
+    /// templates more than once, as a watch session, a dev server or a directory build
+    /// does. In a repeated build an effect method needs `allow_methods`, the separate
+    /// grant, and the method grant. The mark stays, and a policy that has the mark can
+    /// not get the separate grant from a second call: the grant stays only when each call
+    /// gives it.
+    #[must_use]
+    pub fn for_repeated_build(self, allow_methods: bool) -> Self {
+        let repeated_methods = allow_methods && (!self.repeated || self.repeated_methods);
+        Self {
+            repeated: true,
+            repeated_methods,
+            ..self
+        }
+    }
+
+    /// Set the strict origin option. The option stays on: `false` does not clear it.
+    #[must_use]
+    pub fn with_strict_origins(self, strict: bool) -> Self {
+        Self {
+            strict: self.strict || strict,
+            ..self
+        }
     }
 
     /// Set the import opt-in: a network entry of an imported module can then send.
@@ -377,8 +450,12 @@ impl NetworkPolicy {
 
     /// A policy with only the grants of `items` and `imports`. Each item must permit no
     /// request that this policy refuses, and `imports` can be true only when this policy
-    /// allows imports. The secrets stay the same. This is the one narrowing rule of every
-    /// host surface.
+    /// allows imports. The secrets, the method grant, the repeated-build mark, its
+    /// separate grant and the strict origin option stay the same: a narrower policy can
+    /// get the mark ([`NetworkPolicy::for_repeated_build`]) and never lose it, and it can
+    /// not get the separate grant or lose the strict option when this policy does not
+    /// allow it. This is the one narrowing rule of every host surface, with
+    /// [`NetworkPolicy::narrow_methods`] for the method grant.
     #[must_use = "a narrower policy can be refused"]
     pub fn narrow(&self, items: Vec<AllowItem>, imports: bool) -> Result<Self, NarrowError> {
         check_item_count(items.len()).map_err(NarrowError::Policy)?;
@@ -392,8 +469,51 @@ impl NetworkPolicy {
         Ok(Self {
             items,
             imports,
-            secrets: self.secrets.clone(),
+            ..self.clone()
         })
+    }
+
+    /// A policy with only the effect methods of `methods` in its method grant. The list
+    /// follows the rules of [`NetworkPolicy::with_methods`], and each method must be in
+    /// the method grant of this policy. Each other grant stays the same.
+    #[must_use = "a narrower policy can be refused"]
+    pub fn narrow_methods(&self, methods: Vec<Method>) -> Result<Self, NarrowError> {
+        check_methods(&methods).map_err(NarrowError::Policy)?;
+        if let Some(index) = methods
+            .iter()
+            .position(|method| !self.methods.contains(method))
+        {
+            return Err(NarrowError::MethodNotAllowed { index });
+        }
+        Ok(Self {
+            methods,
+            ..self.clone()
+        })
+    }
+
+    /// Check the method of a request. GET and HEAD need no grant. An effect method
+    /// ([`Method::is_effect`]) needs the method grant, and in a repeated build the
+    /// separate grant too: the repeated-build check binds first. The core checks the
+    /// method of each request, and a sender calls this again before any name lookup or
+    /// connection, so a sender with a narrower grant opens no connection for the method.
+    #[must_use = "a method can be refused"]
+    pub fn check_method(&self, method: Method) -> Result<(), Refusal> {
+        if !method.is_effect() {
+            return Ok(());
+        }
+        if self.repeated && !self.repeated_methods {
+            return Err(Refusal::new(
+                Layer::RepeatedBuild,
+                "an effect method in a repeated build needs its separate grant",
+            ));
+        }
+        if !self.methods.contains(&method) {
+            return Err(Refusal::new(
+                Layer::Method,
+                "the method is not in the method grant of the host",
+            ));
+        }
+        Ok(())
     }
 
     /// Check one address that a name lookup gave, before a connection to it. An address
@@ -497,22 +617,6 @@ impl NetworkPolicy {
         Ok(&secret.value)
     }
 
-    /// The method that a request sends. This release sends GET and HEAD only.
-    pub(crate) fn check_method(&self, method: DeclaredMethod) -> Result<Method, Refusal> {
-        match method {
-            DeclaredMethod::Get => Ok(Method::Get),
-            DeclaredMethod::Head => Ok(Method::Head),
-            DeclaredMethod::Post
-            | DeclaredMethod::Put
-            | DeclaredMethod::Patch
-            | DeclaredMethod::Delete
-            | DeclaredMethod::Options => Err(Refusal::new(
-                Layer::Method,
-                "this release sends GET and HEAD requests only",
-            )),
-        }
-    }
-
     /// The name and the value of each host secret, for the response check only.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = (&str, &SecretValue)> {
         self.secrets
@@ -531,6 +635,25 @@ fn check_item_count(count: usize) -> Result<(), PolicyError> {
         1..=MAX_ALLOW_ITEMS => Ok(()),
         _ => Err(PolicyError::TooManyItems),
     }
+}
+
+/// The rules of a method grant, in the order in which they bind: the count, then GET
+/// or HEAD, then a repeat. Each loop is bounded by the count, at most 5.
+fn check_methods(methods: &[Method]) -> Result<(), PolicyError> {
+    if methods.len() > MAX_ALLOW_METHODS {
+        return Err(PolicyError::TooManyMethods);
+    }
+    if methods.iter().any(|method| !method.is_effect()) {
+        return Err(PolicyError::MethodNeedsNoGrant);
+    }
+    let repeat = methods
+        .iter()
+        .enumerate()
+        .any(|(index, method)| methods.iter().take(index).any(|seen| seen == method));
+    if repeat {
+        return Err(PolicyError::DuplicateMethod);
+    }
+    Ok(())
 }
 
 /// A redirect hop that the policy allows.

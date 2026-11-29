@@ -159,10 +159,19 @@ fn entry_limit_applies_before_entry_analysis() {
 #[test]
 fn exact_method_accept_and_cache_grammars() {
     for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
-        assert!(parse(&format!(
+        let parsed = template(&format!(
             "{{item: {{url: '{URL}', method: {method}, envelope: true}}}}"
-        ))
-        .is_ok());
+        ));
+        assert_eq!(parsed.method.as_str(), method);
+        assert_eq!(Method::parse(method), Some(parsed.method));
+        assert_eq!(parsed.method.is_effect(), !matches!(method, "GET" | "HEAD"));
+    }
+    assert_eq!(
+        template(&format!("{{item: {{url: '{URL}'}}}}")).method,
+        Method::Get
+    );
+    for other in ["get", "Post", "TRACE", "", " GET"] {
+        assert_eq!(Method::parse(other), None, "{other:?}");
     }
     for accept in ["json", "yaml", "text"] {
         assert!(parse(&format!("{{item: {{url: '{URL}', accept: {accept}}}}}")).is_ok());
@@ -415,10 +424,7 @@ fn get_and_head_requests_cannot_have_a_body() {
     let parsed = template(&format!(
         "{{item: {{url: '{URL}', method: POST, body: {{text: abc}}}}}}"
     ));
-    assert_eq!(
-        (parsed.method, parsed.has_body),
-        (DeclaredMethod::Post, true)
-    );
+    assert_eq!((parsed.method, parsed.has_body), (Method::Post, true));
 }
 
 /// A HEAD response has data only in the envelope. Control: HEAD with the envelope.
@@ -433,10 +439,7 @@ fn head_requires_the_envelope() {
     let parsed = template(&format!(
         "{{item: {{url: '{URL}', method: HEAD, envelope: true}}}}"
     ));
-    assert_eq!(
-        (parsed.method, parsed.envelope),
-        (DeclaredMethod::Head, true)
-    );
+    assert_eq!((parsed.method, parsed.envelope), (Method::Head, true));
 }
 
 /// Credential headers take the secret form only, in any letter case and also when the

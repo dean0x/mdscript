@@ -14,7 +14,7 @@ fn parse(raw: &str, module: &str) -> Result<Vec<Entry>, MdsError> {
 fn url_source(refs: Vec<String>) -> Source {
     Source::Url(Box::new(crate::data::decl::RequestTemplate {
         url: "https://example.test/".into(),
-        method: crate::data::decl::DeclaredMethod::Get,
+        method: crate::data::request::Method::Get,
         accept: crate::data::Accept::Json,
         envelope: false,
         headers: Vec::new(),

@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
 
 use super::policy::*;
+use super::request::Method;
 use super::url::{parse_absolute, CheckedUrl, Origin};
-use crate::limits::{MAX_ALLOW_ITEMS, MAX_REDIRECTS, MAX_SECRETS};
+use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 
 fn item(text: &str) -> AllowItem {
     AllowItem::parse(text).unwrap_or_else(|error| panic!("{text}: {error}"))
@@ -563,6 +564,7 @@ fn layer_names_are_distinct_kebab_case_words() {
         Layer::TransportAddress,
         Layer::ResponseCheck,
         Layer::Method,
+        Layer::RepeatedBuild,
     ]
     .map(Layer::name);
     assert_eq!(
@@ -576,31 +578,189 @@ fn layer_names_are_distinct_kebab_case_words() {
             "transport-address",
             "response-check",
             "method",
+            "repeated-build",
         ]
     );
 }
 
-/// This release sends GET and HEAD only. Every other declared method is refused with
-/// the method layer.
+const EFFECTS: [Method; 5] = [
+    Method::Post,
+    Method::Put,
+    Method::Patch,
+    Method::Delete,
+    Method::Options,
+];
+
+/// The layer and the reason of a method refusal.
+fn method_refusal(policy: &NetworkPolicy, method: Method) -> Result<(), (Layer, &'static str)> {
+    policy
+        .check_method(method)
+        .map_err(|refusal| (refusal.layer(), refusal.reason()))
+}
+
+const NOT_GRANTED: (Layer, &str) = (
+    Layer::Method,
+    "the method is not in the method grant of the host",
+);
+const NO_SECOND_GRANT: (Layer, &str) = (
+    Layer::RepeatedBuild,
+    "an effect method in a repeated build needs its separate grant",
+);
+
+/// TP-101 (core part): each effect method needs the method grant, and GET and HEAD need
+/// none. OPTIONS is an effect method. Control: with the grant of one method, that method
+/// passes and the other effect methods stay refused.
 #[test]
-fn only_get_and_head_pass_the_method_check() {
-    use super::decl::DeclaredMethod;
-    use super::request::Method;
-    let policy = NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()]).unwrap();
-    assert_eq!(policy.check_method(DeclaredMethod::Get), Ok(Method::Get));
-    assert_eq!(policy.check_method(DeclaredMethod::Head), Ok(Method::Head));
-    for method in [
-        DeclaredMethod::Post,
-        DeclaredMethod::Put,
-        DeclaredMethod::Patch,
-        DeclaredMethod::Delete,
-        DeclaredMethod::Options,
-    ] {
-        let refusal = policy.check_method(method).unwrap_err();
-        assert_eq!(refusal.layer(), Layer::Method);
+fn each_effect_method_needs_the_method_grant() {
+    let plain = policy(&["a.example"]);
+    for method in [Method::Get, Method::Head] {
+        assert!(!method.is_effect(), "{method:?}");
+        assert_eq!(method_refusal(&plain, method), Ok(()), "{method:?}");
+    }
+    for method in EFFECTS {
+        assert!(method.is_effect(), "{method:?}");
         assert_eq!(
-            refusal.reason(),
-            "this release sends GET and HEAD requests only"
+            method_refusal(&plain, method),
+            Err(NOT_GRANTED),
+            "{method:?}"
         );
     }
+    let granted = plain.with_methods(vec![Method::Post]).unwrap();
+    assert_eq!(method_refusal(&granted, Method::Post), Ok(()));
+    for method in &EFFECTS[1..] {
+        assert_eq!(
+            method_refusal(&granted, *method),
+            Err(NOT_GRANTED),
+            "{method:?}"
+        );
+    }
+    let all = policy(&["a.example"])
+        .with_methods(EFFECTS.to_vec())
+        .unwrap();
+    for method in EFFECTS {
+        assert_eq!(method_refusal(&all, method), Ok(()), "{method:?}");
+    }
+}
+
+/// TP-103 (core part): a repeated build refuses each effect method without the second
+/// grant, at the repeated-build check, which binds before the method grant. GET and HEAD
+/// need neither grant. Control: with the second grant, the method grant decides again.
+#[test]
+fn a_repeated_build_refuses_effect_methods_without_the_second_grant() {
+    let granted = policy(&["a.example"])
+        .with_methods(vec![Method::Post])
+        .unwrap();
+    let marked = granted.clone().for_repeated_build(false);
+    for method in [Method::Post, Method::Delete] {
+        assert_eq!(
+            method_refusal(&marked, method),
+            Err(NO_SECOND_GRANT),
+            "{method:?}"
+        );
+    }
+    assert_eq!(method_refusal(&marked, Method::Get), Ok(()));
+    assert_eq!(method_refusal(&marked, Method::Head), Ok(()));
+    let opened = granted.for_repeated_build(true);
+    assert_eq!(method_refusal(&opened, Method::Post), Ok(()));
+    assert_eq!(method_refusal(&opened, Method::Delete), Err(NOT_GRANTED));
+}
+
+/// TP-131 (core part): the method grant checks bind in order: more than five methods
+/// first, then GET or HEAD, then a repeat. Controls: five distinct effect methods and
+/// an empty list pass, and the empty list grants no effect method.
+#[test]
+fn the_method_list_checks_bind_in_order() {
+    let grant = |methods: Vec<Method>| policy(&["a.example"]).with_methods(methods);
+    let mut six = EFFECTS.to_vec();
+    six.push(Method::Get);
+    assert_eq!(grant(six).unwrap_err(), PolicyError::TooManyMethods);
+    assert_eq!(
+        grant(vec![Method::Post, Method::Head, Method::Post]).unwrap_err(),
+        PolicyError::MethodNeedsNoGrant
+    );
+    assert_eq!(
+        grant(vec![Method::Get]).unwrap_err(),
+        PolicyError::MethodNeedsNoGrant
+    );
+    assert_eq!(
+        grant(vec![Method::Put, Method::Post, Method::Put]).unwrap_err(),
+        PolicyError::DuplicateMethod
+    );
+    for (error, text) in [
+        (
+            PolicyError::TooManyMethods,
+            "a method grant has at most 5 methods",
+        ),
+        (
+            PolicyError::MethodNeedsNoGrant,
+            "GET and HEAD need no method grant",
+        ),
+        (
+            PolicyError::DuplicateMethod,
+            "a method grant names a method twice",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(EFFECTS.len(), MAX_ALLOW_METHODS);
+    assert!(grant(EFFECTS.to_vec()).is_ok());
+    let empty = grant(Vec::new()).unwrap();
+    assert_eq!(method_refusal(&empty, Method::Post), Err(NOT_GRANTED));
+}
+
+/// A narrower policy can not add a method or the second grant, and keeps the
+/// repeated-build mark. Each list rule applies to a narrower method grant. Controls: a
+/// narrower grant with fewer methods passes and refuses the dropped method, and
+/// `narrow` keeps the method grant.
+#[test]
+fn narrow_can_not_add_a_method_or_the_second_grant() {
+    let wide = policy(&["a.example"])
+        .with_methods(vec![Method::Post, Method::Put])
+        .unwrap();
+    assert_eq!(
+        wide.narrow_methods(vec![Method::Put, Method::Delete])
+            .unwrap_err(),
+        NarrowError::MethodNotAllowed { index: 1 }
+    );
+    assert_eq!(
+        wide.narrow_methods(vec![Method::Post, Method::Post])
+            .unwrap_err(),
+        NarrowError::Policy(PolicyError::DuplicateMethod)
+    );
+    assert_eq!(
+        wide.narrow_methods(vec![Method::Get]).unwrap_err(),
+        NarrowError::Policy(PolicyError::MethodNeedsNoGrant)
+    );
+    assert_eq!(
+        NarrowError::MethodNotAllowed { index: 1 }.to_string(),
+        "method 1 is not in the method grant of the wider policy"
+    );
+    let fewer = wide.narrow_methods(vec![Method::Put]).unwrap();
+    assert_eq!(method_refusal(&fewer, Method::Put), Ok(()));
+    assert_eq!(method_refusal(&fewer, Method::Post), Err(NOT_GRANTED));
+    let none = wide.narrow_methods(Vec::new()).unwrap();
+    assert_eq!(method_refusal(&none, Method::Post), Err(NOT_GRANTED));
+
+    let kept = wide.narrow(vec![item("a.example")], false).unwrap();
+    assert_eq!(method_refusal(&kept, Method::Post), Ok(()));
+
+    let marked = wide.clone().for_repeated_build(false);
+    let narrowed = marked.narrow(vec![item("a.example")], false).unwrap();
+    assert_eq!(
+        method_refusal(&narrowed, Method::Post),
+        Err(NO_SECOND_GRANT)
+    );
+    let fewer = marked.narrow_methods(vec![Method::Post]).unwrap();
+    assert_eq!(method_refusal(&fewer, Method::Post), Err(NO_SECOND_GRANT));
+    let reopened = narrowed.for_repeated_build(true);
+    assert_eq!(
+        method_refusal(&reopened, Method::Post),
+        Err(NO_SECOND_GRANT)
+    );
+
+    let opened = wide.for_repeated_build(true);
+    let narrowed = opened.narrow(vec![item("a.example")], false).unwrap();
+    assert_eq!(method_refusal(&narrowed, Method::Post), Ok(()));
+    let closed = narrowed.for_repeated_build(false);
+    assert_eq!(method_refusal(&closed, Method::Post), Err(NO_SECOND_GRANT));
 }

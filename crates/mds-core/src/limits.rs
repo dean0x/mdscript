@@ -386,6 +386,12 @@ pub(crate) const MAX_SECRETS: usize = 16;
 /// before it matches a request against it, so the match work of each request is bounded.
 pub(crate) const MAX_ALLOW_ITEMS: usize = 64;
 
+/// Maximum effect methods in the method grant of one policy: 5, the count of effect
+/// methods (`POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`).
+/// The unit is one method name. The core counts the list before it reads a name, so this
+/// bound binds before the GET and HEAD check and before the repeat check.
+pub(crate) const MAX_ALLOW_METHODS: usize = 5;
+
 /// Maximum bytes of one URL: 8 KiB.
 /// The unit is one URL byte. It applies to the expanded URL of an entry and to each
 /// redirect `location`. Expansion checks it before each append, and the strict URL

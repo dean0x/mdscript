@@ -52,7 +52,9 @@ impl fmt::Debug for RunKey {
     }
 }
 
-/// The method of a request. This release sends GET and HEAD only.
+/// The method of a request. GET and HEAD read. Each other method is an effect method
+/// ([`Method::is_effect`]): the server can act on it, so it needs the method grant of the
+/// host ([`NetworkPolicy::check_method`]).
 ///
 /// This enum is `#[non_exhaustive]`: new methods may be added in minor releases.
 #[non_exhaustive]
@@ -60,18 +62,73 @@ impl fmt::Debug for RunKey {
 pub enum Method {
     Get,
     Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
 }
 
+/// Each method, in the order of the method grammar.
+const METHODS: [Method; 7] = [
+    Method::Get,
+    Method::Head,
+    Method::Post,
+    Method::Put,
+    Method::Patch,
+    Method::Delete,
+    Method::Options,
+];
+
 impl Method {
-    /// The method name: `GET` or `HEAD`.
+    /// The method of an exact upper-case name: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`,
+    /// `DELETE` or `OPTIONS`. Each other text, a lower-case name too, is `None`.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn parse(text: &str) -> Option<Self> {
+        METHODS.into_iter().find(|method| method.as_str() == text)
+    }
+
+    /// The method name, in upper case.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Method::Get => "GET",
             Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+            Method::Options => "OPTIONS",
         }
     }
+
+    /// Each method other than GET and HEAD, OPTIONS too: the core can not know what a
+    /// server does with such a request, so it takes the stricter rule. An effect method
+    /// needs the method grant, follows no redirect and goes out only in a round with no
+    /// other request.
+    #[must_use]
+    pub const fn is_effect(self) -> bool {
+        !matches!(self, Method::Get | Method::Head)
+    }
 }
+
+/// The longest method name.
+const MAX_METHOD_BYTES: usize = "OPTIONS".len();
+
+// The identity bound counts `MAX_METHOD_BYTES` for the method, and the method grant has
+// one place for each effect method. A new method stops the build until both still hold.
+const _: () = {
+    let mut effects = 0;
+    let mut at = 0;
+    while at < METHODS.len() {
+        assert!(METHODS[at].as_str().len() <= MAX_METHOD_BYTES);
+        if METHODS[at].is_effect() {
+            effects += 1;
+        }
+        at += 1;
+    }
+    assert!(effects == crate::limits::MAX_ALLOW_METHODS);
+};
 
 /// The identity of a request: a SHA-256 digest of the exact request.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -331,7 +388,7 @@ pub(crate) fn identity_bytes(url: &CheckedUrl, headers: &[RequestHeader]) -> Opt
     }
     let fields = FIXED_FIELDS.checked_add(headers.len())?.checked_mul(8)?;
     let text = fields
-        .checked_add(IDENTITY_VERSION.len() + "HEAD".len() + "json".len() + 8)?
+        .checked_add(IDENTITY_VERSION.len() + MAX_METHOD_BYTES + "json".len() + 8)?
         .checked_add(url_text)?
         .checked_add(keys)?;
     url_text

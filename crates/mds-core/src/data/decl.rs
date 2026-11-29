@@ -6,6 +6,7 @@ use serde_yaml_ng::{Mapping, Value};
 
 use super::encode::{check_header_value, EncodeRefusal};
 use super::refs::{pieces, references, Piece};
+use super::request::Method;
 use super::url::{self, UrlError};
 use super::{Accept, DataLabel};
 use crate::error::data_location;
@@ -43,7 +44,8 @@ pub(crate) enum Source {
 pub(crate) struct RequestTemplate {
     /// The URL as declared, with its `{{…}}` text.
     pub(crate) url: String,
-    pub(crate) method: DeclaredMethod,
+    /// GET when the map does not name a method.
+    pub(crate) method: Method,
     /// `json` when the declaration does not name a format.
     pub(crate) accept: Accept,
     /// Bind the status, the headers and the body of the response, not the body only.
@@ -79,33 +81,6 @@ impl HeaderSource {
             Self::Text(text) => references(text).next().is_none(),
             Self::Secret { .. } => false,
         }
-    }
-}
-
-/// The method of a request map. GET when the map does not name one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeclaredMethod {
-    Get,
-    Head,
-    Post,
-    Put,
-    Patch,
-    Delete,
-    Options,
-}
-
-impl DeclaredMethod {
-    fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "GET" => Self::Get,
-            "HEAD" => Self::Head,
-            "POST" => Self::Post,
-            "PUT" => Self::Put,
-            "PATCH" => Self::Patch,
-            "DELETE" => Self::Delete,
-            "OPTIONS" => Self::Options,
-            _ => return None,
-        })
     }
 }
 
@@ -302,7 +277,7 @@ impl DataLabel<'_> {
                 self.parse_url(url, UrlForm::Text, &mut refs, mem)?;
                 RequestTemplate {
                     url: owned(url, mem)?,
-                    method: DeclaredMethod::Get,
+                    method: Method::Get,
                     accept: Accept::Json,
                     envelope: false,
                     headers: Vec::new(),
@@ -341,7 +316,7 @@ impl DataLabel<'_> {
         };
         let mut refs = Vec::new();
         self.parse_url(url, UrlForm::Map, &mut refs, mem)?;
-        let mut method = DeclaredMethod::Get;
+        let mut method = Method::Get;
         let mut accept = Accept::Json;
         let mut envelope = false;
         for (key, value) in fields {
@@ -350,7 +325,7 @@ impl DataLabel<'_> {
             };
             let reason = match (field.as_str(), value) {
                 ("url" | "headers" | "body", _) => continue,
-                ("method", Value::String(text)) => match DeclaredMethod::parse(text) {
+                ("method", Value::String(text)) => match Method::parse(text) {
                     Some(parsed) => {
                         method = parsed;
                         continue;
@@ -402,10 +377,10 @@ impl DataLabel<'_> {
             }
             None => false,
         };
-        if has_body && matches!(method, DeclaredMethod::Get | DeclaredMethod::Head) {
+        if has_body && !method.is_effect() {
             return Err(self.error(Some("body"), "a GET or HEAD request cannot have a body"));
         }
-        if method == DeclaredMethod::Head && !envelope {
+        if method == Method::Head && !envelope {
             // A HEAD response has no body, so its data is in the envelope only.
             return Err(self.error(Some("envelope"), "a HEAD request requires `envelope: true`"));
         }
