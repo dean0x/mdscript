@@ -542,11 +542,18 @@ pub fn send(
         }),
     )?;
     let (deferred, promise) = env.create_deferred::<Json, Resolve>()?;
-    SEND_POOL.submit(Job::new(
+    let job = Job::new(
         deadline,
         Box::new(move |expired| round(&fetcher, &requests, deadline, state, expired)),
         Box::new(move |result| deferred.resolve(Box::new(move |env| settle(&env, result)))),
-    ));
+    );
+    run_catching(
+        &env,
+        AssertUnwindSafe(move || {
+            SEND_POOL.submit(job);
+            Ok(())
+        }),
+    )?;
     Ok(promise.raw())
 }
 
