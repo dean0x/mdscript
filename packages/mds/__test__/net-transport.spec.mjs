@@ -187,6 +187,68 @@ for (const kind of SENDERS) {
   });
 }
 
+const FULL_BODY = '0123456789'.repeat(10);
+
+function listenBody({ reset = false } = {}) {
+  return listen((req, res) => {
+    if (req.url === '/full') {
+      reply(res, FULL_BODY);
+      return;
+    }
+    const socket = req.socket;
+    res.writeHead(200, { 'content-length': Buffer.byteLength(FULL_BODY), connection: 'close' });
+    res.write(FULL_BODY.slice(0, 10), () => {
+      if (!reset || socket.destroyed) return;
+      const timer = setTimeout(() => socket.destroy(), 50);
+      socket.once('close', () => clearTimeout(timer));
+    });
+  });
+}
+
+for (const kind of SENDERS) {
+  test(`TP-91 (${kind}): a partial body times out`, { timeout: 4000 }, async (t) => {
+    const server = await listenBody();
+    t.after(() => server.close());
+    const network = { allow: [server.origin] };
+    const [full, partial] = ['/full', '/partial'].map((url) => requestsOf(entry(`${server.origin}${url}`), network.allow)[0]);
+    const whole = await send(full, network, { kind });
+    assert.equal(whole.status, 200);
+    assert.equal(whole.body, Buffer.from(FULL_BODY).toString('base64'));
+    // A smaller cap proves the listener sends bytes before the deadline.
+    assert.deepEqual(await send(partial, network, { kind, cap: 9 }), { failed: 'body-too-large' });
+
+    const ms = 300;
+    const start = now();
+    const answer = await send(partial, network, { kind, ms });
+    const elapsed = now() - start;
+    assert.deepEqual(answer, { failed: 'timeout' });
+    assert.ok(elapsed >= ms - 20 && elapsed < ms + 1000, 'the wait ends near the deadline');
+    assert.deepEqual(server.heads.map(({ url }) => url), ['/full', '/partial', '/partial']);
+  });
+
+  test(`TP-91 (${kind}): a reset partial body gives connect`, { timeout: 3000 }, async (t) => {
+    const server = await listenBody({ reset: true });
+    t.after(() => server.close());
+    const network = { allow: [server.origin] };
+    const [request] = requestsOf(entry(`${server.origin}/partial`), network.allow);
+    assert.deepEqual(await send(request, network, { kind, ms: 2000 }), { failed: 'connect' });
+    assert.deepEqual(server.heads.map(({ url }) => url), ['/partial']);
+  });
+
+  test(`TP-91 (${kind}): HEAD sends the declared method and reads no body`, { timeout: 3000 }, async (t) => {
+    const server = await listen((_req, res) => reply(res, '', { 'content-length': 100 }, 202));
+    t.after(() => server.close());
+    const network = { allow: [server.origin] };
+    const source = `---\ndata:\n  a: {url: "${server.origin}/a", method: HEAD, envelope: true}\n---\n{{a.status}}\n`;
+    const [request] = requestsOf(source, network.allow);
+    const answer = await send(request, network, { kind, ms: 1500 });
+    assert.deepEqual(server.heads.map(({ method }) => method), ['HEAD']);
+    assert.equal(answer.status, 202);
+    assert.equal(Object.fromEntries(answer.headers)['content-length'], '100');
+    assert.equal(answer.body, '');
+  });
+}
+
 test('TP-91: node gives the core the encoded gzip body', async () => {
   const gzip = zlib.gzipSync(Buffer.alloc(limits.maxResponseBytes + 1, 0x20));
   const encoding = { 'content-encoding': 'gzip' };
@@ -787,22 +849,29 @@ test('TP-124: with the proxy variables set, the Node sender opens no connection 
     assert.equal(target.connections(), 1, 'the target accepts one connection');
     assert.equal(proxy.connections(), 1, 'the proxy gets no connection from the sender');
 
-    // The variables reach a request on the default agent of the child process.
-    const probeScript = `
-      import http from 'node:http';
-      await new Promise((resolve) => {
-        const req = http.get(process.env.MDS_TEST_ORIGIN + '/probe', (res) => { res.resume(); res.on('end', resolve); });
-        req.on('error', resolve);
-        req.setTimeout(5000, () => { req.destroy(); resolve(); });
-      });
-    `;
-    await runChild(probeScript, env);
-    if (proxy.connections() === 1) {
-      t.diagnostic('this Node version does not use the proxy variables for the default agent');
-      return;
-    }
-    assert.equal(proxy.connections(), 2, 'the default agent of the child process uses the proxy');
-    assert.equal(target.connections(), 1);
+    await t.test('the default agent uses the proxy on supported Node', async (t) => {
+      if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
+        t.skip('this Node version does not support --use-env-proxy');
+        return;
+      }
+      const probeScript = `
+        import http from 'node:http';
+        const status = await new Promise((resolve, reject) => {
+          const req = http.get(process.env.MDS_TEST_ORIGIN + '/probe', (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+            res.on('error', reject);
+          });
+          req.on('error', reject);
+          req.setTimeout(5000, () => req.destroy(new Error('the probe timed out')));
+        });
+        process.stdout.write(String(status));
+      `;
+      const status = await runChild(probeScript, env);
+      assert.equal(proxy.connections(), 2, 'the default agent of the child process uses the proxy');
+      assert.equal(status, '502', 'the proxy answers the default agent');
+      assert.equal(target.connections(), 1);
+    });
   } finally {
     await target.close();
     await proxy.close();
