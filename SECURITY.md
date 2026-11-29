@@ -119,39 +119,55 @@ input. The compiler enforces several defense-in-depth controls:
     refused origin, and the step fails with `mds::network_denied` at `allow-list`. This
     applies to the Rust sender (the CLI, the napi `send` and the Python driver) and to the JS
     sender of `@mdscript/mds` (the TP-110 tests that spec §4.12 "Network access" lists).
-  - The binding options narrow on each surface: a smaller `allow` list or no `allowImports`
-    (Python `allow_imports`) refuses the requests that it does not allow (the TP-99 and TP-121
-    tests of spec §4.12 "Binding hosts").
+  - At compile time, a smaller `allow` list or `allowImports: false` restricts which requests
+    a step can produce (Python: `allow_imports=False`). See the TP-99 and TP-121 tests in
+    spec §4.12 "Binding hosts".
   - The fetch state of the step API holds responses only, keyed by request ID. Each other key
     and form fails with `mds::invalid_options`, and each step runs every check again
     (`every_resume_runs_every_check_again` in `crates/mds-core/tests/data_step.rs`). A message
     of the JSON forms names the field, never a value, a request ID or the run key (spec §4.12
     "JSON forms of the step API").
-  - The run key of a step compile is sensitive. The JS loop drivers make a new random key for
-    each call ('TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`). The Python driver
-    also makes a new key for each call, by design; no test checks this. The bindings put the
-    key in no message, result, request list, JSON form or `toJSON`, `inspect` or `repr` output.
-    A caller of a step function must keep one random key for each compile and must also keep
-    it out of logs, messages and outputs (the run key tests of spec §4.12 "Binding hosts").
-  - A request object of a binding shows its template form only (`id`, `method`, `template`,
-    `origin`) in `JSON.stringify`, the `@mdscript/mds` `util.inspect` and Python `repr`. The
-    expanded URL and the headers are for the sender only. No request object holds a secret
-    value (spec §4.12 "Binding hosts", "Request objects").
+  - The run key of a step compile is sensitive. The JS and Python loop drivers make a new
+    random key for each call. Each `mds build` run also gets a new key. See the JS tests and
+    the shared Rust driver and CLI tests in spec §4.12 "Binding hosts", "Run key". The
+    bindings put the key in no message, result, request list, JSON form or `toJSON`, `inspect`
+    or `repr` output. Use one random key for every step of a compile. Keep the key out of
+    logs, messages and outputs.
+  - The napi `NetRequest` and each `@mdscript/mds` request object show only the template form
+    in `JSON.stringify`. The `@mdscript/mds` `util.inspect` and Python `Request` `repr` also
+    show only that form (`id`, `method`, `template`, `origin`). See spec §4.12 "Binding hosts",
+    "Request objects" for the test scope.
+  - The raw `compileStep` export of `@mdscript/mds-wasm` returns the plain need form when a
+    compile needs a request. Each request has enumerable fields for the expanded URL and the
+    headers. A text header can contain a runtime value. A secret header has only a descriptor
+    with its secret name and prefix, not the secret value. Give the need form to the sender
+    only. Do not log or stringify it.
+  - A request ID is not a redaction. The input to its SHA-256 digest includes the expanded URL
+    and each text header value. Only a secret header value uses an HMAC under the run key
+    (`the_run_key_changes_only_secret_request_ids` in `crates/mds-core/src/data/request_tests.rs`).
+    A reader with the logged ID and the template can check a guessed low-entropy value against
+    the ID.
   - The napi `send` takes only the requests that a step of the addon derived. It refuses
     each other value that JS code makes, such as a plain object, a copy of a request or a
-    request with another prototype (test "send refuses each argument that is not from a step,
-    and sends nothing" in `crates/mds-napi/__test__/net.spec.mjs`). It runs on its own pool
-    of at most 8 threads with at most 256 waiting rounds, and a round past its deadline opens
-    no connection (spec §4.12 "Binding hosts", "napi `send`").
-  - The JS sender of `@mdscript/mds` asks the core about each origin before it sends
-    ('TP-110 (fetch)' and 'TP-110 (node)', which spec §4.12 "Network access", "Sender allow
-    list", lists). The browser `fetch` sender sends no credentials, uses no cache, sends no
-    referrer and follows no redirect (the tests that spec §4.12 "JS sender", "Browser entry",
-    lists). No test checks the `cache` and `mode` options yet. The Node sender with the WASM
-    backend looks up a name once, checks each address with the core before it connects,
-    follows no redirect, ignores the proxy environment variables and keeps no connection (the
-    tests that spec §4.12 "JS sender", "Node entry", lists). No test checks the kept
-    connection, the TLS version or the header cap of the Node sender yet.
+    request with another prototype. See 'send refuses each argument that is not from a step,
+    and sends nothing' in `crates/mds-napi/__test__/net.spec.mjs`. The pool runs up to 8 rounds
+    at once per process, with up to 8 requests in flight per round. This gives up to 8 pool
+    workers, 64 send threads and 64 connections. Up to 256 more rounds can wait. These limits
+    do not cap all process threads or name lookup threads. See 'eight rounds hold 64 connections
+    and the ninth waits' in `crates/mds-napi/__test__/net.spec.mjs`. A round past its deadline
+    opens no connection. See spec §4.12 "Binding hosts", "napi `send`" for the queue and deadline
+    tests.
+  - The JS sender of `@mdscript/mds` asks the core about each origin before it sends.
+    See 'TP-110 (fetch)' and 'TP-110 (node)' in spec §4.12 "Network access", "Sender allow list".
+  - The browser sender sets `credentials: 'omit'`, `cache: 'no-store'`,
+    `referrerPolicy: 'no-referrer'`, `mode: 'cors'` and `redirect: 'error'`. The test
+    'TP-91: fetch passes the five fixed options and an abort signal' uses a `fetch` double.
+    It confirms the options that the sender passes, not browser behavior.
+  - The Node sender with the WASM backend looks up a name once and checks each address with
+    the core before it connects. It follows no redirect and ignores proxy environment
+    variables. It sets `keepAlive: false`, a TLS 1.2 minimum and the core response header cap.
+    Wire tests check the TLS minimum and header cap. An options-builder test checks
+    `keepAlive`, not connection reuse. See the test names in spec §4.12 "JS sender", "Node entry".
   - **Residual:** in a browser, the JS sender checks no address, and a secret in a browser
     compile is visible to the user of the page. The Node sender uses the Node bundled root
     certificates, not the Mozilla list of the Rust sender. The bindings have no TLS root
@@ -380,10 +396,10 @@ place each check runs, and the tests that pin them — in `spec.md` §4.6
 | Max data references | 256 per data entry, in its URL, headers and body together, before the data graph check | `limits.rs` (`MAX_DATA_REFS_PER_ENTRY`) |
 | Max data graph depth | 16 levels of references between data entries | `limits.rs` (`MAX_DATA_LEVELS`) |
 | Max data text | 32 MiB (33,554,432 bytes) of data file text per compile, and of data text in a binding's virtual module map | `limits.rs` (`MAX_DATA_BYTES_PER_COMPILE`) |
-| Max requests | 64 per compile, 512 per `mds build` run, 5 redirects per entry, 8 in flight at one time | `limits.rs` (`MAX_REQUESTS_PER_COMPILE`, `MAX_REQUESTS_PER_RUN`, `MAX_REDIRECTS`, `MAX_PARALLEL_SENDS`) |
+| Max requests | 64 per compile, 512 per `mds build` run, 5 redirects per entry, 8 requests in flight per round | `limits.rs` (`MAX_REQUESTS_PER_COMPILE`, `MAX_REQUESTS_PER_RUN`, `MAX_REDIRECTS`, `MAX_PARALLEL_SENDS`) |
 | Max response size | 16 KiB of status line and headers, 10 MiB of body | `limits.rs` (`MAX_RESPONSE_HEADER_BYTES`, `MAX_RESPONSE_BYTES`) |
 | Network time | 10 s per request, 30 s of network work per compile | `limits.rs` (`REQUEST_TIMEOUT`, `COMPILE_DEADLINE`) |
-| napi send pool | 8 send threads and 256 waiting rounds per process | `crates/mds-napi/src/pool.rs` (`MAX_QUEUED_SENDS`), `limits.rs` (`MAX_PARALLEL_SENDS`) |
+| napi send pool | Per process: 8 rounds at once, up to 8 requests in flight per round, and up to 256 rounds in the queue. Up to 8 pool workers, 64 send threads and 64 connections. No cap here on all process threads or name lookup threads. | `crates/mds-napi/src/pool.rs` (`MAX_QUEUED_SENDS`), `limits.rs` (`MAX_PARALLEL_SENDS`) |
 
 The data limits and their messages are in [spec §4.1](spec.md#41-variables-yaml-frontmatter)
 "Local data limits", and the network limits in "Network limits". A data file also counts

@@ -218,8 +218,10 @@ These bounds bind in this order:
   The Rust drivers share one implementation in `mds-fetch`; the `@mdscript/mds` driver applies
   the same rule ('TP-123: a group of parallel sends shares the body bytes left, and each group
   goes in request order' in `packages/mds/__test__/net-transport.spec.mjs`).
-- The napi `send` has two more bounds for each process: at most 8 send threads and at most 256
-  waiting rounds (§4.12 "Binding hosts").
+- The napi `send` pool runs at most 8 rounds at one time per process, with up to 8 requests in
+  flight per round. It uses up to 8 pool workers, 64 send threads and 64 connections. Up to 256
+  more rounds can wait in the queue. These limits do not cap all process threads or name lookup
+  threads (§4.12 "Binding hosts").
 - The browser `fetch` sender counts the body bytes after decode and can not detect the header
   cap (§4.12 "Known limits").
 
@@ -1378,14 +1380,16 @@ napi and Python) and the Node sender of `@mdscript/mds` also add `User-Agent: md
 The browser `fetch` sender sets no `User-Agent`: the browser sends its own, so a cross-origin GET
 with no declared header needs no OPTIONS request first. The Rust sender and the Node sender also add
 `Accept-Encoding: identity`. The `fetch` sender leaves that header to the platform ("Known limits"
-below). The Node sender gets the `User-Agent` text from the WASM `netLimits` (`net_limits_are_the_core_constants` in
-`crates/mds-wasm/tests/web.rs`). Tests: `a_request_sends_the_fixed_and_the_declared_headers` in
-`crates/mds-fetch/tests/plain.rs`; in `packages/mds/__test__/net-transport.spec.mjs`, 'TP-91
-(node): the listener gets the user agent mds-fetch and the version of the release' and 'TP-91
-(fetch): the fetch sender sets no user agent, so the browser sends its own' for the
-`User-Agent` header of the JS senders, and 'TP-91 (node): no cookie and no referer go out, …' and
-'TP-91 (fetch): no cookie and no referer go out, …' for their `Accept` and `Accept-Encoding`
-values.
+below). The Node sender gets the `User-Agent` text from the WASM `netLimits`. See
+`net_limits_are_the_core_constants` in `crates/mds-wasm/tests/web.rs`. For Rust sender headers, see
+`a_request_sends_the_fixed_and_the_declared_headers` in `crates/mds-fetch/tests/plain.rs`.
+
+JS sender tests in `packages/mds/__test__/net-transport.spec.mjs`:
+- 'TP-91 (node): the listener gets the user agent mds-fetch and the version of the release'
+- 'TP-91: fetch passes the five fixed options and an abort signal' checks that the sender sets no
+  `User-Agent`. It uses a `fetch` double.
+- The Node and `fetch` variants of 'a plain body renders and a redirect and invalid UTF-8 fail
+  with their codes' check `Accept`. The Node variant also checks `Accept-Encoding`.
 
 A request cannot set the headers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`,
 `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer` and `Upgrade`, in any letter case and in any
@@ -1406,6 +1410,10 @@ HMAC-SHA-256 of the secret value under the `RunKey` of the run. Thus equal reque
 ID, any change of a part changes it, and the ID never shows a secret value
 (`the_id_is_the_digest_of_the_canonical_text`, `each_request_part_changes_the_id` and
 `the_run_key_changes_only_secret_request_ids` in `crates/mds-core/src/data/request_tests.rs`).
+
+A request ID is not a redaction. The input to its SHA-256 digest includes the expanded URL and
+each text header value. Only a secret header value uses an HMAC under the run key. A reader with
+the logged ID and the template can check a guessed low-entropy value against the ID.
 
 **Redirects.** The sender follows no redirect. A `301`, `302`, `303`, `307` or `308` answer
 goes back to the core, which checks the hop and derives the next request:
@@ -1609,16 +1617,21 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   `crates/mds-core/tests/data_step.rs`).
 - **Run key.** The step functions take the run key in the network option: `network.runKey` on
   napi, WASM and `@mdscript/mds` (64 lower-case hex digits), and `run_key` in Python. The ID of
-  a secret request depends on it ("Request identity" above). The loop drivers (`compileAsync`,
-  `compileFile` with `network`, and Python `network=`) make a new random run key for each call
-  and keep it for each step of that call ('TP-89 (JS part, …)' in
-  `packages/mds/__test__/net.spec.mjs` for the JS drivers). The Python driver also makes a new
-  key for each call, by design; no test checks this. A manual start and resume caller of a step
-  function must keep the same run key for every step of one compile. With another key, the ID
-  of each secret request changes (`the_run_key_changes_only_secret_request_ids` in
-  `crates/mds-core/src/data/request_tests.rs`), so a response of the state under the old ID is a
-  response that the compile did not request (`mds::invalid_options`,
-  `a_response_that_the_compile_did_not_request_fails` in `step_tests.rs`). The run key is
+  a request with a secret header depends on the run key ("Request identity" above).
+  The loop drivers make a new random run key for each call and use it for every step of that
+  call. For `compileAsync`, see 'TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`.
+  For `compileFile`, see 'native: compileFile keeps one fresh key per call' and
+  'wasm: compileFile keeps one fresh key per call' in the same file.
+  Python uses the shared Rust driver for each call with `network=`.
+  The test `fresh_runs_change_only_the_secret_request_id` in `crates/mds-fetch/tests/drive.rs`
+  checks the driver's key scope, not the Python API.
+  The CLI uses one key per `mds build` run. See `two_cli_runs_get_distinct_secret_request_ids`
+  in `crates/mds-cli/src/build/net.rs`.
+
+  If you call a step function, keep the same run key for each step of one compile.
+  A new key changes the ID of each request with a secret header. The core refuses a response
+  under the old ID with `mds::invalid_options`. See
+  `a_response_that_the_compile_did_not_request_fails` in `step_tests.rs`. The run key is
   sensitive. The bindings put it
   in no log, no message, no help, no warning, no result, no envelope, no request list, no JSON
   form and no `toJSON`, `inspect` or `repr` output. A caller must also keep it out of each such
@@ -1661,22 +1674,35 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
 
 **napi `send`.** `send(requests, network, state, deadlineMs)` sends one round of a need step
-with the Rust sender and gives a Promise of the new fetch state. It takes only the `NetRequest`
-objects of a need step, at most 64 (`requests must be an array of the requests of a need step`,
-`one send takes at most 64 requests`). `network` is the sender option: the network option with no
-`runKey`. `deadlineMs` is from 0 to 30,000. Each send reads at most its share of the body bytes
-left, as in §4.1 "Network limits". Each argument error throws before the Promise exists, and then
-nothing is sent. The rounds run on a process pool of at most 8 threads with at most 256 waiting
-rounds, never on a libuv thread, so a slow request blocks no JS work. A round past the queue cap
-rejects with `mds::resource_limit` (`resource limit exceeded: the native sender queues at most 256
-rounds`) and sends nothing. A round that waits past its deadline opens no connection: each of its
-requests gets `timeout`. Tests: `a_full_queue_refuses_a_round_that_then_never_runs`,
-`at_most_the_worker_count_of_rounds_run_at_once` and `a_round_past_its_deadline_starts_expired`
-in `crates/mds-napi/src/pool.rs`; 'TP-117 (napi part): with eight sends held, a ninth makes no
-connection until one ends', 'TP-93 (napi part): a timer fires while a slow listener holds a send',
-'send refuses each argument that is not from a step, and sends nothing' and 'a send past its
-deadline opens no connection, and a state rule of the core rejects its Promise' in
-`crates/mds-napi/__test__/net.spec.mjs`.
+with the Rust sender and gives a Promise of the new fetch state. It takes at most 64
+`NetRequest` objects from a need step (`requests must be an array of the requests of a need step`,
+`one send takes at most 64 requests`). If an argument is invalid, `send` throws before it
+creates a Promise or opens a connection. `deadlineMs` is from 0 to 30,000. Each request can read
+at most its share of the body bytes left. See §4.1 "Network limits".
+
+`network` is the sender option: the network option with no `runKey`. The sender option narrows
+the allow list only. A request carries no mark that names it as a request from an import.
+Narrow `allowImports` at the compile step, not at `send`. See 'send does not repeat the compile
+step import check' in `crates/mds-napi/__test__/net.spec.mjs`.
+
+The addon uses its own pool, not the libuv pool. The pool runs at most 8 rounds at once per
+process, with up to 8 requests in flight per round. This gives up to 8 pool workers, 64 send
+threads and 64 connections. Up to 256 more rounds can wait. These limits do not cap all process
+threads or name lookup threads. A round past the queue cap sends nothing and rejects with
+`mds::resource_limit` (`resource limit exceeded: the native sender queues at most 256 rounds`).
+If a round waits past its deadline, each request gets `timeout` and opens no connection.
+
+Pool tests in `crates/mds-napi/src/pool.rs`:
+- `a_full_queue_refuses_a_round_that_then_never_runs`
+- `at_most_the_worker_count_of_rounds_run_at_once`
+- `a_round_past_its_deadline_starts_expired`
+
+Addon tests in `crates/mds-napi/__test__/net.spec.mjs`:
+- 'eight rounds hold 64 connections and the ninth waits'
+- 'TP-117 (napi part): with eight sends held, a ninth makes no connection until one ends'
+- 'TP-93 (napi part): a timer fires while a slow listener holds a send'
+- 'send refuses each argument that is not from a step, and sends nothing'
+- 'a send past its deadline opens no connection, and a state rule of the core rejects its Promise'
 
 **Python driver.** With `network=`, `compile`, `compile_file` and `compile_virtual` run the round
 driver of `mds-fetch` with the Rust sender and release the GIL for the whole request loop
@@ -1686,17 +1712,23 @@ driver has no deadline option: the request timeout and the compile deadline of �
 `body_bytes_left` for a need step. A `compile_step` host sends each request itself.
 
 **`@mdscript/mds` driver.** `compileAsync` and `compileFile` with `network` run one round driver
-on both backends. At most 65 rounds run, and one deadline of 30 s binds the network work from the
-first send. The driver reads its limits from `netLimits()` of the backend and sends each round in
-groups of at most 8, with the body share of §4.1 "Network limits" ('TP-123: the driver limits
-equal the core constants, and a body past a share below the cap fails with the body total' and
-'TP-123: a group of parallel sends shares the body bytes left, and each group goes in request
-order' in `packages/mds/__test__/net-transport.spec.mjs`). The first TP-123 test checks the
-limit values of the round cap and the deadline. No test runs the round cap or checks the start
-of the deadline yet. The native backend sends each round with the napi `send`. The WASM backend
-sends with the JS sender below. `compileAsync` keeps the event loop free while it waits
-('TP-93 (JS part): a sync compile of an HTTP entry fails network_denied with no connection, and
-a timer runs while compileAsync waits' in `packages/mds/__test__/net.spec.mjs`).
+on both backends. At most 65 rounds run. The first send starts one 30 s deadline for the compile's
+network work. A need step with no requests fails with `mds::internal` before the driver calls the
+sender. The driver reads its limits from `netLimits()` of the backend. It sends each round in
+sets of up to 8 requests, with the body share of §4.1 "Network limits".
+
+Tests in `packages/mds/__test__/net-transport.spec.mjs`:
+- 'TP-123: drive stops at the round cap'
+- 'TP-123: empty need never calls round'
+- 'TP-123: the first send starts one deadline'
+- 'TP-123: the driver limits equal the core constants, and a body past a share below the cap fails
+  with the body total'
+- 'TP-123: a group of parallel sends shares the body bytes left, and each group goes in request order'
+
+The native backend sends each round with the napi `send`. The WASM backend sends with the JS
+sender below. `compileAsync` keeps the event loop free while it waits. See 'TP-93 (JS part): a
+sync compile of an HTTP entry fails network_denied with no connection, and a timer runs while
+compileAsync waits' in `packages/mds/__test__/net.spec.mjs`.
 
 **JS sender.** The JS sender of the WASM backend keeps no network rule of its own, by design.
 Before a send, it asks the core (the WASM `checkNetwork`) about the origin of the request and
@@ -1712,24 +1744,33 @@ has two transports:
 
 - **Browser entry: `fetch`.** Each request has the fixed options `credentials: 'omit'`,
   `cache: 'no-store'`, `referrerPolicy: 'no-referrer'`, `mode: 'cors'` and `redirect: 'error'`,
-  and an `AbortSignal` timeout. A reader counts the body bytes and stops when the count passes
-  the cap. An opaque answer fails with `protocol`, and its body is not read ('TP-91 (fetch): no
-  cookie and no referer go out, …', 'TP-91 (fetch): an opaque answer fails with protocol and its
-  body is not read' and 'TP-123 (fetch)' in `packages/mds/__test__/net-transport.spec.mjs`). The tests run this sender under the Node
-  `fetch`; no test runs a real browser. No test checks the `cache` and `mode` options yet.
+  and an `AbortSignal` timeout. The sender counts the body bytes and stops when the count
+  passes the cap. If the answer is opaque, the sender returns `protocol` and reads no body.
+  Tests in `packages/mds/__test__/net-transport.spec.mjs`: 'TP-91 (fetch): an opaque answer
+  fails with protocol and its body is not read' and 'TP-123 (fetch)'. The test 'TP-91: fetch
+  passes the five fixed options and an abort signal' uses a `fetch` double. It confirms the
+  options that the sender passes, not browser behavior.
 - **Node entry with the WASM backend: `node:https`**, or `node:http` for an `http://host:port`
-  item. Each request has a new agent with no kept connection, no environment proxy, the Node
-  bundled root certificates, TLS 1.2 or later and the response header cap of the core. No test
-  checks the kept connection, the TLS version or the header cap yet. The sender looks up a name
-  once for each request. Each address of the answer passes the core address
-  check ("Network access" above), and the connection goes to the first address only. An IP host
-  gets no lookup: the core checks the address itself. A 3xx answer goes to the core as it came,
-  so the hop checks of "Redirects" run. Tests: 'TP-92: each refused address of the injected lookup
-  gives address-refused with no connection, and the napi code and message', 'TP-125: the resolver
-  looks up once, connects to the checked address only, checks an IP host with no lookup, and
-  follows no redirect', 'TP-124: with the proxy variables set, the Node sender opens no connection
-  to the proxy', 'TP-91 (node): no cookie and no referer go out, …' and 'TP-123 (node)' in
-  `packages/mds/__test__/net-transport.spec.mjs`.
+  item. Each request gets a new agent with `keepAlive: false`. The sender uses no environment
+  proxy. It uses the Node bundled root certificates, TLS 1.2 or later, and the core response
+  header cap. The sender looks up a name once per request. It checks each address with the core
+  and connects to the first address only. For an IP host, the core checks the address with no
+  lookup. The sender gives a 3xx response to the core, which checks the hop.
+
+  Tests in `packages/mds/__test__/net-transport.spec.mjs`:
+  - 'TP-91: node rejects a TLS version below 1.2' and
+    'TP-91: node maps header overflow to headers-too-large' use local connections.
+  - 'TP-91: the per-request agent options disable keepAlive' checks the options builder, not
+    connection reuse on the wire.
+  - TP-92, TP-125 and TP-124 check address refusal, lookup and redirect behavior, and proxy bypass,
+    respectively.
+
+Both JS senders have these tests in `packages/mds/__test__/net-transport.spec.mjs`:
+- 'TP-91 (node): a partial body times out' and 'TP-91 (fetch): a partial body times out'
+- 'TP-91 (node): a reset partial body gives connect' and
+  'TP-91 (fetch): a reset partial body gives connect'
+- 'TP-91 (node): HEAD sends the declared method and reads no body' and
+  'TP-91 (fetch): HEAD sends the declared method and reads no body'
 
 #### Status envelope
 
@@ -1752,6 +1793,9 @@ Tests: `envelope_tests.rs` in `crates/mds-core/src/data/`, and
 `a_status_that_is_not_2xx_binds_only_with_the_envelope`,
 `the_envelope_binds_a_status_from_200_to_599_only`, `a_head_envelope_has_a_null_body` and
 `one_response_binds_a_body_entry_and_an_envelope_entry` in `crates/mds-core/src/data/step_tests.rs`.
+The test 'compileAsync renders the HEAD envelope on all three surfaces' covers the native
+backend and the WASM backend with each JS sender. The test runs on Node in
+`packages/mds/__test__/net.spec.mjs`.
 
 #### Conversion
 
@@ -2013,15 +2057,17 @@ on a case-insensitive volume, a resolved key with no data extension
   another file.
 - In a browser, the JS sender checks no address, because the browser shows no address. The
   server must allow CORS, and a secret in a browser compile is visible to the user of the page.
-- The browser `fetch` sender reports a redirect as a `connect` failure (`mds::network`), because
-  `fetch` does not give the 3xx answer to the caller. The Node sender gives the 3xx to the core,
-  so the hop checks run ('TP-91 (node): no cookie and no referer go out, …' and 'TP-91 (fetch):
-  no cookie and no referer go out, …' in `packages/mds/__test__/net-transport.spec.mjs`).
+- The browser `fetch` sender reports a redirect as a `connect` failure (`mds::network`).
+  `fetch` gives no 3xx response to the sender. The Node sender gives the 3xx response to the
+  core, which checks the hop. See the Node and `fetch` variants of 'a plain body renders and a
+  redirect and invalid UTF-8 fail with their codes' in `packages/mds/__test__/net-transport.spec.mjs`.
+  The `fetch` variant runs on Node, not in a browser.
 - The browser `fetch` sender can not detect response headers past the 16 KiB cap, because
   `fetch` gives no header size.
-- The browser `fetch` sender counts the body bytes after the platform decodes the content
-  coding. The Rust sender and the Node sender ask for no content coding and count the bytes as
-  they come ('TP-91 (fetch): no cookie and no referer go out, …').
+- The browser `fetch` sender counts the body bytes after the platform decodes the body.
+  The Rust and Node senders ask for an uncompressed body and count the bytes as they arrive.
+  See 'TP-91: node gives the core the encoded gzip body' in `packages/mds/__test__/net-transport.spec.mjs`.
+  This test covers the Node sender with the WASM backend.
 - The browser `fetch` sender gives the response headers in sorted name order, because the
   `fetch` `Headers` object keeps no received order.
 - The Node sender uses the Node bundled root certificates (`tls.rootCertificates`), not the

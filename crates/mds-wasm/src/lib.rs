@@ -1075,8 +1075,13 @@ pub fn compile(source: &str, options: JsValue) -> Result<JsValue, JsValue> {
 ///
 /// The step form ([`mds::Step::to_canonical_json`]):
 /// `{ kind: "need", requests: [...], bodyBytesLeft }` or `{ kind: "done", result }`,
-/// where `result` has the shape of a [`compile`] result. The request list is for the
-/// sender only: it holds the expanded URL, and a secret header as its descriptor.
+/// where `result` has the shape of a [`compile`] result.
+///
+/// The raw `compileStep` export returns the plain need form when a compile needs a request.
+/// Each request has enumerable fields for the expanded URL and the headers.
+/// A text header can contain a runtime value.
+/// A secret header has only a descriptor with its secret name and prefix, not the secret value.
+/// Give the need form to the sender only. Do not log or stringify it.
 ///
 /// On failure, throws a JS `Error` with the same structure as [`compile`]. A bad
 /// network option or state is `mds::invalid_options`, and its message shows no value.

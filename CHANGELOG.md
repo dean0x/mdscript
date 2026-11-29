@@ -131,10 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   browser and through `node:https` on Node. In a browser, the server must allow CORS, a
   redirect fails, and a secret in the compile is visible to the user of the page.
 - napi: `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` and the class
-  `NetRequest`. `send` sends one round on a pool of at most 8 threads with at most 256 waiting
-  rounds, so the event loop and the libuv pool stay free ('TP-117 (napi part)' in
-  `crates/mds-napi/__test__/net.spec.mjs` and `a_full_queue_refuses_a_round_that_then_never_runs`
-  in `crates/mds-napi/src/pool.rs`).
+  `NetRequest`. The `send` pool runs up to 8 rounds per process at once, with up to 8 requests
+  in flight per round. This gives up to 8 pool workers, 64 send threads and 64 connections.
+  Up to 256 more rounds can wait. These limits do not cap all process threads or name lookup
+  threads. See 'eight rounds hold 64 connections and the ninth waits' in
+  `crates/mds-napi/__test__/net.spec.mjs`. See `a_full_queue_refuses_a_round_that_then_never_runs`
+  in `crates/mds-napi/src/pool.rs` for the queue cap.
 - WASM: `compileStep`, `checkNetwork` and `netLimits`.
 - Python: `network=` on `compile`, `compile_file` and `compile_virtual` (the GIL is released
   for the whole request loop,
@@ -145,9 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
 - The step functions take the run key in the network option: `network.runKey` (JS, 64
   lower-case hex digits) and `run_key` (Python). Keep one random run key for every step of one
-  compile, and never log it or show it. The JS loop drivers make a new key for each call
-  ('TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`). The Python driver also
-  makes a new key for each call, by design; no test checks this.
+  compile. Do not log or show it. The JS and Python loop drivers make a new key for each call.
+  Each `mds build` run also gets a new key. See the JS tests and the shared Rust driver and CLI
+  tests in spec §4.12 "Binding hosts", "Run key".
 - One JSON form of the fetch state for every surface: `{"responses": {<request ID>:
   <response>}}`, with each body as base64 text. Each other key fails with
   `mds::invalid_options` (the tests that spec §4.12 "JSON forms of the step API", "Fetch state",

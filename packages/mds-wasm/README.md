@@ -91,6 +91,14 @@ const vResult = lintVirtual({ 'main.mds': source }, 'main.mds', { rules: {} });
 // lintVirtual() sets it to the caller-supplied entry key.
 ```
 
+### Raw `compileStep` requests
+
+The raw `compileStep` export returns the plain need form when a compile needs a request.
+Each request has enumerable fields for the expanded URL and the headers.
+A text header can contain a runtime value.
+A secret header has only a descriptor with its secret name and prefix, not the secret value.
+Give the need form to the sender only. Do not log or stringify it.
+
 ## Build
 
 ```bash

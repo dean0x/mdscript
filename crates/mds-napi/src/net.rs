@@ -517,12 +517,15 @@ fn rejection(env: &Env, error: &MdsError) -> napi::Error {
 ///
 /// ## Returns
 ///
-/// A Promise of the new fetch state. The round runs on a thread of the pool of the
-/// addon (at most 8 threads, at most 256 waiting rounds), never on a libuv thread, so a
-/// slow request blocks no JS work. A round past the queue cap rejects with
-/// `mds::resource_limit` and sends nothing. The Promise rejects with the core error of a
-/// state rule, such as the body total, with `mds::internal` when the round panics or no
-/// thread can run it.
+/// A Promise of the new fetch state. The addon uses its own pool, not the libuv pool.
+/// The pool runs up to 8 rounds at once per process, with up to 8 requests in flight
+/// per round. This gives up to 8 pool workers, 64 send threads and 64 connections.
+/// Up to 256 more rounds can wait. These limits do not cap all process threads or
+/// name lookup threads.
+///
+/// A round past the queue cap rejects with `mds::resource_limit` and sends nothing.
+/// The Promise rejects with the core error if a state rule fails, such as the body total.
+/// It rejects with `mds::internal` if the round panics or no thread can run it.
 ///
 /// Each argument error throws at once: `send` sends nothing before its arguments pass.
 #[napi(
