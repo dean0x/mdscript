@@ -316,10 +316,14 @@ export function assertResultShape(result: unknown, kind: ResultKind): void {
 }
 
 // ---------------------------------------------------------------------------
-// Internal helper
+// Shape error
 // ---------------------------------------------------------------------------
 
-function makeShapeError(kind: ResultKind | 'netLimits', detail: string): Error {
+/**
+ * The `mds::invalid_backend_result` error of a backend value of `kind` that does not
+ * have the expected shape.
+ */
+export function makeShapeError(kind: ResultKind | 'netLimits' | 'request', detail: string): Error {
   const err = new Error(
     `@mdscript/mds: backend returned unexpected shape for "${kind}": ${detail}`,
   ) as Error & { code: string };
