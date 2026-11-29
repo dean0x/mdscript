@@ -443,6 +443,16 @@ impl NetworkPolicy {
         }
     }
 
+    /// The policy has the repeated-build mark ([`NetworkPolicy::for_repeated_build`]). A
+    /// host driver that runs more than one compile under such a policy keeps a session
+    /// record of the effect requests that it sent, so an unchanged effect request is sent
+    /// once in the session. Without the separate grant, the core refuses every effect
+    /// method of the policy, so the record stays empty.
+    #[must_use]
+    pub fn is_repeated_build(&self) -> bool {
+        self.repeated
+    }
+
     /// Set the strict origin option. The option stays on: `false` does not clear it.
     /// With the option, a request with a secret header or an effect method can reference
     /// frontmatter values, local data and the URL entries of its own literal origin only.

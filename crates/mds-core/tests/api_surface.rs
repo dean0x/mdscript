@@ -3321,6 +3321,7 @@ fn effect_method_api_exists() {
     let narrow: fn(&Policy, Vec<mds::Method>) -> Result<Policy, mds::NarrowError> =
         Policy::narrow_methods;
     let check: fn(&Policy, mds::Method) -> Result<(), mds::Refusal> = Policy::check_method;
+    let repeated: fn(&Policy) -> bool = Policy::is_repeated_build;
 
     let base = || Policy::new(vec![mds::AllowItem::parse("a.example").unwrap()]).unwrap();
     let six = vec![
@@ -3353,6 +3354,10 @@ fn effect_method_api_exists() {
     assert_eq!(refusal.layer(), mds::Layer::RepeatedBuild);
     assert_eq!(refusal.layer().name(), "repeated-build");
     assert!(check(&mark(policy.clone(), true), mds::Method::Post).is_ok());
+    assert!(!repeated(&policy));
+    for allow_methods in [false, true] {
+        assert!(repeated(&mark(policy.clone(), allow_methods)));
+    }
     assert_eq!(mds::Layer::ReferenceOrigin.name(), "reference-origin");
     assert_eq!(
         narrow(&policy, vec![mds::Method::Put]).unwrap_err(),
