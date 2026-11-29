@@ -7,24 +7,36 @@
 //! text that names a limit, never a request. The core builds every message about a
 //! request.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mds::{
-    CompileResult, FetchContext, FetchState, MdsError, NetworkPolicy, Request, Response, Step,
-    TransportFailure, COMPILE_DEADLINE, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_COMPILE,
+    CompileResult, FetchContext, FetchState, MdsError, NetworkPolicy, Request, RequestId, Response,
+    Step, TransportFailure, COMPILE_DEADLINE, MAX_EFFECT_RECORD_BYTES,
+    MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_COMPILE,
     MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
 
 use crate::{run_key, Fetcher, SetupError};
 
 /// The driver of the step compiles of one run: the network grant of the run (the policy
-/// and the per-run key), the sender, the count of the requests that the run sent, and
-/// the time that the network work of one compile can take.
+/// and the per-run key), the sender, the count of the requests that the run sent, the
+/// time that the network work of one compile can take, and the session record.
 ///
 /// Give the sender the same policy as the context, or a narrower one: the sender refuses
-/// an origin that its own policy does not allow.
+/// an origin or a method that its own policy does not allow.
+///
+/// The run is one session. When the policy of the context is the policy of a repeated
+/// build ([`NetworkPolicy::is_repeated_build`]), the driver records the outcome of each
+/// effect request that it sends, a failure too, and gives an unchanged effect request
+/// its recorded outcome with no send. A changed method, URL, header or body gives a new
+/// request identity, so that request is sent once more. A session records at most
+/// [`MAX_EFFECT_SENDS_PER_SESSION`] effect requests and [`MAX_EFFECT_RECORD_BYTES`] of
+/// their answer bodies. The record lives in memory: a new driver sends again.
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`Driver::for_new_run`] or
 /// [`Driver::new`].
@@ -36,6 +48,44 @@ pub struct Driver {
     sent: AtomicUsize,
     /// The time of the network work of one compile, from its first send.
     deadline: Duration,
+    /// The effect requests that the session sent in a repeated build.
+    record: Mutex<Record>,
+}
+
+/// The effect requests that one session sent: the outcome of each send by request ID, a
+/// failure too, and the raw body bytes of the recorded answers, of every status. At most
+/// [`MAX_EFFECT_SENDS_PER_SESSION`] items and [`MAX_EFFECT_RECORD_BYTES`] body bytes.
+/// Its `Debug` shows the counts only.
+#[derive(Default)]
+struct Record {
+    outcomes: HashMap<RequestId, Result<Response, MdsError>>,
+    bytes: u64,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("requests", &self.outcomes.len())
+            .field("body_bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Record {
+    /// The body bytes that the record can still take.
+    fn bytes_left(&self) -> usize {
+        // The bound is 10 MiB, so the count fits each `usize`; zero is the closed side.
+        usize::try_from(MAX_EFFECT_RECORD_BYTES.saturating_sub(self.bytes)).unwrap_or(0)
+    }
+
+    /// Record `outcome` as the outcome of the send of `id`.
+    fn add(&mut self, id: RequestId, outcome: Result<Response, MdsError>) {
+        if let Ok(Response::Http { body, .. }) = &outcome {
+            let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+        self.outcomes.insert(id, outcome);
+    }
 }
 
 impl Driver {
@@ -59,6 +109,7 @@ impl Driver {
             fetcher,
             sent: AtomicUsize::new(0),
             deadline: COMPILE_DEADLINE,
+            record: Mutex::new(Record::default()),
         }
     }
 
@@ -77,13 +128,18 @@ impl Driver {
     /// request of a compile and one more. One deadline binds the network work of the
     /// compile from its first send; each request is sent once, with no retry. The state
     /// counts the raw bodies of the compile against one total, and each send reads at
-    /// most its share of the bytes left.
+    /// most its share of the bytes left. In a repeated build, the effect requests go
+    /// through the session record of the run (see [`Driver`]).
     ///
     /// # Errors
     ///
     /// The error of `step`, the run cap of [`Driver::reserve`], the refusals of
-    /// [`send_round`], and `MdsError::Internal` when a round needs nothing and is not
-    /// done, or when the compile needs more rounds than the core allows.
+    /// [`send_round`], the refusals of the session record (`mds::resource_limit` past
+    /// [`MAX_EFFECT_SENDS_PER_SESSION`] requests or [`MAX_EFFECT_RECORD_BYTES`] answer
+    /// bytes, and the recorded error of an unchanged effect request), and
+    /// `MdsError::Internal` when a round needs nothing and is not done, when the compile
+    /// needs more rounds than the core allows, when a round of a repeated build holds an
+    /// effect request and another request, or when the record lock is poisoned.
     pub fn drive(
         &self,
         mut step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
@@ -105,11 +161,88 @@ impl Driver {
                         .ok_or(MdsError::Internal)?,
                 ),
             };
-            self.reserve(requests.len())?;
-            state = send_round(&self.fetcher, &requests, deadline, state)?;
+            state = self.round(&requests, deadline, state)?;
         }
         // The core needs at most one round per request of a compile and one more.
         Err(MdsError::Internal)
+    }
+
+    /// Send the requests of one round. In a repeated build, a round of effect requests
+    /// goes through the session record ([`Driver::effect_round`]). Each other round
+    /// counts its requests against the run cap and sends them.
+    fn round(
+        &self,
+        requests: &[Request],
+        deadline: Instant,
+        state: FetchState,
+    ) -> Result<FetchState, MdsError> {
+        let effects = requests
+            .iter()
+            .filter(|request| request.method().is_effect())
+            .count();
+        if effects == 0 || !self.ctx.policy().is_repeated_build() {
+            self.reserve(requests.len())?;
+            return send_round(&self.fetcher, requests, deadline, state);
+        }
+        // The core gives the effect requests of a level in a round of their own.
+        if effects != requests.len() {
+            return Err(MdsError::Internal);
+        }
+        self.effect_round(requests, deadline, state)
+    }
+
+    /// Send a round of effect requests of a repeated build through the session record.
+    /// A request that the record holds gets its recorded outcome, with no send and no
+    /// slot of the run cap. Each other request is sent once, and its outcome, a failure
+    /// too, enters the record before an error ends the round: the server can have acted
+    /// on it. Each send reads at most its share of the record bytes left and of the body
+    /// bytes that the compile can still take. The lock stays held over the sends, so two
+    /// compiles of one session can not send one request twice.
+    fn effect_round(
+        &self,
+        requests: &[Request],
+        deadline: Instant,
+        mut state: FetchState,
+    ) -> Result<FetchState, MdsError> {
+        let mut record = self.record.lock().map_err(|_| MdsError::Internal)?;
+        let mut new = Vec::with_capacity(requests.len());
+        for request in requests {
+            match record.outcomes.get(&request.id()) {
+                Some(outcome) => state = state.with_response(request.id(), outcome.clone()?)?,
+                None => new.push(request),
+            }
+        }
+        if new.is_empty() {
+            return Ok(state);
+        }
+        // The count binds before any send and before the run cap.
+        let count = record.outcomes.len().checked_add(new.len());
+        if count.is_none_or(|count| count > MAX_EFFECT_SENDS_PER_SESSION) {
+            return Err(MdsError::ResourceLimit {
+                message: format!(
+                    "a session sends at most {MAX_EFFECT_SENDS_PER_SESSION} effect requests"
+                ),
+            });
+        }
+        self.reserve(new.len())?;
+        for group in new.chunks(MAX_PARALLEL_SENDS) {
+            let compile_share = body_share(state.body_bytes_left(), group.len());
+            let record_share = body_share(record.bytes_left(), group.len());
+            let share = compile_share.min(record_share);
+            let responses = send_group(&self.fetcher, group.iter().copied(), deadline, share);
+            let mut outcomes = Vec::with_capacity(group.len());
+            for (request, response) in group.iter().zip(responses) {
+                let outcome = response.and_then(|response| {
+                    effect_outcome(response, share, record_share <= compile_share)
+                });
+                record.add(request.id(), outcome.clone());
+                outcomes.push(outcome);
+            }
+            for (request, outcome) in group.iter().zip(outcomes) {
+                state = state.with_response(request.id(), outcome?)?;
+            }
+        }
+        Ok(state)
     }
 
     /// Count `count` more requests of the run before they are sent. Past the run cap of
@@ -165,30 +298,42 @@ pub fn send_round(
 ) -> Result<FetchState, MdsError> {
     for group in requests.chunks(MAX_PARALLEL_SENDS) {
         let share = body_share(state.body_bytes_left(), group.len());
-        let fetcher = fetcher.clone().with_body_cap(share);
-        let fetcher = &fetcher;
-        let mut responses = Vec::with_capacity(group.len());
-        thread::scope(|scope| {
-            let sends: Vec<_> = group
-                .iter()
-                .map(|request| {
-                    thread::Builder::new()
-                        .spawn_scoped(scope, move || send(fetcher, request, deadline))
-                        .map_err(|_| request)
-                })
-                .collect();
-            for send_thread in sends {
-                responses.push(match send_thread {
-                    // Each thread is joined, so the scope itself never panics.
-                    Ok(handle) => handle.join().map_err(|_| MdsError::Internal),
-                    // With no thread for it, the request is sent on this thread.
-                    Err(request) => Ok(send(fetcher, request, deadline)),
-                });
-            }
-        });
+        let responses = send_group(fetcher, group.iter(), deadline, share);
         state = add_group(state, group, responses, share)?;
     }
     Ok(state)
+}
+
+/// Send the requests of one group in parallel, each with a body cap of `share`. The
+/// result holds one item per request, in request order: its response, or
+/// `MdsError::Internal` when its send thread panics.
+fn send_group<'a>(
+    fetcher: &Fetcher,
+    group: impl ExactSizeIterator<Item = &'a Request>,
+    deadline: Instant,
+    share: u64,
+) -> Vec<Result<Response, MdsError>> {
+    let fetcher = fetcher.clone().with_body_cap(share);
+    let fetcher = &fetcher;
+    let mut responses = Vec::with_capacity(group.len());
+    thread::scope(|scope| {
+        let sends: Vec<_> = group
+            .map(|request| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || send(fetcher, request, deadline))
+                    .map_err(|_| request)
+            })
+            .collect();
+        for send_thread in sends {
+            responses.push(match send_thread {
+                // Each thread is joined, so the scope itself never panics.
+                Ok(handle) => handle.join().map_err(|_| MdsError::Internal),
+                // With no thread for it, the request is sent on this thread.
+                Err(request) => Ok(send(fetcher, request, deadline)),
+            });
+        }
+    });
+    responses
 }
 
 /// Send one request before `deadline`. With no time left, it is not sent.
@@ -230,19 +375,45 @@ pub fn add_group(
     }
     for (request, response) in group.iter().zip(responses) {
         let response = response?;
-        // A `#[non_exhaustive]` tuple variant of another crate matches in brace form.
-        if share < MAX_RESPONSE_BYTES
-            && matches!(
-                response,
-                Response::Failed {
-                    0: TransportFailure::BodyTooLarge,
-                    ..
-                }
-            )
-        {
+        if past_share(&response, share) {
             return Err(MdsError::response_bodies_exceeded());
         }
         state = state.with_response(request.id(), response)?;
     }
     Ok(state)
+}
+
+/// The response is the body failure of a send with a share below the cap of one
+/// response: the body passed the share, which a total set.
+fn past_share(response: &Response, share: u64) -> bool {
+    // A `#[non_exhaustive]` tuple variant of another crate matches in brace form.
+    share < MAX_RESPONSE_BYTES
+        && matches!(
+            response,
+            Response::Failed {
+                0: TransportFailure::BodyTooLarge,
+                ..
+            }
+        )
+}
+
+/// The outcome of one effect send with a body cap of `share`. A body past a share below
+/// the cap of one response fails with the error of the bound that set the share: the
+/// record bytes of the session when `record_binds`, else the body total of the compile.
+fn effect_outcome(
+    response: Response,
+    share: u64,
+    record_binds: bool,
+) -> Result<Response, MdsError> {
+    if !past_share(&response, share) {
+        return Ok(response);
+    }
+    if record_binds {
+        return Err(MdsError::ResourceLimit {
+            message: format!(
+                "a session records at most {MAX_EFFECT_RECORD_BYTES} bytes of effect answers"
+            ),
+        });
+    }
+    Err(MdsError::response_bodies_exceeded())
 }

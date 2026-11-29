@@ -3,7 +3,8 @@
 //! [`Fetcher`] sends each [`mds::Request`] of a step compile and gives the
 //! [`mds::Response`] that the host adds to the [`mds::FetchState`] of the next step.
 //! [`Driver`] runs the step compiles of one run to the end over the sender, under the run
-//! cap, one deadline per compile and the body share of each send; [`send_round`] sends
+//! cap, one deadline per compile and the body share of each send; in a repeated build it
+//! keeps the session record of the effect requests that it sent. [`send_round`] sends
 //! one round for a host that runs its own loop. This crate holds the HTTP, TLS and root
 //! list crates, so `mds-core` and `mds-wasm` depend on none of them.
 //!

@@ -4,15 +4,19 @@
 
 mod common;
 
-use std::sync::Barrier;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use common::{answer, context, policy, read_head, reply_on, try_step, Reply, Scripted, Server};
+use common::{
+    answer, context, effect_policy, policy, read_head, read_request, reply_on, request, try_step,
+    Reply, Scripted, Server,
+};
 use mds::{
-    AllowItem, CompileOptions, FetchState, HeaderValue, MdsError, NetworkPolicy, Secret,
-    SecretValue, Step, TransportFailure, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_RUN,
-    MAX_RESPONSE_BYTES,
+    AllowItem, CompileOptions, CompileResult, CompiledOutput, FetchState, HeaderValue, MdsError,
+    Method, NetworkPolicy, Secret, SecretValue, Step, TransportFailure, MAX_EFFECT_RECORD_BYTES,
+    MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
 use mds_fetch::{add_group, body_share, Driver, Fetcher};
 
@@ -290,4 +294,281 @@ fn round_two_gets_only_the_time_left_of_the_compile_deadline() {
         lines.len() == 2 && lines[1].starts_with("GET /next "),
         "round 2 must be sent with the time that is left: {lines:?}"
     );
+}
+
+/// The answer body of [`ok_server`]: 8 bytes.
+const OK: &[u8] = b"{\"n\": 1}";
+
+/// A listener that reads each request body and answers 200 with [`OK`].
+fn ok_server() -> Server {
+    Server::start_with_bodies(Reply::bytes(answer("200 OK", "", OK)))
+}
+
+/// A listener that reads the head of each request and then closes the connection with
+/// the body unread, so the client gets a reset and no answer.
+fn reset_server() -> Server {
+    Server::start_with(|mut stream, _| {
+        let head = read_head(&mut stream).ok()?;
+        drop(stream);
+        Some(head)
+    })
+}
+
+/// A policy that allows `items` and POST. When `repeated`, it is the policy of a
+/// repeated build with the separate grant.
+fn post_policy(items: &[&str], repeated: bool) -> NetworkPolicy {
+    let policy = Arc::unwrap_or_clone(effect_policy(items, &[Method::Post]));
+    if repeated {
+        policy.for_repeated_build(true)
+    } else {
+        policy
+    }
+}
+
+/// The driver of a run under [`post_policy`] for `item`, with the same policy for the
+/// sender.
+fn post_driver(item: &str, repeated: bool) -> Driver {
+    let policy = post_policy(&[item], repeated);
+    Driver::new(
+        context(&policy),
+        Fetcher::new(Arc::new(policy), &[]).unwrap(),
+    )
+}
+
+/// The source of one POST entry to `{item}/{path}` with the body `{"v": value}`.
+fn post(item: &str, path: &str, value: &str) -> String {
+    format!(
+        "---\ndata:\n  item: {{url: '{item}/{path}', method: POST, body: {{v: '{value}'}}}}\n---\n{{{{item.n}}}}\n"
+    )
+}
+
+/// One compile of `source` to the end on `run`.
+fn compile(run: &Driver, source: &str) -> Result<CompileResult, MdsError> {
+    run.drive(|ctx, state| try_step(source, ctx, state))
+}
+
+/// The compile rendered `1`, the value of [`OK`].
+fn renders_one(result: Result<CompileResult, MdsError>) -> bool {
+    result.is_ok_and(|result| result.output == CompiledOutput::Markdown("1\n".into()))
+}
+
+/// An effect request is sent once, with no retry: a listener that resets the first POST
+/// gets one connection, and the compile fails with `mds::network`.
+#[test]
+fn an_effect_request_is_sent_once_with_no_retry() {
+    let server = reset_server();
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let result = compile(&post_driver(&item, false), &post(&item, "x", "a"));
+    assert_eq!(code(&result.unwrap_err()), "mds::network");
+    assert_eq!(server.stop().connections, 1, "one send and no retry");
+}
+
+/// A failed effect send is recorded too: in a repeated build the second compile gets the
+/// recorded failure and sends nothing, because the server can have acted on the first
+/// send. Control: a run that is not a repeated build sends on each compile.
+#[test]
+fn a_failed_effect_send_is_recorded_and_not_sent_again() {
+    for (repeated, connections) in [(false, 2), (true, 1)] {
+        let server = reset_server();
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let run = post_driver(&item, repeated);
+        for _ in 0..2 {
+            let result = compile(&run, &post(&item, "x", "a"));
+            assert_eq!(code(&result.unwrap_err()), "mds::network", "{repeated}");
+        }
+        assert_eq!(server.stop().connections, connections, "{repeated}");
+    }
+}
+
+/// TP-136: in a repeated build with the separate grant, two compiles of one POST send it
+/// once, and the second compile gets the recorded answer. Control: a run that is not a
+/// repeated build sends on each compile.
+#[test]
+fn a_repeated_build_gets_the_recorded_answer_of_an_unchanged_effect_request() {
+    for (repeated, connections) in [(false, 2), (true, 1)] {
+        let server = ok_server();
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let run = post_driver(&item, repeated);
+        for round in 0..2 {
+            let result = compile(&run, &post(&item, "x", "a"));
+            assert!(renders_one(result), "{repeated}: compile {round}");
+        }
+        assert_eq!(server.stop().connections, connections, "{repeated}");
+    }
+}
+
+/// TP-136: a changed body gives a new request identity, so the record sends it once more.
+/// Each identity is sent once in the session.
+#[test]
+fn a_changed_body_sends_the_effect_request_once_more() {
+    let server = ok_server();
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let run = post_driver(&item, true);
+    for value in ["a", "b", "a", "b"] {
+        assert!(
+            renders_one(compile(&run, &post(&item, "x", value))),
+            "{value}"
+        );
+    }
+    let seen = server.stop();
+    assert_eq!(seen.connections, 2, "{:?}", seen.heads);
+    assert!(
+        seen.heads[0].ends_with("\r\n\r\n{\"v\":\"a\"}"),
+        "{:?}",
+        seen.heads
+    );
+    assert!(
+        seen.heads[1].ends_with("\r\n\r\n{\"v\":\"b\"}"),
+        "{:?}",
+        seen.heads
+    );
+}
+
+/// A recorded answer is not a send, so it takes no slot of the run cap: with one slot
+/// left, the first compile sends and the second gets the recorded answer. Control: the
+/// run is at its cap after the send.
+#[test]
+fn a_recorded_answer_takes_no_slot_of_the_run_cap() {
+    let server = ok_server();
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let run = post_driver(&item, true);
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN - 1).is_ok());
+    for round in 0..2 {
+        assert!(
+            renders_one(compile(&run, &post(&item, "x", "a"))),
+            "{round}"
+        );
+    }
+    assert!(
+        run.reserve(1).is_err(),
+        "control: the send took the last slot"
+    );
+    assert_eq!(server.stop().connections, 1);
+}
+
+/// A session records at most 64 effect requests. The first 63 sends get a lookup answer
+/// in a refused range, so they fail with no connection and are recorded. At the cap, the
+/// 64th request is sent and connects once. The 65th fails with `mds::resource_limit`
+/// before any lookup or connection. A recorded answer still binds at the cap.
+#[test]
+fn the_session_record_refuses_effect_request_65_before_any_send() {
+    let server = ok_server();
+    let port = server.port();
+    let origin = format!("http://api.test:{port}");
+    let policy = post_policy(&[&origin, &format!("127.0.0.1:{port}")], true);
+    let refused: &[&str] = &["10.0.0.1"];
+    let mut answers = vec![refused; MAX_EFFECT_SENDS_PER_SESSION - 1];
+    answers.push(&["127.0.0.1"]);
+    let (lookup, calls) = Scripted::new(&answers);
+    let fetcher = Fetcher::new(Arc::new(policy.clone()), &[])
+        .unwrap()
+        .with_lookup(lookup);
+    let run = Driver::new(context(&policy), fetcher);
+    for value in 1..MAX_EFFECT_SENDS_PER_SESSION {
+        let result = compile(&run, &post(&origin, "x", &value.to_string()));
+        assert_eq!(code(&result.unwrap_err()), "mds::network_denied", "{value}");
+    }
+    let last = post(&origin, "x", &MAX_EFFECT_SENDS_PER_SESSION.to_string());
+    assert!(
+        renders_one(compile(&run, &last)),
+        "at the cap: request 64 is sent"
+    );
+
+    let error = compile(&run, &post(&origin, "x", "65")).unwrap_err();
+    assert_eq!(code(&error), "mds::resource_limit");
+    assert_eq!(
+        error.to_string(),
+        "resource limit exceeded: a session sends at most 64 effect requests"
+    );
+    assert!(
+        renders_one(compile(&run, &last)),
+        "a recorded answer binds at the cap"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        MAX_EFFECT_SENDS_PER_SESSION,
+        "request 65 gets no lookup"
+    );
+    assert_eq!(server.stop().connections, 1, "only request 64 connects");
+}
+
+/// A session records at most 10 MiB of answer bodies: each new effect send reads at most
+/// the record bytes left. A first answer leaves 8 bytes. At the cap, an answer of exactly
+/// 8 bytes passes. Past the cap, the next new request fails with `mds::resource_limit`;
+/// the failure is recorded, so an unchanged compile gets the same error with no send.
+#[test]
+fn the_session_record_holds_at_most_10_mib_of_answer_bodies() {
+    let record = usize::try_from(MAX_EFFECT_RECORD_BYTES).unwrap();
+    let pad = "a".repeat(record - OK.len() - br#"{"n": 1, "p": ""}"#.len());
+    let big = Reply::bytes(answer(
+        "200 OK",
+        "",
+        format!(r#"{{"n": 1, "p": "{pad}"}}"#).as_bytes(),
+    ));
+    let small = Reply::bytes(answer("200 OK", "", OK));
+    let server = Server::start_with(move |mut stream, stop| {
+        let (head, _) = read_request(&mut stream).ok()?;
+        let reply = if head.contains(" /big ") {
+            &big
+        } else {
+            &small
+        };
+        reply_on(&mut stream, reply, stop);
+        Some(head)
+    });
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let run = post_driver(&item, true);
+    assert!(
+        renders_one(compile(&run, &post(&item, "big", "a"))),
+        "the first answer"
+    );
+    let at_cap = post(&item, "small", "a");
+    assert!(
+        renders_one(compile(&run, &at_cap)),
+        "at the cap: 8 bytes pass"
+    );
+
+    let past_cap = post(&item, "small", "b");
+    for round in 0..2 {
+        let error = compile(&run, &past_cap).unwrap_err();
+        assert_eq!(code(&error), "mds::resource_limit", "{round}");
+        assert_eq!(
+            error.to_string(),
+            "resource limit exceeded: a session records at most 10485760 bytes of effect answers",
+            "{round}"
+        );
+    }
+    assert!(
+        renders_one(compile(&run, &at_cap)),
+        "a recorded answer binds at the cap"
+    );
+    assert_eq!(
+        server.stop().connections,
+        3,
+        "the failed request is sent once"
+    );
+}
+
+/// The core gives effect requests in a round of their own. In a repeated build, a round
+/// that holds an effect request and another request is an internal error, and nothing is
+/// sent. Control: the same two requests in a run that is not a repeated build are sent.
+#[test]
+fn a_mixed_round_of_a_repeated_build_sends_nothing() {
+    for (repeated, connections) in [(false, 2), (true, 0)] {
+        let server = ok_server();
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let policy = Arc::new(post_policy(&[&item], repeated));
+        let get = request(&common::entry(&format!("url: '{item}/get'")), &policy);
+        let effect = request(&post(&item, "post", "a"), &policy);
+        let run = Driver::new(context(&policy), Fetcher::new(policy, &[]).unwrap());
+        let result = run.drive(|_, state| {
+            if state.is_empty() {
+                Ok(Step::Need(vec![get.clone(), effect.clone()]))
+            } else {
+                Err(MdsError::Internal)
+            }
+        });
+        assert!(matches!(result, Err(MdsError::Internal)), "{repeated}");
+        assert_eq!(server.stop().connections, connections, "{repeated}");
+    }
 }
