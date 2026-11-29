@@ -171,7 +171,7 @@ fn remote_inputs_are_in_template_form_and_dependencies_hold_no_url() {
 }
 
 /// A transport failure enters as a fixed kind: a refused address gives the policy code
-/// and any other failure gives `mds::network`.
+/// and a failure that is not a refusal gives `mds::network`.
 #[test]
 fn a_transport_failure_enters_as_a_fixed_kind() {
     let main = "---\ndata:\n  a: https://a.example/a\n---\n{{a.n}}\n";
@@ -196,6 +196,35 @@ fn a_transport_failure_enters_as_a_fixed_kind() {
         assert_eq!(code(&err), expected, "{err}");
         assert!(err.to_string().ends_with(tail), "{err}");
     }
+}
+
+/// TP-111: an answer that the sender refused for its own allow list gives the policy
+/// code at the allow-list layer, with the help of that check. Control: a 200 answer to
+/// the same request completes.
+#[test]
+fn an_origin_refused_answer_is_denied_at_the_allow_list_layer() {
+    let main = "---\ndata:\n  a: https://a.example/a\n---\n{{a.n}}\n";
+    let ctx = context(&["a.example"]);
+    let requests = need(step(main, &ctx, &FetchState::new()));
+    let refused = FetchState::new()
+        .with_response(
+            requests[0].id(),
+            Response::failed(TransportFailure::OriginRefused),
+        )
+        .unwrap();
+    let err = step(main, &ctx, &refused).unwrap_err();
+    assert_eq!(code(&err), "mds::network_denied", "{err}");
+    assert_eq!(
+        err.to_string(),
+        r#"network access denied for data entries: "main.mds", entry "a", URL "https://a.example/a", origin "https://a.example": allow-list: the sender refuses an origin that is not in its allow list"#
+    );
+    assert_eq!(
+        err.serialize().help.as_deref(),
+        Some("add the origin to the network allow list of the host")
+    );
+
+    let result = done(step(main, &ctx, &answered(&requests, r#"{"n": 1}"#)));
+    assert_eq!(result.into_markdown().unwrap(), "1\n");
 }
 
 /// The value depth cap of the data values.

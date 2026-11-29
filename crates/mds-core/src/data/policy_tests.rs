@@ -241,6 +241,40 @@ fn origins_need_the_allow_list_then_the_import_opt_in() {
     assert!(closed.check_origin(&listed, true).is_ok());
 }
 
+/// TP-111: the public allow-list check refuses a host that is not listed, a listed host
+/// with another port and a listed host with another scheme, with the refusal of the core
+/// origin check. Control: each listed origin passes, also with no import opt-in.
+#[test]
+fn the_allow_list_check_refuses_another_host_port_or_scheme() {
+    let net = policy(&["a.example", "http://127.0.0.1:8080"]);
+    for listed in [
+        "https://a.example/",
+        "https://a.example:443/",
+        "http://127.0.0.1:8080/",
+    ] {
+        assert_eq!(net.check_allow_list(&origin(listed)), Ok(()), "{listed}");
+    }
+    for unlisted in [
+        "https://b.example/",
+        "https://a.example:8443/",
+        "http://a.example:443/",
+        "https://127.0.0.1:8080/",
+        "http://127.0.0.1:8081/",
+    ] {
+        let refusal = net.check_allow_list(&origin(unlisted));
+        assert_eq!(
+            refusal.map_err(|refusal| (refusal.layer(), refusal.reason())),
+            Err((Layer::AllowList, "the origin is not in the allow list")),
+            "{unlisted}"
+        );
+        assert_eq!(
+            net.check_origin(&origin(unlisted), true),
+            refusal,
+            "{unlisted}"
+        );
+    }
+}
+
 /// TP-85 unit rows: a wider list or a wider import grant fails, a narrower list narrows,
 /// and an equal list keeps the same grant.
 #[test]

@@ -3157,3 +3157,42 @@ fn secret_binding_api_exists() {
         assert_eq!(refusal.layer(), mds::Layer::SecretBinding, "{name}");
     }
 }
+
+/// #405: a host sender checks the allow list and parses a URL through the core. The
+/// allow-list check gives the fixed refusal of the core origin check, and a URL error is
+/// fixed text that does not hold the input. A match on `UrlError` needs a wildcard arm,
+/// as a new error may be added.
+#[test]
+fn sender_check_api_exists() {
+    let policy =
+        mds::NetworkPolicy::new(vec![mds::AllowItem::parse("a.example").unwrap()]).unwrap();
+    let check: fn(&mds::NetworkPolicy, &mds::Origin) -> Result<(), mds::Refusal> =
+        mds::NetworkPolicy::check_allow_list;
+    let url: mds::CheckedUrl = mds::CheckedUrl::parse("https://a.example/x?y=1").unwrap();
+    assert_eq!(url.to_text(), "https://a.example/x?y=1");
+    assert!(check(&policy, &url.origin()).is_ok());
+    let other = mds::CheckedUrl::parse("https://b.example/").unwrap();
+    let refusal = check(&policy, &other.origin()).unwrap_err();
+    assert_eq!(
+        (refusal.layer(), refusal.reason()),
+        (mds::Layer::AllowList, "the origin is not in the allow list")
+    );
+
+    let error: mds::UrlError = mds::CheckedUrl::parse("https://user@a.example/").unwrap_err();
+    assert_eq!(error.reason(), "URL cannot contain `@`, a backslash or `#`");
+    match error {
+        mds::UrlError::ForbiddenChar => {}
+        other => panic!("unexpected URL error: {}", other.reason()),
+    }
+    assert!(!format!("{error:?}").contains("user"));
+    let error: &dyn std::error::Error = &error;
+    assert_eq!(
+        error.to_string(),
+        "URL cannot contain `@`, a backslash or `#`"
+    );
+
+    match mds::TransportFailure::OriginRefused {
+        mds::TransportFailure::OriginRefused => {}
+        _ => panic!("unexpected failure kind"),
+    }
+}

@@ -41,7 +41,7 @@ use indexmap::IndexMap;
 use super::decl::{is_sender_header, HeaderSource, RequestTemplate};
 use super::encode::{self, FieldLabel, Target};
 use super::graph::Node;
-use super::policy::{HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED};
+use super::policy::{HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, SENDER_REFUSED};
 use super::request::RunKey;
 use super::request::{identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId};
 use super::url::{self, CheckedUrl, Host, Origin};
@@ -126,6 +126,9 @@ pub enum TransportFailure {
     /// An address that the name lookup gave is in a refused range: see
     /// [`NetworkPolicy::check_address`]. One such address fails the request.
     AddressRefused,
+    /// The sender refused the origin before any lookup: the origin is not in the allow
+    /// list of the sender ([`NetworkPolicy::check_allow_list`]).
+    OriginRefused,
     /// The body is longer than 10 MiB.
     BodyTooLarge,
     /// The status line and the headers are longer than 16 KiB.
@@ -149,6 +152,7 @@ impl TransportFailure {
                 format!("the response headers exceed {MAX_RESPONSE_HEADER_BYTES} bytes")
             }
             TransportFailure::AddressRefused => ADDRESS_REFUSED.reason().into(),
+            TransportFailure::OriginRefused => SENDER_REFUSED.reason().into(),
         }
     }
 }
@@ -724,6 +728,9 @@ fn follow(
         let (status, headers, body) = match response {
             Response::Failed(TransportFailure::AddressRefused) => {
                 return Err(label.refused(ADDRESS_REFUSED, None));
+            }
+            Response::Failed(TransportFailure::OriginRefused) => {
+                return Err(label.refused(SENDER_REFUSED, None));
             }
             Response::Failed(failure) => return Err(label.network(&failure.kind())),
             Response::Http {

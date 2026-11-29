@@ -5,6 +5,7 @@
 //! readers can disagree about the host of a URL. A refusal is a fixed reason that never
 //! holds the input text.
 
+use std::error::Error;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -72,8 +73,8 @@ impl fmt::Display for Host {
 /// A URL that passed the strict parser. It has no `Display`, and its `Debug` shows the
 /// [`Origin`] only, so a message can not show its path or query by accident.
 ///
-/// Obtain a URL from [`Request::url`](crate::Request::url). This type is
-/// `#[non_exhaustive]` and cannot be built with a struct literal.
+/// Obtain a URL from [`Request::url`](crate::Request::url) or [`CheckedUrl::parse`].
+/// This type is `#[non_exhaustive]` and cannot be built with a struct literal.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct CheckedUrl {
@@ -96,6 +97,14 @@ impl fmt::Debug for CheckedUrl {
 }
 
 impl CheckedUrl {
+    /// Parse an absolute `https` or `http` URL with the strict parser of the core, the
+    /// parser of every request URL. A host sender that gets a URL as text checks it with
+    /// this parser before it checks the origin.
+    #[must_use = "a URL can be refused"]
+    pub fn parse(text: &str) -> Result<CheckedUrl, UrlError> {
+        parse_absolute(text)
+    }
+
     /// The scheme, host and port. A URL with no port has the default port.
     #[must_use]
     pub fn origin(&self) -> Origin {
@@ -172,8 +181,11 @@ impl fmt::Display for Origin {
 }
 
 /// Why the strict parser refused a URL. The reason is fixed text and never holds input.
+///
+/// This enum is `#[non_exhaustive]`: new errors may be added in minor releases.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UrlRefusal {
+pub enum UrlError {
     TooLong,
     NotVisibleAscii,
     ForbiddenChar,
@@ -191,42 +203,52 @@ pub(crate) enum UrlRefusal {
     NotAbsolute,
 }
 
-impl UrlRefusal {
-    pub(crate) fn reason(self) -> &'static str {
+impl UrlError {
+    /// The fixed reason of the error. It never holds the URL text.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
         match self {
-            UrlRefusal::TooLong => "URL exceeds the maximum length of 8192 bytes",
-            UrlRefusal::NotVisibleAscii => "URL can contain only visible ASCII characters",
-            UrlRefusal::ForbiddenChar => "URL cannot contain `@`, a backslash or `#`",
-            UrlRefusal::Percent => "each `%` in a URL needs two hex digits",
-            UrlRefusal::Scheme => "expected the scheme https or http",
-            UrlRefusal::EmptyHost => "URL has no host",
-            UrlRefusal::HostName => {
+            UrlError::TooLong => "URL exceeds the maximum length of 8192 bytes",
+            UrlError::NotVisibleAscii => "URL can contain only visible ASCII characters",
+            UrlError::ForbiddenChar => "URL cannot contain `@`, a backslash or `#`",
+            UrlError::Percent => "each `%` in a URL needs two hex digits",
+            UrlError::Scheme => "expected the scheme https or http",
+            UrlError::EmptyHost => "URL has no host",
+            UrlError::HostName => {
                 "expected a host name of lower-case letter, digit and inner hyphen labels"
             }
-            UrlRefusal::TrailingDot => "host name cannot end with a dot",
-            UrlRefusal::HostTooLong => "host name exceeds 253 bytes",
-            UrlRefusal::Ipv4 => "expected an IPv4 address of four decimal parts from 0 to 255",
-            UrlRefusal::Ipv6 => "expected an IPv6 address in brackets",
-            UrlRefusal::Zone => "IPv6 address cannot have a zone",
-            UrlRefusal::Port => "expected a port from 1 to 65535",
-            UrlRefusal::Path => "expected a path that starts with `/`",
-            UrlRefusal::NotAbsolute => "expected an absolute URL or an absolute path",
+            UrlError::TrailingDot => "host name cannot end with a dot",
+            UrlError::HostTooLong => "host name exceeds 253 bytes",
+            UrlError::Ipv4 => "expected an IPv4 address of four decimal parts from 0 to 255",
+            UrlError::Ipv6 => "expected an IPv6 address in brackets",
+            UrlError::Zone => "IPv6 address cannot have a zone",
+            UrlError::Port => "expected a port from 1 to 65535",
+            UrlError::Path => "expected a path that starts with `/`",
+            UrlError::NotAbsolute => "expected an absolute URL or an absolute path",
         }
     }
 }
 
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl Error for UrlError {}
+
 /// Parse an absolute `https` or `http` URL.
 #[must_use = "a URL can be refused"]
-pub(crate) fn parse_absolute(text: &str) -> Result<CheckedUrl, UrlRefusal> {
+pub(crate) fn parse_absolute(text: &str) -> Result<CheckedUrl, UrlError> {
     if text.len() > MAX_URL_BYTES {
-        return Err(UrlRefusal::TooLong);
+        return Err(UrlError::TooLong);
     }
     // After this check every byte is ASCII, so each split below is on a char boundary.
     if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(UrlRefusal::NotVisibleAscii);
+        return Err(UrlError::NotVisibleAscii);
     }
     if text.contains(['@', '\\', '#']) {
-        return Err(UrlRefusal::ForbiddenChar);
+        return Err(UrlError::ForbiddenChar);
     }
     let percent_ok = text.split('%').skip(1).all(|rest| {
         rest.as_bytes()
@@ -234,14 +256,14 @@ pub(crate) fn parse_absolute(text: &str) -> Result<CheckedUrl, UrlRefusal> {
             .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
     });
     if !percent_ok {
-        return Err(UrlRefusal::Percent);
+        return Err(UrlError::Percent);
     }
     let (scheme, rest) = if let Some(rest) = text.strip_prefix("https://") {
         (Scheme::Https, rest)
     } else if let Some(rest) = text.strip_prefix("http://") {
         (Scheme::Http, rest)
     } else {
-        return Err(UrlRefusal::Scheme);
+        return Err(UrlError::Scheme);
     };
     let (authority, target) = split_before(rest, &['/', '?']);
     let (host, port) = parse_authority(authority)?;
@@ -251,7 +273,7 @@ pub(crate) fn parse_absolute(text: &str) -> Result<CheckedUrl, UrlRefusal> {
         None => (target, None),
     };
     if !path.starts_with('/') {
-        return Err(UrlRefusal::Path);
+        return Err(UrlError::Path);
     }
     Ok(CheckedUrl {
         scheme,
@@ -265,14 +287,14 @@ pub(crate) fn parse_absolute(text: &str) -> Result<CheckedUrl, UrlRefusal> {
 /// Parse a redirect `location`: an absolute URL, or an absolute path on the origin of
 /// `base`. Every other form is refused, and both forms go through [`parse_absolute`].
 #[must_use = "a location can be refused"]
-pub(crate) fn parse_location(base: &CheckedUrl, text: &str) -> Result<CheckedUrl, UrlRefusal> {
+pub(crate) fn parse_location(base: &CheckedUrl, text: &str) -> Result<CheckedUrl, UrlError> {
     if text.len() > MAX_URL_BYTES {
-        return Err(UrlRefusal::TooLong);
+        return Err(UrlError::TooLong);
     }
     match text.strip_prefix('/') {
         Some(rest) if !rest.starts_with('/') => parse_absolute(&format!("{}{text}", base.origin())),
         None if has_scheme(text) => parse_absolute(text),
-        _ => Err(UrlRefusal::NotAbsolute),
+        _ => Err(UrlError::NotAbsolute),
     }
 }
 
@@ -282,18 +304,16 @@ fn split_before<'a>(text: &'a str, marks: &[char]) -> (&'a str, &'a str) {
     text.split_at_checked(at).unwrap_or((text, ""))
 }
 
-fn parse_authority(authority: &str) -> Result<(Host, Option<u16>), UrlRefusal> {
+fn parse_authority(authority: &str) -> Result<(Host, Option<u16>), UrlError> {
     if let Some(bracketed) = authority.strip_prefix('[') {
-        let (inside, after) = bracketed.split_once(']').ok_or(UrlRefusal::Ipv6)?;
+        let (inside, after) = bracketed.split_once(']').ok_or(UrlError::Ipv6)?;
         if inside.contains('%') {
-            return Err(UrlRefusal::Zone);
+            return Err(UrlError::Zone);
         }
-        let address = inside.parse::<Ipv6Addr>().map_err(|_| UrlRefusal::Ipv6)?;
+        let address = inside.parse::<Ipv6Addr>().map_err(|_| UrlError::Ipv6)?;
         let port = match after {
             "" => None,
-            _ => Some(parse_port(
-                after.strip_prefix(':').ok_or(UrlRefusal::Ipv6)?,
-            )?),
+            _ => Some(parse_port(after.strip_prefix(':').ok_or(UrlError::Ipv6)?)?),
         };
         return Ok((Host::V6(address), port));
     }
@@ -306,38 +326,38 @@ fn parse_authority(authority: &str) -> Result<(Host, Option<u16>), UrlRefusal> {
     Ok((host, port))
 }
 
-fn parse_port(text: &str) -> Result<u16, UrlRefusal> {
+fn parse_port(text: &str) -> Result<u16, UrlError> {
     if text.is_empty()
         || text.len() > MAX_PORT_DIGITS
         || !text.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return Err(UrlRefusal::Port);
+        return Err(UrlError::Port);
     }
     match text.parse::<u16>() {
         Ok(port) if port != 0 => Ok(port),
-        _ => Err(UrlRefusal::Port),
+        _ => Err(UrlError::Port),
     }
 }
 
-fn parse_host(text: &str) -> Result<Host, UrlRefusal> {
+fn parse_host(text: &str) -> Result<Host, UrlError> {
     if text.is_empty() {
-        return Err(UrlRefusal::EmptyHost);
+        return Err(UrlError::EmptyHost);
     }
     if text.ends_with('.') {
-        return Err(UrlRefusal::TrailingDot);
+        return Err(UrlError::TrailingDot);
     }
     if text.len() > MAX_HOST_BYTES {
-        return Err(UrlRefusal::HostTooLong);
+        return Err(UrlError::HostTooLong);
     }
     // A name whose last label reads as a number is an IPv4 form, never a name: other
     // readers take `127.1` or `0x7f000001` as an address.
     if text.rsplit('.').next().is_some_and(is_numeric_label) {
-        return parse_ipv4(text).map(Host::V4).ok_or(UrlRefusal::Ipv4);
+        return parse_ipv4(text).map(Host::V4).ok_or(UrlError::Ipv4);
     }
     if text.split('.').all(is_name_label) {
         Ok(Host::Name(text.to_owned()))
     } else {
-        Err(UrlRefusal::HostName)
+        Err(UrlError::HostName)
     }
 }
 
