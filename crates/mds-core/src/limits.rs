@@ -404,8 +404,20 @@ pub(crate) const MAX_URL_BYTES: usize = 8 * 1024;
 /// keeps any header, so this cap binds before the value cap and before the reference
 /// cap of the entry. The value is a choice of this release: it is above the header count
 /// of usual API requests, and with `MAX_HEADER_VALUE_BYTES` it bounds the header text of
-/// one request to 256 KiB.
+/// one request to 256 KiB. For a request with a body and no declared `content-type`, the
+/// core adds that one header after this count.
 pub(crate) const MAX_REQUEST_HEADERS: usize = 32;
+
+/// Maximum bytes of one request body: 1 MiB.
+/// The unit is one body byte that the request sends: the serialized JSON text of a
+/// mapping body, or the text of a literal string body. The encoder checks it before each
+/// write, so no body buffer grows past it. The body depth (`MAX_VALUE_DEPTH`) and the
+/// reference cap of an entry (`MAX_DATA_REFS_PER_ENTRY`) bind first, at declaration. For
+/// a body with no reference, the frontmatter byte cap (`MAX_FRONTMATTER_SIZE`) binds
+/// before this cap, unless escapes make the JSON text longer than the YAML text. For a
+/// body with references this cap binds, because one data value can hold up to the data
+/// file cap. The compile memory budget binds last.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum bytes of one request header value: 8 KiB.
 /// The unit is one byte that the request sends as the value: the expanded text, or the

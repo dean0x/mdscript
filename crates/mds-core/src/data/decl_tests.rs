@@ -209,7 +209,7 @@ fn exact_method_accept_and_cache_grammars() {
 fn only_string_leaves_in_url_headers_and_body_produce_references() {
     assert_eq!(
         refs(
-            r"{item: {url: 'https://example.test/{{obj.path}}?q={{query}}', method: POST, headers: {X-List: '{{header}} \{{literal}} {{ next }}', X-Auth: {secret: token, prefix: 'Scheme '}}, body: {'{{literalKey}}': ['é{{body.field}}', '\{{literal}}', 3, null]}}}"
+            r"{item: {url: 'https://example.test/{{obj.path}}?q={{query}}', method: POST, headers: {X-List: '{{header}} \{{literal}} {{ next }}', X-Auth: {secret: token, prefix: 'Scheme '}}, body: {literalKey: ['é{{body.field}}', '\{{literal}}', 3, null]}}}"
         ),
         ["obj.path", "query", "header", "next", "body.field"]
     );
@@ -424,7 +424,129 @@ fn get_and_head_requests_cannot_have_a_body() {
     let parsed = template(&format!(
         "{{item: {{url: '{URL}', method: POST, body: {{text: abc}}}}}}"
     ));
-    assert_eq!((parsed.method, parsed.has_body), (Method::Post, true));
+    assert_eq!(parsed.method, Method::Post);
+    assert!(parsed.body.is_some(), "POST keeps its body");
+}
+
+fn body(raw: &str) -> Option<BodyTemplate> {
+    template(&format!(
+        "{{item: {{url: '{URL}', method: POST, body: {raw}}}}}"
+    ))
+    .body
+}
+
+fn text(value: &str) -> BodyNode {
+    BodyNode::Text(value.into())
+}
+
+/// A mapping body keeps its tree in declaration order, with each scalar kind, and a
+/// string body keeps its literal text. Control: a request with no body has none.
+#[test]
+fn a_mapping_body_keeps_its_tree_in_declaration_order() {
+    let tree = body("{b: 1, a: ['x {{v}}', true, null], c: {d: -1.5}}");
+    let expected = BodyNode::Map(vec![
+        ("b".into(), BodyNode::Number(1.0)),
+        (
+            "a".into(),
+            BodyNode::List(vec![text("x {{v}}"), BodyNode::Bool(true), BodyNode::Null]),
+        ),
+        (
+            "c".into(),
+            BodyNode::Map(vec![("d".into(), BodyNode::Number(-1.5))]),
+        ),
+    ]);
+    assert_eq!(tree, Some(BodyTemplate::Json(expected)));
+    assert_eq!(
+        body(r"'a \{{b}} c'"),
+        Some(BodyTemplate::Text(r"a \{{b}} c".into()))
+    );
+    assert_eq!(template(&format!("{{item: {{url: '{URL}'}}}}")).body, None);
+}
+
+/// A body key is never a reference, so a key with `{{` fails, escaped too. Control: the
+/// same text as a value is a reference.
+#[test]
+fn a_body_key_cannot_contain_a_reference() {
+    for key in ["'{{k}}'", r"'a\{{k}}'", "'k{{'"] {
+        let error = refusal(
+            &format!("{{item: {{url: '{URL}', method: POST, body: {{{key}: 1}}}}}}"),
+            Some("body"),
+        );
+        assert!(
+            error.message.ends_with("a body key cannot contain `{{`"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        refs(&format!(
+            "{{item: {{url: '{URL}', method: POST, body: {{k: '{{{{k}}}}'}}}}}}"
+        )),
+        ["k"]
+    );
+}
+
+/// A body number is finite, and an integer in it has an absolute value of at most 2^53,
+/// so the JSON number is exact. Control: 2^53, its negative and a fraction pass.
+#[test]
+fn a_body_number_must_be_finite_and_an_integer_at_most_2_to_the_53() {
+    const INTEGER: &str = "an integer in a body can have an absolute value of at most 2^53";
+    const FINITE: &str = "a number in a body must be finite";
+    for (number, reason) in [
+        ("9007199254740993", INTEGER),
+        ("-9007199254740993", INTEGER),
+        ("18446744073709551615", INTEGER),
+        ("1.0e300", INTEGER),
+        (".inf", FINITE),
+        ("-.inf", FINITE),
+        (".nan", FINITE),
+    ] {
+        let error = refusal(
+            &format!("{{item: {{url: '{URL}', method: POST, body: {{n: [{number}]}}}}}}"),
+            Some("body"),
+        );
+        assert!(error.message.ends_with(reason), "{number}: {error:?}");
+    }
+    for (number, value) in [
+        ("9007199254740992", 9_007_199_254_740_992.0),
+        ("-9007199254740992", -9_007_199_254_740_992.0),
+        ("0.25", 0.25),
+    ] {
+        let expected = BodyNode::Map(vec![("n".into(), BodyNode::Number(value))]);
+        assert_eq!(
+            body(&format!("{{n: {number}}}")),
+            Some(BodyTemplate::Json(expected)),
+            "{number}"
+        );
+    }
+}
+
+/// A body value at the depth cap passes, and one more level fails before the deeper
+/// node is kept.
+#[test]
+fn a_body_at_the_value_depth_cap_passes_and_one_more_level_fails() {
+    let nested = |lists: usize| format!("{{k: {}1{}}}", "[".repeat(lists), "]".repeat(lists));
+    let mut node = BodyNode::Number(1.0);
+    for _ in 0..MAX_VALUE_DEPTH - 1 {
+        node = BodyNode::List(vec![node]);
+    }
+    let expected = BodyNode::Map(vec![("k".into(), node)]);
+    assert_eq!(
+        body(&nested(MAX_VALUE_DEPTH - 1)),
+        Some(BodyTemplate::Json(expected))
+    );
+    let error = refusal(
+        &format!(
+            "{{item: {{url: '{URL}', method: POST, body: {}}}}}",
+            nested(MAX_VALUE_DEPTH)
+        ),
+        Some("body"),
+    );
+    assert!(
+        error
+            .message
+            .ends_with("body exceeds the maximum value depth"),
+        "{error:?}"
+    );
 }
 
 /// A HEAD response has data only in the envelope. Control: HEAD with the envelope.

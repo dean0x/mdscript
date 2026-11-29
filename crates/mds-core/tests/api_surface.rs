@@ -667,6 +667,7 @@ fn constants_have_expected_values() {
     assert_eq!(mds::COMPILE_DEADLINE, std::time::Duration::from_secs(30));
     assert_eq!(mds::MAX_PARALLEL_SENDS, 8);
     assert_eq!(mds::MAX_RESOLVED_ADDRS, 64);
+    assert_eq!(mds::MAX_REQUEST_BODY_BYTES, 1024 * 1024);
     const _: () = assert!(MAX_TRAVERSAL_DEPTH > 0);
     const _: () = assert!(MAX_TRAVERSAL_DEPTH <= 1000);
 }
@@ -3024,6 +3025,7 @@ fn request_identity_api_exists() {
     fn accessors(request: &mds::Request) -> (mds::RequestId, mds::Method, String) {
         let url: &mds::CheckedUrl = request.url();
         let _: &str = request.template();
+        let _: Option<&[u8]> = request.body();
         let _: (mds::Origin, &str, Option<&str>) = (url.origin(), url.path(), url.query());
         for header in request.headers() {
             let _: &str = header.name();

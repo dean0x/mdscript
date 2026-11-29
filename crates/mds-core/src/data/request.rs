@@ -243,8 +243,9 @@ impl RequestHeader {
 
 /// A request that the core needs and that passed every policy check.
 ///
-/// Its `Debug` shows the ID, the method, the URL as declared, the origin and the header
-/// names, never the expanded path or query or a header value.
+/// Its `Debug` shows the ID, the method, the URL as declared, the origin, the header
+/// names and the body length, never the expanded path or query, a header value or a
+/// body byte.
 ///
 /// This type is `#[non_exhaustive]`: obtain requests from the core.
 #[non_exhaustive]
@@ -257,6 +258,7 @@ pub struct Request {
     url: CheckedUrl,
     accept: Accept,
     headers: Vec<RequestHeader>,
+    body: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for Request {
@@ -267,6 +269,7 @@ impl fmt::Debug for Request {
             .field("template", &self.template)
             .field("origin", &format_args!("{}", self.url.origin()))
             .field("headers", &self.headers)
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
 }
@@ -294,26 +297,47 @@ impl Request {
         &self.url
     }
 
-    /// The headers in declaration order.
+    /// The headers in declaration order. For a request with a body and no declared
+    /// `content-type`, the last header is the `content-type` that the core adds.
     #[must_use]
     pub fn headers(&self) -> &[RequestHeader] {
         &self.headers
     }
+
+    /// The body bytes, at most [`crate::MAX_REQUEST_BODY_BYTES`], for the sender only. Only
+    /// a request of an effect method ([`Method::is_effect`]) can have a body.
+    #[must_use]
+    pub fn body(&self) -> Option<&[u8]> {
+        self.body.as_deref()
+    }
+}
+
+/// The parts of a request that its identity reads, before the secret binding.
+pub(crate) struct RequestParts {
+    pub(crate) method: Method,
+    pub(crate) url: CheckedUrl,
+    pub(crate) accept: Accept,
+    pub(crate) headers: Vec<RequestHeader>,
+    pub(crate) body: Option<Vec<u8>>,
 }
 
 impl Request {
     /// A request with its ID. `template` is the URL as declared, for messages only: it is
     /// not part of the identity. Each secret header must name a host secret that is
-    /// bound to the origin of `url`; else the request fails the secret binding.
+    /// bound to the origin of the URL; else the request fails the secret binding.
     pub(crate) fn new(
-        method: Method,
+        parts: RequestParts,
         template: &str,
-        url: CheckedUrl,
-        accept: Accept,
-        headers: Vec<RequestHeader>,
         key: &RunKey,
         policy: &NetworkPolicy,
     ) -> Result<Self, Refusal> {
+        let RequestParts {
+            method,
+            url,
+            accept,
+            headers,
+            body,
+        } = parts;
         let origin = url.origin();
         let mut keys = Vec::with_capacity(headers.len());
         for header in &headers {
@@ -328,12 +352,13 @@ impl Request {
             keys.push(header_key(&header.name, value, key));
         }
         Ok(Self {
-            id: identity(method, &url, accept, keys),
+            id: identity(method, &url, accept, keys, body.as_deref()),
             method,
             template: template.to_owned(),
             url,
             accept,
             headers,
+            body,
         })
     }
 }
@@ -354,8 +379,9 @@ const MAX_IP_HOST_BYTES: usize = 47;
 /// An upper bound of the bytes that the identity of a request with `url` and `headers`
 /// allocates while [`Request::new`] builds it: the URL text, each header key and the
 /// canonical text, each counted at twice its length for buffer growth. A secret header
-/// counts the hex HMAC of its value, never the value. The caller charges this bound
-/// before it builds the request. `None` is a count past the address space.
+/// counts the hex HMAC of its value, never the value. The digest reads the body bytes in
+/// place, so the body adds nothing. The caller charges this bound before it builds the
+/// request. `None` is a count past the address space.
 pub(crate) fn identity_bytes(url: &CheckedUrl, headers: &[RequestHeader]) -> Option<usize> {
     let host = match &url.host {
         Host::Name(name) => name.len(),
@@ -409,8 +435,15 @@ fn netstring_len(text: &str) -> Option<usize> {
 /// fields, each its byte length as a u64 big-endian number and then its bytes: the
 /// version tag, the method, the URL text, the format (`json`, `yaml` or `text`), the
 /// header count as a u64 big-endian number, each header key in byte order, and the body
-/// (empty in this release).
-fn identity(method: Method, url: &CheckedUrl, accept: Accept, mut keys: Vec<String>) -> RequestId {
+/// bytes. The body field is empty for a request with no body, so its text is the text
+/// that it had before requests had bodies, and its ID stays the same.
+fn identity(
+    method: Method,
+    url: &CheckedUrl,
+    accept: Accept,
+    mut keys: Vec<String>,
+    body: Option<&[u8]>,
+) -> RequestId {
     // The keys are strings, so this sort is the one string sort that the crate has, and
     // the WASM build carries no other sort code for it.
     keys.sort_unstable();
@@ -428,8 +461,12 @@ fn identity(method: Method, url: &CheckedUrl, accept: Accept, mut keys: Vec<Stri
     for header in &keys {
         push_field(&mut text, header.as_bytes());
     }
-    push_field(&mut text, b"");
-    RequestId(sha256(&[&text]))
+    // The body is the last field: its length goes into the text, and the digest reads
+    // the bytes in place, so a large body is not copied.
+    let body = body.unwrap_or_default();
+    let length = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    text.extend_from_slice(&length.to_be_bytes());
+    RequestId(sha256(&[&text, body]))
 }
 
 /// The value of one header as the identity reads it.

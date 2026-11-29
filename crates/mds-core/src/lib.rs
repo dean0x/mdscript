@@ -479,6 +479,12 @@ pub const MAX_PARALLEL_SENDS: usize = limits::MAX_PARALLEL_SENDS;
 /// Maximum addresses that a fetcher takes from one name lookup: 64.
 pub const MAX_RESOLVED_ADDRS: usize = limits::MAX_RESOLVED_ADDRS;
 
+/// Maximum bytes of one request body: 1 MiB.
+///
+/// The core serializes a body and refuses the byte past this cap with
+/// `mds::resource_limit`, before the request exists.
+pub const MAX_REQUEST_BODY_BYTES: usize = limits::MAX_REQUEST_BODY_BYTES;
+
 /// Whether `path` names a local data file: it ends with `.json`, `.yaml` or `.yml`,
 /// compared byte for byte, so `a.JSON` is not a data path.
 ///

@@ -10,22 +10,23 @@
 //!
 //! # Sinks of request text
 //!
-//! The expanded URL, a header value, a secret value and response text reach no sink but
-//! the needed [`Request`] list, which is for the sender only. Its JSON form, the need
-//! form of [`Step::to_canonical_json`], is the same list. Each other sink has one
-//! builder:
+//! The expanded URL, a header value, a secret value, a request body and response text
+//! reach no sink but the needed [`Request`] list, which is for the sender only. Its JSON
+//! form, the need form of [`Step::to_canonical_json`], is the same list. Each other sink
+//! has one builder:
 //!
 //! - Error messages: [`request_label`] builds every message about a request
 //!   (`mds::network`, `mds::network_denied`, the redirect limit) from the module, the
 //!   entry, the URL as declared and the origin, through `request_location`. The help of
 //!   a refusal is the fixed help of its check. A value error of a response names the
 //!   entry and never a key path (`DataLabel::error`), and an envelope error names the
-//!   field `headers` only.
+//!   field `headers` only. The body encoder (`encode::request_body`) names the module,
+//!   the entry and the field `body`, and the type of a refused value, never a value.
 //! - Warnings: a step compile adds none. The pending warning of the tooling roles names
 //!   the module and the entry only.
 //! - `Debug`: `Request` and `CheckedUrl` show the URL as declared and the origin, a text
-//!   header value shows no text, [`Response`] and [`FetchState`] show sizes only, and a
-//!   secret value and the run key show no value.
+//!   header value shows no text, a request body shows its length only, [`Response`] and
+//!   [`FetchState`] show sizes only, and a secret value and the run key show no value.
 //! - Result fields: [`RemoteInput`] holds the template form, and `dependencies` holds
 //!   files only.
 //! - Lint JSON: the data rules read the declarations, never a response, and name the
@@ -62,7 +63,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use super::decl::{is_sender_header, HeaderSource, RequestTemplate};
+use super::decl::{is_sender_header, BodyTemplate, HeaderSource, RequestTemplate};
 use super::encode::{self, FieldLabel, Target};
 use super::graph::Node;
 use super::policy::{
@@ -70,8 +71,10 @@ use super::policy::{
     SENDER_METHOD_REFUSED, SENDER_REFUSED,
 };
 use super::request::RunKey;
-use super::request::{identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId};
-use super::url::{self, CheckedUrl, Host, Origin};
+use super::request::{
+    identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId, RequestParts,
+};
+use super::url::{self, Host, Origin};
 use super::{convert, envelope, Accept, DataInput, DataLabel};
 use crate::error::request_location;
 use crate::evaluator::budget::{MemBudget, Part};
@@ -669,8 +672,29 @@ fn derive(
     ctx.policy
         .check_origin(&literal, scope.entry_module)
         .map_err(|refusal| label.refused(refusal, None))?;
-    let headers = request_headers(template, scope, &label, &ctx.policy, mem)?;
-    let first = new_request(method, url, template.accept, headers, ctx, mem, &label)?;
+    let mut headers = request_headers(template, scope, &label, &ctx.policy, mem)?;
+    let body = match &template.body {
+        Some(body) => {
+            let field = FieldLabel {
+                module,
+                entry,
+                field: "body",
+            };
+            let bytes =
+                encode::request_body(body, field, mem, &mut |path| reference(scope, field, path))?;
+            add_content_type(&mut headers, body, mem)?;
+            Some(bytes)
+        }
+        None => None,
+    };
+    let parts = RequestParts {
+        method,
+        url,
+        accept: template.accept,
+        headers,
+        body,
+    };
+    let first = new_request(parts, ctx, mem, &label)?;
     let shape = Shape {
         accept: template.accept,
         envelope: template.envelope,
@@ -727,6 +751,30 @@ fn request_headers(
         headers.push(RequestHeader::new(header.name.clone(), value));
     }
     Ok(headers)
+}
+
+/// Add the `content-type` of `body` when the declaration names none: JSON for a mapping
+/// body and UTF-8 text for a string body. The header is a text header of the identity,
+/// so every sender sends the same header and none adds its own.
+fn add_content_type(
+    headers: &mut Vec<RequestHeader>,
+    body: &BodyTemplate,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if headers
+        .iter()
+        .any(|header| header.name().eq_ignore_ascii_case("content-type"))
+    {
+        return Ok(());
+    }
+    let value = match body {
+        BodyTemplate::Json(_) => "application/json",
+        BodyTemplate::Text(_) => "text/plain; charset=utf-8",
+    };
+    let header = RequestHeader::new("content-type".to_owned(), HeaderValue::Text(value.into()));
+    mem.charge(Part::Temp, header_bytes(&header))?;
+    headers.push(header);
+    Ok(())
 }
 
 /// The value form of a URL entry: the body format and the envelope flag.
@@ -939,31 +987,28 @@ fn redirect(
             kept.push(header.clone());
         }
     }
-    new_request(request.method(), next, accept, kept, ctx, mem, label)
+    // Only a GET or HEAD request follows a redirect, and neither has a body.
+    let parts = RequestParts {
+        method: request.method(),
+        url: next,
+        accept,
+        headers: kept,
+        body: None,
+    };
+    new_request(parts, ctx, mem, label)
 }
 
 /// Build a request after a charge of the bound of its identity text.
 fn new_request(
-    method: Method,
-    url: CheckedUrl,
-    accept: Accept,
-    headers: Vec<RequestHeader>,
+    parts: RequestParts,
     ctx: &StepCtx,
     mem: &mut MemBudget,
     label: &RequestLabel<'_>,
 ) -> Result<Request, MdsError> {
-    mem.charge(Part::Temp, identity_bytes(&url, &headers))?;
+    mem.charge(Part::Temp, identity_bytes(&parts.url, &parts.headers))?;
     mem.charge(Part::Temp, Some(label.template.len()))?;
-    Request::new(
-        method,
-        label.template,
-        url,
-        accept,
-        headers,
-        &ctx.key,
-        &ctx.policy,
-    )
-    .map_err(|refusal| label.refused(refusal, None))
+    Request::new(parts, label.template, &ctx.key, &ctx.policy)
+        .map_err(|refusal| label.refused(refusal, None))
 }
 
 /// Bind `value` for the entry of `node`: keep it for each request ID of the chain and
@@ -1113,6 +1158,7 @@ fn retained_bytes(request: &Request) -> Option<usize> {
         .checked_add(url.path().len())?
         .checked_add(request.template().len())?
         .checked_add(url.query().map_or(0, str::len))?
+        .checked_add(request.body().map_or(0, <[u8]>::len))?
         .checked_add(2 * size_of::<(RequestId, Request, usize)>())?;
     for header in request.headers() {
         bytes = bytes.checked_add(header_bytes(header)?)?;

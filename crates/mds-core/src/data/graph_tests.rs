@@ -18,7 +18,7 @@ fn url_source(refs: Vec<String>) -> Source {
         accept: crate::data::Accept::Json,
         envelope: false,
         headers: Vec::new(),
-        has_body: false,
+        body: None,
         refs,
     }))
 }
