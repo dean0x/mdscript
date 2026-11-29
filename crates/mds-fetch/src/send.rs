@@ -17,8 +17,9 @@ use rustls::pki_types::CertificateDer;
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::tls::TlsConfig;
+use ureq::typestate::WithoutBody;
 use ureq::unversioned::transport::{Connector, RustlsConnector, TcpConnector};
-use ureq::{Agent, Body};
+use ureq::{Agent, Body, RequestBuilder};
 
 use crate::resolve::{AddressRefused, CheckedResolver, Lookup, SystemLookup, Target};
 use crate::tls::client_config;
@@ -32,10 +33,12 @@ const ACCEPT_ENCODING: &str = "identity";
 
 /// The sender of the requests of step compiles.
 ///
-/// It checks the origin of each request with [`NetworkPolicy::check_allow_list`] before
-/// the name lookup, follows no redirect, uses no proxy, checks every address of a lookup
-/// with [`NetworkPolicy::check_address`] before it connects, keeps the certificate check
-/// on, reads at most the body cap plus one byte and binds each request with a deadline.
+/// It checks the origin of each request with [`NetworkPolicy::check_allow_list`] and its
+/// method with [`NetworkPolicy::check_method`] before the name lookup, sends the body
+/// that the core built, follows no redirect, uses no proxy, checks every address of a
+/// lookup with [`NetworkPolicy::check_address`] before it connects, keeps the certificate
+/// check on, reads at most the body cap plus one byte and binds each request with a
+/// deadline.
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`Fetcher::new`].
 #[non_exhaustive]
@@ -61,11 +64,13 @@ impl Fetcher {
     /// A sender for the requests of step compiles. `host_roots` join the Mozilla roots;
     /// no root comes from the environment or the system.
     ///
-    /// The sender checks the allow list of `policy` again for each request, before the
-    /// name lookup and the connection, so a sender with a narrower policy than the
-    /// [`mds::FetchContext`] of the step compiles sends nothing that its own policy
-    /// refuses: such a request gets [`TransportFailure::OriginRefused`]. The sender also
-    /// uses `policy` for the address check and to bind the secret headers.
+    /// The sender checks the allow list and the method grant of `policy` again for each
+    /// request, before the name lookup and the connection, so a sender with a narrower
+    /// policy than the [`mds::FetchContext`] of the step compiles sends nothing that its
+    /// own policy refuses: a refused origin gets [`TransportFailure::OriginRefused`], and
+    /// a refused method ([`NetworkPolicy::check_method`], the repeated-build check too)
+    /// gets [`TransportFailure::MethodRefused`]. The sender also uses `policy` for the
+    /// address check and to bind the secret headers.
     ///
     /// # Errors
     ///
@@ -114,7 +119,11 @@ impl Fetcher {
 
     /// Send `request` and give its response for the next step. The request ends before
     /// `deadline` and before the request deadline of the sender. A redirect answer comes
-    /// back as it is: the core checks each hop.
+    /// back as it is: the core checks each hop, and an effect request follows none.
+    ///
+    /// POST, PUT and PATCH send the body of the request, or an empty body when it has
+    /// none. DELETE and OPTIONS send the body only when the request has one. The core adds
+    /// the `content-type` header of a body, so the sender adds no `content-type`.
     ///
     /// The sender binds each secret header again for the request origin before it
     /// writes the header; a header that does not bind sends nothing. Every failure is a
@@ -139,6 +148,11 @@ impl Fetcher {
         self.policy
             .check_allow_list(&origin)
             .map_err(|_| TransportFailure::OriginRefused)?;
+        // The method check of the sender binds before the URI parse and the name lookup
+        // too, so a method that its own grant refuses gets no lookup and no connection.
+        self.policy
+            .check_method(request.method())
+            .map_err(|_| TransportFailure::MethodRefused)?;
         let uri: Uri = url
             .to_text()
             .parse()
@@ -148,16 +162,32 @@ impl Fetcher {
             .filter(|target| names_origin(target, &origin))
             .ok_or(TransportFailure::Connect)?;
         let agent = self.agent(left.min(self.deadline), target);
-        let mut builder = match request.method() {
-            Method::Get => agent.get(uri),
-            Method::Head => agent.head(uri),
+        let headers = request
+            .headers()
+            .iter()
+            .map(|header| {
+                Ok((
+                    header.name(),
+                    header_text(&self.policy, header.value(), &origin)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, TransportFailure>>()?;
+        // POST, PUT and PATCH always send a body, an empty one when the request has none.
+        // The core adds the `content-type` of a body, so the sender adds none.
+        let body = request.body();
+        let body_or_empty = body.unwrap_or_default();
+        let response = match request.method() {
+            Method::Get => with_headers(agent.get(uri), &headers).call(),
+            Method::Head => with_headers(agent.head(uri), &headers).call(),
+            Method::Post => with_headers(agent.post(uri), &headers).send(body_or_empty),
+            Method::Put => with_headers(agent.put(uri), &headers).send(body_or_empty),
+            Method::Patch => with_headers(agent.patch(uri), &headers).send(body_or_empty),
+            Method::Delete => send_optional_body(with_headers(agent.delete(uri), &headers), body),
+            Method::Options => send_optional_body(with_headers(agent.options(uri), &headers), body),
+            // A method of a later core release is not sent.
             _ => return Err(TransportFailure::Connect),
-        };
-        for header in request.headers() {
-            let value = header_text(&self.policy, header.value(), &origin)?;
-            builder = builder.header(header.name(), value);
         }
-        let response = builder.call().map_err(failure_of)?;
+        .map_err(failure_of)?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -220,6 +250,25 @@ fn header_text(
             Ok(format!("{prefix}{}", secret.expose_for_send()))
         }
         _ => Err(TransportFailure::Connect),
+    }
+}
+
+/// `builder` with `headers`, each a name and its final text.
+fn with_headers<B>(builder: RequestBuilder<B>, headers: &[(&str, String)]) -> RequestBuilder<B> {
+    headers.iter().fold(builder, |builder, (name, value)| {
+        builder.header(*name, value)
+    })
+}
+
+/// Send a DELETE or an OPTIONS request: with the body of the request when it has one,
+/// else with no body and no length.
+fn send_optional_body(
+    builder: RequestBuilder<WithoutBody>,
+    body: Option<&[u8]>,
+) -> Result<ureq::http::Response<Body>, ureq::Error> {
+    match body {
+        Some(body) => builder.force_send_body().send(body),
+        None => builder.call(),
     }
 }
 

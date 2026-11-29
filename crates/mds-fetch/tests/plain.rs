@@ -9,13 +9,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    answer, entry, failure, header, http, policy, read_head, reply_on, request, soon, step,
-    try_step, Reply, Scripted, Server,
+    answer, effect_policy, entry, failure, header, http, policy, read_head, read_request, reply_on,
+    request, soon, step, try_step, Reply, Scripted, Server,
 };
-use mds::{FetchState, Step, TransportFailure, MAX_RESPONSE_BYTES};
-use mds_fetch::Fetcher;
+use mds::{FetchState, Method, Step, TransportFailure, MAX_RESPONSE_BYTES};
+use mds_fetch::{Driver, Fetcher};
 
 const OK: &[u8] = b"{\"n\": 1}";
+
+/// Each effect method, so a policy with this grant allows every method.
+const EFFECTS: [Method; 5] = [
+    Method::Post,
+    Method::Put,
+    Method::Patch,
+    Method::Delete,
+    Method::Options,
+];
 
 /// A listener that answers each request with 200 and [`OK`].
 fn ok_server() -> Server {
@@ -486,4 +495,176 @@ fn each_run_key_is_new() {
         id(mds::RunKey::from_bytes([3; 32])),
         id(mds::RunKey::from_bytes([3; 32]))
     );
+}
+
+/// TP-134: each effect method reaches the listener in one request, with its method, the
+/// `content-type` that the core adds and the body bytes. The sender adds no
+/// `content-type` of its own. Control: POST.
+#[test]
+fn each_effect_method_sends_its_method_and_its_body_once() {
+    for method in EFFECTS {
+        let name = method.as_str();
+        let server = Server::start_with_bodies(Reply::bytes(answer("200 OK", "", OK)));
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let policy = effect_policy(&[&item], &EFFECTS);
+        let main = entry(&format!(
+            "url: '{item}/x', method: {name}, body: {{v: abc}}"
+        ));
+        let request = request(&main, &policy);
+        let response = Fetcher::new(policy, &[]).unwrap().send(&request, soon());
+        assert_eq!(http(&response), Some((200, OK)), "{name}");
+        let seen = server.stop();
+        assert_eq!(seen.connections, 1, "{name}: one request");
+        let head = seen.heads[0].to_ascii_lowercase();
+        let start = format!("{} /x http/1.1\r\n", name.to_ascii_lowercase());
+        assert!(head.starts_with(&start), "{name}: {head}");
+        assert_eq!(
+            head.matches("\r\ncontent-type: ").count(),
+            1,
+            "{name}: {head}"
+        );
+        for line in [
+            "\r\ncontent-type: application/json\r\n",
+            "\r\ncontent-length: 11\r\n",
+        ] {
+            assert!(head.contains(line), "{name}: {line}: {head}");
+        }
+        assert!(head.ends_with("\r\n\r\n{\"v\":\"abc\"}"), "{name}: {head}");
+    }
+}
+
+/// An effect request with no body sends no `content-type`. POST, PUT and PATCH send an
+/// empty body with a length of zero; DELETE and OPTIONS send no body and no length.
+#[test]
+fn an_effect_request_with_no_body_sends_no_content_type() {
+    for (method, length) in [
+        (Method::Post, true),
+        (Method::Put, true),
+        (Method::Patch, true),
+        (Method::Delete, false),
+        (Method::Options, false),
+    ] {
+        let name = method.as_str();
+        let server = Server::start_with_bodies(Reply::bytes(answer("200 OK", "", OK)));
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let policy = effect_policy(&[&item], &EFFECTS);
+        let request = request(&entry(&format!("url: '{item}/x', method: {name}")), &policy);
+        let response = Fetcher::new(policy, &[]).unwrap().send(&request, soon());
+        assert_eq!(http(&response), Some((200, OK)), "{name}");
+        let seen = server.stop();
+        assert_eq!(seen.connections, 1, "{name}: one request");
+        let head = seen.heads[0].to_ascii_lowercase();
+        assert!(
+            head.starts_with(&name.to_ascii_lowercase()),
+            "{name}: {head}"
+        );
+        assert!(!head.contains("content-type"), "{name}: {head}");
+        assert_eq!(
+            head.contains("\r\ncontent-length: 0\r\n"),
+            length,
+            "{name}: {head}"
+        );
+        assert!(head.ends_with("\r\n\r\n"), "{name}: {head}");
+    }
+}
+
+/// TP-133: a sender whose method grant does not allow a method refuses it before the
+/// name lookup and the connection: a sender with no POST in its grant, and a sender of a
+/// repeated build without the separate grant. The response is the method refusal, and
+/// the next step fails with `mds::network_denied` at the `method` check. Control: a
+/// sender with the policy of the step compile sends the same request once.
+#[test]
+fn a_sender_without_the_method_grant_refuses_before_any_lookup_or_connection() {
+    let server = Server::start_with_bodies(Reply::bytes(answer("200 OK", "", OK)));
+    let port = server.port();
+    let origin = format!("http://api.test:{port}");
+    let address = format!("127.0.0.1:{port}");
+    let step_policy = effect_policy(&[&origin, &address], &[Method::Post]);
+    let main = entry(&format!(
+        "url: '{origin}/x', method: POST, body: {{v: abc}}"
+    ));
+    let ctx = common::context(&step_policy);
+    let post = request(&main, &step_policy);
+
+    let (lookup, calls) = Scripted::new(&[&["127.0.0.1"]]);
+    let control = Fetcher::new(Arc::clone(&step_policy), &[])
+        .unwrap()
+        .with_lookup(lookup)
+        .send(&post, soon());
+    assert_eq!(http(&control), Some((200, OK)), "control: the sender sends");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "control: one lookup");
+
+    let no_grant = policy(&[&origin, &address]);
+    let repeated =
+        Arc::new(Arc::unwrap_or_clone(Arc::clone(&step_policy)).for_repeated_build(false));
+    for (case, sender_policy) in [("no grant", no_grant), ("repeated build", repeated)] {
+        let (lookup, calls) = Scripted::new(&[&["127.0.0.1"]]);
+        let response = Fetcher::new(sender_policy, &[])
+            .unwrap()
+            .with_lookup(lookup)
+            .send(&post, soon());
+        assert_eq!(
+            failure(&response),
+            Some(TransportFailure::MethodRefused),
+            "{case}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{case}: no lookup");
+        let state = FetchState::new()
+            .with_response(post.id(), response)
+            .unwrap();
+        let error = try_step(&main, &ctx, &state).unwrap_err();
+        assert_eq!(error.serialize().code, "mds::network_denied", "{case}");
+        assert!(
+            error
+                .to_string()
+                .ends_with("method: the sender refuses a method that its own grant does not allow"),
+            "{case}: {error}"
+        );
+    }
+    assert_eq!(server.stop().connections, 1, "only the control connects");
+}
+
+/// TP-132: an effect request follows no redirect. A POST answered with a 302 gets one
+/// request, nothing goes to the location, and the compile fails with the status.
+/// Control: a GET answered with the same 302 follows it once.
+#[test]
+fn an_effect_request_follows_no_redirect() {
+    for (fields, connections) in [("", 2), (", method: POST, body: {v: abc}", 1)] {
+        let server = Server::start_with(|mut stream, stop| {
+            let (head, _) = read_request(&mut stream).ok()?;
+            let port = stream.local_addr().ok()?.port();
+            let reply = if head.contains(" /x ") {
+                let location = format!("Location: http://127.0.0.1:{port}/next\r\n");
+                answer("302 Found", &location, b"")
+            } else {
+                answer("200 OK", "", OK)
+            };
+            reply_on(&mut stream, &Reply::bytes(reply), stop);
+            Some(head)
+        });
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let policy = effect_policy(&[&item], &[Method::Post]);
+        let main = entry(&format!("url: '{item}/x'{fields}"));
+        let run = Driver::new(common::context(&policy), Fetcher::new(policy, &[]).unwrap());
+        let result = run.drive(|ctx, state| try_step(&main, ctx, state));
+        let seen = server.stop();
+        assert_eq!(seen.connections, connections, "{fields}: {:?}", seen.heads);
+        if connections == 2 {
+            assert!(
+                result.unwrap().into_markdown().unwrap().ends_with("1\n"),
+                "control: the GET follows the redirect"
+            );
+            assert!(seen.heads[1].starts_with("GET /next "), "{:?}", seen.heads);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.serialize().code, "mds::network");
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("the server answered with HTTP status 302"),
+                "{error}"
+            );
+            assert!(seen.heads[0].starts_with("POST /x "), "{:?}", seen.heads);
+        }
+    }
 }

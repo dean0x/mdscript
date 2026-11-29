@@ -13,8 +13,17 @@
 //!   gets no lookup and no connection, and its response is
 //!   [`mds::TransportFailure::OriginRefused`]. So a sender with a narrower policy than
 //!   the step compiles sends nothing that its own policy refuses.
+//! - It checks the method of each request against its own method grant with
+//!   [`mds::NetworkPolicy::check_method`] after the origin and before the name lookup.
+//!   A refused method gets no lookup and no connection, and its response is
+//!   [`mds::TransportFailure::MethodRefused`].
+//! - It sends the body that the core built: POST, PUT and PATCH always send one (an
+//!   empty one when the request has none), and DELETE and OPTIONS send one only when
+//!   the request has one. The core adds the `content-type` of a body; the sender adds
+//!   none.
 //! - It follows no redirect. A redirect answer goes back to the core, which checks
-//!   each hop.
+//!   each hop. An effect request follows none.
+//! - It sends each request once, with no retry.
 //! - It uses no proxy. The agent has no proxy setting, and its connector chain has no
 //!   proxy connector, so a proxy environment variable has no effect.
 //! - It looks up a host name once per request, checks every address of the answer with
