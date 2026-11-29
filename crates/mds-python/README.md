@@ -12,9 +12,9 @@ pip install markdown-script
 > **Not yet on PyPI** — the `markdown-script` name registration and PyPI publishing are
 > tracked in [#292] (rename + registration) and [#132] (wheel matrix + PyPI publishing
 > pipeline). For now, build from source: `pip install ./crates/mds-python` (or `maturin
-> build -m crates/mds-python/Cargo.toml` to produce a wheel), with a Rust toolchain and
-> `python3` on `PATH`. Once published, wheels ship as `cp311-abi3` (CPython 3.11+, one
-> wheel per platform).
+> build -m crates/mds-python/Cargo.toml` to produce a wheel), with a Rust toolchain, a C
+> compiler (for the TLS code of the network sender) and `python3` on `PATH`. Once published,
+> wheels ship as `cp311-abi3` (CPython 3.11+, one wheel per platform).
 
 [#292]: https://github.com/dean0x/mdscript/issues/292
 [#132]: https://github.com/dean0x/mdscript/issues/132
@@ -50,9 +50,10 @@ keyword-only; `scan_imports` takes its argument positionally.
 
 | Function | Signature |
 |----------|-----------|
-| `compile` | `compile(source, *, vars=None, base_path=None, source_map=False, sources_content=False) -> CompileResult` |
-| `compile_file` | `compile_file(path, *, vars=None, source_map=False, sources_content=False) -> CompileResult` |
-| `compile_virtual` | `compile_virtual(modules, entry, *, vars=None, source_map=False, sources_content=False) -> CompileResult` |
+| `compile` | `compile(source, *, vars=None, base_path=None, network=None, source_map=False, sources_content=False) -> CompileResult` |
+| `compile_file` | `compile_file(path, *, vars=None, network=None, source_map=False, sources_content=False) -> CompileResult` |
+| `compile_virtual` | `compile_virtual(modules, entry, *, vars=None, network=None, source_map=False, sources_content=False) -> CompileResult` |
+| `compile_step` | `compile_step(source, *, vars=None, base_path=None, network, state=None, source_map=False, sources_content=False) -> Step` |
 | `check` | `check(source, *, vars=None, base_path=None) -> CheckResult` |
 | `check_file` | `check_file(path, *, vars=None) -> CheckResult` |
 | `check_virtual` | `check_virtual(modules, entry, *, vars=None) -> CheckResult` |
@@ -84,6 +85,33 @@ keyword-only; `scan_imports` takes its argument positionally.
   **`files[].file` key:** `lint()` sets this to `"input.mds"` (string-source); `lint_file()` sets it to
   the file's path; `lint_virtual()` sets it to the caller-supplied entry key. The CLI additionally
   relabels stdin input as `"<stdin>"` — this asymmetry does not apply to the Python binding.
+
+### URL data entries (`network=`)
+
+`network` is the network grant: `{"allow": [...], "allow_imports": bool, "secrets": {...}}`.
+`allow` holds 1 to 64 allow items, such as `"api.example"` or `"http://127.0.0.1:8080"`.
+`allow_imports` is the opt-in for a URL entry of an imported module, `False` when absent.
+`secrets` holds at most 16 host secrets, `{"NAME": {"value": ..., "origin": ...}}`. Without
+`network`, nothing is sent, and a URL entry with no runtime value raises
+`MdsError(code="mds::network_denied")`.
+
+- `compile`, `compile_file` and `compile_virtual` with `network=` send the requests and
+  compile again until the result is done. They make a new run key for each call, so
+  `network` has no `run_key` there. The GIL is released for the whole request loop.
+- `compile_step` runs one step: the start, or a resume with `state`, the fetch state
+  `{"responses": {<request ID>: <response>}}`. `network` is required and holds `run_key`: 64
+  lower-case hex digits. Make one random key for each compile, keep it for every step of that
+  compile, and never log it or show it. A `need` step gives the `Request` objects that your
+  code sends. Add each response under its request ID, and call again with the same arguments
+  until the step is `done`.
+- `Step`, `Request` and `RequestHeader` are frozen, and Python code can not make them.
+  `repr` of a `Request` shows its template form only (`id`, `method`, `template`, `origin`).
+  `url` and `headers` are for the code that sends the request. A secret header has the secret
+  name and the prefix, never the value.
+- `check`, `lint`, `scan_imports` and their file and virtual forms refuse the `network`
+  keyword. The binding has no TLS root option and reads no `mds.json` file.
+
+The fetch state form and the other rules are in spec §4.12 "Binding hosts".
 
 ### Result objects
 
