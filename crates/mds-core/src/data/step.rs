@@ -385,6 +385,14 @@ impl StepCtx {
     /// The outcome of a compile that ended with `pending` data. A response that the
     /// compile did not use fails, so a host cannot give a value for a request that the
     /// core did not derive.
+    ///
+    /// The effect requests (the methods of [`Method::is_effect`]) are a sub-level: when
+    /// the compile needs any other request, the outcome holds those only, in derive order,
+    /// and the effect requests stay pending. Else it holds the effect requests in derive
+    /// order. So the host sends an effect request only in a round with no other request,
+    /// and a failed answer of an earlier round fails the compile before the effect request
+    /// goes out. Each round still needs at least one new request, so the round bound of a
+    /// compile stays `MAX_REQUESTS_PER_COMPILE` plus one.
     pub(crate) fn finish(self, pending: bool) -> Result<Outcome, MdsError> {
         if self.responses.keys().any(|id| !self.consumed.contains(id)) {
             return Err(MdsError::invalid_options(
@@ -393,7 +401,17 @@ impl StepCtx {
         }
         match (pending, self.needed.is_empty()) {
             (false, true) => Ok(Outcome::Done(self.remote)),
-            (true, false) => Ok(Outcome::Need(self.needed.into_values().collect())),
+            (true, false) => {
+                let (effects, others): (Vec<Request>, Vec<Request>) = self
+                    .needed
+                    .into_values()
+                    .partition(|request| request.method().is_effect());
+                Ok(Outcome::Need(if others.is_empty() {
+                    effects
+                } else {
+                    others
+                }))
+            }
             // Pending data with no request, or a request with no pending entry.
             _ => Err(MdsError::internal()),
         }
@@ -723,6 +741,10 @@ fn reference<'s>(
 /// `MAX_REDIRECTS` hops. Each hop is a new request with its own ID and checks. With the
 /// envelope, the final answer binds as `{status, headers, body}` for any status from
 /// 200 to 599; without it, a status that is not 2xx fails.
+///
+/// An effect request follows no redirect: the server already acted on it, so the core
+/// never starts a second request for it. Its redirect answer binds as the envelope, or
+/// fails as a status that is not 2xx.
 fn follow(
     mut request: Request,
     shape: Shape,
@@ -780,7 +802,7 @@ fn follow(
             return Err(label.network(TransportFailure::BodyTooLarge.kind()));
         }
         let bound = match status {
-            301 | 302 | 303 | 307 | 308 => {
+            301 | 302 | 303 | 307 | 308 if !request.method().is_effect() => {
                 let next = redirect(&request, shape.accept, headers, hop, &label, ctx, mem)?;
                 let origin = next.url().origin();
                 mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;

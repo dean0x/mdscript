@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use super::encode::{check_header_value, encode_path_segment, encode_query, EncodeRefusal};
 use super::encode_tests::{vectors, Vector};
 use super::policy::{AllowItem, NetworkPolicy, Secret, SecretValue};
-use super::request::{HeaderValue, Request, RequestId, RunKey};
+use super::request::{HeaderValue, Method, Request, RequestId, RunKey};
 use super::step::{FetchState, Outcome, RemoteInput, Response, StepCtx, TransportFailure};
 use super::{convert, Accept, DataInput, DataLabel};
 use crate::evaluator::budget::MemBudget;
@@ -1431,6 +1431,161 @@ fn each_redirect_status_runs_the_hop_checks() {
             "{err}"
         );
     }
+}
+
+/// A policy for `a.example` with the method grant of `methods`.
+fn granted(methods: &[Method]) -> NetworkPolicy {
+    policy(&["a.example"])
+        .with_methods(methods.to_vec())
+        .unwrap()
+}
+
+/// TP-102 (core part): an effect request waits for every other request. A level with a
+/// POST and a GET gives a need with the GET only, though the POST comes first in derive
+/// order. A failed GET answer fails the next step, so no need holds the POST. Control: a
+/// 200 GET answer gives a need with the POST only, and its answer completes the compile.
+#[test]
+fn an_effect_request_waits_for_every_other_request() {
+    let main = "---\ndata:\n  write: {url: 'https://a.example/write', method: POST}\n  read: https://a.example/read\n---\n{{read.n}} {{write.n}}\n";
+    let files = [("main.mds", main)];
+    let net = granted(&[Method::Post]);
+    let (result, derived) = run_round(&files, &Runtime::new(), &net, &Responses::new());
+    assert_eq!(
+        urls(&derived),
+        ["https://a.example/write", "https://a.example/read"]
+    );
+    let first = need(result);
+    assert_eq!(urls(&first), ["https://a.example/read"]);
+
+    let mut failed = Responses::new();
+    answer(
+        &first,
+        &mut failed,
+        &[(
+            "https://a.example/read",
+            Response::failed(TransportFailure::Timeout),
+        )],
+    );
+    let err = run_step(&files, &Runtime::new(), &net, &failed).unwrap_err();
+    assert_eq!(code(&err), "mds::network");
+    assert!(err.to_string().contains(r#"entry "read", URL"#), "{err}");
+
+    let mut responses = Responses::new();
+    answer(
+        &first,
+        &mut responses,
+        &[("https://a.example/read", ok(r#"{"n": 1}"#))],
+    );
+    let second = need(run_step(&files, &Runtime::new(), &net, &responses));
+    assert_eq!(urls(&second), ["https://a.example/write"]);
+    assert_eq!(second[0].method(), Method::Post);
+    answer(
+        &second,
+        &mut responses,
+        &[("https://a.example/write", ok(r#"{"n": 2}"#))],
+    );
+    let text = done(run_step(&files, &Runtime::new(), &net, &responses));
+    assert!(text.ends_with("1 2\n"), "{text:?}");
+}
+
+/// TP-132 (core part): an effect request follows no redirect. Each redirect status of a
+/// POST answer fails as a status that is not 2xx, or binds as the envelope, and the core
+/// derives no next request. Control: the same answer to a GET gives the next hop request.
+#[test]
+fn an_effect_request_follows_no_redirect() {
+    let net = granted(&[Method::Post]);
+    let plain = "---\ndata:\n  a: {url: 'https://a.example/x', method: POST}\n---\n{{a}}\n";
+    let envelope = "---\ndata:\n  a: {url: 'https://a.example/x', method: POST, envelope: true}\n---\n{{a.status}}\n";
+    let get = "---\ndata:\n  a: https://a.example/x\n---\n{{a}}\n";
+    let moved_to = |status| {
+        Response::http(
+            status,
+            vec![("Location".into(), b"https://a.example/next".to_vec())],
+            b"1".to_vec(),
+        )
+    };
+    let second_round = |main: &str, status| {
+        let files = [("main.mds", main)];
+        let first = need(run_step(&files, &Runtime::new(), &net, &Responses::new()));
+        let mut responses = Responses::new();
+        answer(
+            &first,
+            &mut responses,
+            &[("https://a.example/x", moved_to(status))],
+        );
+        run_round(&files, &Runtime::new(), &net, &responses)
+    };
+    for status in [301, 302, 303, 307, 308] {
+        let (result, derived) = second_round(plain, status);
+        assert!(derived.is_empty(), "{status}");
+        let err = result.unwrap_err();
+        assert_eq!(code(&err), "mds::network", "{status}");
+        assert!(
+            err.to_string()
+                .ends_with(&format!("the server answered with HTTP status {status}")),
+            "{err}"
+        );
+
+        let (result, derived) = second_round(envelope, status);
+        assert!(derived.is_empty(), "{status}");
+        assert!(done(result).ends_with(&format!("{status}\n")), "{status}");
+
+        let (result, derived) = second_round(get, status);
+        assert_eq!(urls(&derived), ["https://a.example/next"], "{status}");
+        assert_eq!(urls(&need(result)), ["https://a.example/next"], "{status}");
+    }
+}
+
+/// A compile of 64 requests in 4 levels, each level with one GET and 15 POST requests
+/// that read the GET of the level before, ends within the round bound: one round for
+/// each GET, one round for all 60 effect requests, then the finished compile. Each need
+/// holds effect requests only when it holds no other request.
+#[test]
+fn sixty_four_requests_with_effect_requests_stay_within_the_round_bound() {
+    let mut main = String::from("---\ndata:\n");
+    for level in 0..4 {
+        let after = match level {
+            0 => String::new(),
+            _ => format!("/{{{{g{}.n}}}}", level - 1),
+        };
+        main.push_str(&format!("  g{level}: https://a.example/g{level}{after}\n"));
+        for index in 0..15 {
+            main.push_str(&format!(
+                "  e{level}x{index}: {{url: 'https://a.example/e{level}x{index}{after}', method: POST}}\n"
+            ));
+        }
+    }
+    main.push_str("---\n");
+    let files = [("main.mds", main.as_str())];
+    let net = granted(&[Method::Post]);
+    let mut responses = Responses::new();
+    let mut rounds = Vec::new();
+    let mut finished = false;
+    for _ in 0..=MAX_REQUESTS_PER_COMPILE {
+        match run_step(&files, &Runtime::new(), &net, &responses).unwrap() {
+            (_, Outcome::Done(_)) => {
+                finished = true;
+                break;
+            }
+            (_, Outcome::Need(requests)) => {
+                let effects = requests
+                    .iter()
+                    .filter(|request| request.method().is_effect())
+                    .count();
+                assert!(
+                    effects == 0 || effects == requests.len(),
+                    "a need mixes effect requests with other requests"
+                );
+                rounds.push((requests.len(), effects));
+                for request in requests {
+                    responses.insert(request.id(), ok(r#"{"n": 1}"#));
+                }
+            }
+        }
+    }
+    assert!(finished, "the compile ends within the round bound");
+    assert_eq!(rounds, [(1, 0), (1, 0), (1, 0), (1, 0), (60, 60)]);
+    assert_eq!(responses.len(), MAX_REQUESTS_PER_COMPILE);
 }
 
 /// The names that only the step engine may use. A use outside the engine files links
