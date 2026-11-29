@@ -287,10 +287,11 @@ pub(crate) fn drive(
 ) -> Result<mds::CompileResult, MdsError> {
     // With no host root, the sender setup does not fail.
     let fetcher = Fetcher::new(Arc::new(policy.clone()), &[]).map_err(|_| MdsError::Internal)?;
-    let key = mds_fetch::run_key().map_err(|reason| MdsError::Io {
-        message: format!("cannot start the network sender: {reason}"),
-    })?;
-    Driver::new(FetchContext::new(policy, key), fetcher).drive(step)
+    Driver::for_new_run(policy, fetcher)
+        .map_err(|reason| MdsError::Io {
+            message: format!("cannot start the network sender: {reason}"),
+        })?
+        .drive(step)
 }
 
 // ── compile_step ────────────────────────────────────────────────────────────────

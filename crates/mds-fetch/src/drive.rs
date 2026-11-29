@@ -12,12 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mds::{
-    CompileResult, FetchContext, FetchState, MdsError, Request, Response, Step, TransportFailure,
-    COMPILE_DEADLINE, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_COMPILE, MAX_REQUESTS_PER_RUN,
-    MAX_RESPONSE_BYTES,
+    CompileResult, FetchContext, FetchState, MdsError, NetworkPolicy, Request, Response, Step,
+    TransportFailure, COMPILE_DEADLINE, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_COMPILE,
+    MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
 
-use crate::Fetcher;
+use crate::{run_key, Fetcher, SetupError};
 
 /// The driver of the step compiles of one run: the network grant of the run (the policy
 /// and the per-run key), the sender, the count of the requests that the run sent, and
@@ -26,7 +26,8 @@ use crate::Fetcher;
 /// Give the sender the same policy as the context, or a narrower one: the sender refuses
 /// an origin that its own policy does not allow.
 ///
-/// This type is `#[non_exhaustive]`: obtain values from [`Driver::new`].
+/// This type is `#[non_exhaustive]`: obtain values from [`Driver::for_new_run`] or
+/// [`Driver::new`].
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct Driver {
@@ -38,6 +39,17 @@ pub struct Driver {
 }
 
 impl Driver {
+    /// Start a run with `policy`, `fetcher` and a new key from the system random source.
+    /// The driver keeps the same key for all steps and compiles in this run.
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError::Random`] when the random source fails.
+    #[must_use = "the driver is required to start a run"]
+    pub fn for_new_run(policy: NetworkPolicy, fetcher: Fetcher) -> Result<Self, SetupError> {
+        Ok(Self::new(FetchContext::new(policy, run_key()?), fetcher))
+    }
+
     /// The driver of a run with the grant `ctx` and the sender `fetcher`. The compile
     /// deadline is [`COMPILE_DEADLINE`], and no request of the run is counted yet.
     #[must_use]
@@ -101,21 +113,24 @@ impl Driver {
     }
 
     /// Count `count` more requests of the run before they are sent. Past the run cap of
-    /// [`MAX_REQUESTS_PER_RUN`], the round sends nothing and fails. A host that sends a
-    /// round itself with [`send_round`] counts the round here first.
+    /// [`MAX_REQUESTS_PER_RUN`], the round sends nothing and the count stays the same.
+    /// A host that sends a round itself with [`send_round`] counts the round here first.
     ///
     /// # Errors
     ///
     /// `mds::resource_limit` when the run would send more than [`MAX_REQUESTS_PER_RUN`]
     /// requests.
     pub fn reserve(&self, count: usize) -> Result<(), MdsError> {
-        let before = self.sent.fetch_add(count, Ordering::SeqCst);
-        if before.saturating_add(count) > MAX_REQUESTS_PER_RUN {
-            return Err(MdsError::ResourceLimit {
+        self.sent
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |before| {
+                before
+                    .checked_add(count)
+                    .filter(|&total| total <= MAX_REQUESTS_PER_RUN)
+            })
+            .map(|_| ())
+            .map_err(|_| MdsError::ResourceLimit {
                 message: format!("one run sends at most {MAX_REQUESTS_PER_RUN} requests"),
-            });
-        }
-        Ok(())
+            })
     }
 }
 

@@ -4,13 +4,15 @@
 
 mod common;
 
+use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
 
-use common::{answer, context, policy, read_head, reply_on, Reply, Server};
+use common::{answer, context, policy, read_head, reply_on, try_step, Reply, Scripted, Server};
 use mds::{
-    CompileOptions, FetchState, MdsError, Step, TransportFailure, MAX_PARALLEL_SENDS,
-    MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
+    AllowItem, CompileOptions, FetchState, HeaderValue, MdsError, NetworkPolicy, Secret,
+    SecretValue, Step, TransportFailure, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_RUN,
+    MAX_RESPONSE_BYTES,
 };
 use mds_fetch::{add_group, body_share, Driver, Fetcher};
 
@@ -39,6 +41,113 @@ fn the_run_cap_refuses_request_513() {
     assert!(
         error.to_string().contains("at most 512 requests"),
         "{error}"
+    );
+}
+
+#[test]
+fn a_refused_reservation_leaves_capacity_for_a_smaller_round() {
+    let run = driver(&["api.example"]);
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN - 1).is_ok());
+    assert!(run.reserve(2).is_err());
+    assert!(run.reserve(1).is_ok(), "the last slot must remain free");
+    assert!(run.reserve(1).is_err());
+}
+
+#[test]
+fn an_overflowing_reservation_does_not_wrap_the_count() {
+    let run = driver(&["api.example"]);
+    assert!(run.reserve(1).is_ok());
+    assert!(run.reserve(usize::MAX).is_err());
+    assert!(
+        run.reserve(MAX_REQUESTS_PER_RUN).is_err(),
+        "the first slot must stay in use"
+    );
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN - 1).is_ok());
+    assert!(run.reserve(1).is_err());
+}
+
+#[test]
+fn only_one_thread_can_reserve_the_last_slot() {
+    let run = driver(&["api.example"]);
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN - 1).is_ok());
+    let start = Barrier::new(2);
+    let reserve = || {
+        start.wait();
+        run.reserve(1).is_ok()
+    };
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(reserve);
+        let second = reserve();
+        (first.join().unwrap(), second)
+    });
+    assert!(first ^ second, "exactly one reservation must pass");
+}
+
+#[test]
+fn fresh_runs_change_only_the_secret_request_id() {
+    let item = AllowItem::parse("api.test").unwrap();
+    let value = SecretValue::new("fixture-value".into()).unwrap();
+    let secret = Secret::new("token", value, item.origin()).unwrap();
+    let policy = NetworkPolicy::new(vec![item])
+        .unwrap()
+        .with_secret(secret)
+        .unwrap();
+    let source = "---\ndata:\n  plain: https://api.test/plain\n  secret:\n    url: https://api.test/secret\n    headers: {Authorization: {secret: token, prefix: 'Bearer '}}\n---\n{{plain}} {{secret}}\n";
+    let new_run = || {
+        // The first round gets no address and opens no connection.
+        let (lookup, _) = Scripted::new(&[&[]]);
+        let fetcher = Fetcher::new(policy.clone().into(), &[])
+            .unwrap()
+            .with_lookup(lookup);
+        Driver::for_new_run(policy.clone(), fetcher).expect("the driver must start")
+    };
+    let observe = |run: Driver| {
+        let mut ids = Vec::with_capacity(2);
+        let result = run.drive(|ctx, state| {
+            // Use the start state again so both IDs are visible on the second step.
+            let Ok(Step::Need(requests)) = try_step(source, ctx, &FetchState::new()) else {
+                panic!("the fixture must need both requests");
+            };
+            let [plain, secret] = requests.as_slice() else {
+                panic!("the fixture must need exactly two requests");
+            };
+            assert!(
+                plain.headers().is_empty(),
+                "the first request must be plain"
+            );
+            assert!(
+                secret
+                    .headers()
+                    .iter()
+                    .any(|header| matches!(header.value(), HeaderValue::Secret { .. })),
+                "the second request must have a secret header"
+            );
+            ids.push((plain.id(), secret.id()));
+            if state.is_empty() {
+                Ok(Step::Need(requests))
+            } else {
+                Err(MdsError::Internal)
+            }
+        });
+        let [first, second] = ids.as_slice() else {
+            panic!("the driver must call two steps");
+        };
+        assert!(
+            matches!(result, Err(MdsError::Internal)),
+            "the probe must stop the second step"
+        );
+        assert!(first == second, "both IDs must stay the same in one run");
+        *first
+    };
+    let (plain_a, secret_a) = observe(new_run());
+    let (plain_b, secret_b) = observe(new_run());
+    assert!(
+        plain_a == plain_b,
+        "the plain request ID must stay the same across runs"
+    );
+    assert!(
+        secret_a != secret_b,
+        "a fresh run must change the secret request ID"
     );
 }
 

@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, FetchContext, MdsError, NarrowError, NativeFs,
-    NetworkPolicy, Secret, SecretValue, Value,
+    AllowItem, CompileOptions, CompileResult, MdsError, NarrowError, NativeFs, NetworkPolicy,
+    Secret, SecretValue, Value,
 };
 use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
@@ -55,7 +55,7 @@ impl NetRun {
     ///
     /// `mds::invalid_options` for a flag or a `network` key that the narrowing rule
     /// refuses, and `mds::io` or `mds::resource_limit` for a root file that can not be
-    /// read.
+    /// read. `mds::io` when the system random source fails.
     pub(crate) fn from_flags(
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
@@ -66,12 +66,14 @@ impl NetRun {
         let (roots, owners) = read_roots(&flags.tls_roots)?;
         let fetcher = Fetcher::new(Arc::new(policy.clone()), &roots)
             .map_err(|reason| root_error(&flags.tls_roots, &owners, reason))?;
-        let key = mds_fetch::run_key().map_err(|reason| MdsError::Io {
+        Self::new(policy, fetcher).map(Some)
+    }
+
+    fn new(policy: NetworkPolicy, fetcher: Fetcher) -> Result<Self, MdsError> {
+        let driver = Driver::for_new_run(policy, fetcher).map_err(|reason| MdsError::Io {
             message: format!("cannot start the network sender: {reason}"),
         })?;
-        Ok(Some(Self {
-            driver: Driver::new(FetchContext::new(policy, key), fetcher),
-        }))
+        Ok(Self { driver })
     }
 }
 
@@ -350,6 +352,62 @@ mod tests {
         assert!(
             control.unwrap().is_some(),
             "control: the flag opens the network"
+        );
+    }
+
+    #[test]
+    fn two_cli_runs_get_distinct_secret_request_ids() {
+        let item = AllowItem::parse("api.test").unwrap();
+        let secret = Secret::new(
+            "token",
+            SecretValue::new("fixture-value".into()).unwrap(),
+            item.origin(),
+        )
+        .unwrap();
+        let policy = NetworkPolicy::new(vec![item])
+            .unwrap()
+            .with_secret(secret)
+            .unwrap();
+        let source = "---\ndata:\n  item: {url: 'https://api.test/item', headers: {Authorization: {secret: token, prefix: 'Bearer '}}}\n---\n{{item}}\n";
+        let new_run = || {
+            let fetcher = Fetcher::new(Arc::new(policy.clone()), &[]).unwrap();
+            NetRun::new(policy.clone(), fetcher).expect("the CLI run must start")
+        };
+        let request_id = |run: &NetRun| {
+            let mut id = None;
+            let result = run.driver.drive(|ctx, state| {
+                let Ok(mds::Step::Need(requests)) = mds::compile_step_str(
+                    source,
+                    None,
+                    None,
+                    CompileOptions::default(),
+                    ctx,
+                    state,
+                ) else {
+                    panic!("the fixture must need a request");
+                };
+                let [request] = requests.as_slice() else {
+                    panic!("the fixture must need exactly one request");
+                };
+                id = Some(request.id());
+                Err(MdsError::Internal)
+            });
+            assert!(
+                matches!(result, Err(MdsError::Internal)),
+                "the probe must stop before the send"
+            );
+            id.expect("the step must give an ID")
+        };
+        let first = new_run();
+        let second = new_run();
+        let id = request_id(&first);
+        assert!(
+            id == request_id(&first),
+            "one CLI run must keep its request ID"
+        );
+        assert!(
+            id != request_id(&second),
+            "each CLI run must have a distinct request ID"
         );
     }
 
