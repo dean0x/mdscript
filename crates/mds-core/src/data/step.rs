@@ -17,7 +17,9 @@
 //!
 //! - Error messages: [`request_label`] builds every message about a request
 //!   (`mds::network`, `mds::network_denied`, the redirect limit) from the module, the
-//!   entry, the URL as declared and the origin, through `request_location`. The help of
+//!   entry, the URL as declared and the origin, through `request_location`. The strict
+//!   origin refusal of [`check_reference_origins`] uses it too, and names no reference
+//!   and no value. The help of
 //!   a refusal is the fixed help of its check. A value error of a response names the
 //!   entry and never a key path (`DataLabel::error`), and an envelope error names the
 //!   field `headers` only. The body encoder (`encode::request_body`) names the module,
@@ -63,12 +65,12 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use super::decl::{is_sender_header, BodyTemplate, HeaderSource, RequestTemplate};
+use super::decl::{is_sender_header, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::encode::{self, FieldLabel, Target};
-use super::graph::Node;
+use super::graph::{Graph, Node};
 use super::policy::{
     HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, EFFECT_OUTSIDE_ENTRY_MODULE,
-    SENDER_METHOD_REFUSED, SENDER_REFUSED,
+    REFERENCE_ORIGIN_REFUSED, SENDER_METHOD_REFUSED, SENDER_REFUSED,
 };
 use super::request::RunKey;
 use super::request::{
@@ -79,7 +81,7 @@ use super::{convert, envelope, Accept, DataInput, DataLabel};
 use crate::error::request_location;
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::limits::{
-    MAX_HEADER_VALUE_BYTES, MAX_REDIRECTS, MAX_REQUESTS_PER_COMPILE,
+    MAX_DATA_REFS_PER_ENTRY, MAX_HEADER_VALUE_BYTES, MAX_REDIRECTS, MAX_REQUESTS_PER_COMPILE,
     MAX_RESPONSE_BODY_BYTES_PER_COMPILE, MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES,
     MAX_URL_BYTES,
 };
@@ -392,6 +394,11 @@ impl StepCtx {
         }
     }
 
+    /// The network policy of the compile, for the checks that read the declarations only.
+    pub(crate) fn policy(&self) -> &NetworkPolicy {
+        &self.policy
+    }
+
     /// The outcome of a compile that ended with `pending` data. A response that the
     /// compile did not use fails, so a host cannot give a value for a request that the
     /// core did not derive.
@@ -588,11 +595,7 @@ pub(crate) fn check_entry_module_rules(
     if entry_module {
         return Ok(());
     }
-    let has_secret = template
-        .headers
-        .iter()
-        .any(|header| matches!(header.value, HeaderSource::Secret { .. }));
-    if has_secret {
+    if template.sends_secret() {
         return Err(MdsError::data(
             node.module,
             Some(&node.entry.name),
@@ -607,6 +610,65 @@ pub(crate) fn check_entry_module_rules(
         return Err(
             request_label(node, template, &literal).refused(EFFECT_OUTSIDE_ENTRY_MODULE, None)
         );
+    }
+    Ok(())
+}
+
+/// The strict origin rule of the URL entry of `node` in `graph`. With the strict origin
+/// option of `policy`, a request with a secret header or an effect method fails with
+/// `mds::network_denied` at the reference origin check when a reference root is a value
+/// of the runtime layer (a replayed entry too) or a URL entry whose literal origin is
+/// not the literal origin of this entry. A frontmatter value and local data pass. Only
+/// direct references count. The rule reads the declarations and the runtime layer only,
+/// so a step compile runs it on every URL entry, replayed or not, before any read or
+/// send.
+pub(crate) fn check_reference_origins(
+    node: Node<'_>,
+    template: &RequestTemplate,
+    graph: &Graph<'_>,
+    runtime: &VarLayer,
+    policy: &NetworkPolicy,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if !policy.strict_origins() || !(template.sends_secret() || template.method.is_effect()) {
+        return Ok(());
+    }
+    // The declaration parser keeps at most this many references.
+    if template.refs.len() > MAX_DATA_REFS_PER_ENTRY {
+        return Err(MdsError::internal());
+    }
+    let mark = mem.mark();
+    let checked = reference_origins(node, template, graph, runtime, mem);
+    mem.release_to(mark);
+    checked
+}
+
+/// The body of [`check_reference_origins`], with its temporary bytes released by the
+/// caller.
+fn reference_origins(
+    node: Node<'_>,
+    template: &RequestTemplate,
+    graph: &Graph<'_>,
+    runtime: &VarLayer,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    let literal = literal_origin(&template.url, mem)?;
+    for path in &template.refs {
+        let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+        let refused = runtime.value(root).is_some()
+            || match graph.nodes().find(|other| other.entry.name == root) {
+                Some(other) => match &other.entry.source {
+                    Source::Url(other) => literal_origin(&other.url, mem)? != literal,
+                    Source::File(_) => false,
+                },
+                None => false,
+            };
+        if refused {
+            mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
+            return Err(
+                request_label(node, template, &literal).refused(REFERENCE_ORIGIN_REFUSED, None)
+            );
+        }
     }
     Ok(())
 }

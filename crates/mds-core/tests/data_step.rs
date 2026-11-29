@@ -6,7 +6,8 @@ use serde_json::{json, Map};
 
 use mds::{
     AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, Method, NativeFs,
-    NetworkPolicy, Request, RequestId, Response, RunKey, Step, TransportFailure, VirtualFs,
+    NetworkPolicy, Request, RequestId, Response, RunKey, Secret, SecretValue, Step,
+    TransportFailure, VirtualFs,
 };
 
 fn context(items: &[&str]) -> FetchContext {
@@ -672,4 +673,162 @@ fn a_method_refused_answer_is_denied_at_the_method_layer() {
 
     let result = done(step(EFFECT_MODULE, &ctx, &answered(&requests, r#""sent""#)));
     assert_eq!(result.into_markdown().unwrap(), "sent\n");
+}
+
+/// A context for `a.example` and `b.example` with the method grant of POST and DELETE and
+/// the host secret `KEY` for `https://a.example`, with the strict origin option when
+/// `strict` is true.
+fn strict_context(strict: bool) -> FetchContext {
+    let item = AllowItem::parse("a.example").unwrap();
+    let value = SecretValue::new("k1".to_owned()).unwrap();
+    let secret = Secret::new("KEY", value, item.origin()).unwrap();
+    let policy = NetworkPolicy::new(vec![item, AllowItem::parse("b.example").unwrap()])
+        .unwrap()
+        .with_methods(vec![Method::Post, Method::Delete])
+        .unwrap()
+        .with_secret(secret)
+        .unwrap()
+        .with_strict_origins(strict);
+    FetchContext::new(policy, RunKey::from_bytes([7; 32]))
+}
+
+/// The check and the reason of a refusal of the strict origin option.
+const STRICT_REFUSAL: &str = "reference-origin: a secret or effect request references a value of another origin or a runtime value";
+
+/// The help of a refusal of the strict origin option.
+const STRICT_HELP: &str = "move the value into the request from its own origin, or turn off the strict origin option of the host";
+
+/// A DELETE entry `b` on `https://b.example` that puts the `id` of the entry `a` of
+/// `https://a.example` in its path.
+const CROSS_ORIGIN: &str = "---\ndata:\n  a: https://a.example/a\n  b: {url: 'https://b.example/items/{{a.id}}', method: DELETE}\n---\n{{b}}\n";
+
+/// TP-104 (strict part): with the strict origin option, an effect request that uses a
+/// value of a URL entry of another origin fails at the reference origin check, before any
+/// request exists and also when the answer of that entry is in the state. A replayed
+/// entry of the same origin is a runtime value and fails too. The message shows no value.
+/// Controls: without the strict option the effect request gets the value; with the entry
+/// on the origin of the effect request, the strict option gives one need for each level.
+#[test]
+fn a_strict_effect_request_refuses_a_value_of_another_origin() {
+    const VALUE: &str = r#"{"id": "victim"}"#;
+    let open = strict_context(false);
+    let first = need(step(CROSS_ORIGIN, &open, &FetchState::new()));
+    assert_eq!(
+        first.len(),
+        1,
+        "control: the entry a needs its request first"
+    );
+    let answered_a = answered(&first, VALUE);
+    let second = need(step(CROSS_ORIGIN, &open, &answered_a));
+    assert_eq!(second.len(), 1, "control: the entry b needs its request");
+    assert_eq!(second[0].method(), Method::Delete);
+    assert_eq!(
+        second[0].url().path(),
+        "/items/victim",
+        "control: b holds the value"
+    );
+
+    let strict = strict_context(true);
+    let same_origin = CROSS_ORIGIN.replace("https://a.example/a", "https://b.example/a");
+    let replay = HashMap::from([(
+        "a".to_owned(),
+        mds::Value::Object(HashMap::from([(
+            "id".to_owned(),
+            mds::Value::from("victim"),
+        )])),
+    )]);
+    let rows = [
+        (
+            "first round",
+            step(CROSS_ORIGIN, &strict, &FetchState::new()),
+        ),
+        ("answer of a", step(CROSS_ORIGIN, &strict, &answered_a)),
+        (
+            "replayed",
+            step_files(&[("main.mds", &same_origin)], Some(replay), &strict),
+        ),
+    ];
+    for (label, result) in rows {
+        let err = result.unwrap_err();
+        let sinks = [err.to_string(), format!("{err:?}")];
+        for sink in &sinks {
+            assert!(
+                !sink.contains("victim"),
+                "{label}: the refusal shows no value"
+            );
+        }
+        assert_eq!(code(&err), "mds::network_denied", "{label}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                r#"network access denied for data entries: "main.mds", entry "b", URL "https://b.example/items/{{{{a.id}}}}", origin "https://b.example": {STRICT_REFUSAL}"#
+            ),
+            "{label}"
+        );
+        assert_eq!(
+            err.serialize().help.as_deref(),
+            Some(STRICT_HELP),
+            "{label}"
+        );
+    }
+
+    let first = need(step(&same_origin, &strict, &FetchState::new()));
+    assert_eq!(first.len(), 1, "control: same origin, the entry a first");
+    let second = need(step(&same_origin, &strict, &answered(&first, VALUE)));
+    assert_eq!(second.len(), 1, "control: same origin, then the entry b");
+    assert_eq!(second[0].method(), Method::Delete);
+    assert_eq!(second[0].url().path(), "/items/victim");
+}
+
+/// TP-140 (core part): with the strict origin option, a request with a secret header, an
+/// effect request and an effect request with a secret header each refuse a runtime
+/// value. Controls: without the strict option each row gives one need; with the strict
+/// option, a GET with no secret header can use the runtime value, and an effect request
+/// can use a frontmatter value.
+#[test]
+fn a_strict_secret_or_effect_request_refuses_a_runtime_value() {
+    const SECRET: &str = "headers: {X-Api-Key: {secret: KEY, prefix: ''}}";
+    let runtime = || Some(HashMap::from([("id".to_owned(), mds::Value::from("v1"))]));
+    let rows = [
+        ("secret", format!(", {SECRET}"), "", true),
+        ("effect", ", method: POST".to_owned(), "", true),
+        (
+            "secret effect",
+            format!(", method: POST, {SECRET}"),
+            "",
+            true,
+        ),
+        ("plain", String::new(), "", false),
+        (
+            "frontmatter",
+            ", method: POST".to_owned(),
+            "id: v1\n",
+            false,
+        ),
+    ];
+    for (label, tail, frontmatter, refused) in rows {
+        let main = format!(
+            "---\n{frontmatter}data:\n  a: {{url: 'https://a.example/x/{{{{id}}}}'{tail}}}\n---\n{{{{a}}}}\n"
+        );
+        let files = [("main.mds", main.as_str())];
+        let vars = || frontmatter.is_empty().then(runtime).flatten();
+        let open = need(step_files(&files, vars(), &strict_context(false)));
+        assert_eq!(open.len(), 1, "{label}: control without the strict option");
+        let result = step_files(&files, vars(), &strict_context(true));
+        if refused {
+            let err = result.unwrap_err();
+            assert_eq!(code(&err), "mds::network_denied", "{label}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    r#"network access denied for data entries: "main.mds", entry "a", URL "https://a.example/x/{{{{id}}}}", origin "https://a.example": {STRICT_REFUSAL}"#
+                ),
+                "{label}"
+            );
+        } else {
+            let requests = need(result);
+            assert_eq!(requests.len(), 1, "{label}: control with the strict option");
+            assert_eq!(requests[0].url().path(), "/x/v1", "{label}");
+        }
+    }
 }

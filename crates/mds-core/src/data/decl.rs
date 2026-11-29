@@ -59,6 +59,15 @@ pub(crate) struct RequestTemplate {
     pub(crate) refs: Vec<String>,
 }
 
+impl RequestTemplate {
+    /// A header of the request takes its value from a host secret.
+    pub(crate) fn sends_secret(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|header| matches!(header.value, HeaderSource::Secret { .. }))
+    }
+}
+
 /// The body of a request as declared. The encoder (`encode::request_body`) makes its
 /// bytes.
 #[derive(Debug, PartialEq, Eq)]

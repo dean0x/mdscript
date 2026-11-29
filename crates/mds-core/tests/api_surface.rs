@@ -3290,7 +3290,8 @@ fn wire_form_api_exists() {
 
 /// #405: the effect method API is reachable from the crate root: the seven methods and
 /// their names, the method grant and its errors, the repeated-build mark with its
-/// separate grant, the narrower method grant, the strict origin option, the method check
+/// separate grant, the narrower method grant, the strict origin option and the name of
+/// its check, the method check
 /// of a sender and its failure kind, and the method keys of the network option on each
 /// surface. A match on `Method` needs a wildcard arm, as a new method may be added.
 #[test]
@@ -3349,6 +3350,7 @@ fn effect_method_api_exists() {
     assert_eq!(refusal.layer(), mds::Layer::RepeatedBuild);
     assert_eq!(refusal.layer().name(), "repeated-build");
     assert!(check(&mark(policy.clone(), true), mds::Method::Post).is_ok());
+    assert_eq!(mds::Layer::ReferenceOrigin.name(), "reference-origin");
     assert_eq!(
         narrow(&policy, vec![mds::Method::Put]).unwrap_err(),
         mds::NarrowError::MethodNotAllowed { index: 0 }

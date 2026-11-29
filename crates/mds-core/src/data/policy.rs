@@ -41,12 +41,15 @@ pub enum Layer {
     Method,
     /// An effect method in a repeated build needs the separate grant of the host.
     RepeatedBuild,
+    /// With the strict origin option of the host, a request with a secret header or an
+    /// effect method references a runtime value or a URL entry of another origin.
+    ReferenceOrigin,
 }
 
 impl Layer {
     /// The check's name: `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
-    /// `secret-binding`, `transport-address`, `response-check`, `method` or
-    /// `repeated-build`.
+    /// `secret-binding`, `transport-address`, `response-check`, `method`,
+    /// `repeated-build` or `reference-origin`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -59,6 +62,7 @@ impl Layer {
             Layer::ResponseCheck => "response-check",
             Layer::Method => "method",
             Layer::RepeatedBuild => "repeated-build",
+            Layer::ReferenceOrigin => "reference-origin",
         }
     }
 }
@@ -95,6 +99,13 @@ pub(crate) const SENDER_METHOD_REFUSED: Refusal = Refusal::new(
 pub(crate) const EFFECT_OUTSIDE_ENTRY_MODULE: Refusal = Refusal::new(
     Layer::Method,
     "an effect method is allowed in the entry module only",
+);
+
+/// The refusal of the strict origin option: a request with a secret header or an effect
+/// method references a runtime value or a URL entry of another origin.
+pub(crate) const REFERENCE_ORIGIN_REFUSED: Refusal = Refusal::new(
+    Layer::ReferenceOrigin,
+    "a secret or effect request references a value of another origin or a runtime value",
 );
 
 /// The text of a method grant item that is not a method name.
@@ -433,12 +444,23 @@ impl NetworkPolicy {
     }
 
     /// Set the strict origin option. The option stays on: `false` does not clear it.
+    /// With the option, a request with a secret header or an effect method can reference
+    /// frontmatter values, local data and the URL entries of its own literal origin only.
+    /// A step compile refuses a reference to a runtime value (a replayed entry too) or to
+    /// a URL entry of another origin at the `reference-origin` check, before any read or
+    /// send. Only direct references count: a value that passes through an entry of the
+    /// same origin is not traced.
     #[must_use]
     pub fn with_strict_origins(self, strict: bool) -> Self {
         Self {
             strict: self.strict || strict,
             ..self
         }
+    }
+
+    /// The strict origin option is on ([`NetworkPolicy::with_strict_origins`]).
+    pub(crate) fn strict_origins(&self) -> bool {
+        self.strict
     }
 
     /// Set the import opt-in: a network entry of an imported module can then send.

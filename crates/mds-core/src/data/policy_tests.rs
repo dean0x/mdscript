@@ -565,6 +565,7 @@ fn layer_names_are_distinct_kebab_case_words() {
         Layer::ResponseCheck,
         Layer::Method,
         Layer::RepeatedBuild,
+        Layer::ReferenceOrigin,
     ]
     .map(Layer::name);
     assert_eq!(
@@ -579,6 +580,7 @@ fn layer_names_are_distinct_kebab_case_words() {
             "response-check",
             "method",
             "repeated-build",
+            "reference-origin",
         ]
     );
 }

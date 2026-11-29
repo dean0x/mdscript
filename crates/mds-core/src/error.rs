@@ -60,6 +60,9 @@ fn refusal_help(layer: crate::Layer) -> &'static str {
         Layer::RepeatedBuild => {
             "a build that compiles again sends an effect method only with the separate grant of the host for repeated builds"
         }
+        Layer::ReferenceOrigin => {
+            "move the value into the request from its own origin, or turn off the strict origin option of the host"
+        }
     }
 }
 

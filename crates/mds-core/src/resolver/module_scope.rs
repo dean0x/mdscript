@@ -322,7 +322,9 @@ impl ModuleCache {
             |count, graph, mem| {
                 count_data_entries(&mut data.entries, count)?;
                 // The role check reads these names, so a replayed entry keeps its source.
-                // Replay does not lift the entry-module rules, so check every URL entry.
+                // Replay does not lift the entry-module rules or the strict origin rule,
+                // so check every URL entry. Only a step compile has a policy; the lint
+                // rule `cross-origin-reference` covers the tooling roles.
                 let mut names = HashSet::new();
                 for node in graph.nodes() {
                     if let Source::Url(template) = &node.entry.source {
@@ -332,6 +334,16 @@ impl ModuleCache {
                             Some(node.position.0) == entry_key,
                             mem,
                         )?;
+                        if let Some(ctx) = &data.net {
+                            step::check_reference_origins(
+                                node,
+                                template,
+                                graph,
+                                runtime,
+                                ctx.policy(),
+                                mem,
+                            )?;
+                        }
                     }
                     let name = &node.entry.name;
                     mem.charge(
