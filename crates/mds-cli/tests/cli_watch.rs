@@ -12114,3 +12114,182 @@ fn watch_never_writes_over_a_data_file_its_entry_reads() {
         );
     }
 }
+
+// ── #405: the network stays off in `mds watch` ───────────────────────────────
+
+/// The first byte of the probe connection of [`connections_before_probe`]. No HTTP
+/// request starts with it.
+const PROBE: u8 = b'!';
+
+/// The most connections that [`connections_before_probe`] takes before the probe.
+const MAX_EARLIER_CONNECTIONS: usize = 16;
+
+/// A template with one POST entry `name` to the listener at `port`, which renders
+/// `{{name.n}}`.
+fn post_entry(port: u16, name: &str) -> String {
+    format!(
+        "---\ndata:\n  {name}:\n    url: \"http://127.0.0.1:{port}/u\"\n    method: POST\n    body: {{note: fixed}}\n---\n{{{{{name}.n}}}}\n"
+    )
+}
+
+/// Take one connection on `listener`, read its request (the head and the body), answer
+/// 200 with `{"n": 1}`, and give the request text.
+fn serve_one(listener: &std::net::TcpListener) -> String {
+    use std::io::Write as _;
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = common::read_request(&mut stream).unwrap();
+    let body = r#"{"n": 1}"#;
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(answer.as_bytes()).unwrap();
+    request
+}
+
+/// The connections that `listener` took before the probe connection that this call
+/// makes. The listener takes connections in the order they came, so the count holds
+/// each connection that a child made before the call; a connection that its child
+/// closed before the take counts too. The probe is the positive control: the count ends
+/// only when the listener takes it.
+fn connections_before_probe(listener: &std::net::TcpListener) -> usize {
+    use std::io::{Read as _, Write as _};
+    let port = listener.local_addr().unwrap().port();
+    let mut probe = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    probe.write_all(&[PROBE]).unwrap();
+    for earlier in 0..MAX_EARLIER_CONNECTIONS {
+        let Ok((mut stream, _)) = listener.accept() else {
+            continue;
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut first = [0u8; 1];
+        if matches!(stream.read(&mut first), Ok(1)) && first[0] == PROBE {
+            return earlier;
+        }
+    }
+    panic!("the probe connection did not come after {MAX_EARLIER_CONNECTIONS} connections");
+}
+
+/// [`connections_before_probe`] counts a connection that came before the probe, also
+/// one that its client closed first: the zero count of the watch test can fail.
+#[test]
+fn connections_before_probe_counts_an_earlier_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(connections_before_probe(&listener), 0, "the probe alone");
+    let port = listener.local_addr().unwrap().port();
+    drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+    assert_eq!(
+        connections_before_probe(&listener),
+        1,
+        "one closed connection"
+    );
+}
+
+/// `mds watch` keeps the network off, so it never sends an effect request (#405). A
+/// POST entry fails each compile of the session with `mds::network_denied`: the startup
+/// compile, and the rebuild of each of three saves, each save with a new entry name that
+/// its report names. The parser refuses `--allow-methods` on `mds watch` with exit 2,
+/// before any compile. Neither watch opens a connection to the listener. Test-side
+/// controls: `mds build` with the method grant sends the same POST once, and the count
+/// of connections takes the probe connection of the test.
+#[test]
+fn watch_never_sends_an_effect_request() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("main.mds");
+    std::fs::write(&src, post_entry(port, "u0")).unwrap();
+
+    let serve = listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || serve_one(&serve));
+    let allow = format!("http://127.0.0.1:{port}");
+    let out = mds_bin()
+        .current_dir(dir.path())
+        .args(["build", "main.mds", "-o", "-", "--allow-net", &allow])
+        .arg("--allow-methods=POST")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        ),
+        (Some(0), "1\n".to_owned()),
+        "control: the build sends the POST; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = server.join().unwrap();
+    assert!(
+        request.starts_with("POST /u "),
+        "control: the build sends a POST"
+    );
+
+    let (mut child, stderr_tap) = spawn_ready(
+        mds_bin()
+            .current_dir(dir.path())
+            .args(["watch", "main.mds", "--debounce", "0", "-q"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+    );
+    let wait_for_report = |name: &str| {
+        let needle = squash(&format!("entry \"{name}\""));
+        if let Err(seen) =
+            poll_tap_until(&stderr_tap, TIMEOUT, |text| squash(text).contains(&needle))
+        {
+            panic!("the compile of entry {name} must report the refusal; stderr:\n{seen}");
+        }
+    };
+    wait_for_report("u0");
+    for save in 1..=3 {
+        let name = format!("u{save}");
+        write_atomic(&src, post_entry(port, &name));
+        wait_for_report(&name);
+    }
+    write_atomic(&src, ORDER_MARKER_SOURCE);
+    wait_for_tap(&stderr_tap, ORDER_MARKER_LINE, TIMEOUT);
+    let stderr = stderr_tap.finish_text(&mut child);
+    assert!(
+        count_occurrences(&stderr, "mds::network_denied") >= 4,
+        "the startup compile and each of three rebuilds report mds::network_denied; \
+         stderr:\n{stderr}"
+    );
+
+    let mut refused = ChildGuard(
+        mds_bin()
+            .current_dir(dir.path())
+            .args(["watch", "main.mds", "--allow-methods=POST"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let status = wait_bounded(
+        &mut refused,
+        SESSION_END_TIMEOUT,
+        "mds watch --allow-methods",
+    );
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut refused.0.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("unexpected argument '--allow-methods"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("mds::network_denied"),
+        "the refused watch runs no compile; stderr:\n{stderr}"
+    );
+
+    assert_eq!(
+        connections_before_probe(&listener),
+        0,
+        "no watch opens a connection"
+    );
+}
