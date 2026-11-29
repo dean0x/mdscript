@@ -7,10 +7,10 @@
 //! taking a connection first.
 
 mod common;
-use common::{mds_bin, ChildGuard};
+use common::{count_occurrences, header_value, mds_bin, read_head, read_request, ChildGuard};
 
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, MAIN_SEPARATOR_STR};
 use std::process::{Command, Output, Stdio};
@@ -29,8 +29,6 @@ const POLL: Duration = Duration::from_millis(5);
 const LIFE: Duration = Duration::from_secs(60);
 /// The longest wait for a command that must stop at its argument parse.
 const PARSE_WAIT: Duration = Duration::from_secs(10);
-/// The longest request head that a listener reads.
-const MAX_HEAD: usize = 64 * 1024;
 /// The body of a plain answer, and the output of `{{u.n}}` over it.
 const BODY: &str = r#"{"n": 1}"#;
 const RENDERED: &str = "1\n";
@@ -38,6 +36,12 @@ const RENDERED: &str = "1\n";
 const SECRET: &str = "planted-secret-405";
 /// The environment variable that holds [`SECRET`] for the child.
 const SECRET_VAR: &str = "MDS_TEST_NET_TOKEN";
+/// The YAML body of the effect tests, and the JSON text that the core sends for it.
+const EFFECT_BODY: &str = "{note: fixed}";
+const EFFECT_BODY_JSON: &str = r#"{"note":"fixed"}"#;
+/// A value that a runtime variable puts in a request body. It must never reach stderr
+/// or stdout.
+const BODY_MARKER: &str = "planted-body-marker-405";
 
 // ── Listeners ────────────────────────────────────────────────────────────────
 
@@ -45,11 +49,12 @@ const SECRET_VAR: &str = "MDS_TEST_NET_TOKEN";
 #[derive(Debug, Default)]
 struct Seen {
     connections: usize,
-    heads: Vec<String>,
+    /// The text of each request: the head, and for a plain listener the body after it.
+    requests: Vec<String>,
 }
 
 /// A listener thread on `127.0.0.1:0`. `serve` handles each connection and gives the
-/// request head that it read.
+/// request text that it read.
 struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -76,8 +81,8 @@ impl Server {
                         stream
                             .set_read_timeout(Some(Duration::from_secs(5)))
                             .unwrap();
-                        if let Some(head) = serve(stream) {
-                            record.lock().unwrap().heads.push(head);
+                        if let Some(request) = serve(stream) {
+                            record.lock().unwrap().requests.push(request);
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -98,17 +103,23 @@ impl Server {
         }
     }
 
-    /// A plain HTTP listener: `reply` gives the answer to a request head, or `None` to
-    /// close with no answer.
+    /// A plain HTTP listener: `reply` gives the answer to a request (the head and the
+    /// body), or `None` to close with no answer.
     fn plain(reply: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static) -> Self {
         Self::start(move |mut stream| {
-            let head = read_head(&mut stream).ok()?;
-            if let Some(bytes) = reply(&head) {
+            let request = read_request(&mut stream).ok()?;
+            if let Some(bytes) = reply(&request) {
                 let _ = stream.write_all(&bytes);
                 let _ = stream.flush();
             }
-            Some(head)
+            Some(request)
         })
+    }
+
+    /// A plain listener that reads the head of each request and closes, with the body
+    /// unread and no answer: the close resets the connection.
+    fn reset() -> Self {
+        Self::start(|mut stream| read_head(&mut stream).ok())
     }
 
     /// A plain listener that answers every request with 200 and [`BODY`].
@@ -154,17 +165,13 @@ impl Server {
     }
 }
 
-/// Read a request head: the bytes up to the first blank line, at most [`MAX_HEAD`].
-fn read_head(stream: &mut impl Read) -> io::Result<String> {
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while head.len() < MAX_HEAD && !head.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte)? == 0 {
-            break;
-        }
-        head.push(byte[0]);
-    }
-    Ok(String::from_utf8_lossy(&head).into_owned())
+/// The number of requests in `seen` that start with the request line of `method`.
+fn count_method(seen: &Seen, method: &str) -> usize {
+    let line = format!("{method} ");
+    seen.requests
+        .iter()
+        .filter(|request| request.starts_with(&line))
+        .count()
 }
 
 /// An HTTP/1.1 answer with `status`, the extra header lines `headers` and `body`.
@@ -174,14 +181,6 @@ fn answer(status: &str, headers: &str, body: &str) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
-}
-
-/// The value of the header `name` in a request head, any letter case.
-fn header_value<'h>(head: &'h str, name: &str) -> Option<&'h str> {
-    head.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case(name).then(|| value.trim())
-    })
 }
 
 /// A test CA, its PEM text, and a server certificate and key that the CA signed.
@@ -224,6 +223,17 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
 /// A module with one request-map entry `u` for `url`, that renders `{{u.n}}`.
 fn entry_module(url: &str) -> String {
     format!("---\ndata:\n  u:\n    url: \"{url}\"\n---\n{{{{u.n}}}}\n")
+}
+
+/// A module with one request-map entry `u` that sends `method` to `url`, with the YAML
+/// `body` when it is not empty, and that renders `{{u.n}}`.
+fn effect_module(url: &str, method: &str, body: &str) -> String {
+    let body = if body.is_empty() {
+        String::new()
+    } else {
+        format!("    body: {body}\n")
+    };
+    format!("---\ndata:\n  u:\n    url: \"{url}\"\n    method: {method}\n{body}---\n{{{{u.n}}}}\n")
 }
 
 /// The allow item of a plain listener.
@@ -309,6 +319,19 @@ fn assert_no_secret(out: &Output) {
     assert!(
         !stderr_of(out).contains(SECRET),
         "stderr must not show the secret value"
+    );
+}
+
+/// Assert that neither stream of `out` holds [`BODY_MARKER`]. The messages are fixed
+/// text, so a failure does not show the value.
+fn assert_no_body_marker(out: &Output) {
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(BODY_MARKER),
+        "stdout must not show the body value"
+    );
+    assert!(
+        !stderr_of(out).contains(BODY_MARKER),
+        "stderr must not show the body value"
     );
 }
 
@@ -559,12 +582,12 @@ fn an_echoed_secret_stops_the_chain_and_tls_needs_the_host_root() {
     let seen = tls.stop();
     let bound = format!("Bearer {SECRET}");
     assert_eq!(
-        seen.heads.len(),
+        seen.requests.len(),
         2,
         "the bound listener must get two requests"
     );
     assert!(
-        seen.heads
+        seen.requests
             .iter()
             .all(|head| header_value(head, "authorization") == Some(bound.as_str())),
         "the bound listener must get the secret header"
@@ -638,12 +661,12 @@ fn a_response_value_in_a_failed_url_never_reaches_stderr() {
     );
     let seen = second.stop();
     assert_eq!(
-        seen.heads.len(),
+        seen.requests.len(),
         1,
         "the second listener must get one request"
     );
     assert!(
-        seen.heads[0].starts_with(&format!("GET /b/{MARKER} ")),
+        seen.requests[0].starts_with(&format!("GET /b/{MARKER} ")),
         "control: the second listener must get the response value"
     );
     first.stop();
@@ -682,7 +705,7 @@ fn the_lint_json_names_the_entry_of_a_failed_url_and_no_response_value() {
     assert_fails(&out, "mds::network", &format!("URL \"{template}\""));
     let seen = second.stop();
     assert!(
-        seen.heads.len() == 1 && seen.heads[0].starts_with(&format!("GET /b/{MARKER} ")),
+        seen.requests.len() == 1 && seen.requests[0].starts_with(&format!("GET /b/{MARKER} ")),
         "non-vacuity: the next request must hold the response value"
     );
     first.stop();
@@ -829,6 +852,378 @@ fn stdin_and_directory_builds_send() {
     assert_eq!(server.stop().connections, 3);
 }
 
+// ── TP-101..TP-105, TP-131, TP-135, TP-142: effect methods ──────────────────
+
+/// TP-101: a POST entry with `--allow-net` and no `--allow-methods` fails with
+/// `mds::network_denied` (`method`) and opens no connection. Control: with
+/// `--allow-methods=POST` the listener gets one POST with the body.
+#[test]
+fn an_effect_method_needs_the_method_grant() {
+    let server = Server::ok();
+    let url = http_url(&server, "/u");
+    let dir = project(&[("main.mds", &effect_module(&url, "POST", EFFECT_BODY))]);
+    let item = http_item(&server);
+
+    assert_rendered(
+        &build(dir.path(), &[&item], &["--allow-methods=POST"]),
+        "control: the method grant",
+    );
+    assert_eq!(server.connections(), 1, "control: the grant sends once");
+    assert_fails(
+        &build(dir.path(), &[&item], &[]),
+        "mds::network_denied",
+        "method: the method is not in the method grant of the host",
+    );
+    let seen = server.stop();
+    assert_eq!(seen.connections, 1, "no method grant: no connection");
+    assert_eq!(count_method(&seen, "POST"), 1, "control: one POST");
+    assert!(
+        seen.requests[0].starts_with("POST /u ")
+            && seen.requests[0].ends_with(&format!("\r\n\r\n{EFFECT_BODY_JSON}")),
+        "control: the POST holds the JSON body"
+    );
+}
+
+/// TP-101: a POST is sent once. An answer of 302 fails with `mds::network`, and the
+/// redirect target gets no connection; a reset fails with `mds::network`, and the
+/// listener gets no second connection. Control: a GET to the same 302 listener follows
+/// the redirect once.
+#[test]
+fn an_effect_request_follows_no_redirect_and_is_not_sent_again() {
+    let target = Server::ok();
+    let location = http_url(&target, "/to");
+    let start = Server::plain(move |_| {
+        Some(answer(
+            "302 Found",
+            &format!("Location: {location}\r\n"),
+            "",
+        ))
+    });
+    let items = [http_item(&start), http_item(&target)];
+    let flags = [items[0].as_str(), items[1].as_str()];
+    let from = http_url(&start, "/from");
+    let dir = project(&[("main.mds", &entry_module(&from))]);
+
+    assert_rendered(&build(dir.path(), &flags, &[]), "control: a GET follows");
+    assert_eq!(target.connections(), 1, "control: the GET follows once");
+
+    fs::write(
+        dir.path().join("main.mds"),
+        effect_module(&from, "POST", EFFECT_BODY),
+    )
+    .unwrap();
+    assert_fails(
+        &build(dir.path(), &flags, &["--allow-methods=POST"]),
+        "mds::network",
+        "the server answered with HTTP status 302",
+    );
+    assert_eq!(target.stop().connections, 1, "a POST follows no redirect");
+    let seen = start.stop();
+    assert_eq!(seen.connections, 2, "the 302 listener gets one POST");
+    assert_eq!(count_method(&seen, "POST"), 1);
+
+    let reset = Server::reset();
+    fs::write(
+        dir.path().join("main.mds"),
+        effect_module(&http_url(&reset, "/u"), "POST", EFFECT_BODY),
+    )
+    .unwrap();
+    let out = build(dir.path(), &[&http_item(&reset)], &["--allow-methods=POST"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(code_and_stdout(&out), (Some(2), String::new()), "{stderr}");
+    assert!(stderr.contains("mds::network"), "{stderr}");
+    assert!(!stderr.contains("mds::network_denied"), "{stderr}");
+    assert_eq!(
+        reset.stop().connections,
+        1,
+        "a reset POST is not sent again"
+    );
+}
+
+/// TP-102: a level with a GET and a POST sends the POST only after the GET: a GET that
+/// gets 500 fails the build with `mds::network`, and the POST listener gets no
+/// connection. Control: with a GET answer of 200 the POST is sent once.
+#[test]
+fn an_effect_request_waits_for_the_other_requests_of_its_level() {
+    let reads = Server::ok();
+    let failing = Server::plain(|_| Some(answer("500 Internal Server Error", "", "")));
+    let writes = Server::ok();
+    let source = |read: &Server| {
+        format!(
+            "---\ndata:\n  g:\n    url: \"{}\"\n  p:\n    url: \"{}\"\n    method: POST\n    body: {EFFECT_BODY}\n---\n{{{{g.n}}}} {{{{p.n}}}}\n",
+            http_url(read, "/g"),
+            http_url(&writes, "/p")
+        )
+    };
+    let dir = project(&[("main.mds", &source(&reads))]);
+    let items = [http_item(&reads), http_item(&failing), http_item(&writes)];
+    let flags = [items[0].as_str(), items[1].as_str(), items[2].as_str()];
+
+    let out = build(dir.path(), &flags, &["--allow-methods=POST"]);
+    assert_eq!(
+        code_and_stdout(&out),
+        (Some(0), "1 1\n".to_owned()),
+        "control: {}",
+        stderr_of(&out)
+    );
+    assert_eq!(writes.connections(), 1, "control: the POST is sent once");
+
+    fs::write(dir.path().join("main.mds"), source(&failing)).unwrap();
+    assert_fails(
+        &build(dir.path(), &flags, &["--allow-methods=POST"]),
+        "mds::network",
+        "the server answered with HTTP status 500",
+    );
+    assert_eq!(failing.stop().connections, 1);
+    assert_eq!(
+        writes.stop().connections,
+        1,
+        "a failed GET of the level sends no POST"
+    );
+    assert_eq!(reads.stop().connections, 1);
+}
+
+/// TP-104: with `--strict-origins`, a DELETE that references a URL entry of another
+/// origin fails with `mds::network_denied` (`reference-origin`) before any send.
+/// Controls: without the option the same DELETE is sent once, and with the option a
+/// DELETE that references an entry of its own origin is sent once.
+#[test]
+fn strict_origins_refuse_a_cross_origin_effect_request_before_any_send() {
+    let one = Server::ok();
+    let two = Server::ok();
+    let source = |first: &Server| {
+        format!(
+            "---\ndata:\n  a:\n    url: \"{}\"\n  d:\n    url: \"{}/{{{{a.n}}}}\"\n    method: DELETE\n---\n{{{{d.n}}}}\n",
+            http_url(first, "/a"),
+            http_url(&two, "/items")
+        )
+    };
+    let dir = project(&[("main.mds", &source(&one))]);
+    let items = [http_item(&one), http_item(&two)];
+    let flags = [items[0].as_str(), items[1].as_str()];
+
+    assert_rendered(
+        &build(dir.path(), &flags, &["--allow-methods=DELETE"]),
+        "control: no strict option",
+    );
+    assert_eq!(two.connections(), 1, "control: the DELETE is sent once");
+
+    assert_fails(
+        &build(
+            dir.path(),
+            &flags,
+            &["--allow-methods=DELETE", "--strict-origins"],
+        ),
+        "mds::network_denied",
+        "reference-origin: a secret or effect request references a value of another \
+         origin or a runtime value",
+    );
+    assert_eq!(one.connections(), 1, "the strict refusal sends no GET");
+    assert_eq!(two.connections(), 1, "the strict refusal sends no DELETE");
+
+    fs::write(dir.path().join("main.mds"), source(&two)).unwrap();
+    assert_rendered(
+        &build(
+            dir.path(),
+            &flags,
+            &["--allow-methods=DELETE", "--strict-origins"],
+        ),
+        "control: the same origin",
+    );
+    let seen = two.stop();
+    assert_eq!(
+        count_method(&seen, "DELETE"),
+        2,
+        "control: the same-origin DELETE is sent once"
+    );
+    assert_eq!(one.stop().connections, 1);
+}
+
+/// TP-105: a DELETE entry of an imported module fails with `mds::network_denied`
+/// (`method`) and opens no connection, also with `--allow-net-imports`. Control: the
+/// same entry in the entry module is sent once.
+#[test]
+fn an_effect_method_in_an_imported_module_is_refused() {
+    let server = Server::ok();
+    let module = effect_module(&http_url(&server, "/d"), "DELETE", "");
+    let entry = project(&[("main.mds", &module)]);
+    let imported = project(&[
+        ("main.mds", "@import \"./lib.mds\" as lib\n@include lib\n"),
+        ("lib.mds", &module),
+    ]);
+    let item = http_item(&server);
+
+    assert_rendered(
+        &build(entry.path(), &[&item], &["--allow-methods=DELETE"]),
+        "control: the entry module",
+    );
+    assert_eq!(server.connections(), 1, "control: the DELETE is sent once");
+    for extra in [
+        &["--allow-methods=DELETE", "--allow-net-imports"][..],
+        &["--allow-methods=DELETE"],
+    ] {
+        assert_fails(
+            &build(imported.path(), &[&item], extra),
+            "mds::network_denied",
+            "method: an effect method is allowed in the entry module only",
+        );
+    }
+    assert_eq!(
+        server.stop().connections,
+        1,
+        "an imported DELETE opens no connection"
+    );
+}
+
+/// TP-131: a refused `--allow-methods` list fails with `mds::invalid_options`, exit 2,
+/// names the flag and shows no more of the flag text than one item. Each refusal sends
+/// nothing. `--allow-repeated-methods` needs `--allow-methods`. Control: POST alone is
+/// sent once.
+#[test]
+fn a_refused_method_grant_names_the_flag_and_one_item_at_most() {
+    let server = Server::ok();
+    let url = http_url(&server, "/u");
+    let dir = project(&[("main.mds", &effect_module(&url, "POST", EFFECT_BODY))]);
+    let item = http_item(&server);
+
+    assert_rendered(
+        &build(dir.path(), &[&item], &["--allow-methods=POST"]),
+        "control: POST alone",
+    );
+    for (list, text) in [
+        ("GET", "--allow-methods: GET and HEAD need no method grant"),
+        (
+            "POST,POST",
+            "--allow-methods: a method grant names a method twice",
+        ),
+        (
+            "POST,PUT,PATCH,DELETE,OPTIONS,POST",
+            "--allow-methods: a method grant has at most 5 methods",
+        ),
+        (
+            "POST,TRACE",
+            "--allow-methods item \"TRACE\": expected POST, PUT, PATCH, DELETE or OPTIONS",
+        ),
+        (
+            "post",
+            "--allow-methods item \"post\": expected POST, PUT, PATCH, DELETE or OPTIONS",
+        ),
+    ] {
+        let out = build(dir.path(), &[&item], &[&format!("--allow-methods={list}")]);
+        assert_fails(&out, "mds::invalid_options", text);
+        assert!(
+            !list.contains(',') || !stderr_of(&out).contains(list),
+            "{list}: the message shows one item at most"
+        );
+    }
+    let out = build(dir.path(), &[&item], &["--allow-repeated-methods"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("required arguments were not provided")
+            && stderr.contains("--allow-methods"),
+        "{stderr}"
+    );
+    assert_eq!(server.stop().connections, 1, "no refused list sends");
+}
+
+/// TP-135: a directory build is a repeated build. With `--allow-methods=POST` alone, a
+/// POST entry fails with `mds::network_denied` (`repeated-build`) and sends nothing.
+/// With `--allow-repeated-methods`, two files with the same POST and body send it once
+/// in the run. Control: two different bodies send twice.
+#[test]
+fn a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant() {
+    let server = Server::ok();
+    let url = http_url(&server, "/u");
+    let module = effect_module(&url, "POST", EFFECT_BODY);
+    let dir = project(&[("a.mds", &module), ("b.mds", &module)]);
+    let item = http_item(&server);
+    let directory = |extra: &[&str]| {
+        let mut args = vec!["build", ".", "--allow-net", &item, "--allow-methods=POST"];
+        args.extend_from_slice(extra);
+        run(dir.path(), &args)
+    };
+
+    let out = directory(&["--allow-repeated-methods"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    for name in ["a.md", "b.md"] {
+        assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), RENDERED);
+    }
+    assert_eq!(server.connections(), 1, "one run sends the same POST once");
+
+    let out = directory(&[]);
+    let stderr = stderr_of(&out);
+    assert_eq!(code_and_stdout(&out), (Some(2), String::new()), "{stderr}");
+    assert!(stderr.contains("mds::network_denied"), "{stderr}");
+    assert_eq!(
+        count_occurrences(
+            &squash(&stderr),
+            &squash(
+                "repeated-build: an effect method in a repeated build needs its separate grant"
+            )
+        ),
+        2,
+        "{stderr}"
+    );
+    assert_eq!(server.connections(), 1, "no separate grant: no POST");
+
+    fs::write(
+        dir.path().join("b.mds"),
+        effect_module(&url, "POST", "{note: other}"),
+    )
+    .unwrap();
+    let out = directory(&["--allow-repeated-methods"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let seen = server.stop();
+    assert_eq!(
+        count_method(&seen, "POST"),
+        3,
+        "control: two bodies send twice in a new run"
+    );
+}
+
+/// TP-142: a value that a runtime variable puts in a request body is absent from stderr
+/// and stdout, of a POST that gets 500 and of a POST that the method grant refuses.
+/// Each absence is checked first, with fixed messages. Control: the listener received
+/// the value.
+#[test]
+fn a_request_body_value_never_reaches_stderr_or_stdout() {
+    let server = Server::plain(|_| Some(answer("500 Internal Server Error", "", "")));
+    let url = http_url(&server, "/u");
+    let dir = project(&[(
+        "main.mds",
+        &effect_module(&url, "POST", "{note: \"{{note}}\"}"),
+    )]);
+    let item = http_item(&server);
+    let set = format!("note={BODY_MARKER}");
+
+    let out = build(
+        dir.path(),
+        &[&item],
+        &["--allow-methods=POST", "--set", &set],
+    );
+    assert_no_body_marker(&out);
+    assert_fails(
+        &out,
+        "mds::network",
+        "the server answered with HTTP status 500",
+    );
+    let out = build(dir.path(), &[&item], &["--set", &set]);
+    assert_no_body_marker(&out);
+    assert_fails(
+        &out,
+        "mds::network_denied",
+        "method: the method is not in the method grant of the host",
+    );
+    // The request holds the value, so these messages are fixed text.
+    let seen = server.stop();
+    assert_eq!(seen.requests.len(), 1, "the listener must get one request");
+    assert!(
+        seen.requests[0].contains(BODY_MARKER),
+        "control: the listener must get the body value"
+    );
+}
+
 // ── Commands that never send ─────────────────────────────────────────────────
 
 /// `mds check`, `mds lint` and `mds fmt --check` open no connection, and the parser
@@ -900,15 +1295,20 @@ fn tooling_never_sends_and_refuses_the_network_flags() {
         &["--allow-net-imports"][..],
         &["--secret", "TOKEN=env:VAR@api.example"],
         &["--tls-root", "ca.pem"],
+        &["--allow-methods", "POST"],
+        &["--strict-origins"],
     ] {
         let mut args = vec!["build", "main.mds", "-o", "-"];
         args.extend_from_slice(flag);
         let out = run(dir.path(), &args);
+        let stderr = stderr_of(&out);
         assert_eq!(out.status.code(), Some(2), "{flag:?}");
+        // The parser can also suggest `--allow-net` for a flag that it does not know, so
+        // the check names the missing-argument error too.
         assert!(
-            stderr_of(&out).contains("--allow-net"),
-            "{flag:?}: {}",
-            stderr_of(&out)
+            stderr.contains("required arguments were not provided")
+                && stderr.contains("--allow-net"),
+            "{flag:?}: {stderr}"
         );
     }
     assert_eq!(server.stop().connections, 1, "no tooling command sends");
