@@ -74,6 +74,11 @@
         "help": null,
         "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the response headers exceed 16384 bytes"
       },
+      "method-refused": {
+        "code": "mds::network_denied",
+        "help": "allow the method with the method grant of the host, in a request of the entry module",
+        "message": "network access denied for data entries: \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": method: the sender refuses a method that its own grant does not allow"
+      },
       "origin-refused": {
         "code": "mds::network_denied",
         "help": "add the origin to the network allow list of the host",

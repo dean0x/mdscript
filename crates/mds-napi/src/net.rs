@@ -53,7 +53,7 @@ const TEMPLATE_FORM: [&str; 4] = ["id", "method", "template", "origin"];
 ///
 /// The getters `id`, `method`, `template` (the URL as declared) and `origin` give the
 /// template form, and `toJSON()` gives it as `{ id, method, template, origin }`. The
-/// getters `url` (the expanded URL) and `headers` are for a host that sends the
+/// getters `url` (the expanded URL), `headers` and `body` are for a host that sends the
 /// request itself, and are not enumerable. A header is `{ name, value }`, or
 /// `{ name, secret, prefix }` for a secret header: the request holds no secret value.
 /// Each getter is on the prototype, so the object has no own property, and a default
@@ -75,7 +75,9 @@ impl NetRequest {
         self.text("id")
     }
 
-    /// `GET` or `HEAD`.
+    /// `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`. Each method other than
+    /// `GET` and `HEAD` is an effect method: the step sends it only with the method grant
+    /// `allowMethods`.
     #[napi(getter)]
     pub fn method(&self) -> String {
         self.text("method")
@@ -108,6 +110,13 @@ impl NetRequest {
     )]
     pub fn headers(&self) -> Json {
         self.json.get("headers").cloned().unwrap_or(Json::Null)
+    }
+
+    /// The body bytes to send, or `null` for a request with no body. Only a request of an
+    /// effect method can have a body. For the sender only: show it to no other sink.
+    #[napi(getter, enumerable = false, ts_return_type = "Buffer | null")]
+    pub fn body(&self) -> Option<Buffer> {
+        self.request.body().map(Buffer::from)
     }
 
     /// The template form, for `JSON.stringify`: `{ id, method, template, origin }`.
@@ -292,10 +301,14 @@ fn parse_step_opts(env: &Env, obj: &Object) -> napi::Result<StepOpts> {
 ///
 /// - `source`: MDS template source text.
 /// - `opts`: the `compile` options (`basePath`, `vars`, `sourceMap`, `sourcesContent`)
-///   and `network`, which is required: `{ allow, allowImports?, secrets?, runKey }`
+///   and `network`, which is required: `{ allow, allowImports?, secrets?, runKey,
+///   allowMethods?, repeatedBuild?, allowRepeatedMethods?, strictOrigins? }`
 ///   ([`mds::NetworkOptions::from_json`], JS spelling). `runKey` is 64 lower-case hex
 ///   digits: make one random key for each compile and keep it for every step of that
-///   compile. Never log it.
+///   compile. Never log it. `allowMethods` is the method grant: the effect methods
+///   (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) that the step can send. A host that
+///   compiles again and again sets `repeatedBuild`; then an effect method also needs
+///   `allowRepeatedMethods`, and the host keeps its own record of the sent requests.
 /// - `state`: the fetch state, `{ responses: {} }` at the start
 ///   ([`mds::FetchState::from_json`]).
 ///
@@ -500,11 +513,13 @@ fn rejection(env: &Env, error: &MdsError) -> napi::Error {
 ///
 /// The sender is built from `network`, the sender option: the `network` option of the
 /// step with no `runKey` ([`mds::RunKeyRule::Refused`]), with the values of the secrets
-/// of the step. It checks its own allow list before the name lookup and the connection
-/// of each request, so a request whose origin `network` does not allow opens no
-/// connection and gets the failure `origin-refused`. Each request is sent once, with no
-/// redirect, no proxy, the address check before each connection and the body share of
-/// [`mds_fetch::send_round`]. Each answer is added to `state` under its request ID.
+/// of the step. It checks its own allow list and its own method grant before the name
+/// lookup and the connection of each request, so a request whose origin `network` does
+/// not allow opens no connection and gets the failure `origin-refused`, and a request
+/// whose method `network` does not allow gets `method-refused`. Each request is sent
+/// once, with its body, no redirect, no proxy, the address check before each connection
+/// and the response body share of [`mds_fetch::send_round`]. Each answer is added to
+/// `state` under its request ID.
 ///
 /// ## Arguments
 ///
@@ -611,12 +626,13 @@ mod tests {
     const FIXTURE: &str = include_str!("../__test__/fixtures/step-core.json");
 
     /// The failure kinds of the state form, each a `{failed}` answer of the fixture.
-    const FAILURES: [(&str, mds::TransportFailure); 8] = [
+    const FAILURES: [(&str, mds::TransportFailure); 9] = [
         ("timeout", mds::TransportFailure::Timeout),
         ("connect", mds::TransportFailure::Connect),
         ("tls", mds::TransportFailure::Tls),
         ("address-refused", mds::TransportFailure::AddressRefused),
         ("origin-refused", mds::TransportFailure::OriginRefused),
+        ("method-refused", mds::TransportFailure::MethodRefused),
         ("body-too-large", mds::TransportFailure::BodyTooLarge),
         ("headers-too-large", mds::TransportFailure::HeadersTooLarge),
         ("protocol", mds::TransportFailure::Protocol),
