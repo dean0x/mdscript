@@ -2884,7 +2884,7 @@ const HEADERS: &str = concat!(
 
 /// The failure kinds of the state form, in the order of a message of the core.
 const FAILURE_KINDS: &str =
-    "timeout, connect, tls, address-refused, origin-refused, body-too-large, headers-too-large, protocol";
+    "timeout, connect, tls, address-refused, origin-refused, method-refused, body-too-large, headers-too-large, protocol";
 
 /// The `network` option of a step function: the allow list and the run key.
 fn step_network(allow: &[&str]) -> serde_json::Value {
@@ -2936,7 +2936,8 @@ fn answer_each(need: &serde_json::Value, answer: &serde_json::Value) -> serde_js
     serde_json::json!({ "responses": responses })
 }
 
-/// `checkNetwork` of `network` with a URL and an address, each `undefined` when absent.
+/// `checkNetwork` of `network` with a URL and an address, each `undefined` when absent,
+/// and no method.
 fn check_network(
     network: &serde_json::Value,
     url: Option<&str>,
@@ -2944,7 +2945,21 @@ fn check_network(
 ) -> Result<JsValue, JsValue> {
     let url = url.map_or(JsValue::UNDEFINED, JsValue::from_str);
     let address = address.map_or(JsValue::UNDEFINED, to_js_object);
-    mds_wasm::check_network(to_js_object(network), url, address)
+    mds_wasm::check_network(to_js_object(network), url, address, JsValue::UNDEFINED)
+}
+
+/// `checkNetwork` of `network` with the method `method` only. The result is the failure
+/// kind, or `None` for `null`.
+fn check_method(network: &serde_json::Value, method: &JsValue) -> Option<String> {
+    let kind = mds_wasm::check_network(
+        to_js_object(network),
+        JsValue::UNDEFINED,
+        JsValue::UNDEFINED,
+        method.clone(),
+    )
+    .unwrap();
+    assert!(kind.is_null() || kind.is_string(), "null or a failure kind");
+    kind.as_string()
 }
 
 /// The JSON text of a JS value, as a JS caller logs it.
@@ -3325,6 +3340,7 @@ fn a_step_input_that_does_not_convert_shows_no_text_of_it() {
                 network(&symbol, false),
                 JsValue::UNDEFINED,
                 JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
             ),
             "invalid network: a value is not a JSON value",
         ),
@@ -3372,6 +3388,7 @@ fn check_network_gives_null_or_a_failure_kind() {
         to_js_object(&network),
         JsValue::from_f64(1.0),
         JsValue::UNDEFINED,
+        JsValue::UNDEFINED,
     )
     .unwrap();
     assert_eq!(not_text.as_string().as_deref(), Some("origin-refused"));
@@ -3412,10 +3429,15 @@ fn check_network_refuses_a_bad_option() {
     assert_eq!(get_str(&err, "code"), "mds::invalid_options");
     assert_eq!(
         message,
-        r#"invalid options: network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets"#
+        r#"invalid options: network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets, allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins"#
     );
     assert_options_error(
-        mds_wasm::check_network(JsValue::UNDEFINED, JsValue::UNDEFINED, JsValue::UNDEFINED),
+        mds_wasm::check_network(
+            JsValue::UNDEFINED,
+            JsValue::UNDEFINED,
+            JsValue::UNDEFINED,
+            JsValue::UNDEFINED,
+        ),
         "invalid options: network must be an object, got null",
     );
     network.as_object_mut().unwrap().remove("runKey");
@@ -3457,6 +3479,197 @@ fn a_check_network_failure_kind_answers_a_request_as_denied() {
     }
 }
 
+/// A POST entry with a JSON body. A leaf that is one whole reference keeps the number
+/// type of `id`, and a leaf with other text is one string.
+const POST_BODY: &str = concat!(
+    "---\nid: 7\ndata:\n",
+    "  w: {url: 'https://a.example/w', method: POST, body: {id: '{{id}}', s: 'n{{id}}'}}\n",
+    "---\n{{w.n}}\n",
+);
+
+/// The base64 text of the body `{"id":7,"s":"n7"}`.
+const POST_BODY_BYTES: &str = "eyJpZCI6NywicyI6Im43In0=";
+
+/// The output of `POST_BODY` for the answer `{"n": 1}`.
+const POST_BODY_OUTPUT: &str = "---\nid: 7\n---\n1\n";
+
+/// A POST entry and a GET entry of one level. The POST comes first in derive order.
+const POST_AND_GET: &str = concat!(
+    "---\ndata:\n  write: {url: 'https://a.example/write', method: POST}\n",
+    "  read: https://a.example/read\n---\n{{read.n}} {{write.n}}\n",
+);
+
+/// A network option for `a.example` with the method grant `methods`. When `repeated` is
+/// given, the option also has the repeated-build mark and that value for its separate
+/// grant. The option has no run key, as `checkNetwork` takes it.
+fn method_grant(methods: &[&str], repeated: Option<bool>) -> serde_json::Value {
+    let mut network = serde_json::json!({ "allow": ["a.example"], "allowMethods": methods });
+    if let Some(separate) = repeated {
+        network["repeatedBuild"] = true.into();
+        network["allowRepeatedMethods"] = separate.into();
+    }
+    network
+}
+
+/// The `compileStep` options of the network option `network` with the run key.
+fn step_options(network: &serde_json::Value) -> serde_json::Value {
+    let mut network = network.clone();
+    network["runKey"] = RUN_KEY.into();
+    serde_json::json!({ "network": network })
+}
+
+/// The method and the URL of each request of the need form `need`.
+fn sends(need: &serde_json::Value) -> Vec<(&str, &str)> {
+    need["requests"]
+        .as_array()
+        .expect("a need form")
+        .iter()
+        .map(|request| {
+            let method = request["method"].as_str().expect("a method");
+            (method, request["url"].as_str().expect("a URL"))
+        })
+        .collect()
+}
+
+/// TP-101 and AC-45 (WASM parts): with the method grant of POST, a POST entry gives a
+/// need form with the method `POST`, the JSON content type that the core adds and the
+/// serialized body as base64 text, and the answer completes the compile. Without the
+/// method in the grant, and in a repeated build without the separate grant, the same
+/// compile fails with `mds::network_denied` at the method check. Control: with the
+/// separate grant, the repeated build needs the same request.
+#[wasm_bindgen_test]
+fn compile_step_sends_a_post_body_only_with_the_method_grant() {
+    let options = step_options(&method_grant(&["POST"], None));
+    let need = compile_step(POST_BODY, &options, &start_state()).unwrap();
+    assert_eq!(need["kind"], "need");
+    assert_eq!(sends(&need), [("POST", "https://a.example/w")]);
+    let request = &need["requests"][0];
+    assert_eq!(
+        request["headers"],
+        serde_json::json!([{ "name": "content-type", "value": "application/json" }])
+    );
+    assert_eq!(request["body"], POST_BODY_BYTES);
+    let done = compile_step(POST_BODY, &options, &answer_each(&need, &ok_answer(N_ONE))).unwrap();
+    assert_eq!(done["result"]["output"], POST_BODY_OUTPUT);
+
+    let repeated = step_options(&method_grant(&["POST"], Some(true)));
+    assert_eq!(
+        compile_step(POST_BODY, &repeated, &start_state()).unwrap(),
+        need
+    );
+
+    let prefix = concat!(
+        r#"network access denied for data entries: "input.mds", entry "w", "#,
+        r#"URL "https://a.example/w", origin "https://a.example": "#,
+    );
+    let not_granted = "method: the method is not in the method grant of the host";
+    let refused = [
+        (
+            serde_json::json!({ "network": step_network(&["a.example"]) }),
+            not_granted,
+        ),
+        (step_options(&method_grant(&["DELETE"], None)), not_granted),
+        (
+            step_options(&method_grant(&["POST"], Some(false))),
+            "repeated-build: an effect method in a repeated build needs its separate grant",
+        ),
+    ];
+    for (options, tail) in refused {
+        let err = compile_step(POST_BODY, &options, &start_state()).unwrap_err();
+        assert_eq!(get_str(&err, "code"), "mds::network_denied", "{tail}");
+        assert_eq!(get_str(&err, "message"), format!("{prefix}{tail}"));
+    }
+}
+
+/// TP-102 (WASM part): a level with a GET and a POST gives a need with the GET only,
+/// though the POST comes first in derive order. Control: the answer to the GET gives a
+/// need with the POST only, and the answer to the POST completes the compile.
+#[wasm_bindgen_test]
+fn compile_step_gives_the_post_of_a_level_after_its_get() {
+    let options = step_options(&method_grant(&["POST"], None));
+    let first = compile_step(POST_AND_GET, &options, &start_state()).unwrap();
+    assert_eq!(sends(&first), [("GET", "https://a.example/read")]);
+
+    let mut state = answer_each(&first, &ok_answer(N_ONE));
+    let second = compile_step(POST_AND_GET, &options, &state).unwrap();
+    assert_eq!(sends(&second), [("POST", "https://a.example/write")]);
+    let id = second["requests"][0]["id"].as_str().unwrap();
+    state["responses"][id] = ok_answer(N_ONE);
+    let done = compile_step(POST_AND_GET, &options, &state).unwrap();
+    assert_eq!(done["result"]["output"], "1 1\n");
+}
+
+/// TP-133 (WASM part): with a method, `checkNetwork` runs the method check of the core,
+/// after the URL check and before the address check. GET and HEAD need no grant. A
+/// method that is not in the grant, a name that is not an exact upper-case method name,
+/// a value that is not text, and an effect method of a repeated build without the
+/// separate grant each give `method-refused`. As the answer to a request, that kind
+/// fails the step with `mds::network_denied` and the fixed reason of the sender method
+/// check. Controls: a granted method gives `null`, also in a repeated build with the
+/// separate grant, and a 200 answer completes.
+#[wasm_bindgen_test]
+fn check_network_refuses_a_method_that_the_grant_does_not_allow() {
+    let post = method_grant(&["POST"], None);
+    let text = |name: &str| JsValue::from_str(name);
+    for name in ["POST", "GET", "HEAD"] {
+        assert_eq!(check_method(&post, &text(name)), None, "{name}");
+    }
+    let separate = method_grant(&["POST"], Some(true));
+    assert_eq!(check_method(&separate, &text("POST")), None);
+
+    let refused = [
+        (&post, text("DELETE")),
+        (&post, text("OPTIONS")),
+        (&post, text("post")),
+        (&post, text("TRACE")),
+        (&post, text("")),
+        (&post, JsValue::from_f64(1.0)),
+        (&method_grant(&[], None), text("POST")),
+        (&method_grant(&["POST"], Some(false)), text("POST")),
+    ];
+    for (network, method) in refused {
+        assert_eq!(
+            check_method(network, &method).as_deref(),
+            Some("method-refused"),
+            "{method:?}"
+        );
+    }
+
+    let ordered = |url: &str, method: &str| {
+        let address = to_js_object(&serde_json::json!({ "ip": "10.0.0.1", "port": 443 }));
+        mds_wasm::check_network(to_js_object(&post), text(url), address, text(method))
+            .unwrap()
+            .as_string()
+    };
+    let refused_by = |kind: &str| Some(kind.to_owned());
+    assert_eq!(
+        ordered("https://b.example/", "DELETE"),
+        refused_by("origin-refused")
+    );
+    assert_eq!(
+        ordered("https://a.example/", "DELETE"),
+        refused_by("method-refused")
+    );
+    assert_eq!(
+        ordered("https://a.example/", "POST"),
+        refused_by("address-refused")
+    );
+
+    let options = step_options(&post);
+    let need = compile_step(POST_BODY, &options, &start_state()).unwrap();
+    let done = compile_step(POST_BODY, &options, &answer_each(&need, &ok_answer(N_ONE))).unwrap();
+    assert_eq!(done["result"]["output"], POST_BODY_OUTPUT);
+    let kind = check_method(&post, &text("DELETE")).expect("a failure kind");
+    let state = answer_each(&need, &serde_json::json!({ "failed": kind }));
+    let err = compile_step(POST_BODY, &options, &state).unwrap_err();
+    let message = get_str(&err, "message");
+    assert_eq!(get_str(&err, "code"), "mds::network_denied", "{message}");
+    assert!(
+        message.ends_with("method: the sender refuses a method that its own grant does not allow"),
+        "{message}"
+    );
+}
+
 /// `netLimits` gives the network limits of the core and the user agent of every sender,
 /// so the JS driver and the JS transport keep no copy of them.
 #[wasm_bindgen_test]
@@ -3473,6 +3686,9 @@ fn net_limits_are_the_core_constants() {
             "maxResponseHeaderBytes": mds::MAX_RESPONSE_HEADER_BYTES,
             "maxResolvedAddrs": mds::MAX_RESOLVED_ADDRS,
             "maxResponseBodyBytesPerCompile": mds::FetchState::new().body_bytes_left(),
+            "maxRequestBodyBytes": mds::MAX_REQUEST_BODY_BYTES,
+            "maxEffectSendsPerSession": mds::MAX_EFFECT_SENDS_PER_SESSION,
+            "maxEffectRecordBytes": mds::MAX_EFFECT_RECORD_BYTES,
             "userAgent": mds::USER_AGENT,
         })
     );
