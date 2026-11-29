@@ -78,7 +78,9 @@ export type WasmExportName = (typeof WASM_EXPORTS)[number];
 
 /**
  * The network limits of the core that the round driver reads from `netLimits()` of
- * each backend, so that this package keeps no copy of them.
+ * each backend, so that this package keeps no copy of them: the round and send limits,
+ * the cap of one request body, and the two bounds of the effect record of a network
+ * session (requests and answer bytes).
  */
 export const DRIVER_LIMIT_KEYS = [
   'requestTimeoutMs',
@@ -86,6 +88,9 @@ export const DRIVER_LIMIT_KEYS = [
   'maxParallelSends',
   'maxRequestsPerCompile',
   'maxResponseBytes',
+  'maxRequestBodyBytes',
+  'maxEffectSendsPerSession',
+  'maxEffectRecordBytes',
 ] as const;
 
 /**

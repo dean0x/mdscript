@@ -583,7 +583,9 @@ pub fn send(
 
 /// The network limits of the core, for a host driver, so that the host keeps no copy of
 /// them ([`mds::REQUEST_TIMEOUT`], [`mds::COMPILE_DEADLINE`], [`mds::MAX_PARALLEL_SENDS`],
-/// [`mds::MAX_REQUESTS_PER_COMPILE`], [`mds::MAX_RESPONSE_BYTES`]).
+/// [`mds::MAX_REQUESTS_PER_COMPILE`], [`mds::MAX_RESPONSE_BYTES`],
+/// [`mds::MAX_REQUEST_BODY_BYTES`], [`mds::MAX_EFFECT_SENDS_PER_SESSION`],
+/// [`mds::MAX_EFFECT_RECORD_BYTES`]).
 #[napi(object, object_from_js = false)]
 pub struct NetLimits {
     pub request_timeout_ms: f64,
@@ -591,11 +593,17 @@ pub struct NetLimits {
     pub max_parallel_sends: f64,
     pub max_requests_per_compile: f64,
     pub max_response_bytes: f64,
+    pub max_request_body_bytes: f64,
+    pub max_effect_sends_per_session: f64,
+    pub max_effect_record_bytes: f64,
 }
 
 /// The network limits of the core: `{ requestTimeoutMs, compileDeadlineMs,
-/// maxParallelSends, maxRequestsPerCompile, maxResponseBytes }`, the driver limits of the
-/// WASM `netLimits`. The WASM object also gives the caps of the sender of the JS host.
+/// maxParallelSends, maxRequestsPerCompile, maxResponseBytes, maxRequestBodyBytes,
+/// maxEffectSendsPerSession, maxEffectRecordBytes }`, the driver limits of the WASM
+/// `netLimits`. The last two bound the record of effect requests that a host driver
+/// keeps for a repeated build. The WASM object also gives the caps of the sender of the
+/// JS host.
 #[napi(js_name = "netLimits")]
 pub fn net_limits() -> NetLimits {
     NetLimits {
@@ -604,6 +612,9 @@ pub fn net_limits() -> NetLimits {
         max_parallel_sends: mds::MAX_PARALLEL_SENDS as f64,
         max_requests_per_compile: mds::MAX_REQUESTS_PER_COMPILE as f64,
         max_response_bytes: mds::MAX_RESPONSE_BYTES as f64,
+        max_request_body_bytes: mds::MAX_REQUEST_BODY_BYTES as f64,
+        max_effect_sends_per_session: mds::MAX_EFFECT_SENDS_PER_SESSION as f64,
+        max_effect_record_bytes: mds::MAX_EFFECT_RECORD_BYTES as f64,
     }
 }
 
@@ -720,6 +731,9 @@ mod tests {
                 "maxParallelSends": mds::MAX_PARALLEL_SENDS,
                 "maxRequestsPerCompile": mds::MAX_REQUESTS_PER_COMPILE,
                 "maxResponseBytes": mds::MAX_RESPONSE_BYTES,
+                "maxRequestBodyBytes": mds::MAX_REQUEST_BODY_BYTES,
+                "maxEffectSendsPerSession": mds::MAX_EFFECT_SENDS_PER_SESSION,
+                "maxEffectRecordBytes": mds::MAX_EFFECT_RECORD_BYTES,
             },
         })
     }

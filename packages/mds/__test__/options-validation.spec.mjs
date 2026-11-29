@@ -552,7 +552,10 @@ describe('options-validation', () => {
       compileFileStep: (_p, opts)   => { lastOpts = opts; return { kind: 'done', result: compileResult }; },
       send:         () => Promise.resolve({ responses: {} }),
       checkNetwork: () => null,
-      netLimits:    () => ({ requestTimeoutMs: 1, compileDeadlineMs: 1, maxParallelSends: 1, maxRequestsPerCompile: 1, maxResponseBytes: 1 }),
+      netLimits:    () => ({
+        requestTimeoutMs: 1, compileDeadlineMs: 1, maxParallelSends: 1, maxRequestsPerCompile: 1, maxResponseBytes: 1,
+        maxRequestBodyBytes: 1, maxEffectSendsPerSession: 1, maxEffectRecordBytes: 1,
+      }),
       NetRequest:   class NetRequest {},
     };
 

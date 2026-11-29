@@ -1151,6 +1151,9 @@ describe('backend contract — network shapes', () => {
         maxParallelSends: 1,
         maxRequestsPerCompile: 1,
         maxResponseBytes: 1,
+        maxRequestBodyBytes: 1,
+        maxEffectSendsPerSession: 1,
+        maxEffectRecordBytes: 1,
       }),
       compileStep: (_source, _options, { responses }) => Object.hasOwn(responses, rawRequest.id)
         ? { kind: 'done', result }

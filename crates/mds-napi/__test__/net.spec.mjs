@@ -501,6 +501,9 @@ test('netLimits gives the network limits of the core', () => {
     'maxParallelSends',
     'maxRequestsPerCompile',
     'maxResponseBytes',
+    'maxRequestBodyBytes',
+    'maxEffectSendsPerSession',
+    'maxEffectRecordBytes',
   ]);
 });
 
