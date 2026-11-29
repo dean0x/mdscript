@@ -28,6 +28,8 @@ import {
 } from '../dist/backend/contract.js';
 import { createWasmBackend, initWasmNode, validateWasmShape } from '../dist/backend/wasm.js';
 import { createNativeBackend } from '../dist/backend/native.js';
+import { roundState } from '../dist/net/driver.js';
+import { wasmRequest } from '../dist/net/request.js';
 
 // Both live backends must reject the same unsupported value at the same field.
 test('native and WASM conversion errors share their code and field prefix', async () => {
@@ -850,17 +852,17 @@ describe('backend contract — assertResultShape lint', () => {
 // assertResultShape — step results and remoteInputs; readNetLimits
 // ---------------------------------------------------------------------------
 
+/** Assert that `fn` throws mds::invalid_backend_result and names `field`. */
+function assertShapeError(fn, field) {
+  assert.throws(fn, (err) => {
+    assert.equal(err.code, 'mds::invalid_backend_result');
+    assert.ok(err.message.includes(field), `the message names ${field}`);
+    return true;
+  });
+}
+
 describe('backend contract — assertResultShape step and readNetLimits', () => {
   const markdown = { kind: 'markdown', output: '', warnings: [], dependencies: [] };
-
-  /** Assert that `fn` throws mds::invalid_backend_result naming `field`. */
-  function assertShapeError(fn, field) {
-    assert.throws(fn, (err) => {
-      assert.equal(err.code, 'mds::invalid_backend_result');
-      assert.ok(err.message.includes(field), `the message names ${field}`);
-      return true;
-    });
-  }
 
   test('U-BC21: a done step with a compile result and a need step pass', () => {
     assert.doesNotThrow(() => assertResultShape({ kind: 'done', result: markdown }, 'step'));
@@ -1062,12 +1064,12 @@ describe('backend contract — parity: WASM backend exposes BASE_METHODS (AC-API
   });
 });
 
-describe('backend contract — parity: native backend exposes BASE_METHODS + NODE_METHODS (AC-API-09)', () => {
+function nativeAddonStub(overrides = {}) {
   const validMarkdownResult = { kind: 'markdown', output: '', warnings: [], dependencies: [] };
   const validCheckResult = { warnings: [] };
   const validLintResult = { version: 1, files: [], truncated: false };
 
-  const stubAddon = {
+  return {
     compile: () => validMarkdownResult,
     check: () => validCheckResult,
     compileFile: () => validMarkdownResult,
@@ -1081,8 +1083,106 @@ describe('backend contract — parity: native backend exposes BASE_METHODS + NOD
     checkNetwork: () => null,
     netLimits: () => ({}),
     NetRequest: class NetRequest {},
+    ...overrides,
   };
+}
 
+describe('backend contract — network shapes', () => {
+  const template = {
+    id: 'a'.repeat(64),
+    method: 'GET',
+    template: 'https://example.test/{{item}}',
+    origin: 'https://example.test',
+  };
+  const url = 'https://example.test/item';
+  const headers = [{ name: 'accept', value: 'text/plain' }];
+  const rawRequest = { ...template, url, headers };
+  const need = (request) => ({ kind: 'need', requests: [request], bodyBytesLeft: 1 });
+
+  describe('wasmRequest refuses malformed fields', () => {
+    const cases = [
+      ['refuses a short id', { id: 'a'.repeat(63) }, '"id"'],
+      ['refuses a non-hex digit in the id', { id: 'a'.repeat(63) + 'g' }, '"id"'],
+      ['refuses a method other than GET or HEAD', { method: 'POST' }, '"method"'],
+      ['refuses headers that are not an array', { headers: {} }, '"headers"'],
+      ['refuses a header item that is not an object', { headers: ['text'] }, 'a header must be an object'],
+    ];
+    for (const [name, fields, detail] of cases) {
+      test(name, () => assertShapeError(() => wasmRequest({ ...rawRequest, ...fields }), detail));
+    }
+  });
+
+  test('WASM step gives a frozen request with only the template fields enumerable', () => {
+    const backend = createWasmBackend({ compileStep: () => need(rawRequest) });
+    const { requests: [request] } = backend.compileStep('ok');
+    assert.ok(Object.isFrozen(request));
+    assert.deepEqual({ ...request }, template);
+    assert.equal(request.url, url);
+    assert.deepEqual(request.headers, headers);
+    assert.equal(Object.getOwnPropertyDescriptor(request, 'url')?.enumerable, false);
+    assert.equal(Object.getOwnPropertyDescriptor(request, 'headers')?.enumerable, false);
+  });
+
+  test('native step requires a NetRequest', () => {
+    class NetRequest {}
+    const step = (request) => createNativeBackend(nativeAddonStub({
+      NetRequest,
+      compileStep: () => need(request),
+    })).compileStep('ok');
+    const request = Object.assign(new NetRequest(), rawRequest);
+    assert.equal(step(request).requests[0], request);
+    assertShapeError(() => step({ ...request }), 'must be a NetRequest');
+  });
+
+  test('roundState requires a responses object', () => {
+    const state = { responses: {} };
+    assert.deepEqual(roundState(state), state);
+    for (const bad of [{}, { responses: null }, { responses: [] }]) {
+      assertShapeError(() => roundState(bad), '"responses"');
+    }
+  });
+
+  test('no random source stops the driver before send', async () => {
+    const result = { kind: 'markdown', output: 'ok', warnings: [], dependencies: [] };
+    const addon = nativeAddonStub({
+      netLimits: () => ({
+        requestTimeoutMs: 1000,
+        compileDeadlineMs: 1000,
+        maxParallelSends: 1,
+        maxRequestsPerCompile: 1,
+        maxResponseBytes: 1,
+      }),
+      compileStep: (_source, _options, { responses }) => Object.hasOwn(responses, rawRequest.id)
+        ? { kind: 'done', result }
+        : need(request),
+      send: async () => {
+        sends += 1;
+        return { responses: { [request.id]: { failed: 'timeout' } } };
+      },
+    });
+    let sends = 0;
+    const request = Object.assign(new addon.NetRequest(), rawRequest);
+    const backend = createNativeBackend(addon);
+    const options = { network: { allow: [template.origin] } };
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const randomSource = { getRandomValues: (bytes) => bytes };
+    try {
+      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} });
+      await assert.rejects(backend.compileAsync('ok', options), { code: 'mds::internal' });
+      assert.equal(sends, 0);
+
+      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: randomSource });
+      assert.deepEqual(await backend.compileAsync('ok', options), result);
+      assert.equal(sends, 1);
+    } finally {
+      if (original === undefined) delete globalThis.crypto;
+      else Object.defineProperty(globalThis, 'crypto', original);
+    }
+  });
+});
+
+describe('backend contract — parity: native backend exposes BASE_METHODS + NODE_METHODS (AC-API-09)', () => {
+  const stubAddon = nativeAddonStub();
   const nativeBackend = createNativeBackend(stubAddon);
 
   test('U-BC14g: createNativeBackend throws when a step export of the addon is missing', () => {
