@@ -351,6 +351,83 @@ fn a_host_runs_the_compile_through_the_json_forms() {
     assert_eq!(first["result"]["output"], "11\n");
 }
 
+/// Two URL entries of two levels: the URL of `repos` holds a value of `user`.
+const LEVELS: &str = "---\ndata:\n  user:\n    url: \"https://a.example/user\"\n  repos:\n    url: \"https://a.example/users/{{user.id}}/repos\"\n---\n{{repos.count}}\n";
+
+/// The base64 texts of the bodies `{"id": "u1"}`, `{"id": "u2"}` and `{"count": 3}`.
+const USER_U1: &str = "eyJpZCI6ICJ1MSJ9";
+const USER_U2: &str = "eyJpZCI6ICJ1MiJ9";
+const COUNT_3: &str = "eyJjb3VudCI6IDN9";
+
+/// One step through the JSON forms: the state from its JSON form, the step in its JSON form.
+fn json_step(main: &str, ctx: &FetchContext, state: &serde_json::Value) -> serde_json::Value {
+    let state = FetchState::from_json(state).unwrap();
+    step(main, ctx, &state).unwrap().to_canonical_json(&state)
+}
+
+/// The JSON state `state` with an HTTP 200 answer of `body` to each request of `need`.
+fn answer_each(
+    need: &serde_json::Value,
+    body: &str,
+    state: &serde_json::Value,
+) -> serde_json::Value {
+    let mut responses = state["responses"].as_object().unwrap().clone();
+    for request in need["requests"].as_array().unwrap() {
+        let id = request["id"].as_str().unwrap().to_owned();
+        responses.insert(id, json!({"status": 200, "headers": [], "body": body}));
+    }
+    json!({ "responses": responses })
+}
+
+/// The values of one field of each request of a need form.
+fn fields(need: &serde_json::Value, field: &str) -> Vec<serde_json::Value> {
+    need["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request[field].clone())
+        .collect()
+}
+
+/// TP-116 (Rust part): the two-level template of the napi and JS parts gives equal
+/// request IDs and request lists through start and resume, and the output `3`. Control:
+/// another first response gives another second request ID.
+#[test]
+fn a_two_level_template_gives_equal_requests_and_output_through_start_and_resume() {
+    let ctx = context(&["a.example"]);
+    let start = json!({"responses": {}});
+    let first = json_step(LEVELS, &ctx, &start);
+    assert_eq!(first["kind"], "need");
+    assert_eq!(
+        first["requests"],
+        json_step(LEVELS, &ctx, &start)["requests"]
+    );
+    assert_eq!(fields(&first, "url"), [json!("https://a.example/user")]);
+
+    let after_user = answer_each(&first, USER_U1, &start);
+    let second = json_step(LEVELS, &ctx, &after_user);
+    assert_eq!(second["kind"], "need");
+    assert_eq!(
+        second["requests"],
+        json_step(LEVELS, &ctx, &after_user)["requests"]
+    );
+    assert_eq!(
+        fields(&second, "url"),
+        [json!("https://a.example/users/u1/repos")]
+    );
+
+    let done = json_step(LEVELS, &ctx, &answer_each(&second, COUNT_3, &after_user));
+    assert_eq!(done["kind"], "done");
+    assert_eq!(done["result"]["output"], "3\n");
+
+    let other = json_step(LEVELS, &ctx, &answer_each(&first, USER_U2, &start));
+    assert_eq!(
+        fields(&other, "url"),
+        [json!("https://a.example/users/u2/repos")]
+    );
+    assert_ne!(fields(&other, "id"), fields(&second, "id"));
+}
+
 /// The value depth cap of the data values.
 const DEPTH_CAP: usize = 64;
 
