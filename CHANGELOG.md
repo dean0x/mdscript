@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-11-29
+
 ### **BREAKING** — Plain reserved frontmatter keys (#405)
 
 - Write `imports`, `type: mds`, and `indented-directives` as plain top-level keys at the start of a line.
@@ -167,6 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy. It sends only when an `http://host:port` allow item names its origin (#405).
 - A `GET` or `HEAD` request map with a `body` fails with `mds::data`. A `HEAD` request needs
   `envelope: true` (#405).
+- MDS checks the `cache` field of a request map. This release keeps no response cache, so
+  each compile sends the request again (#405).
 - A request map cannot set the headers `Host`, `Content-Length`, `Transfer-Encoding`,
   `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer` or `Upgrade`. A step compile
   fails with `mds::data` before it sends (#405).
@@ -2397,7 +2401,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/dean0x/mdscript/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dean0x/mdscript/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dean0x/mdscript/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/dean0x/mdscript/compare/v0.5.0...v0.5.1

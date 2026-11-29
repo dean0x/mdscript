@@ -8,7 +8,7 @@ publishes nothing.
 
 ## Packages
 
-- **Crates**: `mds-core`, `mds-cli` (published to crates.io in dependency order)
+- **Crates**: `mds-core`, `mds-fetch`, `mds-cli` (published to crates.io in dependency order)
 - **npm** (15 packages): `@mdscript/mds-napi` and its 7 platform packages, `@mdscript/mds-wasm`,
   `@mdscript/mds`, `@mdscript/bundler-utils`, `@mdscript/vite-plugin`, `@mdscript/rollup-plugin`,
   `@mdscript/webpack-loader`, `@mdscript/rspack-loader`
@@ -18,12 +18,12 @@ publishes nothing.
 
 - All packages share the same semver version
 - Version files: `Cargo.toml` (workspace), 8 `package.json` files
-- Bump tool: `node scripts/bump-version.mjs <version>` — rewrites manifests and CHANGELOG
-  only; does NOT refresh `Cargo.lock` or `package-lock.json`, and never touches `.rs` files
-  (so `#[deprecated(since = ...)]` attributes must be checked by hand via
-  `grep -rn 'since = ' crates/ --include='*.rs'`)
-- After bumping: run `cargo update -w` and `npm install --package-lock-only --ignore-scripts`,
-  then `npm ci` to confirm the lock is consistent; commit `Cargo.lock` and `package-lock.json`
+- Bump tool: `node scripts/bump-version.mjs <version>` — rewrites the manifests, the
+  workspace member versions in `Cargo.lock` and `package-lock.json`, and the CHANGELOG. It
+  never touches `.rs` files (so `#[deprecated(since = ...)]` attributes must be checked by
+  hand via `grep -rn 'since = ' crates/ --include='*.rs'`)
+- After bumping: run `npm ci` to confirm the lock is consistent, and refresh both NOTICE
+  copies (RELEASING.md "Check NOTICE freshness"); commit the lock files and any NOTICE change
   with the bump
 - Consistency gate: `node scripts/verify-versions.mjs`
 
