@@ -349,17 +349,21 @@ test('TP-122 (napi part): the known-key lists hold network and its keys in one o
 });
 
 test('AC-42: compileFileStep refuses a bad network option before it reads the file', () => {
-  const dir = project({ 'main.mds': entry('https://a.example/a') });
+  const dir = project({});
+  const cwd = process.cwd();
   try {
-    const missing = path.join(dir, 'absent.mds');
+    process.chdir(dir);
+    const missing = 'absent.mds';
     assertOptionsError(
       () => compileFileStep(missing, { network: { allow: ['a.example'], runKey: 'short' } }, START),
       'invalid options: network.runKey must be 64 lower-case hex digits',
     );
-    // Control: with a good option, the read of the missing file fails.
+    // Control: a valid option reaches the missing entry.
     const err = thrown(() => compileFileStep(missing, { network: stepNetwork(['a.example']) }, START));
-    assert.notEqual(err.code, 'mds::invalid_options');
+    assert.equal(err.code, 'mds::file_not_found');
+    assert.equal(err.message, 'file not found: absent.mds');
   } finally {
+    process.chdir(cwd);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -665,6 +669,61 @@ test('TP-117 (napi part): with eight sends held, a ninth makes no connection unt
   }
 });
 
+test('eight rounds hold 64 connections and the ninth waits', { timeout: 15000 }, async () => {
+  const held = new Map();
+  const server = await listen((req, res) => held.set(req.url, res));
+  try {
+    const options = { network: stepNetwork([server.origin]) };
+    const sender = { allow: [server.origin] };
+    const rounds = Array.from({ length: 8 }, (_, round) => {
+      const paths = Array.from({ length: 8 }, (_, i) => `/round/${round}/${i}`);
+      const data = paths.map((url, i) => `  a${i}:\n    url: "${server.origin}${url}"`).join('\n');
+      const output = paths.map((_, i) => `{{a${i}.n}}`).join(',');
+      const source = `---\ndata:\n${data}\n---\n${output}\n`;
+      const need = compileStep(source, options, START);
+      assert.equal(need.kind, 'need');
+      assert.equal(need.requests.length, paths.length);
+      return { paths, source, requests: need.requests };
+    });
+    const sendRound = (requests) => {
+      const pending = send(requests, sender, START, DEADLINE_MS);
+      void pending.catch(() => {}); // The assertions below await each result.
+      return pending;
+    };
+    const running = rounds.map(({ requests }) => sendRound(requests));
+    const paths = rounds.flatMap((round) => round.paths);
+    await until(() => paths.every((url) => held.has(url)), 'every request in the held rounds arrives');
+
+    const marker = '/ninth';
+    const ninthSource = entry(`${server.origin}${marker}`);
+    const next = sendRound(compileStep(ninthSource, options, START).requests);
+    await sleep(300);
+    assert.equal(held.has(marker), false, 'the ninth request waits');
+    assert.equal(server.connections(), 64, 'only the eight held rounds connect');
+
+    for (const url of rounds[0].paths) {
+      answer(held.get(url), JSON.stringify({ n: url }));
+      held.delete(url);
+    }
+    await until(() => held.has(marker), 'the ninth request arrives after one round ends');
+    assert.equal(server.connections(), 65);
+    for (const [url, res] of held) answer(res, JSON.stringify({ n: url }));
+
+    const results = Promise.all([...running, next]);
+    let settled = false;
+    const markSettled = () => { settled = true; };
+    void results.then(markSettled, markSettled);
+    await until(() => settled, 'all sends settle');
+    const states = await results;
+    for (const [i, round] of rounds.entries()) {
+      assert.equal(compileStep(round.source, options, states[i]).result.output, `${round.paths.join(',')}\n`);
+    }
+    assert.equal(compileStep(ninthSource, options, states.at(-1)).result.output, `${marker}\n`);
+  } finally {
+    await server.close();
+  }
+});
+
 test('TP-110 (napi part): a sender narrower than the step opens no connection, and the step fails at the allow list', async () => {
   const a = await listen();
   const b = await listen();
@@ -758,6 +817,33 @@ test('TP-121 (napi part): an HTTP entry of an imported module needs allowImports
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     await server.close();
+  }
+});
+
+test('send does not repeat the compile step import check', { timeout: 15000 }, async () => {
+  const server = await listen();
+  const dir = project({
+    'main.mds': '@import "./lib.mds" as lib\n@include lib\n',
+    'lib.mds': entry(`${server.origin}/lib`),
+  });
+  try {
+    const main = path.join(dir, 'main.mds');
+    const network = stepNetwork([server.origin]);
+    const denied = thrown(() => compileFileStep(main, { network: { ...network, allowImports: false } }, START));
+    assert.equal(denied.code, 'mds::network_denied');
+    assert.ok(denied.message.endsWith('import-opt-in: a network entry of an imported module needs the import opt-in'));
+    assert.equal(server.connections(), 0);
+
+    const options = { network: { ...network, allowImports: true } };
+    const need = compileFileStep(main, options, START);
+    assert.equal(need.kind, 'need');
+    assert.deepEqual(need.requests.map((request) => request.url), [`${server.origin}/lib`]);
+    const state = await send(need.requests, { allow: [server.origin], allowImports: false }, START, DEADLINE_MS);
+    assert.equal(server.connections(), 1);
+    assert.equal(compileFileStep(main, options, state).result.output, '1\n');
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
