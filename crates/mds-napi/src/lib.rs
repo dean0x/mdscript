@@ -1,8 +1,13 @@
 //! Native Node.js bindings for the MDS compiler via napi-rs.
 //!
-//! Exposes [`compile`], [`compile_file`], [`check`], and [`check_file`] to
-//! Node.js as native add-ons. All compilation runs against the real OS
-//! filesystem — no virtual FS layer.
+//! Exposes [`compile`], [`compile_file`], [`check`], [`check_file`], [`lint`],
+//! [`lint_file`] and [`lint_virtual`] to Node.js as native add-ons. All compilation runs
+//! against the real OS filesystem — no virtual FS layer.
+//!
+//! The step API of URL data entries is in the `net` module: `compileStep`,
+//! `compileFileStep`, the request class `NetRequest`, `checkNetwork` and `netLimits`.
+//! The sync exports take no `network` option, so a URL entry fails there with
+//! `mds::network_denied`.
 //!
 //! ## Canonical result object
 //!
@@ -58,6 +63,8 @@ use napi::bindgen_prelude::*;
 use napi::sys;
 use napi::Env;
 use napi_derive::napi;
+
+pub mod net;
 
 // ── Resource limits ───────────────────────────────────────────────────────────
 
@@ -224,10 +231,32 @@ unsafe fn raw_create_span_obj(env: sys::napi_env, span: &mds::SerializedSpan) ->
 fn throw_mds_error(env: &Env, err: mds::MdsError) -> napi::Error {
     let serialized = err.serialize();
     let raw_env = env.raw();
+    let err_obj = create_mds_error(env, &serialized);
 
     // SAFETY: raw_env is obtained from a valid napi-rs Env that is alive for this
     // callback invocation. All napi_value handles are created and consumed within
     // the same callback scope.
+    unsafe {
+        if !err_obj.is_null() {
+            let _ = sys::napi_throw(raw_env, err_obj);
+        } else {
+            // Fallback: use throw_error (no extra properties but always works).
+            let _ = env.throw_error(&serialized.message, Some(&serialized.code));
+        }
+    }
+
+    napi::Error::new(Status::PendingException, "")
+}
+
+/// Create the JS Error of a serialized [`mds::MdsError`]: `.code`, the message, and
+/// `.help` and `.span` when the error has them. The error is not thrown.
+///
+/// Returns null when the object can not be created.
+fn create_mds_error(env: &Env, serialized: &mds::SerializedError) -> sys::napi_value {
+    let raw_env = env.raw();
+    // SAFETY: raw_env is obtained from a valid napi-rs Env that is alive on this
+    // thread for the current callback or deferred settle. All napi_value handles are
+    // created and consumed within that scope.
     unsafe {
         let err_obj = raw_create_error(raw_env, &serialized.code, &serialized.message);
         if !err_obj.is_null() {
@@ -243,14 +272,9 @@ fn throw_mds_error(env: &Env, err: mds::MdsError) -> napi::Error {
                     }
                 }
             }
-            let _ = sys::napi_throw(raw_env, err_obj);
-        } else {
-            // Fallback: use throw_error (no extra properties but always works).
-            let _ = env.throw_error(&serialized.message, Some(&serialized.code));
         }
+        err_obj
     }
-
-    napi::Error::new(Status::PendingException, "")
 }
 
 /// Create a `mds::invalid_options` JS exception and return `PendingException`.
@@ -670,16 +694,18 @@ type CompileOpts = (
     mds::CompileOptions,
 );
 
+/// The option keys of `compile`. `compileStep` takes these keys and `network`.
+const COMPILE_KEYS: [&str; 4] = ["basePath", "vars", "sourceMap", "sourcesContent"];
+
+/// The option keys of `compileFile`. `compileFileStep` takes these keys and `network`.
+const COMPILE_FILE_KEYS: [&str; 3] = ["vars", "sourceMap", "sourcesContent"];
+
 fn parse_compile_opts(env: &Env, opts: Option<Object>) -> napi::Result<CompileOpts> {
     let Some(opts_obj) = opts else {
         return Ok((None, None, mds::CompileOptions::default()));
     };
 
-    reject_unknown_napi_keys(
-        env,
-        &opts_obj,
-        &["basePath", "vars", "sourceMap", "sourcesContent"],
-    )?;
+    reject_unknown_napi_keys(env, &opts_obj, &COMPILE_KEYS)?;
     let base_path = extract_base_path_direct(env, &opts_obj)?;
     let vars = extract_vars_direct(env, &opts_obj)?;
     let compile_opts = extract_compile_options_direct(env, &opts_obj)?;
@@ -707,7 +733,7 @@ fn parse_file_opts(env: &Env, opts: Option<Object>) -> napi::Result<FileOpts> {
         ));
     }
 
-    reject_unknown_napi_keys(env, &opts_obj, &["vars", "sourceMap", "sourcesContent"])?;
+    reject_unknown_napi_keys(env, &opts_obj, &COMPILE_FILE_KEYS)?;
     let vars = extract_vars_direct(env, &opts_obj)?;
     let compile_opts = extract_compile_options_direct(env, &opts_obj)?;
 

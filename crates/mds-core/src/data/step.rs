@@ -35,6 +35,9 @@
 //!   and shows no value, no request ID and no run key.
 //! - The round driver of mds-fetch: its run cap message names the limit only, and each
 //!   other error that it gives comes from the core.
+//! - The napi request class `NetRequest`: `toJSON` gives the template form, and the
+//!   `url` and `headers` getters are for the sender and are not enumerable. A secret
+//!   header holds its descriptor only.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;
