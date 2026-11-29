@@ -3445,8 +3445,8 @@ fn a_check_network_failure_kind_answers_a_request_as_denied() {
     }
 }
 
-/// `netLimits` gives the network limits of the core, so the JS driver and the JS
-/// transport keep no copy of them.
+/// `netLimits` gives the network limits of the core and the user agent of every sender,
+/// so the JS driver and the JS transport keep no copy of them.
 #[wasm_bindgen_test]
 fn net_limits_are_the_core_constants() {
     let limits: serde_json::Value = serde_wasm_bindgen::from_value(mds_wasm::net_limits()).unwrap();
@@ -3461,6 +3461,11 @@ fn net_limits_are_the_core_constants() {
             "maxResponseHeaderBytes": mds::MAX_RESPONSE_HEADER_BYTES,
             "maxResolvedAddrs": mds::MAX_RESOLVED_ADDRS,
             "maxResponseBodyBytesPerCompile": mds::FetchState::new().body_bytes_left(),
+            "userAgent": mds::USER_AGENT,
         })
+    );
+    assert_eq!(
+        limits["userAgent"],
+        concat!("mds-fetch/", env!("CARGO_PKG_VERSION"))
     );
 }

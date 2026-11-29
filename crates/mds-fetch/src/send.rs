@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use mds::{
     HeaderValue, Method, NetworkPolicy, Origin, Request, Response, TransportFailure,
-    MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES, REQUEST_TIMEOUT,
+    MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES, REQUEST_TIMEOUT, USER_AGENT,
 };
 use rustls::pki_types::CertificateDer;
 use ureq::config::Config;
@@ -24,8 +24,6 @@ use crate::resolve::{AddressRefused, CheckedResolver, Lookup, SystemLookup, Targ
 use crate::tls::client_config;
 use crate::SetupError;
 
-/// The `User-Agent` of every request.
-const USER_AGENT: &str = concat!("mds-fetch/", env!("CARGO_PKG_VERSION"));
 /// The `Accept` of every request: the data formats that the core reads.
 const ACCEPT: &str = "application/json, application/yaml, text/plain";
 /// The `Accept-Encoding` of every request. The sender decodes no content coding, so the

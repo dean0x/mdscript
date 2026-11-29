@@ -14,6 +14,13 @@ use super::policy::{NetworkPolicy, Refusal, SecretValue};
 use super::url::{CheckedUrl, Host};
 use super::Accept;
 
+/// The `User-Agent` of every request of every sender: `mds-fetch/` and the release
+/// version, for example `mds-fetch/0.7.0`. All crates of the workspace share one
+/// version. The Rust sender of `mds-fetch` sends this text, and the WASM `netLimits`
+/// gives it to the JS sender of `@mdscript/mds`, so a server sees one name for all
+/// hosts.
+pub const USER_AGENT: &str = concat!("mds-fetch/", env!("CARGO_PKG_VERSION"));
+
 /// The per-run key of the keyed hash of secret header values. The host makes it from a
 /// random source once per run and keeps it for every step of one compile. Its `Debug`
 /// shows no key, and it has no text form: the core never writes it to a message, a

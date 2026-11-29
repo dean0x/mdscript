@@ -69,7 +69,7 @@ pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
 };
 pub use data::request::{
-    HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey,
+    HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey, USER_AGENT,
 };
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};

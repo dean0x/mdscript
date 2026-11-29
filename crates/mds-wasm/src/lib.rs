@@ -1162,15 +1162,15 @@ pub fn check_network(network: JsValue, url: JsValue, address: JsValue) -> Result
     }))
 }
 
-/// The network limits of the core, for a host driver of [`compile_step`] and its sender,
-/// so that the host keeps no copy of them:
+/// The network limits of the core and the user agent of every sender, for a host driver
+/// of [`compile_step`] and its sender, so that the host keeps no copy of them:
 /// `{ requestTimeoutMs, compileDeadlineMs, maxParallelSends, maxRequestsPerCompile,
 /// maxResponseBytes, maxResponseHeaderBytes, maxResolvedAddrs,
-/// maxResponseBodyBytesPerCompile }` ([`mds::REQUEST_TIMEOUT`], [`mds::COMPILE_DEADLINE`],
-/// [`mds::MAX_PARALLEL_SENDS`], [`mds::MAX_REQUESTS_PER_COMPILE`],
-/// [`mds::MAX_RESPONSE_BYTES`], [`mds::MAX_RESPONSE_HEADER_BYTES`],
-/// [`mds::MAX_RESOLVED_ADDRS`], and the body total of an empty state,
-/// [`mds::FetchState::body_bytes_left`]).
+/// maxResponseBodyBytesPerCompile, userAgent }` ([`mds::REQUEST_TIMEOUT`],
+/// [`mds::COMPILE_DEADLINE`], [`mds::MAX_PARALLEL_SENDS`],
+/// [`mds::MAX_REQUESTS_PER_COMPILE`], [`mds::MAX_RESPONSE_BYTES`],
+/// [`mds::MAX_RESPONSE_HEADER_BYTES`], [`mds::MAX_RESOLVED_ADDRS`], the body total of an
+/// empty state, [`mds::FetchState::body_bytes_left`], and the text [`mds::USER_AGENT`]).
 #[wasm_bindgen(js_name = "netLimits")]
 pub fn net_limits() -> JsValue {
     let limits = js_sys::Object::new();
@@ -1195,6 +1195,7 @@ pub fn net_limits() -> JsValue {
         "maxResponseBodyBytesPerCompile",
         mds::FetchState::new().body_bytes_left() as f64,
     );
+    set_prop(&limits, "userAgent", &JsValue::from_str(mds::USER_AGENT));
     limits.into()
 }
 
