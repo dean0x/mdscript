@@ -85,6 +85,12 @@ pub(crate) const SENDER_REFUSED: Refusal = Refusal::new(
     "the sender refuses an origin that is not in its allow list",
 );
 
+/// The refusal of an effect method that a module other than the entry module declares.
+pub(crate) const EFFECT_OUTSIDE_ENTRY_MODULE: Refusal = Refusal::new(
+    Layer::Method,
+    "an effect method is allowed in the entry module only",
+);
+
 impl Refusal {
     pub(crate) const fn new(layer: Layer, reason: &'static str) -> Self {
         Self { layer, reason }

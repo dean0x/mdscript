@@ -65,7 +65,10 @@ use indexmap::IndexMap;
 use super::decl::{is_sender_header, HeaderSource, RequestTemplate};
 use super::encode::{self, FieldLabel, Target};
 use super::graph::Node;
-use super::policy::{HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, SENDER_REFUSED};
+use super::policy::{
+    HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, EFFECT_OUTSIDE_ENTRY_MODULE,
+    SENDER_REFUSED,
+};
 use super::request::RunKey;
 use super::request::{identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId};
 use super::url::{self, CheckedUrl, Host, Origin};
@@ -564,19 +567,25 @@ fn bind_with_engine(
     bound
 }
 
-/// Refuse a URL entry of `node` that has a secret header when the entry is not in the
-/// module that the compile starts from. Every compile runs this on every URL entry,
-/// replayed or not, so replay cannot lift the rule.
-pub(crate) fn check_secret_module(
+/// The rules of a URL entry of `node` when the entry is not in the module that the
+/// compile starts from. Every compile runs this on every URL entry, replayed or not, so
+/// replay cannot lift a rule. A secret header fails with `mds::data` first. Then an
+/// effect method fails with `mds::network_denied` at the method check: only the entry
+/// module can send a request that a server can act on.
+pub(crate) fn check_entry_module_rules(
     node: Node<'_>,
     template: &RequestTemplate,
     entry_module: bool,
+    mem: &mut MemBudget,
 ) -> Result<(), MdsError> {
+    if entry_module {
+        return Ok(());
+    }
     let has_secret = template
         .headers
         .iter()
         .any(|header| matches!(header.value, HeaderSource::Secret { .. }));
-    if has_secret && !entry_module {
+    if has_secret {
         return Err(MdsError::data(
             node.module,
             Some(&node.entry.name),
@@ -584,6 +593,13 @@ pub(crate) fn check_secret_module(
             "a secret header is allowed in the entry module only",
             None,
         ));
+    }
+    if template.method.is_effect() {
+        let literal = literal_origin(&template.url, mem)?;
+        mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
+        return Err(
+            request_label(node, template, &literal).refused(EFFECT_OUTSIDE_ENTRY_MODULE, None)
+        );
     }
     Ok(())
 }
@@ -598,7 +614,7 @@ fn derive(
 ) -> Result<Bound, MdsError> {
     let module = node.module;
     let entry = node.entry.name.as_str();
-    check_secret_module(node, template, scope.entry_module)?;
+    check_entry_module_rules(node, template, scope.entry_module, mem)?;
     if let Some(header) = template
         .headers
         .iter()

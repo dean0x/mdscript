@@ -311,7 +311,8 @@ impl ModuleCache {
         let fs = &*self.fs;
         let data = &mut self.data;
         let analyze_data = self.analyze_data;
-        // The module that the compile starts from: only its entries can send a secret.
+        // The module that the compile starts from: only its entries can send a secret or
+        // an effect method.
         let entry_key = self.resolving.first().map(String::as_str);
         let result = resolve::Declarations::with_graph(
             chain,
@@ -321,14 +322,15 @@ impl ModuleCache {
             |count, graph, mem| {
                 count_data_entries(&mut data.entries, count)?;
                 // The role check reads these names, so a replayed entry keeps its source.
-                // Replay does not lift the secret header rule, so check every URL entry.
+                // Replay does not lift the entry-module rules, so check every URL entry.
                 let mut names = HashSet::new();
                 for node in graph.nodes() {
                     if let Source::Url(template) = &node.entry.source {
-                        step::check_secret_module(
+                        step::check_entry_module_rules(
                             node,
                             template,
                             Some(node.position.0) == entry_key,
+                            mem,
                         )?;
                     }
                     let name = &node.entry.name;

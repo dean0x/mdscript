@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::{json, Map};
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NativeFs,
+    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, Method, NativeFs,
     NetworkPolicy, Request, RequestId, Response, RunKey, Step, TransportFailure, VirtualFs,
 };
 
@@ -505,4 +505,81 @@ fn a_string_source_steps_as_a_module_does() {
     let requests = need(run(&FetchState::new()));
     let result = done(run(&answered(&requests, r#"{"n": 4}"#)));
     assert_eq!(result.into_markdown().unwrap(), "4\n");
+}
+
+/// A context for `a.example` with the import opt-in and the method grant of POST.
+fn effect_context() -> FetchContext {
+    let policy = NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()])
+        .unwrap()
+        .with_imports(true)
+        .with_methods(vec![Method::Post])
+        .unwrap();
+    FetchContext::new(policy, RunKey::from_bytes([7; 32]))
+}
+
+/// One step of `main.mds` with the modules of `files` and the runtime values of `vars`.
+fn step_files(
+    files: &[(&str, &str)],
+    vars: Option<HashMap<String, mds::Value>>,
+    ctx: &FetchContext,
+) -> Result<Step, MdsError> {
+    let files = files
+        .iter()
+        .map(|&(key, text)| (key.to_owned(), text.to_owned()))
+        .collect();
+    mds::compile_step_virtual_fs(
+        VirtualFs::new(files),
+        "main.mds",
+        vars,
+        CompileOptions::default(),
+        ctx,
+        &FetchState::new(),
+    )
+}
+
+/// A module with one POST entry `a`.
+const EFFECT_MODULE: &str =
+    "---\ndata:\n  a: {url: 'https://a.example/write', method: POST}\n---\n{{a}}\n";
+
+/// TP-105 and TP-141 (core parts): an effect method in an imported module and in an
+/// `@extends` base fails with the policy code at the method check, with the import
+/// opt-in and the method grant, replayed or not, and no request exists. Control: the
+/// same entry in the entry module gives one need, and replayed there it renders the
+/// runtime value.
+#[test]
+fn an_effect_method_in_an_imported_module_is_refused() {
+    let ctx = effect_context();
+    let replay = || {
+        Some(HashMap::from([(
+            "a".to_owned(),
+            mds::Value::from("replayed"),
+        )]))
+    };
+    for main in [
+        "@import \"./lib.mds\" as lib\n@include lib\n",
+        "@extends \"./lib.mds\"\n",
+    ] {
+        let files = [("main.mds", main), ("lib.mds", EFFECT_MODULE)];
+        for vars in [None, replay()] {
+            let replayed = vars.is_some();
+            let err = step_files(&files, vars, &ctx).unwrap_err();
+            assert_eq!(code(&err), "mds::network_denied", "{main} {replayed}");
+            assert_eq!(
+                err.to_string(),
+                r#"network access denied for data entries: "lib.mds", entry "a", URL "https://a.example/write", origin "https://a.example": method: an effect method is allowed in the entry module only"#,
+                "{main} {replayed}"
+            );
+            assert_eq!(
+                err.serialize().help.as_deref(),
+                Some("allow the method with the method grant of the host, in a request of the entry module"),
+                "{main} {replayed}"
+            );
+        }
+    }
+
+    let requests = need(step_files(&[("main.mds", EFFECT_MODULE)], None, &ctx));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method(), Method::Post);
+    let result = done(step_files(&[("main.mds", EFFECT_MODULE)], replay(), &ctx));
+    assert_eq!(result.into_markdown().unwrap(), "replayed\n");
 }

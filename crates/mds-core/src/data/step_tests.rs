@@ -1855,7 +1855,7 @@ fn code_outside_the_engine_reaches_it_through_the_bind_pointer_only() {
         assert!(!read(path).is_empty(), "{path} must hold code");
     }
     let module_scope = code_only(read("resolver/module_scope.rs"));
-    for call in ["step::bind_url_entry", "step::check_secret_module"] {
+    for call in ["step::bind_url_entry", "step::check_entry_module_rules"] {
         assert!(
             module_scope.contains(call),
             "resolver/module_scope.rs must call {call}"
