@@ -1,0 +1,96 @@
+{
+  "about": "The shared encoder vectors. Each vector is the value of the runtime variable named by 'variable', as a list of code points. A step test compiles each source with the value and the allow list, and compares the request of its need form: 'url' is the expanded URL, 'value' is the first header value, and 'code' is the error code. The Rust, napi, Python and WASM step tests read this file.",
+  "variable": "v",
+  "allow": ["a.example"],
+  "sources": {
+    "path": "---\ndata:\n  t: 'https://a.example/items/{{v}}'\n---\n{{t}}\n",
+    "query": "---\ndata:\n  t: 'https://a.example/items?q={{v}}'\n---\n{{t}}\n",
+    "header": "---\ndata:\n  t: {url: 'https://a.example/h', headers: {X-V: 'Bearer {{v}}'}}\n---\n{{t}}\n"
+  },
+  "vectors": [
+    {
+      "name": "abc",
+      "codepoints": ["U+0061", "U+0062", "U+0063"],
+      "path": { "url": "https://a.example/items/abc" },
+      "query": { "url": "https://a.example/items?q=abc" },
+      "header": { "value": "Bearer abc" }
+    },
+    {
+      "name": "a/b",
+      "codepoints": ["U+0061", "U+002F", "U+0062"],
+      "path": { "url": "https://a.example/items/a%2Fb" },
+      "query": { "url": "https://a.example/items?q=a%2Fb" },
+      "header": { "value": "Bearer a/b" }
+    },
+    {
+      "name": "dot dot",
+      "codepoints": ["U+002E", "U+002E"],
+      "path": { "code": "mds::data" },
+      "query": { "url": "https://a.example/items?q=.." },
+      "header": { "value": "Bearer .." }
+    },
+    {
+      "name": "dot",
+      "codepoints": ["U+002E"],
+      "path": { "code": "mds::data" },
+      "query": { "url": "https://a.example/items?q=." },
+      "header": { "value": "Bearer ." }
+    },
+    {
+      "name": "empty",
+      "codepoints": [],
+      "path": { "code": "mds::data" },
+      "query": { "url": "https://a.example/items?q=" },
+      "header": { "value": "Bearer " }
+    },
+    {
+      "name": "x?y",
+      "codepoints": ["U+0078", "U+003F", "U+0079"],
+      "path": { "url": "https://a.example/items/x%3Fy" },
+      "query": { "url": "https://a.example/items?q=x%3Fy" },
+      "header": { "value": "Bearer x?y" }
+    },
+    {
+      "name": "x#y",
+      "codepoints": ["U+0078", "U+0023", "U+0079"],
+      "path": { "url": "https://a.example/items/x%23y" },
+      "query": { "url": "https://a.example/items?q=x%23y" },
+      "header": { "value": "Bearer x#y" }
+    },
+    {
+      "name": "a&b=c",
+      "codepoints": ["U+0061", "U+0026", "U+0062", "U+003D", "U+0063"],
+      "path": { "url": "https://a.example/items/a%26b%3Dc" },
+      "query": { "url": "https://a.example/items?q=a%26b%3Dc" },
+      "header": { "value": "Bearer a&b=c" }
+    },
+    {
+      "name": "percent 2F",
+      "codepoints": ["U+0025", "U+0032", "U+0046"],
+      "path": { "url": "https://a.example/items/%252F" },
+      "query": { "url": "https://a.example/items?q=%252F" },
+      "header": { "value": "Bearer %2F" }
+    },
+    {
+      "name": "backslash",
+      "codepoints": ["U+005C"],
+      "path": { "url": "https://a.example/items/%5C" },
+      "query": { "url": "https://a.example/items?q=%5C" },
+      "header": { "value": "Bearer \\" }
+    },
+    {
+      "name": "CR LF",
+      "codepoints": ["U+000D", "U+000A"],
+      "path": { "url": "https://a.example/items/%0D%0A" },
+      "query": { "url": "https://a.example/items?q=%0D%0A" },
+      "header": { "code": "mds::data" }
+    },
+    {
+      "name": "U+010D U+010A",
+      "codepoints": ["U+010D", "U+010A"],
+      "path": { "url": "https://a.example/items/%C4%8D%C4%8A" },
+      "query": { "url": "https://a.example/items?q=%C4%8D%C4%8A" },
+      "header": { "code": "mds::data" }
+    }
+  ]
+}

@@ -229,6 +229,80 @@ fn an_origin_refused_answer_is_denied_at_the_allow_list_layer() {
     assert_eq!(result.into_markdown().unwrap(), "1\n");
 }
 
+/// The shared encoder vector file, which the napi, Python and WASM step tests read too.
+const VECTORS: &str = include_str!("fixtures/encode-vectors.json");
+
+/// A vector value from its code points, each written as `U+` and hex digits.
+fn from_code_points(points: &serde_json::Value) -> String {
+    points
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            let hex = point.as_str().unwrap().strip_prefix("U+").unwrap();
+            char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// TP-75 (Rust row): each vector of the shared file, given as a runtime variable, gives
+/// the expected request bytes in the path, the query and a header of the need form, or
+/// the expected error code. Control: the first vector, `abc`, gives its bytes in each
+/// placement.
+#[test]
+fn each_shared_vector_gives_its_request_bytes_or_its_code() {
+    let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let allow: Vec<&str> = file["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap())
+        .collect();
+    let ctx = context(&allow);
+    let variable = file["variable"].as_str().unwrap();
+    let vectors = file["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 12);
+    assert_eq!(vectors[0]["name"], "abc");
+    assert!(["path", "query", "header"]
+        .iter()
+        .all(|placement| vectors[0][placement].get("code").is_none()));
+    for vector in vectors {
+        let name = vector["name"].as_str().unwrap();
+        let value = from_code_points(&vector["codepoints"]);
+        for placement in ["path", "query", "header"] {
+            let source = file["sources"][placement].as_str().unwrap();
+            let fs = VirtualFs::new(HashMap::from([("main.mds".to_owned(), source.to_owned())]));
+            let runtime = HashMap::from([(variable.to_owned(), mds::Value::String(value.clone()))]);
+            let start = FetchState::new();
+            let options = CompileOptions::default();
+            let result =
+                mds::compile_step_virtual_fs(fs, "main.mds", Some(runtime), options, &ctx, &start);
+            let expected = &vector[placement];
+            match result {
+                Ok(step) => {
+                    let need = step.to_canonical_json(&start);
+                    assert_eq!(need["kind"], "need", "{name} {placement}");
+                    let [request] = need["requests"].as_array().unwrap().as_slice() else {
+                        panic!("{name} {placement}: expected one request");
+                    };
+                    let (got, key) = if placement == "header" {
+                        assert_eq!(request["headers"][0]["name"], "X-V");
+                        (&request["headers"][0]["value"], "value")
+                    } else {
+                        (&request["url"], "url")
+                    };
+                    assert_eq!(got, &expected[key], "{name} {placement}");
+                }
+                Err(error) => assert_eq!(
+                    error.serialize().code,
+                    expected["code"],
+                    "{name} {placement}"
+                ),
+            }
+        }
+    }
+}
+
 /// The base64 text of the body `{"n": 1}`.
 const N_ONE: &str = "eyJuIjogMX0=";
 
