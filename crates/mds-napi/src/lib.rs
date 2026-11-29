@@ -65,6 +65,7 @@ use napi::Env;
 use napi_derive::napi;
 
 pub mod net;
+mod pool;
 
 // ── Resource limits ───────────────────────────────────────────────────────────
 

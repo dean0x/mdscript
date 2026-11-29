@@ -23,6 +23,8 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
 import util from 'node:util';
+import http from 'node:http';
+import net from 'node:net';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -47,6 +49,7 @@ const {
   lintFile,
   compileStep,
   compileFileStep,
+  send,
   checkNetwork,
   netLimits,
   NetRequest,
@@ -426,4 +429,386 @@ test('netLimits gives the network limits of the core', () => {
     'maxRequestsPerCompile',
     'maxResponseBytes',
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// send: listeners on 127.0.0.1:0 in this process
+// ---------------------------------------------------------------------------
+
+/** The request deadline of a send that a listener answers. */
+const DEADLINE_MS = 10000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Wait until `check()` is true, at most 5 s. */
+async function until(check, label) {
+  for (let i = 0; i < 500; i += 1) {
+    if (check()) return;
+    await sleep(10);
+  }
+  assert.fail(label);
+}
+
+/** Answer a request with HTTP 200 and the JSON body `text`. */
+function answer(res, text = '{"n": 1}') {
+  res.writeHead(200, { 'content-length': Buffer.byteLength(text), connection: 'close' });
+  res.end(text);
+}
+
+/**
+ * An HTTP listener on 127.0.0.1:0. `handle(req, res)` answers each request (the
+ * default answers at once). The listener counts its connections and keeps the
+ * `authorization` header of each request.
+ */
+async function listen(handle = (_req, res) => answer(res)) {
+  const authorizations = [];
+  const server = http.createServer((req, res) => {
+    authorizations.push(req.headers.authorization ?? null);
+    handle(req, res);
+  });
+  return start(server, { authorizations });
+}
+
+/** A TCP listener on 127.0.0.1:0 that accepts each connection and never answers. */
+async function listenSilent() {
+  return start(net.createServer(() => {}), {});
+}
+
+/**
+ * A TCP listener on 127.0.0.1:0 that keeps the first bytes of each connection and
+ * answers them with plain text, so a TLS handshake fails.
+ */
+async function listenNotTls() {
+  const received = [];
+  const server = net.createServer((socket) => {
+    socket.once('data', (chunk) => {
+      received.push(chunk);
+      socket.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+  });
+  return start(server, { received: () => Buffer.concat(received) });
+}
+
+async function start(server, extra) {
+  let connections = 0;
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    connections += 1;
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    ...extra,
+    port,
+    origin: `http://127.0.0.1:${port}`,
+    connections: () => connections,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+/** Run the steps of `source` to the end: `send` each need step with `sender`. */
+async function runSteps(source, options, sender, deadlineMs = DEADLINE_MS) {
+  let state = START;
+  for (let round = 0; round <= 64; round += 1) {
+    const step = compileStep(source, options, state);
+    if (step.kind === 'done') return step;
+    state = await send(step.requests, sender, state, deadlineMs);
+  }
+  assert.fail('a compile needs at most one round per request and one more');
+}
+
+/** The message of the core for a failure kind, with the origin of `server`. */
+function refusal(kind, server) {
+  const core = CORE.outputs.refusals[kind];
+  return { ...core, message: core.message.replaceAll('127.0.0.1:9', `127.0.0.1:${server.port}`) };
+}
+
+test('send refuses each argument that is not from a step, and sends nothing', async () => {
+  const server = await listen();
+  try {
+    const source = entry(`${server.origin}/a`);
+    const need = compileStep(source, { network: stepNetwork([server.origin]) }, START);
+    const [request] = need.requests;
+    const sender = { allow: [server.origin] };
+    const notRequests = 'requests must be an array of the requests of a need step';
+    for (const requests of ['x', null, {}, [{ id: request.id, url: request.url }], [Object.create(NetRequest.prototype)]]) {
+      assertOptionsError(() => send(requests, sender, START, DEADLINE_MS), notRequests);
+    }
+    const many = thrown(() => send(Array(65).fill(request), sender, START, DEADLINE_MS));
+    assert.equal(many.code, 'mds::resource_limit');
+    assert.equal(many.message, 'one send takes at most 64 requests');
+    for (const deadline of [-1, Number.NaN]) {
+      assertOptionsError(() => send([request], sender, START, deadline), 'deadlineMs must be a number of 0 or more');
+    }
+    assertOptionsError(
+      () => send([request], { ...sender, runKey: RUN_KEY }, START, DEADLINE_MS),
+      'invalid options: network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets',
+    );
+    assertOptionsError(
+      () => send([request], sender, { responses: { a: ok('{}') } }, DEADLINE_MS),
+      'invalid options: the fetch state holds a key that is not a request ID',
+    );
+    assert.equal(server.connections(), 0, 'no refused call connects');
+    // Control: the request of the step, with good arguments, connects once.
+    const state = await send([request], sender, START, DEADLINE_MS);
+    assert.equal(server.connections(), 1);
+    assert.equal(compileStep(source, { network: stepNetwork([server.origin]) }, state).result.output, '1\n');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a send past its deadline opens no connection, and a state rule of the core rejects its Promise', async () => {
+  const server = await listen();
+  try {
+    const source = entry(`${server.origin}/a`);
+    const [request] = compileStep(source, { network: stepNetwork([server.origin]) }, START).requests;
+    const sender = { allow: [server.origin] };
+    for (const deadline of [0, -0]) {
+      const state = await send([request], sender, START, deadline);
+      assert.deepEqual(state, { responses: { [request.id]: { failed: 'timeout' } } });
+    }
+    assert.equal(server.connections(), 0, 'a round past its deadline opens no connection');
+    // Control: with time left, the round connects.
+    const answered = await send([request], sender, START, DEADLINE_MS);
+    assert.equal(server.connections(), 1);
+    const err = await send([request], sender, answered, 0).then(
+      () => assert.fail('the Promise rejects'),
+      (error) => error,
+    );
+    assert.ok(err instanceof Error);
+    assert.equal(err.code, 'mds::invalid_options');
+    assert.equal(err.message, 'invalid options: the fetch state already holds a response for this request');
+    assert.equal(server.connections(), 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-84 and TP-93 (napi part): a sync compile of an HTTP entry fails network_denied with zero connections', async () => {
+  const server = await listen();
+  const dir = project({ 'main.mds': entry(`${server.origin}/a`) });
+  try {
+    const source = entry(`${server.origin}/a`);
+    assert.equal(thrown(() => compile(source)).code, 'mds::network_denied');
+    assert.equal(thrown(() => compileFile(path.join(dir, 'main.mds'))).code, 'mds::network_denied');
+    assert.equal(server.connections(), 0, 'no sync compile connects');
+    // Control: the same entry through compileStep and send connects exactly once.
+    const done = await runSteps(source, { network: stepNetwork([server.origin]) }, { allow: [server.origin] });
+    assert.equal(done.result.output, '1\n');
+    assert.equal(server.connections(), 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});
+
+test('TP-93 (napi part): a timer fires while a slow listener holds a send', async () => {
+  const server = await listen((_req, res) => setTimeout(() => answer(res), 300));
+  try {
+    const source = entry(`${server.origin}/a`);
+    const need = compileStep(source, { network: stepNetwork([server.origin]) }, START);
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 10);
+    let state;
+    try {
+      const pending = send(need.requests, { allow: [server.origin] }, START, DEADLINE_MS);
+      assert.ok(pending instanceof Promise);
+      state = await pending;
+    } finally {
+      clearInterval(timer);
+    }
+    assert.ok(ticks >= 3, 'the timer fires while the send waits');
+    assert.equal(server.connections(), 1);
+    assert.equal(compileStep(source, { network: stepNetwork([server.origin]) }, state).result.output, '1\n');
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-117 (napi part): with eight sends held, a ninth makes no connection until one ends', async () => {
+  const held = [];
+  const server = await listen((_req, res) => held.push(res));
+  try {
+    const source = entry(`${server.origin}/a`);
+    const options = { network: stepNetwork([server.origin]) };
+    const need = compileStep(source, options, START);
+    const sender = { allow: [server.origin] };
+    const sends = [send(need.requests, sender, START, DEADLINE_MS)];
+    // Control: one send under the cap connects at once.
+    await until(() => server.connections() === 1, 'the first send connects');
+    for (let i = 1; i < 8; i += 1) sends.push(send(need.requests, sender, START, DEADLINE_MS));
+    await until(() => server.connections() === 8, 'eight sends connect');
+    sends.push(send(need.requests, sender, START, DEADLINE_MS));
+    await sleep(300);
+    assert.equal(server.connections(), 8, 'the ninth send waits for a pool thread');
+    answer(held.shift());
+    await until(() => server.connections() === 9, 'the ninth send connects when one ends');
+    await until(() => held.length === 8, 'the ninth request arrives');
+    for (const res of held.splice(0)) answer(res);
+    const states = await Promise.all(sends);
+    for (const state of states) assert.equal(compileStep(source, options, state).result.output, '1\n');
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-110 (napi part): a sender narrower than the step opens no connection, and the step fails at the allow list', async () => {
+  const a = await listen();
+  const b = await listen();
+  try {
+    const source = `---\ndata:\n  a:\n    url: "${a.origin}/a"\n  b:\n    url: "${b.origin}/b"\n---\n{{a.n}}{{b.n}}\n`;
+    const options = { network: stepNetwork([a.origin, b.origin]) };
+    const need = compileStep(source, options, START);
+    assert.equal(need.requests.length, 2);
+    const state = await send(need.requests, { allow: [b.origin] }, START, DEADLINE_MS);
+    assert.equal(a.connections(), 0, 'the refused origin gets no connection');
+    assert.equal(b.connections(), 1);
+    assert.deepEqual(state.responses[need.requests[0].id], { failed: 'origin-refused' });
+    const err = thrown(() => compileStep(source, options, state));
+    assert.deepEqual(errorForm(err), refusal('origin-refused', a));
+    // Control: equal networks send each request once.
+    const equal = await send(need.requests, { allow: [a.origin, b.origin] }, START, DEADLINE_MS);
+    assert.equal(a.connections(), 1);
+    assert.equal(b.connections(), 2);
+    assert.equal(compileStep(source, options, equal).result.output, '11\n');
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+test('TP-119 (napi part): a silent listener gives mds::network with the message of the core', async () => {
+  const silent = await listenSilent();
+  try {
+    const source = entry(`${silent.origin}/a`);
+    const options = { network: stepNetwork([silent.origin]) };
+    const need = compileStep(source, options, START);
+    const state = await send(need.requests, { allow: [silent.origin] }, START, 300);
+    assert.equal(silent.connections(), 1);
+    // The answer is the fixed failure kind: no text of the platform is in the state.
+    assert.deepEqual(state, { responses: { [need.requests[0].id]: { failed: 'timeout' } } });
+    const err = thrown(() => compileStep(source, options, state));
+    assert.deepEqual(errorForm(err), refusal('timeout', silent));
+  } finally {
+    await silent.close();
+  }
+});
+
+test('TP-99 (napi part): a narrower allow list refuses, and an unknown network key fails on each export', async () => {
+  const server = await listen();
+  try {
+    const source = entry(`${server.origin}/a`);
+    const narrow = thrown(() => compileStep(source, { network: stepNetwork(['http://127.0.0.1:1']) }, START));
+    assert.equal(narrow.code, 'mds::network_denied');
+    assert.ok(narrow.message.endsWith('allow-list: the origin is not in the allow list'));
+    const need = compileStep(source, { network: stepNetwork([server.origin]) }, START);
+    assertOptionsError(
+      () => compileStep(source, { network: { ...stepNetwork([server.origin]), allowImport: true } }, START),
+      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets, runKey',
+    );
+    assertOptionsError(
+      () => send(need.requests, { allow: [server.origin], allowImport: true }, START, DEADLINE_MS),
+      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets',
+    );
+    assertOptionsError(
+      () => checkNetwork({ allow: [server.origin], allowImport: true }),
+      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets',
+    );
+    assert.equal(server.connections(), 0);
+    // Control: the wider grant sends once.
+    const done = await runSteps(source, { network: stepNetwork([server.origin]) }, { allow: [server.origin] });
+    assert.equal(done.result.output, '1\n');
+    assert.equal(server.connections(), 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-121 (napi part): an HTTP entry of an imported module needs allowImports', async () => {
+  const server = await listen();
+  const dir = project({
+    'main.mds': '@import "./lib.mds" as lib\n@include lib\n',
+    'lib.mds': entry(`${server.origin}/lib`),
+  });
+  try {
+    const main = path.join(dir, 'main.mds');
+    const err = thrown(() => compileFileStep(main, { network: stepNetwork([server.origin]) }, START));
+    assert.equal(err.code, 'mds::network_denied');
+    assert.ok(err.message.endsWith('import-opt-in: a network entry of an imported module needs the import opt-in'));
+    assert.equal(server.connections(), 0);
+    // Control: with allowImports, one connection.
+    const options = { network: { ...stepNetwork([server.origin]), allowImports: true } };
+    const need = compileFileStep(main, options, START);
+    const state = await send(need.requests, { allow: [server.origin], allowImports: true }, START, DEADLINE_MS);
+    assert.equal(server.connections(), 1);
+    assert.equal(compileFileStep(main, options, state).result.output, '1\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});
+
+test('TP-89 (napi part) and the run key: no request list, state, result or error shows a secret value or the run key', async () => {
+  const plain = await listen();
+  const notTls = await listenNotTls();
+  try {
+    // A secret origin must use https, and the addon takes no extra trust root, so the
+    // request of the secret goes to a listener that answers the handshake with text.
+    const secretOrigin = `https://127.0.0.1:${notTls.port}`;
+    const secrets = { TOKEN: { value: PLANTED, origin: secretOrigin } };
+    const allow = [plain.origin, secretOrigin];
+    const options = { vars: { id: '7' }, network: { allow, secrets, runKey: RUN_KEY } };
+    const sender = { allow, secrets };
+    const secretSource =
+      `---\ndata:\n  a:\n    url: "${secretOrigin}/items/{{id}}"\n    headers:\n` +
+      "      Authorization: {secret: TOKEN, prefix: 'Bearer '}\n---\n{{a.n}}\n";
+    const plainSource = entry(`${plain.origin}/a`);
+    const need = compileStep(secretSource, options, START);
+    const state = await send(need.requests, sender, START, DEADLINE_MS);
+    const failed = thrown(() => compileStep(secretSource, options, state));
+    const done = await runSteps(plainSource, options, sender);
+    const narrow = { ...options, network: { ...options.network, allow: [secretOrigin] } };
+    const denied = thrown(() => compileStep(plainSource, narrow, START));
+    const refused = thrown(() => send(need.requests, { ...sender, runKey: RUN_KEY }, START, DEADLINE_MS));
+    const texts = [
+      JSON.stringify(need),
+      util.inspect(need, { depth: null }),
+      util.inspect(need, { depth: null, showHidden: true, getters: true }),
+      ...need.requests.map((request) => JSON.stringify([request.url, request.headers])),
+      JSON.stringify(state),
+      JSON.stringify(done),
+      notTls.received().toString('latin1'),
+      ...[failed, denied, refused].map((err) => `${err.message} ${err.help ?? ''} ${err.stack ?? ''}`),
+    ];
+    // The secret value and the run key are absent, checked first, with fixed messages.
+    for (const text of texts) {
+      assert.equal(text.includes(PLANTED), false, 'a sink holds no secret value');
+      assert.equal(text.includes(RUN_KEY), false, 'a sink holds no run key');
+    }
+    // Controls: the scan finds the planted values where they are, the need step holds
+    // the secret header, and each call reached its listener.
+    const optionsText = JSON.stringify(options);
+    assert.ok(optionsText.includes(PLANTED) && optionsText.includes(RUN_KEY), 'the scan finds a planted value');
+    assert.deepEqual(need.requests[0].headers, [{ name: 'Authorization', secret: 'TOKEN', prefix: 'Bearer ' }]);
+    assert.deepEqual(state, { responses: { [need.requests[0].id]: { failed: 'tls' } } });
+    assert.equal(failed.code, 'mds::network');
+    assert.equal(notTls.connections(), 1);
+    assert.ok(notTls.received().length > 0, 'the listener gets the handshake');
+    assert.equal(plain.connections(), 1);
+    assert.equal(done.result.output, '1\n');
+    assert.equal(denied.code, 'mds::network_denied');
+    assert.equal(refused.code, 'mds::invalid_options');
+  } finally {
+    await plain.close();
+    await notTls.close();
+  }
 });

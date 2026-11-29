@@ -38,6 +38,8 @@
 //! - The napi request class `NetRequest`: `toJSON` gives the template form, and the
 //!   `url` and `headers` getters are for the sender and are not enumerable. A secret
 //!   header holds its descriptor only.
+//! - The napi `send`: its Promise gives the state form of the core, or rejects with a
+//!   core error. Its argument and queue messages name a field or a limit only.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;
