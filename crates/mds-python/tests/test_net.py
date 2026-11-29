@@ -572,6 +572,12 @@ def route(bodies: dict[str, str]) -> Handler:
     return handle
 
 
+def not_found(listener: Listener, conn: socket.socket) -> None:
+    """Keep the request head and answer HTTP 404 with no body."""
+    listener.keep(read_head(conn))
+    conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+
 def silent(listener: Listener, conn: socket.socket) -> None:
     """Read the request and never answer, until the listener stops."""
     listener.keep(read_head(conn))
@@ -734,6 +740,32 @@ def test_tp116_python_part_start_and_resume_give_equal_requests_and_the_driver_o
     # The start and resume path gives the result of the driver, field for field.
     assert done.result == driven
     assert driven.output == "3\n"
+
+
+def test_tp96_python_part_a_response_value_in_a_next_url_that_gets_404_is_absent_from_the_error() -> None:
+    marker = "marker-from-response-405"
+    first = Listener(answer(f'{{"x": "{marker}"}}'))
+    second = Listener(not_found)
+    try:
+        template = f"{second.origin}/b/{{{{a.x}}}}"
+        source = (
+            f'---\ndata:\n  a:\n    url: "{first.origin}/a"\n'
+            f'  b:\n    url: "{template}"\n---\n{{{{b.n}}}}\n'
+        )
+        err = raised(lambda: m.compile(source, network={"allow": [first.origin, second.origin]}))
+    finally:
+        first.close()
+        second.close()
+    # The response value is absent from the message, the help, str and each other text of
+    # the error, checked first, with a fixed message.
+    found = sum(marker in text for text in texts(err))
+    assert found == 0, "an error shows no response value"
+    assert err.code == "mds::network"
+    assert f'URL "{template}"' in err.message, "the error names the URL template"
+    assert err.message.endswith("the server answered with HTTP status 404"), "the error names the status"
+    # Control: the second listener got the value in its path.
+    assert second.paths() == [f"/b/{marker}"]
+    assert first.paths() == ["/a"]
 
 
 def test_tp119_python_part_an_unlisted_host_and_a_silent_listener_give_the_core_errors() -> None:

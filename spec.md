@@ -1646,8 +1646,9 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   declared and the origin only ('TP-119 (JS part)' and 'TP-96 (JS part)' in
   `packages/mds/__test__/net.spec.mjs`, 'TP-119 (napi part)' and 'TP-96 (napi part)' in
   `crates/mds-napi/__test__/net.spec.mjs`,
-  `test_tp119_python_part_an_unlisted_host_and_a_silent_listener_give_the_core_errors` in
-  `test_net.py`, and 'TP-96 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`).
+  `test_tp119_python_part_an_unlisted_host_and_a_silent_listener_give_the_core_errors` and
+  `test_tp96_python_part_a_response_value_in_a_next_url_that_gets_404_is_absent_from_the_error`
+  in `test_net.py`, and 'TP-96 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`).
   `remoteInputs` lists each bound URL entry in template form ('TP-118: compileFile with the
   network option runs the loop on both backends and lists remoteInputs in template form'). The
   bundler `metadata` and `dependencies` hold no URL and no secret name ('TP-120 (native)' and
