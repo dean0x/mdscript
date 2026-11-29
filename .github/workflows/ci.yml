@@ -265,16 +265,16 @@ jobs:
           #   - toolchain or wasm-bindgen drift with no source change: +7,011 B
           #     (PR #401), and the 600K -> 650K raise (2026-06);
           #   - a new dependency path: serde_json's text parser was about 30 KB (#426).
-          # The limit uses the CI size of PR #529 (944,833 B raw) plus 30,000 B,
-          # rounded up to the next 1,000 B. On main, the size of 823,539 B leaves
-          # 151,461 B of headroom. With PR #529, 30,167 B stays. That is above
+          # The limit uses the CI size of PR #542 (1,073,251 B raw) plus 30,000 B,
+          # rounded up to the next 1,000 B. On main, the size of 969,487 B leaves
+          # 134,513 B of headroom. With PR #542, 30,749 B stays. That is above
           # the design margin of 18,851 B. That margin
           # covers one large feature PR (+11,840 B, PR #294) plus one toolchain
           # update (+7,011 B, PR #401). It does not cover a lost codegen setting.
           # If a PR would leave less than the design margin, state its size cost
           # in the PR body. Raise the limit only in a separate PR with a ledger
           # entry. Keep the limit equal in release.yml; the WASM parity test checks it.
-          WASM_SIZE_LIMIT=975000
+          WASM_SIZE_LIMIT=1104000
           for f in crates/mds-wasm/pkg/mds_wasm_bg.wasm crates/mds-wasm/pkg-web/mds_wasm_bg.wasm; do
             if [ ! -f "$f" ]; then
               echo "::error::WASM file missing: $f"
@@ -375,6 +375,16 @@ jobs:
             #   51.4% slower in a compile benchmark, so it is not used.
             #   Guard RAISED 854,000 -> 975,000 (the rule above): 30,167 bytes
             #   headroom with PR #529.
+            #   ci/wasm-limit-1104k (2026-11-29, for PR #542, #405): no source change.
+            #   CI baseline at 01185a0: 969,487 bytes raw, 402,890 bytes gzipped
+            #   (run 46246940504). PR #542 at 8cc2653: 1,073,251 bytes raw, 445,928
+            #   bytes gzipped (run 46255036865). Delta: +103,764 bytes (+10.70%):
+            #   the WASM step API (step compile engine, fetch state and request
+            #   JSON forms, network option parse). Before, a function pointer kept
+            #   the engine out of WASM; the step API links it in. A size pass with
+            #   no profile change removed 1,437 bytes (1,074,688 at 6edc391, run
+            #   46252245294). Guard RAISED 975,000 -> 1,104,000 (the rule above):
+            #   30,749 bytes headroom with PR #542.
             if [ "$raw" -gt "$WASM_SIZE_LIMIT" ]; then
               echo "::error::WASM binary exceeds the ${WASM_SIZE_LIMIT}-byte limit: ${label} is ${raw} bytes"
               exit 1
