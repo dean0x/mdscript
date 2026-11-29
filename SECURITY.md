@@ -81,12 +81,15 @@ input. The compiler enforces several defense-in-depth controls:
   `crates/mds-wasm/tests/web.rs`). `mds build` and `mds watch`
   never write an output over a data file that the run reads (`mds::io`, exit 2).
 - **URL data entries** (spec §4.12 "Network access", `crates/mds-core/src/data/policy.rs`,
-  `crates/mds-fetch`): the network is off by default. Only `mds build --allow-net <origins>`
-  and the Rust step API send requests, and only `GET` and `HEAD`. Without a grant, a URL entry
-  with no runtime value fails with `mds::network_denied`. The napi, WASM and Python bindings,
-  `@mdscript/mds`, `mds watch`, `mds check`, `mds lint` and `mds fmt` send no request in this
-  release. The `network` section of `mds.json` can only narrow the flags, and it can never open
-  the network (`crates/mds-cli/tests/cli_net.rs`).
+  `crates/mds-fetch`): the network is off by default. Only three inputs send requests, and only
+  `GET` and `HEAD`: `mds build --allow-net <origins>`, the Rust step API, and the `network`
+  option of the napi, WASM and Python bindings, of `@mdscript/mds` and of the bundler plugins
+  (spec §4.12 "Binding hosts"). Without a grant, a URL entry with no runtime value fails with
+  `mds::network_denied`. `mds watch`, `mds check`, `mds lint`, `mds fmt` and each binding call
+  with no `network` option send no request (the TP-84 tests that spec §4.12 "Replay and network
+  access" lists). The `network` section of `mds.json` can only narrow the flags, and it can never
+  open the network (`crates/mds-cli/tests/cli_net.rs`). A binding reads no `mds.json` file: its
+  `network` option is the whole grant.
   - Each allow item names one exact origin: scheme, host and port, with no wildcard. An `http`
     origin needs an `http://host:port` item. A URL entry of an imported module or an
     `@extends` base needs `--allow-net-imports`. A request cannot set the `Host` header or a
@@ -111,6 +114,39 @@ input. The compiler enforces several defense-in-depth controls:
   - Messages show the URL as declared and the origin, never the expanded URL, a header
     value or response text. The request, redirect, size and time limits are in spec §4.1
     "Network limits".
+  - Each sender checks the origin of each request against its own allow list before the name
+    lookup. A sender with a narrower allow list than the step opens no connection for a
+    refused origin, and the step fails with `mds::network_denied` at `allow-list`. This
+    applies to the Rust sender (the CLI, the napi `send` and the Python driver) and to the JS
+    sender of `@mdscript/mds` (the TP-110 tests that spec §4.12 "Network access" lists).
+  - The binding options narrow on each surface: a smaller `allow` list or no `allowImports`
+    (Python `allow_imports`) refuses the requests that it does not allow (the TP-99 and TP-121
+    tests of spec §4.12 "Binding hosts").
+  - The fetch state of the step API holds responses only, keyed by request ID. Each other key
+    and form fails with `mds::invalid_options`, and each step runs every check again. A message
+    of the JSON forms names the field, never a value, a request ID or the run key (spec §4.12
+    "JSON forms of the step API").
+  - The run key of a step compile is sensitive. The loop drivers make a new random key for each
+    call. The bindings put the key in no message, result, request list, JSON form or `toJSON`,
+    `inspect` or `repr` output. A caller of a step function must keep one random key for each
+    compile and must also keep it out of logs, messages and outputs (the run key tests of spec
+    §4.12 "Binding hosts").
+  - A request object of a binding shows its template form only (`id`, `method`, `template`,
+    `origin`) in `JSON.stringify`, the `@mdscript/mds` `util.inspect` and Python `repr`. The
+    expanded URL and the headers are for the sender only. No request object holds a secret
+    value (spec §4.12 "Binding hosts", "Request objects").
+  - The napi `send` takes only the requests that a step of the addon derived. It runs on its
+    own pool of at most 8 threads with at most 256 waiting rounds, and a round past its
+    deadline opens no connection (spec §4.12 "Binding hosts", "napi `send`").
+  - The JS sender of `@mdscript/mds` asks the core about each origin before it sends. The
+    browser `fetch` sender sends no credentials, uses no cache, sends no referrer and follows
+    no redirect. The Node sender with the WASM backend looks up a name once, checks each
+    address with the core before it connects, follows no redirect, ignores the proxy
+    environment variables and keeps no connection (spec §4.12 "JS sender").
+  - **Residual:** in a browser, the JS sender checks no address, and a secret in a browser
+    compile is visible to the user of the page. The Node sender uses the Node bundled root
+    certificates, not the Mozilla list of the Rust sender. The bindings have no TLS root
+    option. The other limits of the binding senders are in spec §4.12 "Known limits".
 - **Directory and watch entries**: a directory build, check, lint or fmt compares each
   entry with its walked canonical path, plus the walk's device and inode on Unix.
   `mds watch` compares the directory argument with its watched canonical directory before each rebuild.
@@ -338,6 +374,7 @@ place each check runs, and the tests that pin them — in `spec.md` §4.6
 | Max requests | 64 per compile, 512 per `mds build` run, 5 redirects per entry, 8 in flight at one time | `limits.rs` (`MAX_REQUESTS_PER_COMPILE`, `MAX_REQUESTS_PER_RUN`, `MAX_REDIRECTS`, `MAX_PARALLEL_SENDS`) |
 | Max response size | 16 KiB of status line and headers, 10 MiB of body | `limits.rs` (`MAX_RESPONSE_HEADER_BYTES`, `MAX_RESPONSE_BYTES`) |
 | Network time | 10 s per request, 30 s of network work per compile | `limits.rs` (`REQUEST_TIMEOUT`, `COMPILE_DEADLINE`) |
+| napi send pool | 8 send threads and 256 waiting rounds per process | `crates/mds-napi/src/pool.rs` (`MAX_QUEUED_SENDS`), `limits.rs` (`MAX_PARALLEL_SENDS`) |
 
 The data limits and their messages are in [spec §4.1](spec.md#41-variables-yaml-frontmatter)
 "Local data limits", and the network limits in "Network limits". A data file also counts
