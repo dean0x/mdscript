@@ -564,16 +564,19 @@ async function listenNotTls() {
 
 /**
  * An HTTP listener on 127.0.0.1:0 that reads the body of each request, keeps its method,
- * its content type and its body bytes, and then answers HTTP 200 with `{"n": 1}`.
+ * its content type and its body as UTF-8 text, and then answers HTTP 200 with `{"n": 1}`.
  */
 async function listenBodies() {
   const requests = [];
+  const decoder = new TextDecoder('utf-8');
   const server = http.createServer((req, res) => {
     const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('data', (chunk) => {
+      if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+    });
     req.on('end', () => {
       const contentType = req.headers['content-type'] ?? null;
-      requests.push({ method: req.method, contentType, body: Buffer.concat(chunks) });
+      requests.push({ method: req.method, contentType, body: decoder.decode(Buffer.concat(chunks)) });
       answer(res);
     });
   });
@@ -1097,8 +1100,7 @@ test('TP-101 (napi part): a POST entry needs allowMethods, and with it one POST 
     const done = await runSteps(source, postOptions(server, vars), sender);
     assert.equal(done.result.output, '1\n');
     assert.equal(server.connections(), 1);
-    const seen = server.requests.map((request) => ({ ...request, body: request.body.toString('utf8') }));
-    assert.deepEqual(seen, [{ method: 'POST', contentType: 'application/json', body: '{"v":"abc"}' }]);
+    assert.deepEqual(server.requests, [{ method: 'POST', contentType: 'application/json', body: '{"v":"abc"}' }]);
   } finally {
     await server.close();
   }
@@ -1155,12 +1157,12 @@ test('TP-142 (napi part): the body marker is absent from the JSON, inspect and e
     assert.equal(senderRefused.code, 'mds::network_denied');
     // Controls: the body getter and the listener hold the marker.
     assert.ok(Buffer.isBuffer(request.body), 'the body is a Buffer');
-    const inGetter = request.body.toString('utf8') === `{"v":"${BODY_MARKER}"}`;
+    const inGetter = Buffer.from(`{"v":"${BODY_MARKER}"}`, 'utf8').equals(request.body);
     assert.equal(inGetter, true, 'control: the body getter holds the marker');
     assert.equal(server.connections(), 0, 'the refused sender opens no connection');
     await send(need.requests, { allow: [server.origin], allowMethods: ['POST'] }, START, DEADLINE_MS);
     assert.equal(server.requests.length, 1);
-    const inListener = server.requests[0].body.toString('utf8').includes(BODY_MARKER);
+    const inListener = server.requests[0].body.includes(BODY_MARKER);
     assert.equal(inListener, true, 'control: the listener gets the marker');
   } finally {
     await server.close();
