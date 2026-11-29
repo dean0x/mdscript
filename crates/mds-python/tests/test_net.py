@@ -440,6 +440,10 @@ MAX_READS = 16
 # The bound of a join of a listener thread, and of a held connection.
 JOIN_SECONDS = 5.0
 HOLD_SECONDS = 20.0
+# The hold of a slow listener. A timed wait on Windows can end up to one timer tick
+# (1/64 s) early, so a check of a hold allows one tick.
+SLOW_SECONDS = 0.3
+TIMER_TICK_SECONDS = 1 / 64
 
 Handler = Callable[["Listener", socket.socket], None]
 
@@ -614,7 +618,7 @@ def test_tp84_python_part_with_no_network_option_no_compile_connects(tmp_path: p
 
 
 def test_tp94_python_part_another_python_thread_runs_while_the_compile_waits() -> None:
-    server = Listener(answer(delay=0.3))
+    server = Listener(answer(delay=SLOW_SECONDS))
     ticks = [0]
     stop = threading.Event()
 
@@ -629,9 +633,9 @@ def test_tp94_python_part_another_python_thread_runs_while_the_compile_waits() -
         counter.start()
         source = entry(f"{server.origin}/a")
         before = ticks[0]
-        started = time.monotonic()
+        started = time.perf_counter()
         result = m.compile(source, network={"allow": [server.origin]})
-        waited = time.monotonic() - started
+        waited = time.perf_counter() - started
         during = ticks[0] - before
     finally:
         stop.set()
@@ -639,7 +643,7 @@ def test_tp94_python_part_another_python_thread_runs_while_the_compile_waits() -
         server.close()
     assert result.output == "1\n"
     # Control: the compile waited for the slow listener, so the count covers the wait.
-    assert waited >= 0.3, "the compile waits for the slow listener"
+    assert waited >= SLOW_SECONDS - TIMER_TICK_SECONDS, "the compile waits for the slow listener"
     assert during >= 3, "the counter thread runs while the compile waits"
     assert server.connections() == 1
 
