@@ -15,8 +15,9 @@ from typing import Any, Literal, final
 _StrPath = str | PathLike[str]
 # A `vars` mapping: string keys to JSON-compatible values.
 _Vars = Mapping[str, Any]
-# A `network` option: `allow`, `allow_imports` and `secrets`, and `run_key` for
-# `compile_step` only.
+# A `network` option: `allow: list[str]`, `allow_imports: bool`, `secrets`,
+# `allow_methods: list[str]` (the method grant: "POST", "PUT", "PATCH", "DELETE" or
+# "OPTIONS") and `strict_origins: bool`, and `run_key: str` for `compile_step` only.
 _Network = Mapping[str, Any]
 # A fetch state: `{"responses": {<request ID>: <response>}}`.
 _State = Mapping[str, Any]
@@ -232,14 +233,16 @@ class Request:
     """One request of a need :class:`Step` (frozen). Python code can not make one.
 
     ``id``, ``method``, ``template`` and ``origin`` are the template form, and ``repr``
-    and ``str`` show the template form only. ``url`` (the expanded URL) and ``headers``
-    are for a host that sends the request itself: show them to no other sink.
+    and ``str`` show the template form only. ``url`` (the expanded URL), ``headers`` and
+    ``body`` are for a host that sends the request itself: show them to no other sink.
+    Each method other than ``GET`` and ``HEAD`` is an effect method, which only the
+    method grant ``allow_methods`` opens; only such a request can have a ``body``.
     """
 
     @property
     def id(self) -> str: ...
     @property
-    def method(self) -> Literal["GET", "HEAD"]: ...
+    def method(self) -> Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]: ...
     @property
     def template(self) -> str: ...
     @property
@@ -248,6 +251,8 @@ class Request:
     def url(self) -> str: ...
     @property
     def headers(self) -> list[RequestHeader]: ...
+    @property
+    def body(self) -> bytes | None: ...
 
 @final
 class Step:
@@ -290,7 +295,9 @@ def compile(
     """Compile ``source``.
 
     ``network`` opens the network for URL data entries: ``{"allow": [...],
-    "allow_imports": bool, "secrets": {...}}``, with no ``run_key``. With it, the call
+    "allow_imports": bool, "secrets": {...}, "allow_methods": [...], "strict_origins":
+    bool}``, with no ``run_key``. ``allow_methods`` is the method grant of the effect
+    methods. ``network`` has no key for a repeated build. With ``network``, the call
     sends the requests with a new run key and releases the GIL for the whole request
     loop. Without it, nothing is sent, and an entry that needs a request raises
     ``MdsError(code="mds::network_denied")``.

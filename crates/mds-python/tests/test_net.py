@@ -53,14 +53,32 @@ START: dict[str, Any] = {"responses": {}}
 # Two URL entries of one level.
 TWO = "---\ndata:\n  a: https://a.example/a\n  b: https://b.example/b\n---\n{{a.n}}{{b.n}}\n"
 
-# The network keys of a step function and of a loop driver, in their order.
-STEP_KEYS = "allow, allow_imports, secrets, run_key"
-DRIVER_KEYS = "allow, allow_imports, secrets"
+# The network keys of a step function and of a loop driver, in their order. Python has
+# no repeated build, so it has no key for the mark or its separate grant.
+STEP_KEYS = "allow, allow_imports, secrets, run_key, allow_methods, strict_origins"
+DRIVER_KEYS = "allow, allow_imports, secrets, allow_methods, strict_origins"
+
+# The planted body marker of the body tests. It comes from ``vars``, never from the
+# source, so a source text in a message can not show it.
+BODY_MARKER = "planted-python-body-marker"
 
 
 def entry(url: str) -> str:
     """One URL entry ``a`` at ``url`` in the map form (an ``http`` URL needs it)."""
     return f'---\ndata:\n  a:\n    url: "{url}"\n---\n{{{{a.n}}}}\n'
+
+
+def post_entry(url: str) -> str:
+    """One POST entry ``a`` at ``url`` whose JSON body holds the runtime variable ``v``."""
+    return (
+        f'---\ndata:\n  a:\n    url: "{url}"\n    method: POST\n'
+        "    body: {v: '{{v}}'}\n---\n{{a.n}}\n"
+    )
+
+
+def delete_entry(url: str) -> str:
+    """One DELETE entry ``a`` at ``url`` with no body."""
+    return f'---\ndata:\n  a:\n    url: "{url}"\n    method: DELETE\n---\n{{{{a.n}}}}\n'
 
 
 def step_net(allow: list[str], **extra: Any) -> dict[str, Any]:
@@ -231,13 +249,16 @@ def test_the_step_classes_are_frozen_and_python_can_not_make_a_request() -> None
         request.url = "https://b.example/"  # type: ignore[misc]
     with pytest.raises(AttributeError):
         request.bogus = 1  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        request.body = b"x"  # type: ignore[misc]
     for cls in (m.Step, m.Request, m.RequestHeader):
         with pytest.raises(TypeError):
             cls()
-    # Control: the getters give the sender fields.
+    # Control: the getters give the sender fields. A GET request has no body.
     assert request.url == "https://a.example/a"
     assert request.headers == []
     assert request.method == "GET"
+    assert request.body is None
 
 
 def test_tp75_python_row_each_shared_vector_gives_its_request_bytes_or_its_code() -> None:
@@ -270,6 +291,63 @@ def test_tp75_python_row_each_shared_vector_gives_its_request_bytes_or_its_code(
                 assert request.headers[0].value == expected["value"], label
             else:
                 assert request.url == expected["url"], label
+
+
+def test_tp75_python_body_row_each_shared_vector_with_a_body_row_gives_its_body_bytes() -> None:
+    variable = VECTORS["variable"]
+    rows = [vector for vector in VECTORS["vectors"] if "body" in vector]
+    # Control: the rows hold the vector abc, and a vector with no body row is not compiled.
+    assert len(rows) == 5
+    assert rows[0]["name"] == "abc"
+    network = step_net(VECTORS["allow"], allow_methods=VECTORS["methods"])
+    for vector in rows:
+        value = "".join(chr(int(point[2:], 16)) for point in vector["codepoints"])
+        step = m.compile_step(VECTORS["sources"]["body"], vars={variable: value}, network=network)
+        assert step.kind == "need", vector["name"]
+        assert len(step.requests) == 1, vector["name"]
+        request = step.requests[0]
+        assert request.method == "POST", vector["name"]
+        assert request.body == vector["body"]["text"].encode("utf-8"), vector["name"]
+
+
+def test_tp131_python_part_the_method_grant_list_rules_and_no_repeated_build_key() -> None:
+    source = post_entry("https://a.example/a")
+    vars_ = {"v": "abc"}
+    # Control: POST alone parses. No call of this test sends a request.
+    need = m.compile_step(source, vars=vars_, network=step_net(["a.example"], allow_methods=["POST"]))
+    assert [request.method for request in need.requests] == ["POST"]
+    grammar = "expected POST, PUT, PATCH, DELETE or OPTIONS"
+    cases: list[tuple[object, str]] = [
+        (
+            ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "POST"],
+            "network.allow_methods: a method grant has at most 5 methods",
+        ),
+        (["POST", "GET"], "network.allow_methods: GET and HEAD need no method grant"),
+        (["PUT", "PUT"], "network.allow_methods: a method grant names a method twice"),
+        (["POST", "TRACE"], f"network.allow_methods[1]: {grammar}"),
+        (["post"], f"network.allow_methods[0]: {grammar}"),
+        ("POST", "network.allow_methods must be an array, got string"),
+    ]
+    for methods, text in cases:
+        message = f"invalid options: {text}"
+        driver = {"allow": ["a.example"], "allow_methods": methods}
+        assert_options_error(lambda: m.compile(source, vars=vars_, network=driver), message)
+        assert_options_error(
+            lambda: m.compile_step(source, vars=vars_, network={**driver, "run_key": RUN_KEY}),
+            message,
+        )
+    # Python has no repeated build: the mark and its separate grant are unknown keys in
+    # each spelling.
+    for key in ("repeated_build", "allow_repeated_methods", "repeatedBuild", "allowRepeatedMethods"):
+        driver = {"allow": ["a.example"], "allow_methods": ["POST"], key: True}
+        assert_options_error(
+            lambda: m.compile(source, vars=vars_, network=driver),
+            f'invalid options: network: unknown option key "{key}"; recognised keys are: {DRIVER_KEYS}',
+        )
+        assert_options_error(
+            lambda: m.compile_step(source, vars=vars_, network={**driver, "run_key": RUN_KEY}),
+            f'invalid options: network: unknown option key "{key}"; recognised keys are: {STEP_KEYS}',
+        )
 
 
 def test_tp78_python_part_a_state_key_that_is_not_a_request_id_fails() -> None:
@@ -319,7 +397,7 @@ def test_tp90_python_part_a_state_with_an_unknown_field_or_failure_kind_fails() 
         (
             with_response({"failed": "refused"}),
             "invalid options: a fetch state response failure must be one of: timeout, "
-            "connect, tls, address-refused, origin-refused, body-too-large, "
+            "connect, tls, address-refused, origin-refused, method-refused, body-too-large, "
             "headers-too-large, protocol",
         ),
     ]
@@ -342,7 +420,7 @@ def test_ac38_each_failure_kind_of_a_planted_state_gives_the_error_of_the_core()
     assert len(need.requests) == 1
     request_id = need.requests[0].id
     kinds = list(CORE["outputs"]["refusals"])
-    assert len(kinds) == 8
+    assert len(kinds) == 9
     for kind in kinds:
         err = raised(
             lambda: m.compile_step(
@@ -592,6 +670,32 @@ def not_tls(listener: Listener, conn: socket.socket) -> None:
     """Keep the first bytes of the connection and answer them with plain text."""
     listener.keep(conn.recv(4096))
     conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+
+def read_request(conn: socket.socket) -> bytes:
+    """The head and the body of one HTTP request. The body is ``Content-Length`` bytes,
+    read in at most ``MAX_READS`` reads."""
+    data = read_head(conn)
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            length = int(value.strip())
+    for _ in range(MAX_READS):
+        if len(body) >= length:
+            break
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        body += chunk
+    return head + b"\r\n\r\n" + body
+
+
+def answer_body(listener: Listener, conn: socket.socket) -> None:
+    """Keep the head and the body of the request and answer HTTP 200 with ``{"n": 1}``."""
+    listener.keep(read_request(conn))
+    http_answer(conn, '{"n": 1}')
 
 
 def test_tp84_python_part_with_no_network_option_no_compile_connects(tmp_path: pathlib.Path) -> None:
@@ -900,3 +1004,99 @@ def test_tp89_python_part_no_request_result_or_error_shows_a_secret_value_or_the
         assert isinstance(err, m.MdsError)
         assert err.code == "mds::invalid_options"
     assert not_json.message == "invalid network: a value is not a JSON value"  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# Effect methods and request bodies
+# ---------------------------------------------------------------------------
+
+
+def test_tp101_python_part_a_post_entry_needs_allow_methods_and_with_it_one_post_sends_the_body() -> None:
+    server = Listener(answer_body)
+    try:
+        source = post_entry(f"{server.origin}/a")
+        vars_ = {"v": "abc"}
+        err = raised(lambda: m.compile(source, vars=vars_, network={"allow": [server.origin]}))
+        assert err.code == "mds::network_denied"
+        assert err.message.endswith("method: the method is not in the method grant of the host")
+        assert server.connections() == 0, "a refused method opens no connection"
+        # Control: with the method grant, the compile sends one POST with the body bytes.
+        network = {"allow": [server.origin], "allow_methods": ["POST"]}
+        result = m.compile(source, vars=vars_, network=network)
+    finally:
+        server.close()
+    assert result.output == "1\n"
+    assert server.connections() == 1
+    head, _, body = server.received().partition(b"\r\n\r\n")
+    assert head.startswith(b"POST /a HTTP/1.1\r\n")
+    assert b"\r\ncontent-type: application/json\r\n" in head.lower() + b"\r\n"
+    assert body == b'{"v":"abc"}'
+
+
+def test_tp105_python_part_a_delete_entry_in_an_imported_module_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    server = Listener(answer_body)
+    try:
+        root = project(
+            tmp_path,
+            {
+                "main.mds": '@import "./lib.mds" as lib\n@include lib\n',
+                "lib.mds": delete_entry(f"{server.origin}/lib"),
+                "entry.mds": delete_entry(f"{server.origin}/entry"),
+            },
+        )
+        network = {"allow": [server.origin], "allow_imports": True, "allow_methods": ["DELETE"]}
+        err = raised(lambda: m.compile_file(root / "main.mds", network=network))
+        assert err.code == "mds::network_denied"
+        assert err.message.endswith("method: an effect method is allowed in the entry module only")
+        assert server.connections() == 0, "an imported effect method opens no connection"
+        # Control: the same entry in the entry module sends one DELETE.
+        result = m.compile_file(root / "entry.mds", network=network)
+    finally:
+        server.close()
+    assert result.output == "1\n"
+    assert server.connections() == 1
+    assert server.received().startswith(b"DELETE /entry HTTP/1.1\r\n")
+
+
+def test_tp142_python_part_the_body_marker_is_absent_from_each_repr_and_error_and_the_body_holds_it() -> None:
+    server = Listener(answer_body)
+    try:
+        source = post_entry(f"{server.origin}/a")
+        vars_ = {"v": BODY_MARKER}
+        granted = {"allow": [server.origin], "allow_methods": ["POST"]}
+        need = outcome(lambda: m.compile_step(source, vars=vars_, network={**granted, "run_key": RUN_KEY}))
+        ungranted = outcome(lambda: m.compile(source, vars=vars_, network={"allow": [server.origin]}))
+        failed = outcome(
+            lambda: m.compile_step(
+                source,
+                vars=vars_,
+                network={**granted, "run_key": RUN_KEY},
+                state=answer_each(need, {"failed": "method-refused"}),  # type: ignore[arg-type]
+            )
+        )
+        sent = outcome(lambda: m.compile(source, vars=vars_, network=granted))
+        shown = [text for value in (need, ungranted, failed, sent) for text in texts(value)]
+        # The body marker is absent, checked first, with a fixed message.
+        found = sum(BODY_MARKER in text for text in shown)
+        assert found == 0, "a text of a step, a result or an error holds no body marker"
+    finally:
+        server.close()
+    assert isinstance(need, m.Step)
+    request = need.requests[0]
+    assert repr(request) == (
+        f'Request(id="{request.id}", method="POST", '
+        f'template="{server.origin}/a", origin="{server.origin}")'
+    )
+    assert isinstance(ungranted, m.MdsError)
+    assert ungranted.code == "mds::network_denied"
+    assert isinstance(failed, m.MdsError)
+    assert error_form(failed) == refusal("method-refused", server.port)
+    assert isinstance(sent, m.CompileResult)
+    assert sent.output == "1\n"
+    assert server.connections() == 1
+    # Controls: the body getter and the listener hold the marker.
+    marker = BODY_MARKER.encode()
+    control = [request.body == b'{"v":"' + marker + b'"}', marker in server.received()]
+    assert control == [True, True], "control: the body getter and the listener hold the marker"

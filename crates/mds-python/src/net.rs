@@ -8,9 +8,10 @@
 //! classes. The round driver is the one driver of mds-fetch, which the CLI also uses.
 //!
 //! The run key is an input of [`compile_step`] only. No message, `repr`, `str` or result
-//! of the binding shows it, and no message shows a secret value. The expanded URL and the
-//! header values of a request are for a host that sends the request itself: only the
-//! `url`, `headers` and `value` getters give them, and no `repr` or `str` shows them.
+//! of the binding shows it, and no message shows a secret value. The expanded URL, the
+//! header values and the body of a request are for a host that sends the request itself:
+//! only the `url`, `headers`, `value` and `body` getters give them, and no `repr` or `str`
+//! shows them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use mds::{
 };
 use mds_fetch::{Driver, Fetcher};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 use pythonize::depythonize;
 use serde_json::{Map, Value as Json};
 
@@ -80,13 +81,16 @@ impl RequestHeader {
 /// check of the step policy.
 ///
 /// `id`, `method`, `template` (the URL as declared) and `origin` are the template form,
-/// and `repr` and `str` show the template form only. `url` (the expanded URL) and
-/// `headers` are for a host that sends the request itself: show them to no other sink.
+/// and `repr` and `str` show the template form only. `url` (the expanded URL), `headers`
+/// and `body` are for a host that sends the request itself: show them to no other sink.
 /// Python code can not construct the class.
 #[pyclass(frozen, skip_from_py_object, module = "markdown_script")]
+#[derive(Clone)]
 pub struct Request {
     /// The request in the need form of the core ([`mds::Step::to_canonical_json`]).
     json: Map<String, Json>,
+    /// The body bytes of the core request ([`mds::Request::body`]).
+    body: Option<Vec<u8>>,
 }
 
 #[pymethods]
@@ -97,7 +101,9 @@ impl Request {
         self.text("id")
     }
 
-    /// `"GET"` or `"HEAD"`.
+    /// `"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"` or `"OPTIONS"`. Each
+    /// method other than GET and HEAD is an effect method: the step sends it only with the
+    /// method grant `allow_methods`.
     #[getter]
     fn method(&self) -> String {
         self.text("method")
@@ -129,6 +135,13 @@ impl Request {
             .and_then(Json::as_array)
             .map(|headers| headers.iter().map(RequestHeader::from_json).collect())
             .unwrap_or_default()
+    }
+
+    /// The body bytes to send, or `None` for a request with no body. Only a request of an
+    /// effect method can have a body. For the sender only.
+    #[getter]
+    fn body<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.body.as_deref().map(|body| PyBytes::new(py, body))
     }
 
     fn __repr__(&self) -> String {
@@ -163,6 +176,51 @@ impl Request {
 pub struct Step {
     /// The canonical JSON form of the step ([`mds::Step::to_canonical_json`]).
     value: Json,
+    /// The requests of a need step, in the order of the core; empty for a done step.
+    requests: Vec<Request>,
+}
+
+impl Step {
+    /// The step value of a core step: its canonical JSON form, and for a need step each
+    /// request with its need form and its body bytes. The JSON form lists the requests in
+    /// the order of the core.
+    fn new(step: mds::Step, state: &FetchState) -> Result<Self, MdsError> {
+        let bodies: Option<Vec<Option<Vec<u8>>>> = match &step {
+            mds::Step::Need(requests) => Some(
+                requests
+                    .iter()
+                    .map(|request| request.body().map(<[u8]>::to_vec))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let value = step.to_canonical_json(state);
+        let Some(bodies) = bodies else {
+            return Ok(Step {
+                value,
+                requests: Vec::new(),
+            });
+        };
+        let forms = value
+            .get("requests")
+            .and_then(Json::as_array)
+            .ok_or(MdsError::Internal)?;
+        if forms.len() != bodies.len() {
+            return Err(MdsError::Internal);
+        }
+        let requests = forms
+            .iter()
+            .zip(bodies)
+            .map(|(form, body)| match form {
+                Json::Object(json) => Ok(Request {
+                    json: json.clone(),
+                    body,
+                }),
+                _ => Err(MdsError::Internal),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Step { value, requests })
+    }
 }
 
 #[pymethods]
@@ -188,17 +246,7 @@ impl Step {
     /// The requests of a need step, in the order of the core; empty for a done step.
     #[getter]
     fn requests(&self) -> Vec<Request> {
-        self.value
-            .get("requests")
-            .and_then(Json::as_array)
-            .map(|requests| {
-                requests
-                    .iter()
-                    .filter_map(Json::as_object)
-                    .map(|json| Request { json: json.clone() })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.requests.clone()
     }
 
     /// The body bytes that the state of a need step can still take, or `None` for a done
@@ -212,7 +260,7 @@ impl Step {
         match self.result() {
             Some(result) => format!("Step(kind=\"done\", result={})", result.__repr__()),
             None => {
-                let requests: Vec<String> = self.requests().iter().map(Request::__repr__).collect();
+                let requests: Vec<String> = self.requests.iter().map(Request::__repr__).collect();
                 format!(
                     "Step(kind=\"need\", requests=[{}], body_bytes_left={})",
                     requests.join(", "),
@@ -306,10 +354,11 @@ pub(crate) fn drive(
 ///
 /// `vars`, `base_path`, `source_map` and `sources_content` are as for `compile`.
 /// `network` is required: `{"allow": [...], "allow_imports": bool, "secrets": {...},
-/// "run_key": str}` ([`mds::NetworkOptions::from_json`], Python spelling). `run_key` is 64
-/// lower-case hex digits: make one random key for each compile and keep it for every step
-/// of that compile. Never log it. `state` is the fetch state as a `dict`, the start state
-/// when `None` ([`mds::FetchState::from_json`]).
+/// "run_key": str, "allow_methods": [...], "strict_origins": bool}`
+/// ([`mds::NetworkOptions::from_json`], Python spelling). `run_key` is 64 lower-case hex
+/// digits: make one random key for each compile and keep it for every step of that
+/// compile. Never log it. `state` is the fetch state as a `dict`, the start state when
+/// `None` ([`mds::FetchState::from_json`]).
 ///
 /// Returns a [`Step`]. Each option error is raised before the compile starts; a bad
 /// network option or state is `mds::invalid_options`, and its message shows no value.
@@ -334,7 +383,7 @@ pub(crate) fn compile_step(
     let compile_opts = extract_compile_options(py, source_map, sources_content)?;
     let ctx = step_context(py, &network)?;
     let state = step_state(py, state.as_ref())?;
-    let value = run_catching(py, move || {
+    run_catching(py, move || {
         let step = mds::compile_step_str(
             &source,
             base_path.as_deref(),
@@ -343,7 +392,6 @@ pub(crate) fn compile_step(
             &ctx,
             &state,
         )?;
-        Ok(step.to_canonical_json(&state))
-    })?;
-    Ok(Step { value })
+        Step::new(step, &state)
+    })
 }

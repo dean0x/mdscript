@@ -88,12 +88,18 @@ keyword-only; `scan_imports` takes its argument positionally.
 
 ### URL data entries (`network=`)
 
-`network` is the network grant: `{"allow": [...], "allow_imports": bool, "secrets": {...}}`.
+`network` is the network grant: `{"allow": [...], "allow_imports": bool, "secrets": {...},
+"allow_methods": [...], "strict_origins": bool}`.
 `allow` holds 1 to 64 allow items, such as `"api.example"` or `"http://127.0.0.1:8080"`.
 `allow_imports` is the opt-in for a URL entry of an imported module, `False` when absent.
-`secrets` holds at most 16 host secrets, `{"NAME": {"value": ..., "origin": ...}}`. Without
-`network`, nothing is sent, and a URL entry with no runtime value raises
-`MdsError(code="mds::network_denied")`.
+`secrets` holds at most 16 host secrets, `{"NAME": {"value": ..., "origin": ...}}`.
+`allow_methods` is the method grant: a list of 0 to 5 different effect methods, from `"POST"`,
+`"PUT"`, `"PATCH"`, `"DELETE"` and `"OPTIONS"`. GET and HEAD need no grant, so the list refuses
+them. An effect method is allowed in the entry module only.
+`strict_origins` refuses a request with a secret header or an effect method that references a
+runtime value or a URL entry of another origin, `False` when absent.
+Python has no repeated build, so `network` has no key for one. Without `network`, nothing is
+sent, and a URL entry with no runtime value raises `MdsError(code="mds::network_denied")`.
 
 - `compile`, `compile_file` and `compile_virtual` with `network=` send the requests and
   compile again until the result is done. They make a new run key for each call, so
@@ -106,8 +112,8 @@ keyword-only; `scan_imports` takes its argument positionally.
   until the step is `done`.
 - `Step`, `Request` and `RequestHeader` are frozen, and Python code can not make them.
   `repr` of a `Request` shows its template form only (`id`, `method`, `template`, `origin`).
-  `url` and `headers` are for the code that sends the request. A secret header has the secret
-  name and the prefix, never the value.
+  `url`, `headers` and `body` (the body bytes, or `None`) are for the code that sends the
+  request. A secret header has the secret name and the prefix, never the value.
 - `check`, `lint`, `scan_imports` and their file and virtual forms refuse the `network`
   keyword. The binding has no TLS root option and reads no `mds.json` file.
 

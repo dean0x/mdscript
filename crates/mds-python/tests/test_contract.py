@@ -185,9 +185,27 @@ def test_lint_result_frozen() -> None:
 # ── TP-122: network and its keys hold one order ─────────────────────────────────
 
 # The network keys of the JavaScript surfaces (napi, WASM and the wrapper), in the order
-# of their known-key lists. Python spells each key in snake case.
-JS_NETWORK_KEYS = ["allow", "allowImports", "secrets", "runKey"]
-PYTHON_NETWORK_KEYS = ["allow", "allow_imports", "secrets", "run_key"]
+# of their known-key lists. Python spells each key in snake case. Python has no repeated
+# build, so it has no key for the mark of a repeated build or for its separate grant.
+JS_NETWORK_KEYS = [
+    "allow",
+    "allowImports",
+    "secrets",
+    "runKey",
+    "allowMethods",
+    "repeatedBuild",
+    "allowRepeatedMethods",
+    "strictOrigins",
+]
+JS_REPEATED_BUILD_KEYS = ["repeatedBuild", "allowRepeatedMethods"]
+PYTHON_NETWORK_KEYS = [
+    "allow",
+    "allow_imports",
+    "secrets",
+    "run_key",
+    "allow_methods",
+    "strict_origins",
+]
 
 
 def keyword_names(fn: object) -> list[str]:
@@ -231,17 +249,22 @@ def test_tp122_the_compile_functions_take_network_after_the_input_options() -> N
 
 
 def test_tp122_the_network_keys_are_the_javascript_keys_in_snake_case() -> None:
-    snake = [re.sub(r"[A-Z]", lambda c: "_" + c.group().lower(), key) for key in JS_NETWORK_KEYS]
+    snake = [
+        re.sub(r"[A-Z]", lambda c: "_" + c.group().lower(), key)
+        for key in JS_NETWORK_KEYS
+        if key not in JS_REPEATED_BUILD_KEYS
+    ]
     assert snake == PYTHON_NETWORK_KEYS
     extra = {"allow": ["a.example"], "extra": 1}
     step = recognised_keys(lambda **kw: m.compile_step("Hi\n", **kw), extra)
     assert step == PYTHON_NETWORK_KEYS
-    # The loop drivers make their own run key, so their list ends before it.
+    # The loop drivers make their own run key, so their list has no run key.
+    driver_keys = [key for key in PYTHON_NETWORK_KEYS if key != "run_key"]
     for fn in (
         lambda **kw: m.compile("Hi\n", **kw),
         lambda **kw: m.compile_virtual({"main.mds": "Hi\n"}, "main.mds", **kw),
     ):
-        assert recognised_keys(fn, extra) == PYTHON_NETWORK_KEYS[:3]
+        assert recognised_keys(fn, extra) == driver_keys
 
 
 def test_tp122_check_lint_and_scan_refuse_the_network_keyword(tmp_path: Path) -> None:
