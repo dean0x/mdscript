@@ -2464,3 +2464,17 @@ describe('resource limits', () => {
     assertResourceLimit(() => compile(wrapFm(nestedFlowSeq(2000))), 'napi-DEEP');
   });
 });
+
+// ── Alpine load probe export list ─────────────────────────────────────────────
+
+describe('Alpine load probe', () => {
+  test('its export list is the export list of the built addon', () => {
+    // The release load test on Alpine compares the addon exports with this list. An
+    // export that the list does not name stops that release job, so the list must
+    // change in the same change as the exports.
+    const probe = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'musl-load-probe.cjs'), 'utf8');
+    const match = /^const EXPECTED_EXPORTS =\s*'([^']+)';$/m.exec(probe);
+    assert.ok(match, 'the probe declares EXPECTED_EXPORTS as one quoted list');
+    assert.equal(match[1], Object.keys(addon).sort().join(','));
+  });
+});
