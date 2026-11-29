@@ -461,6 +461,18 @@ pub const MAX_REQUESTS_PER_COMPILE: usize = limits::MAX_REQUESTS_PER_COMPILE;
 /// Maximum requests that one CLI run sends, over all of its compiles: 512.
 pub const MAX_REQUESTS_PER_RUN: usize = limits::MAX_REQUESTS_PER_RUN;
 
+/// Maximum effect requests ([`Method::is_effect`]) that one session of a host driver
+/// records: 64.
+///
+/// A driver gives an unchanged effect request its recorded answer. Past this many
+/// recorded requests, a new effect request fails with `mds::resource_limit` before any
+/// send.
+pub const MAX_EFFECT_SENDS_PER_SESSION: usize = limits::MAX_EFFECT_SENDS_PER_SESSION;
+
+/// Maximum raw body bytes of the answers that one session of a host driver records:
+/// 10 MiB.
+pub const MAX_EFFECT_RECORD_BYTES: u64 = limits::MAX_EFFECT_RECORD_BYTES;
+
 /// Maximum body bytes of one response that a fetcher reads: 10 MiB.
 pub const MAX_RESPONSE_BYTES: u64 = limits::MAX_RESPONSE_BYTES;
 

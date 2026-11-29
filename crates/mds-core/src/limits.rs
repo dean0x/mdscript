@@ -328,6 +328,23 @@ pub(crate) const MAX_REQUESTS_PER_COMPILE: usize = 64;
 /// files can reach this cap.
 pub(crate) const MAX_REQUESTS_PER_RUN: usize = 512;
 
+/// Maximum effect requests that one session of a host driver records: 64.
+/// The unit is one effect request identity that the session sent. A session is one run
+/// of the Rust driver or one network session of the JS driver. The driver counts the
+/// record before it sends a new effect request, so a request past the cap is never sent.
+/// An unchanged effect request gets its recorded answer and is not counted again. With
+/// `MAX_EFFECT_RECORD_BYTES`, this count binds first for answers smaller than 160 KiB
+/// on average, and the byte total binds first for larger answers. `MAX_REQUESTS_PER_RUN`
+/// counts sends only: a recorded answer is not a send.
+pub(crate) const MAX_EFFECT_SENDS_PER_SESSION: usize = 64;
+
+/// Maximum raw body bytes of the answers that one session of a host driver records: the
+/// body cap of one response, 10 MiB.
+/// The unit is one body byte of a recorded answer, for every status. The driver caps each
+/// effect send at the record bytes left, so the record can not pass this bound. For
+/// answers smaller than 160 KiB on average, `MAX_EFFECT_SENDS_PER_SESSION` binds first.
+pub(crate) const MAX_EFFECT_RECORD_BYTES: u64 = MAX_RESPONSE_BYTES;
+
 /// Maximum body bytes of one response: the data file cap, 10 MiB.
 /// The unit is one body byte as received. The fetcher stops its read at one byte past
 /// the cap, and the core checks the length again for every status, before it follows a

@@ -661,6 +661,8 @@ fn constants_have_expected_values() {
     assert_eq!(mds::MAX_DATA_REFS_PER_ENTRY, 256);
     assert_eq!(mds::MAX_REQUESTS_PER_COMPILE, 64);
     assert_eq!(mds::MAX_REQUESTS_PER_RUN, 512);
+    assert_eq!(mds::MAX_EFFECT_SENDS_PER_SESSION, 64);
+    assert_eq!(mds::MAX_EFFECT_RECORD_BYTES, 10 * 1024 * 1024);
     assert_eq!(mds::MAX_RESPONSE_BYTES, MAX_FILE_SIZE);
     assert_eq!(mds::MAX_RESPONSE_HEADER_BYTES, 16 * 1024);
     assert_eq!(mds::REQUEST_TIMEOUT, std::time::Duration::from_secs(10));
