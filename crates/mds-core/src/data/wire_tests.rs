@@ -418,6 +418,63 @@ fn the_need_form_holds_the_request_fields_and_the_secret_descriptor_only() {
     assert_eq!(done["result"]["output"], "---\nid: 7\n---\n1\n");
 }
 
+/// TP-143: a request with a body gives its bytes as base64 in the `body` key of the need
+/// form, and the core adds the content type of the body when the declaration names none.
+/// A request with no body has no `body` key and gets no content type. Control: the
+/// decoded body equals the body bytes of the request, and a declared content type stays
+/// the only one.
+#[test]
+fn the_need_form_holds_the_body_of_a_request_with_a_body() {
+    let policy = NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()])
+        .unwrap()
+        .with_methods(vec![Method::Post, Method::Delete])
+        .unwrap();
+    let ctx = FetchContext::new(policy, RunKey::from_bytes(key_bytes()));
+    let main = "---\ndata:\n  j: {url: 'https://a.example/j', method: POST, body: {n: 1, s: x}}\n  t: {url: 'https://a.example/t', method: POST, body: plain}\n  c: {url: 'https://a.example/c', method: POST, headers: {Content-Type: application/x}, body: {n: 2}}\n  d: {url: 'https://a.example/d', method: DELETE}\n---\n{{j}}{{t}}{{c}}{{d}}\n";
+    let state = FetchState::new();
+    let step = run(main, &ctx, &state);
+    let Step::Need(requests) = &step else {
+        panic!("expected requests");
+    };
+    let bodies: Vec<Option<Vec<u8>>> = requests
+        .iter()
+        .map(|request| request.body().map(<[u8]>::to_vec))
+        .collect();
+    let paths: Vec<String> = requests
+        .iter()
+        .map(|request| request.url().path().to_owned())
+        .collect();
+    assert_eq!(paths, ["/j", "/t", "/c", "/d"]);
+    let json = step.to_canonical_json(&state);
+    let forms = json["requests"].as_array().unwrap();
+    let expected: [(Option<&[u8]>, Json); 4] = [
+        (
+            Some(br#"{"n":1,"s":"x"}"#),
+            json!([{"name": "content-type", "value": "application/json"}]),
+        ),
+        (
+            Some(b"plain"),
+            json!([{"name": "content-type", "value": "text/plain; charset=utf-8"}]),
+        ),
+        (
+            Some(br#"{"n":2}"#),
+            json!([{"name": "Content-Type", "value": "application/x"}]),
+        ),
+        (None, json!([])),
+    ];
+    for ((form, body), (want_body, want_headers)) in forms.iter().zip(&bodies).zip(expected) {
+        assert_eq!(body.as_deref(), want_body);
+        assert_eq!(form["headers"], want_headers);
+        match want_body {
+            Some(bytes) => {
+                let text = form["body"].as_str().unwrap();
+                assert_eq!(decode(text).as_deref(), Some(bytes));
+            }
+            None => assert!(form.get("body").is_none(), "no body key without a body"),
+        }
+    }
+}
+
 /// The need form gives the bytes left of the state that the step ran with, so a host
 /// caps each send at its share. Control: the start state leaves the whole total.
 #[test]

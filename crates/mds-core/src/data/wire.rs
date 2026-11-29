@@ -225,10 +225,12 @@ impl Step {
     /// origin of the request and the headers in declaration order. A text header is
     /// `{"name", "value"}`. A secret header is `{"name", "secret", "prefix"}`: the secret
     /// name and the literal prefix, never the value; the sender binds the value with
-    /// [`NetworkPolicy::bind_secret`]. The request list is for the sender only: the
-    /// expanded URL and the header values reach no other sink. `template` and `origin`
-    /// are display text and are wire-escaped. A need holds effect requests only when it
-    /// holds no other request ([`crate::Method::is_effect`]).
+    /// [`NetworkPolicy::bind_secret`]. A request with a body also has `"body"`: the body
+    /// bytes as base64 text. A request with no body has no `body` key. The request list
+    /// is for the sender only: the expanded URL, the header values and the body reach no
+    /// other sink. `template` and `origin` are display text and are wire-escaped. A need
+    /// holds effect requests only when it holds no other request
+    /// ([`crate::Method::is_effect`]).
     #[must_use]
     pub fn to_canonical_json(self, state: &FetchState) -> Json {
         match self {
@@ -257,14 +259,18 @@ fn request_json(request: &Request) -> Json {
             }
         })
         .collect();
-    json!({
+    let mut form = json!({
         "id": request.id().as_hex(),
         "method": request.method().as_str(),
         "url": request.url().to_text(),
         "template": wire(request.template()),
         "origin": wire(&request.url().origin().to_string()),
         "headers": headers,
-    })
+    });
+    if let (Some(body), Json::Object(fields)) = (request.body(), &mut form) {
+        fields.insert("body".to_owned(), Json::String(encode(body)));
+    }
+    form
 }
 
 // ── The network option ──────────────────────────────────────────────────────────
