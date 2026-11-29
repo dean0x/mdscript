@@ -415,9 +415,16 @@ fn sent_requests(env: &Env, value: Unknown) -> napi::Result<Vec<mds::Request>> {
     let mut requests = Vec::with_capacity(len as usize);
     for index in 0..len {
         let item: Unknown = list.get_element(index)?;
+        // The unwrap below reads the native value of any wrapped object, of this addon or
+        // of another one. An item that is not an instance of the class fails first.
+        // TODO: turn on the `napi8` feature of napi, so that the unwrap also checks the
+        // type tag of the class. The instance check reads the prototype chain only.
+        if !NetRequest::instance_of(env, &item)? {
+            return Err(throw_options_error(env, NOT_REQUESTS));
+        }
         // SAFETY: the handle comes from this napi callback and stays alive in its
-        // handle scope. A value that the addon did not wrap as a `NetRequest` fails the
-        // unwrap; the addon wraps no other class.
+        // handle scope. A value that is not wrapped fails the unwrap, and the instance
+        // check above refuses an object of another class.
         let request =
             unsafe { ClassInstance::<NetRequest>::from_napi_value(env.raw(), item.raw()) }
                 .map_err(|_| throw_options_error(env, NOT_REQUESTS))?;

@@ -537,7 +537,11 @@ test('send refuses each argument that is not from a step, and sends nothing', as
     const [request] = need.requests;
     const sender = { allow: [server.origin] };
     const notRequests = 'requests must be an array of the requests of a need step';
-    for (const requests of ['x', null, {}, [{ id: request.id, url: request.url }], [Object.create(NetRequest.prototype)]]) {
+    // A wrapped request that is no longer an instance of the class.
+    const [unclassed] = compileStep(source, { network: stepNetwork([server.origin]) }, START).requests;
+    Object.setPrototypeOf(unclassed, Object.prototype);
+    const refused = ['x', null, {}, [{ id: request.id, url: request.url }], [Object.create(NetRequest.prototype)], [unclassed]];
+    for (const requests of refused) {
       assertOptionsError(() => send(requests, sender, START, DEADLINE_MS), notRequests);
     }
     const many = thrown(() => send(Array(65).fill(request), sender, START, DEADLINE_MS));
