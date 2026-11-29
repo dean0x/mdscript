@@ -7,7 +7,9 @@
  * origin of each secret, and, on Node, about each address of the name lookup. It keeps
  * no allow or address rule of its own.
  *
- * Two senders share one entry, {@link sendRequest}:
+ * Two senders share one entry, {@link sendRequest}. Both send the user agent of the
+ * core (`mds-fetch/<version>`, from the WASM `netLimits`); a browser can drop or
+ * replace it.
  * - `fetch`, for the browser: no credentials, no cache, no referrer, no redirect.
  * - `node`, for the WASM backend on Node: `node:https` or `node:http` with a new
  *   agent for each request (no environment proxy, no kept connection), the bundled root
@@ -18,14 +20,11 @@
  * enters the state or a message.
  */
 import type { FetchResponseJson, NetRequest, NetworkOptions, NetworkSecret, TransportFailureKind } from '../types.js';
-import type { NetLimits, WasmLimitName } from '../backend/contract.js';
+import type { WasmNetLimits } from '../backend/contract.js';
 import type { LookupFunction as NodeLookupFunction } from 'node:net';
 
 /** The accept header of each request: the data formats of the core. */
 const ACCEPT = 'application/json, application/yaml, text/plain';
-
-/** The user agent of the Node sender. */
-const USER_AGENT = '@mdscript/mds';
 
 /** The sender of a WASM backend. */
 export type SenderKind = 'fetch' | 'node';
@@ -43,11 +42,14 @@ export type LookupFunction = (
   callback: (error: Error | null, addresses: readonly LookupAddress[]) => void,
 ) => void;
 
-/** The core calls and limits of a sender: the WASM `checkNetwork` and `netLimits`. */
+/**
+ * The core calls and values of a sender: the WASM `checkNetwork`, and the limits and
+ * the user agent of the WASM `netLimits`.
+ */
 export interface SenderCore {
   /** The WASM `checkNetwork`: `null` when each given check passes, else a failure kind. */
   checkNetwork(network: unknown, url?: string, address?: { ip: string; port: number }): unknown;
-  readonly limits: NetLimits<WasmLimitName>;
+  readonly limits: WasmNetLimits;
 }
 
 /** The sender of {@link sendRequest}, with the test-only replacements of the platform. */
@@ -96,7 +98,7 @@ export async function sendRequest(
   const headers = requestHeaders(request, network, deps.core);
   if (headers === undefined) return failed('origin-refused');
   if (deps.kind === 'node') return nodeSend(request, url, network, headers, bodyCap, timeoutMs, deps);
-  return fetchSend(request, headers, bodyCap, timeoutMs, deps.fetch ?? globalThis.fetch);
+  return fetchSend(request, headers, bodyCap, timeoutMs, deps.core.limits.userAgent, deps.fetch ?? globalThis.fetch);
 }
 
 /**
@@ -225,14 +227,15 @@ async function fetchBody(
 }
 
 /**
- * The fetch sender: no credentials, no cache, no referrer, CORS mode, no redirect, and
- * a signal that ends the request after `timeoutMs`.
+ * The fetch sender: the user agent `userAgent`, no credentials, no cache, no referrer,
+ * CORS mode, no redirect, and a signal that ends the request after `timeoutMs`.
  */
 async function fetchSend(
   request: NetRequest,
   headers: ReadonlyArray<readonly [string, string]>,
   bodyCap: number,
   timeoutMs: number,
+  userAgent: string,
   fetchFunction: typeof fetch,
 ): Promise<FetchResponseJson> {
   const signal = AbortSignal.timeout(timeoutMs);
@@ -240,7 +243,13 @@ async function fetchSend(
   try {
     response = await fetchFunction(request.url, {
       method: request.method,
-      headers: withDefaults([['accept', ACCEPT]], headers),
+      headers: withDefaults(
+        [
+          ['accept', ACCEPT],
+          ['user-agent', userAgent],
+        ],
+        headers,
+      ),
       credentials: 'omit',
       cache: 'no-store',
       referrerPolicy: 'no-referrer',
@@ -315,7 +324,7 @@ async function nodeSend(
   if (net.isIP(host) !== 0 && deps.core.checkNetwork(network, undefined, { ip: host, port }) !== null) {
     return failed('address-refused');
   }
-  const { maxResolvedAddrs, maxResponseHeaderBytes } = deps.core.limits;
+  const { maxResolvedAddrs, maxResponseHeaderBytes, userAgent } = deps.core.limits;
   const lookupFunction: LookupFunction = deps.lookup ?? ((await import('node:dns')).lookup as LookupFunction);
   let lookups = 0;
   const lookup: NodeLookupFunction = (hostname, options, callback) => {
@@ -358,7 +367,7 @@ async function nodeSend(
     [
       ['accept', ACCEPT],
       ['accept-encoding', 'identity'],
-      ['user-agent', USER_AGENT],
+      ['user-agent', userAgent],
     ],
     headers,
   );

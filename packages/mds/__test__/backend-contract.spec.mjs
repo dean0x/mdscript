@@ -15,6 +15,7 @@ import { compileFileOutcomes } from './helpers.mjs';
 import {
   assertResultShape,
   readNetLimits,
+  readWasmNetLimits,
   validateBackendMethods,
   BASE_METHODS,
   DRIVER_LIMIT_KEYS,
@@ -901,16 +902,34 @@ describe('backend contract — assertResultShape step and readNetLimits', () => 
     assertShapeError(() => readNetLimits(limits, WASM_LIMIT_KEYS), 'maxResponseHeaderBytes');
   });
 
+  test('U-BC22b: readWasmNetLimits reads the WASM limits and the user agent, and refuses each other user agent', () => {
+    const limits = Object.fromEntries(WASM_LIMIT_KEYS.map((key, i) => [key, i + 1]));
+    const userAgent = 'mds-fetch/1.2.3-rc.1+b5';
+    const read = readWasmNetLimits({ ...limits, userAgent, extra: 'kept out' });
+    assert.deepEqual(read, { ...limits, userAgent });
+    assert.ok(Object.isFrozen(read));
+    assertShapeError(() => readWasmNetLimits({ userAgent }), 'requestTimeoutMs');
+    const refused = [
+      undefined, null, 7, '', 'mds-fetch', 'mds-fetch/', '/1.0.0', 'mds fetch/1.0.0',
+      'mds-fetch/1.0.0 extra', 'mds-fetch/1.0.0\r\nx-extra: 1', `mds-fetch/${'1'.repeat(65)}`,
+    ];
+    for (const bad of refused) {
+      assertShapeError(() => readWasmNetLimits({ ...limits, userAgent: bad }), 'userAgent');
+    }
+  });
+
   test('U-BC22a: the live napi and WASM limits read, and the driver limits of both equal the core fixture', async () => {
     const require = createRequire(import.meta.url);
     const addon = require('../../../crates/mds-napi/mds-napi.node');
     const core = require('../../../crates/mds-napi/__test__/fixtures/step-core.json');
     const napi = readNetLimits(addon.netLimits(), DRIVER_LIMIT_KEYS);
-    const wasm = readNetLimits((await initWasmNode()).netLimits(), WASM_LIMIT_KEYS);
+    const wasm = readWasmNetLimits((await initWasmNode()).netLimits());
     assert.deepEqual(napi, core.outputs.limits);
     assert.deepEqual(Object.fromEntries(DRIVER_LIMIT_KEYS.map((key) => [key, wasm[key]])), core.outputs.limits);
     // The body total holds more than one full share of each parallel send.
     assert.ok(wasm.maxResponseBodyBytesPerCompile >= wasm.maxResponseBytes * wasm.maxParallelSends);
+    // The user agent is mds-fetch and the version of the release.
+    assert.equal(wasm.userAgent, `mds-fetch/${require('../package.json').version}`);
   });
 });
 

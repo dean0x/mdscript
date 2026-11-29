@@ -14,7 +14,7 @@ import http from 'node:http';
 import net from 'node:net';
 import zlib from 'node:zlib';
 import { initWasmNode, createWasmBackend } from '../dist/backend/wasm.js';
-import { readNetLimits, DRIVER_LIMIT_KEYS, WASM_LIMIT_KEYS } from '../dist/backend/contract.js';
+import { readWasmNetLimits, DRIVER_LIMIT_KEYS } from '../dist/backend/contract.js';
 import { now, sendRequest } from '../dist/net/transport.js';
 import { groupRound } from '../dist/net/driver.js';
 import { pkgRoot } from './helpers.mjs';
@@ -23,8 +23,11 @@ const require = createRequire(import.meta.url);
 const addon = require('../../../crates/mds-napi/mds-napi.node');
 const CORE = require('../../../crates/mds-napi/__test__/fixtures/step-core.json');
 const wasm = await initWasmNode();
-const limits = readNetLimits(wasm.netLimits(), WASM_LIMIT_KEYS);
+const limits = readWasmNetLimits(wasm.netLimits());
 const core = { checkNetwork: (network, url, address) => wasm.checkNetwork(network, url, address), limits };
+
+/** The user agent of every sender: mds-fetch and the version of the release. */
+const USER_AGENT = `mds-fetch/${require('../package.json').version}`;
 
 /** The run key of the step calls of these tests. */
 const RUN_KEY = '0123456789abcdef'.repeat(4);
@@ -220,6 +223,31 @@ test('TP-91 (fetch): an opaque answer fails with protocol and its body is not re
   assert.equal(answer.status, 200);
   assert.equal(Buffer.from(answer.body, 'base64').toString('utf8'), '{}');
   assert.equal(reads, 1);
+});
+
+test('TP-91 (node): the listener gets the user agent mds-fetch and the version of the release', async () => {
+  const server = await listen();
+  try {
+    const network = { allow: [server.origin] };
+    const [request] = requestsOf(entry(`${server.origin}/a`), network.allow);
+    const answer = await send(request, network, { kind: 'node' });
+    assert.equal(answer.status, 200);
+    assert.deepEqual(server.heads.map((head) => head.headers['user-agent']), [USER_AGENT]);
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-91 (fetch): fetch gets the user agent mds-fetch and the version of the release', async () => {
+  const [request] = requestsOf(entry('https://api.example/a'), ['api.example']);
+  const userAgents = [];
+  const fetch = async (_url, init) => {
+    userAgents.push(new Headers(init.headers).get('user-agent'));
+    return { type: 'basic', status: 200, headers: new Headers(), body: null };
+  };
+  const answer = await send(request, { allow: ['api.example'] }, { kind: 'fetch', fetch });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(userAgents, [USER_AGENT]);
 });
 
 // ---------------------------------------------------------------------------

@@ -125,6 +125,33 @@ export function readNetLimits<K extends string>(value: unknown, keys: readonly K
   return Object.freeze(limits);
 }
 
+/**
+ * What the WASM `netLimits()` gives: the limits of {@link WASM_LIMIT_KEYS} and the
+ * `User-Agent` text of the JS senders, so that this package keeps no copy of it.
+ */
+export type WasmNetLimits = NetLimits<WasmLimitName> & { readonly userAgent: string };
+
+/**
+ * The form of the user agent: a product name, `/` and a version, each of 1 to 64
+ * letters, digits, `.` or `-` (the version can also have `+`).
+ */
+const USER_AGENT_FORM = /^[A-Za-z0-9.-]{1,64}\/[A-Za-z0-9.+-]{1,64}$/;
+
+/**
+ * Read a WASM `netLimits()` value: each limit of {@link WASM_LIMIT_KEYS} as
+ * {@link readNetLimits} reads it, and `userAgent` as a product name and a version. Any
+ * other value throws `mds::invalid_backend_result`, so a sender never sends a missing
+ * or malformed user agent.
+ */
+export function readWasmNetLimits(value: unknown): WasmNetLimits {
+  const limits = readNetLimits(value, WASM_LIMIT_KEYS);
+  const userAgent: unknown = (value as Record<string, unknown>).userAgent;
+  if (typeof userAgent !== 'string' || !USER_AGENT_FORM.test(userAgent)) {
+    throw makeShapeError('netLimits', '"userAgent" must be a product name and a version');
+  }
+  return Object.freeze({ ...limits, userAgent });
+}
+
 // ---------------------------------------------------------------------------
 // Method-presence validator
 // ---------------------------------------------------------------------------

@@ -18,7 +18,7 @@ import type {
   StepNetworkOptions,
   StepResult,
 } from '../types.js';
-import { assertResultShape, readNetLimits, validateBackendMethods, WASM_EXPORTS, WASM_LIMIT_KEYS } from './contract.js';
+import { assertResultShape, readWasmNetLimits, validateBackendMethods, WASM_EXPORTS } from './contract.js';
 import { forwardOpts } from '../util/options.js';
 import { drive, groupRound, makeRunKey, START_STATE, stepResult } from '../net/driver.js';
 import { wasmRequest } from '../net/request.js';
@@ -568,7 +568,7 @@ export async function driveWasm(
   network: NetworkOptions,
   step: (stepNetwork: StepNetworkOptions, state: FetchStateJson) => StepResult,
 ): Promise<CompileResult> {
-  const limits = readNetLimits(wasmModule.netLimits(), WASM_LIMIT_KEYS);
+  const limits = readWasmNetLimits(wasmModule.netLimits());
   const deps: SendDeps = {
     core: { checkNetwork: (option, url, address) => wasmModule.checkNetwork(option, url, address), limits },
     kind: transport.kind,

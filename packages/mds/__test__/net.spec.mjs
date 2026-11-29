@@ -25,7 +25,7 @@ import * as browser from '../dist/browser.js';
 import { initWasmNode, createWasmBackend } from '../dist/backend/wasm.js';
 import { createNativeBackend } from '../dist/backend/native.js';
 import { now, sendRequest } from '../dist/net/transport.js';
-import { readNetLimits, WASM_LIMIT_KEYS } from '../dist/backend/contract.js';
+import { readWasmNetLimits } from '../dist/backend/contract.js';
 import { pkgRoot } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -603,7 +603,7 @@ test('TP-119 (JS part): an unlisted host gives network_denied and a silent liste
     // The JS sender answers a silent listener with the fixed failure kind.
     const network = { allow: [silent.origin] };
     const need = browser.compileStep(source, { network: { ...network, runKey: RUN_KEY } });
-    const core = { checkNetwork: (n, u, a) => wasm.checkNetwork(n, u, a), limits: readNetLimits(wasm.netLimits(), WASM_LIMIT_KEYS) };
+    const core = { checkNetwork: (n, u, a) => wasm.checkNetwork(n, u, a), limits: readWasmNetLimits(wasm.netLimits()) };
     for (const kind of ['node', 'fetch']) {
       const answer = await sendRequest(need.requests[0], network, now() + 300, 1000, { core, kind });
       assert.deepEqual(answer, { failed: 'timeout' }, kind);
