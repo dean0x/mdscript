@@ -297,6 +297,93 @@ function nodeHeaders(headers: ReadonlyArray<readonly [string, string]>): Record<
 }
 
 /**
+ * The checked name lookup of one Node request to `port`: one lookup, at most
+ * `maxResolvedAddrs` addresses, each address checked by the core with `network`, and a
+ * connection to the first address only. A second lookup, a lookup error, no address,
+ * too many addresses or one refused address fails the request with a marked error.
+ */
+function checkedLookup(
+  net: typeof import('node:net'),
+  network: NetworkOptions,
+  port: number,
+  lookupFunction: LookupFunction,
+  core: SenderCore,
+): NodeLookupFunction {
+  let lookups = 0;
+  return (hostname, options, callback) => {
+    // One lookup for each request: a second answer could name another address.
+    lookups += 1;
+    if (lookups > 1) {
+      callback(lookupError('connect'), '');
+      return;
+    }
+    lookupFunction(bareHost(hostname), { all: true, verbatim: true }, (error, answer) => {
+      const addresses: readonly unknown[] = Array.isArray(answer) ? answer : [];
+      if (error != null || addresses.length === 0 || addresses.length > core.limits.maxResolvedAddrs) {
+        callback(lookupError('connect'), '');
+        return;
+      }
+      // One refused address refuses the request: the answer named a refused range.
+      const ips: string[] = [];
+      for (const entry of addresses) {
+        const ip: unknown = (entry as { address?: unknown } | null)?.address;
+        if (typeof ip !== 'string' || net.isIP(ip) === 0 || core.checkNetwork(network, undefined, { ip, port }) !== null) {
+          callback(lookupError('address-refused'), '');
+          return;
+        }
+        ips.push(ip);
+      }
+      // The connection goes to the first checked address only.
+      const first = ips[0] as string;
+      const family = net.isIP(first);
+      if (options.all === true) callback(null, [{ address: first, family }]);
+      else callback(null, first, family);
+    });
+  };
+}
+
+/**
+ * Read the answer `response` of a Node request into the state form, with a body cap of
+ * `bodyCap` bytes, and give the result to `finish`. `errorKind` gives the failure kind
+ * of a read error, and `timedOut` tells whether the timer of the request fired.
+ */
+function readNodeResponse(
+  response: import('node:http').IncomingMessage,
+  bodyCap: number,
+  finish: (response: FetchResponseJson) => void,
+  errorKind: (error: unknown) => TransportFailureKind,
+  timedOut: () => boolean,
+): void {
+  const status = response.statusCode ?? 0;
+  if (!isStatus(status)) {
+    finish(failed('protocol'));
+    return;
+  }
+  const raw = response.rawHeaders;
+  const responseHeaders: Array<[string, string]> = [];
+  for (let index = 0; index + 1 < raw.length; index += 2) {
+    responseHeaders.push([(raw[index] as string).toLowerCase(), raw[index + 1] as string]);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  response.on('data', (chunk: Buffer) => {
+    total += chunk.length;
+    if (total > bodyCap) {
+      finish(failed('body-too-large'));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  response.on('end', () => {
+    finish({ status, headers: responseHeaders, body: Buffer.concat(chunks, total).toString('base64') });
+  });
+  response.on('error', (error) => finish(failed(errorKind(error))));
+  response.on('close', () => {
+    if (!response.complete) finish(failed(timedOut() ? 'timeout' : 'connect'));
+  });
+}
+
+/**
  * The Node sender: one request on a new agent, with the checked lookup, the bundled
  * root certificates, TLS 1.2 or later, the header cap of the core and a timer of
  * `timeoutMs`. It follows no redirect: a 3xx answer goes to the core.
@@ -318,39 +405,9 @@ async function nodeSend(
   if (net.isIP(host) !== 0 && deps.core.checkNetwork(network, undefined, { ip: host, port }) !== null) {
     return failed('address-refused');
   }
-  const { maxResolvedAddrs, maxResponseHeaderBytes, userAgent } = deps.core.limits;
+  const { maxResponseHeaderBytes, userAgent } = deps.core.limits;
   const lookupFunction: LookupFunction = deps.lookup ?? ((await import('node:dns')).lookup as LookupFunction);
-  let lookups = 0;
-  const lookup: NodeLookupFunction = (hostname, options, callback) => {
-    // One lookup for each request: a second answer could name another address.
-    lookups += 1;
-    if (lookups > 1) {
-      callback(lookupError('connect'), '');
-      return;
-    }
-    lookupFunction(bareHost(hostname), { all: true, verbatim: true }, (error, answer) => {
-      const addresses: readonly unknown[] = Array.isArray(answer) ? answer : [];
-      if (error != null || addresses.length === 0 || addresses.length > maxResolvedAddrs) {
-        callback(lookupError('connect'), '');
-        return;
-      }
-      // One refused address refuses the request: the answer named a refused range.
-      const ips: string[] = [];
-      for (const entry of addresses) {
-        const ip: unknown = (entry as { address?: unknown } | null)?.address;
-        if (typeof ip !== 'string' || net.isIP(ip) === 0 || deps.core.checkNetwork(network, undefined, { ip, port }) !== null) {
-          callback(lookupError('address-refused'), '');
-          return;
-        }
-        ips.push(ip);
-      }
-      // The connection goes to the first checked address only.
-      const first = ips[0] as string;
-      const family = net.isIP(first);
-      if (options.all === true) callback(null, [{ address: first, family }]);
-      else callback(null, first, family);
-    });
-  };
+  const lookup = checkedLookup(net, network, port, lookupFunction, deps.core);
 
   const http = secure ? await import('node:https') : await import('node:http');
   const tlsOptions = secure
@@ -426,35 +483,7 @@ async function nodeSend(
       });
     });
     sent.on('error', (error) => finish(failed(errorKind(error))));
-    sent.on('response', (response) => {
-      const status = response.statusCode ?? 0;
-      if (!isStatus(status)) {
-        finish(failed('protocol'));
-        return;
-      }
-      const raw = response.rawHeaders;
-      const responseHeaders: Array<[string, string]> = [];
-      for (let index = 0; index + 1 < raw.length; index += 2) {
-        responseHeaders.push([(raw[index] as string).toLowerCase(), raw[index + 1] as string]);
-      }
-      const chunks: Buffer[] = [];
-      let total = 0;
-      response.on('data', (chunk: Buffer) => {
-        total += chunk.length;
-        if (total > bodyCap) {
-          finish(failed('body-too-large'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on('end', () => {
-        finish({ status, headers: responseHeaders, body: Buffer.concat(chunks, total).toString('base64') });
-      });
-      response.on('error', (error) => finish(failed(errorKind(error))));
-      response.on('close', () => {
-        if (!response.complete) finish(failed(timedOut ? 'timeout' : 'connect'));
-      });
-    });
+    sent.on('response', (response) => readNodeResponse(response, bodyCap, finish, errorKind, () => timedOut));
     sent.end();
   });
 }
