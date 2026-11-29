@@ -1,6 +1,7 @@
 /**
  * The JS sender of the WASM backend (`dist/net/transport.js`) and the JS round of the
- * driver, on Node. Tests: TP-91, TP-92, TP-110 (JS part), TP-123, TP-124, TP-125.
+ * driver, on Node. Tests: TP-91, TP-92, TP-110 (JS part), TP-123, TP-124, TP-125, and
+ * the secret header check of the sender (AC-35).
  *
  * Each listener binds 127.0.0.1:0 in this process, and each name lookup is injected:
  * no test reaches another host. The `fetch` sender runs on the Node `fetch`; no real
@@ -31,6 +32,8 @@ const USER_AGENT = `mds-fetch/${require('../package.json').version}`;
 
 /** The run key of the step calls of these tests. */
 const RUN_KEY = '0123456789abcdef'.repeat(4);
+/** The planted value of a secret. */
+const PLANTED = CORE.inputs.secretValue;
 const SENDERS = ['node', 'fetch'];
 const START = Object.freeze({ responses: {} });
 
@@ -250,6 +253,41 @@ test('TP-91 (fetch): the fetch sender sets no user agent, so the browser sends i
   assert.equal(answer.status, 200);
   // Control: the same double sees the fixed accept header, so it reads the headers that go out.
   assert.deepEqual(seen, [{ userAgent: null, accept: 'application/json, application/yaml, text/plain' }]);
+});
+
+test('AC-35: the sender fills a secret header for the origin of its secret only, and a missing or other secret sends nothing', async () => {
+  const source =
+    '---\ndata:\n  a:\n    url: "https://api.example/a"\n    headers:\n' +
+    "      Authorization: {secret: TOKEN, prefix: 'Bearer '}\n---\n{{a.n}}\n";
+  const secret = { value: PLANTED, origin: 'api.example' };
+  const step = createWasmBackend(wasm).compileStep(source, {
+    network: { allow: ['api.example'], secrets: { TOKEN: secret }, runKey: RUN_KEY },
+  });
+  assert.equal(step.kind, 'need');
+  const [request] = step.requests;
+  const sent = [];
+  const fetch = async (_url, init) => {
+    sent.push(new Headers(init.headers).get('authorization'));
+    return { type: 'basic', status: 200, headers: new Headers(), body: null };
+  };
+  // Control: with its secret for this origin, the request goes out once, with the
+  // prefix and the value of the secret.
+  const answer = await send(request, { allow: ['api.example'], secrets: { TOKEN: secret } }, { kind: 'fetch', fetch });
+  assert.equal(answer.status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0] === `Bearer ${PLANTED}`, true, 'the header holds the prefix and the value of the secret');
+  // No secret, a secret of another name, a secret on the prototype only, or the secret of
+  // another origin: the sender sends nothing.
+  const refusals = [
+    { allow: ['api.example'] },
+    { allow: ['api.example'], secrets: { OTHER: secret } },
+    { allow: ['api.example'], secrets: Object.create({ TOKEN: secret }) },
+    { allow: ['api.example', 'other.example'], secrets: { TOKEN: { value: PLANTED, origin: 'other.example' } } },
+  ];
+  for (const network of refusals) {
+    assert.deepEqual(await send(request, network, { kind: 'fetch', fetch }), { failed: 'origin-refused' });
+  }
+  assert.equal(sent.length, 1, 'a missing or other secret sends nothing');
 });
 
 // ---------------------------------------------------------------------------
