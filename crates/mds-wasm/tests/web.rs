@@ -2845,3 +2845,619 @@ fn wasm_vars_keep_an_own_proto_key() {
         mds_wasm::compile("{{__proto__}}\n", opts).expect("an own __proto__ key is a variable");
     assert_eq!(get_str(&out, "output"), "own\n");
 }
+
+// ── Step API: compileStep, checkNetwork, netLimits (#405) ─────────────────────
+
+/// The run key of the step tests: 64 lower-case hex digits.
+const RUN_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A secret value that a step test plants.
+const PLANTED: &str = "planted-secret-value";
+
+/// The base64 text of the body `{"n": 1}`.
+const N_ONE: &str = "eyJuIjogMX0=";
+
+/// The base64 text of the body `{"name": "Ada"}`.
+const ADA: &str = "eyJuYW1lIjogIkFkYSJ9";
+
+/// One URL entry.
+const ONE: &str = "---\ndata:\n  a: https://a.example/a\n---\n{{a.n}}\n";
+
+/// Two URL entries of one level.
+const TWO: &str =
+    "---\ndata:\n  a: https://a.example/a\n  b: https://b.example/b\n---\n{{a.n}}{{b.n}}\n";
+
+/// A GET entry and a HEAD entry with an envelope, of one level.
+const GET_AND_HEAD: &str = concat!(
+    "---\ndata:\n  user: https://api.example/user\n",
+    "  ping: {url: 'https://api.example/ping', method: HEAD, envelope: true}\n---\n",
+    "{{user.name}} {{ping.status}} {{ping.headers.content_length}}\n",
+    "@if ping.body:\nbody\n@else:\nno body\n@end\n",
+);
+
+/// One URL entry with a secret header and a text header.
+const HEADERS: &str = concat!(
+    "---\nid: 7\ndata:\n  a:\n    url: https://a.example/items/{{id}}\n    headers:\n",
+    "      Authorization: {secret: TOKEN, prefix: 'Bearer '}\n      X-Plain: kept\n---\n",
+    "{{a.n}}\n",
+);
+
+/// The failure kinds of the state form, in the order of a message of the core.
+const FAILURE_KINDS: &str =
+    "timeout, connect, tls, address-refused, origin-refused, body-too-large, headers-too-large, protocol";
+
+/// The `network` option of a step function: the allow list and the run key.
+fn step_network(allow: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "allow": allow, "runKey": RUN_KEY })
+}
+
+/// The `network` option of `HEADERS`: the allow list, the secret `TOKEN` for
+/// `a.example` and the run key.
+fn secret_network(allow: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "allow": allow,
+        "secrets": { "TOKEN": { "value": PLANTED, "origin": "a.example" } },
+        "runKey": RUN_KEY,
+    })
+}
+
+/// The start state.
+fn start_state() -> serde_json::Value {
+    serde_json::json!({ "responses": {} })
+}
+
+/// An HTTP 200 answer of the state form with the base64 body `body`.
+fn ok_answer(body: &str) -> serde_json::Value {
+    serde_json::json!({ "status": 200, "headers": [], "body": body })
+}
+
+/// `compileStep` of `source` with the JSON `options` and `state`. The step is given as
+/// JSON.
+fn compile_step(
+    source: &str,
+    options: &serde_json::Value,
+    state: &serde_json::Value,
+) -> Result<serde_json::Value, JsValue> {
+    mds_wasm::compile_step(source, to_js_object(options), to_js_object(state))
+        .map(|step| serde_wasm_bindgen::from_value(step).expect("a step is JSON"))
+}
+
+/// The state that answers each request of the need form `need` with `answer`.
+fn answer_each(need: &serde_json::Value, answer: &serde_json::Value) -> serde_json::Value {
+    let responses: serde_json::Map<String, serde_json::Value> = need["requests"]
+        .as_array()
+        .expect("a need form")
+        .iter()
+        .map(|request| {
+            let id = request["id"].as_str().expect("a request ID");
+            (id.to_owned(), answer.clone())
+        })
+        .collect();
+    serde_json::json!({ "responses": responses })
+}
+
+/// `checkNetwork` of `network` with a URL and an address, each `undefined` when absent.
+fn check_network(
+    network: &serde_json::Value,
+    url: Option<&str>,
+    address: Option<&serde_json::Value>,
+) -> Result<JsValue, JsValue> {
+    let url = url.map_or(JsValue::UNDEFINED, JsValue::from_str);
+    let address = address.map_or(JsValue::UNDEFINED, to_js_object);
+    mds_wasm::check_network(to_js_object(network), url, address)
+}
+
+/// The JSON text of a JS value, as a JS caller logs it.
+fn json_text(value: &JsValue) -> String {
+    js_sys::JSON::stringify(value).expect("a JSON value").into()
+}
+
+/// The message and the help of an error.
+fn error_text(err: &JsValue) -> String {
+    let help = get_prop(err, "help").as_string().unwrap_or_default();
+    format!("{} {help}", get_str(err, "message"))
+}
+
+/// TP-115: `compileStep` compiles a GET entry and a HEAD entry with an envelope, with
+/// planted responses, to the expected output. Control: a plain `compile` of the same
+/// source fails with `mds::network_denied`.
+#[wasm_bindgen_test]
+fn compile_step_binds_a_get_entry_and_a_head_envelope_entry() {
+    let err = mds_wasm::compile(GET_AND_HEAD, JsValue::NULL).unwrap_err();
+    assert_eq!(get_str(&err, "code"), "mds::network_denied");
+
+    let options = serde_json::json!({ "network": step_network(&["api.example"]) });
+    let need = compile_step(GET_AND_HEAD, &options, &start_state()).unwrap();
+    assert_eq!(need["kind"], "need");
+    let requests = need["requests"].as_array().unwrap();
+    let methods: Vec<&str> = requests
+        .iter()
+        .map(|request| request["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, ["GET", "HEAD"]);
+    let id = |index: usize| requests[index]["id"].as_str().unwrap().to_owned();
+    let mut responses = serde_json::Map::new();
+    responses.insert(id(0), ok_answer(ADA));
+    responses.insert(
+        id(1),
+        serde_json::json!({ "status": 200, "headers": [["Content-Length", "12"]], "body": "" }),
+    );
+    let state = serde_json::json!({ "responses": responses });
+
+    let done = compile_step(GET_AND_HEAD, &options, &state).unwrap();
+    assert_eq!(done["kind"], "done");
+    assert_eq!(done["result"]["kind"], "markdown");
+    assert_eq!(done["result"]["output"], "Ada 200 12\nno body\n");
+    let templates: Vec<&str> = done["result"]["remoteInputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|input| input["template"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        templates,
+        ["https://api.example/user", "https://api.example/ping"]
+    );
+}
+
+/// The shared encoder vector file of the Rust, napi, Python and WASM step tests.
+const VECTORS: &str = include_str!("../../mds-core/tests/fixtures/encode-vectors.json");
+
+/// A vector value from its code points, each written as `U+` and hex digits.
+fn from_code_points(points: &serde_json::Value) -> String {
+    points
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            let hex = point.as_str().unwrap().strip_prefix("U+").unwrap();
+            char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// TP-75 (WASM row): each vector of the shared file, given as a runtime variable,
+/// gives through `compileStep` the request bytes of the file in the path, the query and
+/// a header of the need form, or the error code of the file, as the Rust row does.
+/// Control: the first vector, `abc`, gives its bytes in each placement.
+#[wasm_bindgen_test]
+fn compile_step_gives_each_shared_vector_its_request_bytes_or_its_code() {
+    let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let variable = file["variable"].as_str().unwrap();
+    let vectors = file["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 12);
+    assert_eq!(vectors[0]["name"], "abc");
+    assert!(["path", "query", "header"]
+        .iter()
+        .all(|placement| vectors[0][placement].get("code").is_none()));
+    let network = serde_json::json!({ "allow": file["allow"], "runKey": RUN_KEY });
+    for vector in vectors {
+        let name = vector["name"].as_str().unwrap();
+        let mut vars = serde_json::Map::new();
+        vars.insert(
+            variable.to_owned(),
+            from_code_points(&vector["codepoints"]).into(),
+        );
+        let options = serde_json::json!({ "vars": vars, "network": network });
+        for placement in ["path", "query", "header"] {
+            let source = file["sources"][placement].as_str().unwrap();
+            let expected = &vector[placement];
+            match compile_step(source, &options, &start_state()) {
+                Ok(need) => {
+                    assert_eq!(need["kind"], "need", "{name} {placement}");
+                    let [request] = need["requests"].as_array().unwrap().as_slice() else {
+                        panic!("{name} {placement}: expected one request");
+                    };
+                    let (got, key) = if placement == "header" {
+                        assert_eq!(request["headers"][0]["name"], "X-V");
+                        (&request["headers"][0]["value"], "value")
+                    } else {
+                        (&request["url"], "url")
+                    };
+                    assert_eq!(got, &expected[key], "{name} {placement}");
+                }
+                Err(err) => assert_eq!(
+                    serde_json::Value::from(get_str(&err, "code")),
+                    expected["code"],
+                    "{name} {placement}"
+                ),
+            }
+        }
+    }
+}
+
+/// TP-78 (WASM part): a state whose response key is an entry name fails with
+/// `mds::invalid_options` and the message of every surface, which does not show the key.
+/// Control: the exact hex keys of the need form complete with the expected output.
+#[wasm_bindgen_test]
+fn compile_step_refuses_a_state_key_that_is_not_a_request_id() {
+    let options = serde_json::json!({ "network": step_network(&["a.example", "b.example"]) });
+    let need = compile_step(TWO, &options, &start_state()).unwrap();
+    assert_eq!(need["requests"].as_array().unwrap().len(), 2);
+    let done = compile_step(TWO, &options, &answer_each(&need, &ok_answer(N_ONE))).unwrap();
+    assert_eq!(done["result"]["output"], "11\n");
+
+    let named = serde_json::json!({ "responses": { "a": ok_answer(N_ONE) } });
+    assert_options_error(
+        mds_wasm::compile_step(TWO, to_js_object(&options), to_js_object(&named)),
+        "invalid options: the fetch state holds a key that is not a request ID",
+    );
+}
+
+/// TP-90 (WASM part): a state with an options field, an unknown response field or an
+/// unknown failure kind fails with `mds::invalid_options`. Control: an identical resume
+/// completes with the same result, as each resume runs every check again.
+#[wasm_bindgen_test]
+fn compile_step_refuses_an_unknown_state_field_or_failure_kind() {
+    let options = serde_json::json!({ "network": step_network(&["a.example", "b.example"]) });
+    let need = compile_step(TWO, &options, &start_state()).unwrap();
+    let state = answer_each(&need, &ok_answer(N_ONE));
+    let first = compile_step(TWO, &options, &state).unwrap();
+    let again = compile_step(TWO, &options, &state).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(first["result"]["output"], "11\n");
+
+    let id = need["requests"][0]["id"].as_str().unwrap();
+    let with_response = |response: serde_json::Value| {
+        let mut changed = state.clone();
+        changed["responses"][id] = response;
+        changed
+    };
+    let mut with_options = state.clone();
+    with_options["options"] = serde_json::json!({ "allow": ["c.example"] });
+    let cases = [
+        (
+            with_options,
+            r#"invalid options: the fetch state: unknown option key "options"; recognised keys are: responses"#.to_owned(),
+        ),
+        (
+            with_response(serde_json::json!({ "status": 200, "headers": [], "body": N_ONE, "cookies": [] })),
+            r#"invalid options: a fetch state response: unknown option key "cookies"; recognised keys are: status, headers, body"#.to_owned(),
+        ),
+        (
+            with_response(serde_json::json!({ "failed": "refused" })),
+            format!("invalid options: a fetch state response failure must be one of: {FAILURE_KINDS}"),
+        ),
+    ];
+    for (state, expected) in cases {
+        assert_options_error(
+            mds_wasm::compile_step(TWO, to_js_object(&options), to_js_object(&state)),
+            &expected,
+        );
+    }
+}
+
+/// TP-84 (WASM part): with no network option, no export asks for a request. A plain
+/// `compile` of a URL entry fails with `mds::network_denied`; `compile`, `check` and
+/// `lint` refuse the `network` key as an unknown key; and `compileStep` with no
+/// `network` option fails with `mds::invalid_options`. Control: `compileStep` with the
+/// option needs the one request.
+#[wasm_bindgen_test]
+fn without_a_network_option_no_export_asks_for_a_request() {
+    let err = mds_wasm::compile(ONE, JsValue::NULL).unwrap_err();
+    assert_eq!(get_str(&err, "code"), "mds::network_denied");
+
+    let granted = serde_json::json!({ "network": step_network(&["a.example"]) });
+    assert_options_error(
+        mds_wasm::compile(ONE, to_js_object(&granted)),
+        r#"unknown option key "network"; recognised keys are: filename, modules, moduleAliases, vars, sourceMap, sourcesContent"#,
+    );
+    for result in [
+        mds_wasm::check(ONE, to_js_object(&granted)),
+        mds_wasm::lint(ONE, to_js_object(&granted)),
+    ] {
+        let err = result.unwrap_err();
+        assert_eq!(get_str(&err, "code"), "mds::invalid_options");
+        assert!(get_str(&err, "message").starts_with(r#"unknown option key "network""#));
+    }
+    for options in [
+        JsValue::NULL,
+        JsValue::UNDEFINED,
+        to_js_object(&serde_json::json!({})),
+        to_js_object(&serde_json::json!({ "network": null })),
+    ] {
+        assert_options_error(
+            mds_wasm::compile_step(ONE, options, to_js_object(&start_state())),
+            r#"options needs the key "network""#,
+        );
+    }
+    assert_options_error(
+        mds_wasm::compile_step(
+            ONE,
+            to_js_object(&serde_json::json!({ "network": { "allow": ["a.example"] } })),
+            to_js_object(&start_state()),
+        ),
+        r#"invalid options: network needs the key "runKey""#,
+    );
+
+    let need = compile_step(ONE, &granted, &start_state()).unwrap();
+    assert_eq!(need["requests"].as_array().unwrap().len(), 1);
+}
+
+/// The need form of the core for `source` (the module `main.mds`), with the grant of
+/// `secret_network(&["a.example"])` built from the core types.
+fn core_need(source: &str) -> serde_json::Value {
+    let item = mds::AllowItem::parse("a.example").unwrap();
+    let value = mds::SecretValue::new(PLANTED.to_owned()).unwrap();
+    let secret = mds::Secret::new("TOKEN", value, item.origin()).unwrap();
+    let policy = mds::NetworkPolicy::new(vec![item])
+        .unwrap()
+        .with_secret(secret)
+        .unwrap();
+    let ctx = mds::FetchContext::new(policy, mds::RunKey::parse_hex(RUN_KEY).unwrap());
+    let modules = std::collections::HashMap::from([("main.mds".to_owned(), source.to_owned())]);
+    let state = mds::FetchState::new();
+    let options = mds::CompileOptions::default();
+    mds::compile_step_virtual_fs(
+        mds::VirtualFs::new(modules),
+        "main.mds",
+        None,
+        options,
+        &ctx,
+        &state,
+    )
+    .unwrap()
+    .to_canonical_json(&state)
+}
+
+/// The run key and a secret value reach no output of `compileStep`, each checked first:
+/// the need form holds the secret descriptor only, and the done form and each error hold
+/// neither. Controls: the need form equals the need form of the core and names the
+/// secret, and the done form has the output.
+#[wasm_bindgen_test]
+fn compile_step_shows_no_run_key_and_no_secret_value() {
+    let options =
+        serde_json::json!({ "filename": "main.mds", "network": secret_network(&["a.example"]) });
+    let start = to_js_object(&start_state());
+    let need = mds_wasm::compile_step(HEADERS, to_js_object(&options), start.clone()).unwrap();
+    let text = json_text(&need);
+    assert!(
+        !text.contains(PLANTED),
+        "the need form holds no secret value"
+    );
+    assert!(!text.contains(RUN_KEY), "the need form holds no run key");
+    let need: serde_json::Value = serde_wasm_bindgen::from_value(need).unwrap();
+    assert_eq!(need, core_need(HEADERS));
+    assert_eq!(
+        need["requests"][0]["headers"][0],
+        serde_json::json!({ "name": "Authorization", "secret": "TOKEN", "prefix": "Bearer " })
+    );
+
+    let state = to_js_object(&answer_each(&need, &ok_answer(N_ONE)));
+    let done = mds_wasm::compile_step(HEADERS, to_js_object(&options), state).unwrap();
+    let text = json_text(&done);
+    assert!(
+        !text.contains(PLANTED),
+        "the done form holds no secret value"
+    );
+    assert!(!text.contains(RUN_KEY), "the done form holds no run key");
+    assert_eq!(
+        get_str(&get_prop(&done, "result"), "output"),
+        "---\nid: 7\n---\n1\n"
+    );
+
+    let upper = RUN_KEY.to_uppercase();
+    let mut bad_key = options.clone();
+    bad_key["network"]["runKey"] = upper.clone().into();
+    let unlisted = "---\ndata:\n  b: https://b.example/b\n---\n{{b.n}}\n";
+    let timeout = answer_each(&need, &serde_json::json!({ "failed": "timeout" }));
+    let named = serde_json::json!({ "responses": { "a": ok_answer(N_ONE) } });
+    let errors = [
+        mds_wasm::compile_step(HEADERS, to_js_object(&bad_key), start.clone()),
+        mds_wasm::compile_step(unlisted, to_js_object(&options), start.clone()),
+        mds_wasm::compile_step(HEADERS, to_js_object(&options), to_js_object(&timeout)),
+        mds_wasm::compile_step(HEADERS, to_js_object(&options), to_js_object(&named)),
+    ]
+    .map(|result| result.expect_err("the step fails"));
+    for err in &errors {
+        let text = error_text(err);
+        assert!(!text.contains(PLANTED), "an error shows no secret value");
+        assert!(!text.contains(RUN_KEY), "an error shows no run key");
+        assert!(!text.contains(&upper), "an error shows no run key text");
+    }
+    let codes = errors.each_ref().map(|err| get_str(err, "code"));
+    assert_eq!(
+        codes,
+        [
+            "mds::invalid_options",
+            "mds::network_denied",
+            "mds::network",
+            "mds::invalid_options",
+        ]
+    );
+    assert_eq!(
+        get_str(&errors[0], "message"),
+        "invalid options: network.runKey must be 64 lower-case hex digits"
+    );
+}
+
+/// A network option or a state that does not convert to JSON fails with fixed text: a
+/// symbol whose description is a planted secret value is not in the message, checked
+/// first. Control: the same option with the text value needs its request.
+#[wasm_bindgen_test]
+fn a_step_input_that_does_not_convert_shows_no_text_of_it() {
+    let network = |value: &JsValue, run_key: bool| {
+        let secret = js_object(&[
+            ("value", value),
+            ("origin", &JsValue::from_str("a.example")),
+        ]);
+        let allow = to_js_object(&serde_json::json!(["a.example"]));
+        let secrets = js_object(&[("TOKEN", &secret)]);
+        let key = JsValue::from_str(RUN_KEY);
+        let mut entries = vec![("allow", &allow), ("secrets", &secrets)];
+        if run_key {
+            entries.push(("runKey", &key));
+        }
+        js_object(&entries)
+    };
+    let symbol = JsValue::symbol(Some(PLANTED));
+    let start = to_js_object(&start_state());
+    let options = js_object(&[("network", &network(&JsValue::from_str(PLANTED), true))]);
+    let need = mds_wasm::compile_step(HEADERS, options, start.clone()).unwrap();
+    assert_eq!(get_str(&need, "kind"), "need");
+
+    let granted = js_object(&[("network", &network(&symbol, true))]);
+    let symbol_state = js_object(&[("responses", &js_object(&[("a", &symbol)]))]);
+    let simple = to_js_object(&serde_json::json!({ "network": step_network(&["a.example"]) }));
+    let cases = [
+        (
+            mds_wasm::compile_step(HEADERS, granted, start),
+            "invalid options.network: a value is not a JSON value",
+        ),
+        (
+            mds_wasm::compile_step(ONE, simple, symbol_state),
+            "invalid state: a value is not a JSON value",
+        ),
+        (
+            mds_wasm::check_network(
+                network(&symbol, false),
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+            ),
+            "invalid network: a value is not a JSON value",
+        ),
+    ];
+    for (result, expected) in cases {
+        let err = result.expect_err(expected);
+        let message = get_str(&err, "message");
+        assert!(!message.contains(PLANTED), "the message shows no value");
+        assert_eq!(get_str(&err, "code"), "mds::invalid_options", "{expected}");
+        assert_eq!(message, expected);
+    }
+}
+
+/// `checkNetwork` runs the allow-list check of the core on a URL and the address check
+/// on an address. It gives `null` or the failure kind of the state form, and no text. A
+/// URL is checked first, and a value that is not a URL text or an address `{ip, port}`
+/// is refused. Controls: a listed origin and an address that the list opens give `null`.
+#[wasm_bindgen_test]
+fn check_network_gives_null_or_a_failure_kind() {
+    let network = serde_json::json!({ "allow": ["a.example", "http://127.0.0.1:8080"] });
+    let check = |url: Option<&str>, address: Option<&serde_json::Value>| {
+        check_network(&network, url, address).unwrap()
+    };
+    let at = |ip: &str, port: u16| serde_json::json!({ "ip": ip, "port": port });
+    assert!(check(None, None).is_null());
+    assert!(check(Some("https://a.example/x?q=1"), None).is_null());
+    assert!(check(Some("http://127.0.0.1:8080/x"), None).is_null());
+    assert!(check(None, Some(&at("127.0.0.1", 8080))).is_null());
+    assert!(check(None, Some(&at("8.8.8.8", 443))).is_null());
+    assert!(check(Some("https://a.example/"), Some(&at("8.8.8.8", 443))).is_null());
+
+    for url in [
+        "https://b.example/x",
+        "https://a.example:8443/x",
+        "http://a.example/x",
+        "a.example/x",
+    ] {
+        assert_eq!(
+            check(Some(url), None).as_string().as_deref(),
+            Some("origin-refused"),
+            "{url}"
+        );
+    }
+    let not_text = mds_wasm::check_network(
+        to_js_object(&network),
+        JsValue::from_f64(1.0),
+        JsValue::UNDEFINED,
+    )
+    .unwrap();
+    assert_eq!(not_text.as_string().as_deref(), Some("origin-refused"));
+    assert_eq!(
+        check(Some("https://b.example/"), Some(&at("10.0.0.1", 443)))
+            .as_string()
+            .as_deref(),
+        Some("origin-refused")
+    );
+
+    for address in [
+        at("127.0.0.1", 8081),
+        at("10.0.0.1", 443),
+        at("::1", 8080),
+        serde_json::json!({ "ip": "8.8.8.8", "port": 1.5 }),
+        serde_json::json!({ "ip": "8.8.8.8", "port": 70000 }),
+        serde_json::json!({ "ip": "8.8.8.8" }),
+        serde_json::json!({ "ip": "not an address", "port": 443 }),
+        serde_json::json!("8.8.8.8:443"),
+    ] {
+        assert_eq!(
+            check(None, Some(&address)).as_string().as_deref(),
+            Some("address-refused"),
+            "{address}"
+        );
+    }
+}
+
+/// `checkNetwork` parses its option as a loop driver does: a bad option fails with
+/// `mds::invalid_options`, and `runKey` is an unknown key, named without its value,
+/// checked first. Control: the same option with no run key passes.
+#[wasm_bindgen_test]
+fn check_network_refuses_a_bad_option() {
+    let mut network = step_network(&["a.example"]);
+    let err = check_network(&network, None, None).unwrap_err();
+    let message = get_str(&err, "message");
+    assert!(!message.contains(RUN_KEY), "the message shows no run key");
+    assert_eq!(get_str(&err, "code"), "mds::invalid_options");
+    assert_eq!(
+        message,
+        r#"invalid options: network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets"#
+    );
+    assert_options_error(
+        mds_wasm::check_network(JsValue::UNDEFINED, JsValue::UNDEFINED, JsValue::UNDEFINED),
+        "invalid options: network must be an object, got null",
+    );
+    network.as_object_mut().unwrap().remove("runKey");
+    assert!(check_network(&network, None, None).unwrap().is_null());
+}
+
+/// Each failure kind that `checkNetwork` gives is a failure kind of the state form: as
+/// the answer to a request, it fails the step with `mds::network_denied` and the fixed
+/// reason of its check. Control: a 200 answer completes.
+#[wasm_bindgen_test]
+fn a_check_network_failure_kind_answers_a_request_as_denied() {
+    let options = serde_json::json!({ "network": step_network(&["a.example"]) });
+    let need = compile_step(ONE, &options, &start_state()).unwrap();
+    let done = compile_step(ONE, &options, &answer_each(&need, &ok_answer(N_ONE))).unwrap();
+    assert_eq!(done["result"]["output"], "1\n");
+
+    let network = serde_json::json!({ "allow": ["a.example"] });
+    let refused = [
+        (
+            check_network(&network, Some("https://b.example/"), None),
+            "the sender refuses an origin that is not in its allow list",
+        ),
+        (
+            check_network(
+                &network,
+                None,
+                Some(&serde_json::json!({ "ip": "10.0.0.1", "port": 443 })),
+            ),
+            "the address is in a refused range",
+        ),
+    ];
+    for (kind, reason) in refused {
+        let kind = kind.unwrap().as_string().expect("a failure kind");
+        let state = answer_each(&need, &serde_json::json!({ "failed": kind }));
+        let err = compile_step(ONE, &options, &state).unwrap_err();
+        let message = get_str(&err, "message");
+        assert_eq!(get_str(&err, "code"), "mds::network_denied", "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+}
+
+/// `netLimits` gives the network limits of the core, so the JS driver keeps no copy of
+/// them.
+#[wasm_bindgen_test]
+fn net_limits_are_the_core_constants() {
+    let limits: serde_json::Value = serde_wasm_bindgen::from_value(mds_wasm::net_limits()).unwrap();
+    assert_eq!(
+        limits,
+        serde_json::json!({
+            "requestTimeoutMs": mds::REQUEST_TIMEOUT.as_millis() as u64,
+            "compileDeadlineMs": mds::COMPILE_DEADLINE.as_millis() as u64,
+            "maxParallelSends": mds::MAX_PARALLEL_SENDS,
+            "maxRequestsPerCompile": mds::MAX_REQUESTS_PER_COMPILE,
+            "maxResponseBytes": mds::MAX_RESPONSE_BYTES,
+        })
+    );
+}
