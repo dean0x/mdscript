@@ -1,9 +1,9 @@
 //! Native Python bindings for the MDS compiler via PyO3.
 //!
-//! Exposes ten functions to Python as the native extension module
+//! Exposes eleven functions to Python as the native extension module
 //! `markdown_script._markdown_script` (re-exported by the pure-Python `markdown_script` package):
-//! [`compile`], [`compile_file`], [`compile_virtual`], [`check`], [`check_file`],
-//! [`check_virtual`], [`scan_imports`], [`lint`], [`lint_file`], and
+//! [`compile`], [`compile_file`], [`compile_virtual`], [`net::compile_step`], [`check`],
+//! [`check_file`], [`check_virtual`], [`scan_imports`], [`lint`], [`lint_file`], and
 //! [`lint_virtual`].
 //!
 //! ## Design mirror
@@ -41,11 +41,19 @@
 //! | `mds::invalid_options` | Malformed / type-incorrect `vars` or `modules`                                   |
 //! | `mds::resource_limit`  | Input exceeds an enforced size / count limit                                     |
 //!
+//! ## URL data entries
+//!
+//! The network is off unless a call gives the `network` keyword; the binding reads no
+//! `mds.json`. With it, [`compile`], [`compile_file`] and [`compile_virtual`] run the
+//! round driver of mds-fetch, with a new run key for each call. [`net::compile_step`] runs
+//! one step for a host that sends the requests itself. See the [`net`] module.
+//!
 //! ## Concurrency
 //!
 //! Each call releases the GIL around the (stateless) core compile via
 //! `Python::detach`, with `catch_unwind` trapping panics inside the
-//! GIL-released region. Result classes are `#[pyclass(frozen)]` and the module is
+//! GIL-released region; with the `network` keyword, the whole request loop runs in that
+//! region. Result classes are `#[pyclass(frozen)]` and the module is
 //! declared `gil_used = false`, so the extension is free-threading ready.
 
 #![allow(clippy::needless_pass_by_value)]
@@ -60,6 +68,8 @@ use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyType};
 use pythonize::{depythonize, pythonize};
+
+pub mod net;
 
 // ── Resource limits ───────────────────────────────────────────────────────────
 
@@ -1437,13 +1447,22 @@ fn reject_unknown_kwargs(fn_name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> P
 /// rather than silently resolving against an empty path). `source_map=True` appends a
 /// Source Map v3 document to the result; `sources_content=True` embeds original source
 /// text in the map (requires `source_map=True`). All are keyword-only.
+///
+/// `network` opens the network for the URL data entries: `{"allow": [...],
+/// "allow_imports": bool, "secrets": {...}}` ([`mds::NetworkOptions::from_json`], Python
+/// spelling, with no `run_key`). With it, the compile runs the request loop of
+/// mds-fetch with a new run key, and the GIL is released for the whole loop. Without it
+/// (`None` or absent), nothing is sent, and an entry that needs a request fails with
+/// `mds::network_denied`. A bad option is raised before the compile starts.
 #[pyfunction]
-#[pyo3(signature = (source, *, vars=None, base_path=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (source, *, vars=None, base_path=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile(
     py: Python<'_>,
     source: String,
     vars: Option<Bound<'_, PyAny>>,
     base_path: Option<PathBuf>,
+    network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -1453,8 +1472,19 @@ fn compile(
     check_base_path(py, &base_path)?;
     let vars = extract_vars(py, vars.as_ref())?;
     let compile_opts = extract_compile_options(py, source_map, sources_content)?;
-    let result = run_catching(py, move || {
-        mds::compile_str_with_deps_opts(&source, base_path.as_deref(), vars, compile_opts)
+    let policy = net::driver_policy(py, network.as_ref())?;
+    let result = run_catching(py, move || match policy {
+        None => mds::compile_str_with_deps_opts(&source, base_path.as_deref(), vars, compile_opts),
+        Some(policy) => net::drive(policy, |ctx, state| {
+            mds::compile_step_str(
+                &source,
+                base_path.as_deref(),
+                vars.clone(),
+                compile_opts.clone(),
+                ctx,
+                state,
+            )
+        }),
     })?;
     Ok(CompileResult {
         value: result.to_canonical_json(),
@@ -1464,14 +1494,16 @@ fn compile(
 /// Compile an MDS template file (`path` is a str or `os.PathLike`).
 ///
 /// The base directory is derived from the file's own directory, so there is no
-/// `base_path` argument. `vars`, `source_map`, and `sources_content` are keyword-only.
-/// Dependencies are absolute paths.
+/// `base_path` argument. `vars`, `network`, `source_map`, and `sources_content` are
+/// keyword-only; `network` is as for [`compile`], and a bad option is raised before the
+/// file is read. Dependencies are absolute paths.
 #[pyfunction]
-#[pyo3(signature = (path, *, vars=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (path, *, vars=None, network=None, source_map=false, sources_content=false, **kwargs))]
 fn compile_file(
     py: Python<'_>,
     path: PathBuf,
     vars: Option<Bound<'_, PyAny>>,
+    network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -1479,8 +1511,19 @@ fn compile_file(
     reject_unknown_kwargs("compile_file", kwargs)?;
     let vars = extract_vars(py, vars.as_ref())?;
     let compile_opts = extract_compile_options(py, source_map, sources_content)?;
-    let result = run_catching(py, move || {
-        mds::compile_with_deps_opts(&path, vars, compile_opts)
+    let policy = net::driver_policy(py, network.as_ref())?;
+    let result = run_catching(py, move || match policy {
+        None => mds::compile_with_deps_opts(&path, vars, compile_opts),
+        Some(policy) => net::drive(policy, |ctx, state| {
+            mds::compile_step_native_fs(
+                mds::NativeFs::new(),
+                &path,
+                vars.clone(),
+                compile_opts.clone(),
+                ctx,
+                state,
+            )
+        }),
     })?;
     Ok(CompileResult {
         value: result.to_canonical_json(),
@@ -1490,19 +1533,21 @@ fn compile_file(
 /// Compile a module from an in-memory virtual filesystem.
 ///
 /// `modules` maps module key → source; `entry` is the key to compile and must be a
-/// key present in `modules`. `vars`, `source_map`, and `sources_content` are
-/// keyword-only. No source injection occurs — all modules (entry included) are
-/// supplied by the caller. `modules` also holds the text of the local data files that
-/// `data:` entries name: at most 257 modules and 10 MiB of module text, and apart from
-/// them 256 data files (keys ending in `.json`, `.yaml` or `.yml`) and 32 MiB of data
-/// text; past a bound is `mds::resource_limit`.
+/// key present in `modules`. `vars`, `network`, `source_map`, and `sources_content` are
+/// keyword-only; `network` is as for [`compile`]. No source injection occurs — all
+/// modules (entry included) are supplied by the caller. `modules` also holds the text of
+/// the local data files that `data:` entries name: at most 257 modules and 10 MiB of
+/// module text, and apart from them 256 data files (keys ending in `.json`, `.yaml` or
+/// `.yml`) and 32 MiB of data text; past a bound is `mds::resource_limit`.
 #[pyfunction]
-#[pyo3(signature = (modules, entry, *, vars=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (modules, entry, *, vars=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile_virtual(
     py: Python<'_>,
     modules: Bound<'_, PyAny>,
     entry: String,
     vars: Option<Bound<'_, PyAny>>,
+    network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -1511,8 +1556,20 @@ fn compile_virtual(
     let modules = parse_modules(py, &modules)?;
     let vars = extract_vars(py, vars.as_ref())?;
     let compile_opts = extract_compile_options(py, source_map, sources_content)?;
-    let result = run_catching(py, move || {
-        mds::compile_virtual_with_deps_opts(modules, &entry, vars, compile_opts)
+    let policy = net::driver_policy(py, network.as_ref())?;
+    let result = run_catching(py, move || match policy {
+        None => mds::compile_virtual_with_deps_opts(modules, &entry, vars, compile_opts),
+        // Each round compiles from its own copy of the module map.
+        Some(policy) => net::drive(policy, |ctx, state| {
+            mds::compile_step_virtual_fs(
+                mds::VirtualFs::new(modules.clone()),
+                &entry,
+                vars.clone(),
+                compile_opts.clone(),
+                ctx,
+                state,
+            )
+        }),
     })?;
     Ok(CompileResult {
         value: result.to_canonical_json(),
@@ -1714,9 +1771,13 @@ fn _markdown_script(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LintDiagnostic>()?;
     m.add_class::<LintFileReport>()?;
     m.add_class::<LintResult>()?;
+    m.add_class::<net::Step>()?;
+    m.add_class::<net::Request>()?;
+    m.add_class::<net::RequestHeader>()?;
     m.add_function(wrap_pyfunction!(compile, m)?)?;
     m.add_function(wrap_pyfunction!(compile_file, m)?)?;
     m.add_function(wrap_pyfunction!(compile_virtual, m)?)?;
+    m.add_function(wrap_pyfunction!(net::compile_step, m)?)?;
     m.add_function(wrap_pyfunction!(check, m)?)?;
     m.add_function(wrap_pyfunction!(check_file, m)?)?;
     m.add_function(wrap_pyfunction!(check_virtual, m)?)?;

@@ -40,6 +40,11 @@
 //!   header holds its descriptor only.
 //! - The napi `send`: its Promise gives the state form of the core, or rejects with a
 //!   core error. Its argument and queue messages name a field or a limit only.
+//! - The Python classes `Step`, `Request` and `RequestHeader`: `repr` and `str` give the
+//!   template form, and a header shows its name, with the secret name and the prefix of
+//!   a secret header, never a value. The `url`, `headers` and `value` getters are for a
+//!   host that sends the request itself. A value of the `network` or `state` keyword that
+//!   does not convert fails with fixed text that names the keyword only.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;

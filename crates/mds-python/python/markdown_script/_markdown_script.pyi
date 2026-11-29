@@ -15,6 +15,11 @@ from typing import Any, Literal, final
 _StrPath = str | PathLike[str]
 # A `vars` mapping: string keys to JSON-compatible values.
 _Vars = Mapping[str, Any]
+# A `network` option: `allow`, `allow_imports` and `secrets`, and `run_key` for
+# `compile_step` only.
+_Network = Mapping[str, Any]
+# A fetch state: `{"responses": {<request ID>: <response>}}`.
+_State = Mapping[str, Any]
 
 @final
 class Span:
@@ -204,6 +209,64 @@ class LintResult:
     def __eq__(self, other: object, /) -> bool: ...
     __hash__: None  # type: ignore[assignment]
 
+@final
+class RequestHeader:
+    """One header of a :class:`Request`, in declaration order (frozen).
+
+    A text header has a ``value``. A secret header has ``secret`` (the name of the
+    secret) and ``prefix`` (the literal text before the value), never the value.
+    ``repr`` never shows a value.
+    """
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> str | None: ...
+    @property
+    def secret(self) -> str | None: ...
+    @property
+    def prefix(self) -> str | None: ...
+
+@final
+class Request:
+    """One request of a need :class:`Step` (frozen). Python code can not make one.
+
+    ``id``, ``method``, ``template`` and ``origin`` are the template form, and ``repr``
+    and ``str`` show the template form only. ``url`` (the expanded URL) and ``headers``
+    are for a host that sends the request itself: show them to no other sink.
+    """
+
+    @property
+    def id(self) -> str: ...
+    @property
+    def method(self) -> Literal["GET", "HEAD"]: ...
+    @property
+    def template(self) -> str: ...
+    @property
+    def origin(self) -> str: ...
+    @property
+    def url(self) -> str: ...
+    @property
+    def headers(self) -> list[RequestHeader]: ...
+
+@final
+class Step:
+    """The value of :func:`compile_step` (frozen).
+
+    A ``done`` step has the ``result``, no ``requests`` and no ``body_bytes_left``. A
+    ``need`` step has no ``result``, the ``requests`` to send, and ``body_bytes_left``:
+    the body bytes that the state can still take.
+    """
+
+    @property
+    def kind(self) -> Literal["done", "need"]: ...
+    @property
+    def result(self) -> CompileResult | None: ...
+    @property
+    def requests(self) -> list[Request]: ...
+    @property
+    def body_bytes_left(self) -> int | None: ...
+
 class MdsError(Exception):
     """Raised for every MDS compilation failure.
 
@@ -220,13 +283,24 @@ def compile(
     *,
     vars: _Vars | None = ...,
     base_path: _StrPath | None = ...,
+    network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
-) -> CompileResult: ...
+) -> CompileResult:
+    """Compile ``source``.
+
+    ``network`` opens the network for URL data entries: ``{"allow": [...],
+    "allow_imports": bool, "secrets": {...}}``, with no ``run_key``. With it, the call
+    sends the requests with a new run key and releases the GIL for the whole request
+    loop. Without it, nothing is sent, and an entry that needs a request raises
+    ``MdsError(code="mds::network_denied")``.
+    """
+    ...
 def compile_file(
     path: _StrPath,
     *,
     vars: _Vars | None = ...,
+    network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
 ) -> CompileResult: ...
@@ -235,6 +309,7 @@ def compile_virtual(
     entry: str,
     *,
     vars: _Vars | None = ...,
+    network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
 ) -> CompileResult:
@@ -246,6 +321,25 @@ def compile_virtual(
     module keys (the entry included) and 10 MiB of module text, and at most 256
     data files and 32 MiB of data text. Each value is at most 10 MiB. A map past a
     bound raises ``MdsError(code="mds::resource_limit")``.
+    """
+    ...
+def compile_step(
+    source: str,
+    *,
+    vars: _Vars | None = ...,
+    base_path: _StrPath | None = ...,
+    network: _Network,
+    state: _State | None = ...,
+    source_map: bool = ...,
+    sources_content: bool = ...,
+) -> Step:
+    """Run one step compile of ``source``: the start or the resume of a compile.
+
+    ``network`` is required and holds ``run_key``: 64 lower-case hex digits. Make one
+    random key for each compile, keep it for every step of that compile, and never log
+    it. ``state`` is the fetch state, the start state when ``None``. A host sends each
+    request of a ``need`` step itself, adds each response under its request ID, and
+    calls again with the same arguments until the step is ``done``.
     """
     ...
 def check(
