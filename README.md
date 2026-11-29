@@ -557,7 +557,9 @@ source = "---\ndata:\n  user: https://api.example/user\n---\nHi {{user.name}}!\n
 r = markdown_script.compile(source, network={"allow": ["api.example"]})
 ```
 
-The Python call releases the GIL for the whole request loop. In a browser, `compileAsync` sends
+The Python call releases the GIL for the whole request loop
+(`test_tp94_python_part_another_python_thread_runs_while_the_compile_waits` in
+`crates/mds-python/tests/test_net.py`). In a browser, `compileAsync` sends
 through `fetch`: the server must allow CORS, a redirect fails, and a secret in the compile is
 visible to the user of the page. The libraries have no TLS root option; a private certificate
 authority needs `mds build --tls-root`. See spec §4.12 "Binding hosts" for the fetch state

@@ -132,11 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redirect fails, and a secret in the compile is visible to the user of the page.
 - napi: `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` and the class
   `NetRequest`. `send` sends one round on a pool of at most 8 threads with at most 256 waiting
-  rounds, so the event loop and the libuv pool stay free.
+  rounds, so the event loop and the libuv pool stay free ('TP-117 (napi part)' in
+  `crates/mds-napi/__test__/net.spec.mjs` and `a_full_queue_refuses_a_round_that_then_never_runs`
+  in `crates/mds-napi/src/pool.rs`).
 - WASM: `compileStep`, `checkNetwork` and `netLimits`.
 - Python: `network=` on `compile`, `compile_file` and `compile_virtual` (the GIL is released
-  for the whole request loop), `compile_step`, and the classes `Step`, `Request` and
-  `RequestHeader`. A source build now needs a C compiler.
+  for the whole request loop,
+  `test_tp94_python_part_another_python_thread_runs_while_the_compile_waits`), `compile_step`,
+  and the classes `Step`, `Request` and `RequestHeader`. A source build now needs a C compiler.
 - Bundler plugins: the `network` option, which the plugin gives to `compileFile`. The
   `metadata` and the dependencies of a module hold no URL and no secret name ('TP-120 (native)'
   and 'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
