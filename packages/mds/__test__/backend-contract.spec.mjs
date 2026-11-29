@@ -891,9 +891,26 @@ describe('backend contract — assertResultShape step and readNetLimits', () => 
     for (const bad of [0, -1, 1.5, '8', undefined, Number.NaN]) {
       assertShapeError(() => readNetLimits({ ...limits, maxParallelSends: bad }, DRIVER_LIMIT_KEYS), 'maxParallelSends');
     }
-    // The WASM list holds the driver list and the two transport caps.
-    assert.deepEqual([...WASM_LIMIT_KEYS], [...DRIVER_LIMIT_KEYS, 'maxResponseHeaderBytes', 'maxResolvedAddrs']);
+    // The WASM list holds the driver list, the two transport caps and the body total.
+    assert.deepEqual([...WASM_LIMIT_KEYS], [
+      ...DRIVER_LIMIT_KEYS,
+      'maxResponseHeaderBytes',
+      'maxResolvedAddrs',
+      'maxResponseBodyBytesPerCompile',
+    ]);
     assertShapeError(() => readNetLimits(limits, WASM_LIMIT_KEYS), 'maxResponseHeaderBytes');
+  });
+
+  test('U-BC22a: the live napi and WASM limits read, and the driver limits of both equal the core fixture', async () => {
+    const require = createRequire(import.meta.url);
+    const addon = require('../../../crates/mds-napi/mds-napi.node');
+    const core = require('../../../crates/mds-napi/__test__/fixtures/step-core.json');
+    const napi = readNetLimits(addon.netLimits(), DRIVER_LIMIT_KEYS);
+    const wasm = readNetLimits((await initWasmNode()).netLimits(), WASM_LIMIT_KEYS);
+    assert.deepEqual(napi, core.outputs.limits);
+    assert.deepEqual(Object.fromEntries(DRIVER_LIMIT_KEYS.map((key) => [key, wasm[key]])), core.outputs.limits);
+    // The body total holds more than one full share of each parallel send.
+    assert.ok(wasm.maxResponseBodyBytesPerCompile >= wasm.maxResponseBytes * wasm.maxParallelSends);
   });
 });
 

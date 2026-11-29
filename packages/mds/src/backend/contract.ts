@@ -89,10 +89,15 @@ export const DRIVER_LIMIT_KEYS = [
 ] as const;
 
 /**
- * The network limits that the WASM `netLimits()` gives: the driver limits, and the
- * header cap and the address cap of the JS transport.
+ * The network limits that the WASM `netLimits()` gives: the driver limits, the header
+ * cap and the address cap of the JS transport, and the body total of one compile.
  */
-export const WASM_LIMIT_KEYS = [...DRIVER_LIMIT_KEYS, 'maxResponseHeaderBytes', 'maxResolvedAddrs'] as const;
+export const WASM_LIMIT_KEYS = [
+  ...DRIVER_LIMIT_KEYS,
+  'maxResponseHeaderBytes',
+  'maxResolvedAddrs',
+  'maxResponseBodyBytesPerCompile',
+] as const;
 
 export type DriverLimitName = (typeof DRIVER_LIMIT_KEYS)[number];
 export type WasmLimitName = (typeof WASM_LIMIT_KEYS)[number];

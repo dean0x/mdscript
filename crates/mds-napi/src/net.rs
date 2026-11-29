@@ -570,8 +570,8 @@ pub struct NetLimits {
 }
 
 /// The network limits of the core: `{ requestTimeoutMs, compileDeadlineMs,
-/// maxParallelSends, maxRequestsPerCompile, maxResponseBytes }`, the same object as the
-/// WASM `netLimits`.
+/// maxParallelSends, maxRequestsPerCompile, maxResponseBytes }`, the driver limits of the
+/// WASM `netLimits`. The WASM object also gives the caps of the sender of the JS host.
 #[napi(js_name = "netLimits")]
 pub fn net_limits() -> NetLimits {
     NetLimits {
