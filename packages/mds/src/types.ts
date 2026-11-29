@@ -211,6 +211,11 @@ export interface CompileFileOptions {
    */
   network?: NetworkOptions | undefined;
   /**
+   * The network session of a repeated build ({@link NetSession}), as in
+   * {@link CompileAsyncOptions.session}.
+   */
+  session?: NetSession | undefined;
+  /**
    * Not accepted on file operations: the base directory is derived from the file
    * path. The wrapper treats `undefined` as absent.
    * For other values, including `null`, it throws `mds::invalid_options`.
@@ -310,6 +315,24 @@ export interface StepNetworkOptions extends NetworkOptions {
   runKey: string;
 }
 
+/** The brand of a {@link NetSession}: no value of another type has it. */
+declare const netSessionBrand: unique symbol;
+
+/**
+ * A network session: the record of the effect requests of a repeated build. Make one
+ * with `createNetSession()` and give it as the `session` option of each compile of the
+ * repeated build. The compiles of one session share one run key, and an unchanged
+ * effect request gets its recorded answer from memory, with no send. A changed method,
+ * URL, header or body is a new request, which is sent once.
+ *
+ * A session records at most 64 effect requests and 10 MiB of their answer bodies; past
+ * a bound, a new effect request fails with `mds::resource_limit` and is not sent. The
+ * record keeps a failed answer too. A session has no field: its JSON is `{}`.
+ */
+export interface NetSession {
+  readonly [netSessionBrand]: true;
+}
+
 /**
  * Options of `compileAsync`: the {@link CompileOptions} and the network grant.
  * With `network`, `compileAsync` sends the requests of the URL data entries and compiles
@@ -317,6 +340,12 @@ export interface StepNetworkOptions extends NetworkOptions {
  */
 export interface CompileAsyncOptions extends CompileOptions {
   network?: NetworkOptions | undefined;
+  /**
+   * The network session of a repeated build ({@link NetSession}). With it, the network
+   * option has the repeated-build mark (`repeatedBuild: true`), whatever its own value.
+   * With no `network`, a session has no effect.
+   */
+  session?: NetSession | undefined;
 }
 
 /** Options of `compileStep`: the {@link CompileOptions} and the network option, with its run key. */

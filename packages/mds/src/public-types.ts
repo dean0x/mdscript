@@ -28,6 +28,7 @@ export type {
   NetRequest,
   NetRequestHeader,
   NetRequestTemplate,
+  NetSession,
   NetworkOptions,
   NetworkSecret,
   RemoteInput,

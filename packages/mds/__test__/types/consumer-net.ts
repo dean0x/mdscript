@@ -17,6 +17,7 @@ import type {
   LintOptions,
   NetRequest,
   NetRequestTemplate,
+  NetSession,
   NetworkOptions,
   RemoteInput,
   StepNetworkOptions,
@@ -154,3 +155,19 @@ void browserApi.compile('', { network: _network });
 
 void _nodeAsync; void _nodeAsyncPlain; void _nodeFile; void _nodeStart; void _nodeResume;
 void _browserAsync; void _browserStepResult;
+
+// ── The network session ───────────────────────────────────────────────────────
+
+const _session: NetSession = nodeApi.createNetSession();
+const _browserSession: browser.NetSession = browserApi.createNetSession();
+const _fileSession: CompileFileOptions = { network: _network, session: _session };
+const _asyncSession: CompileAsyncOptions = { network: _network, session: _browserSession };
+// @ts-expect-error — a session is a value of createNetSession()
+const _fakeSession: CompileAsyncOptions = { network: _network, session: {} };
+// @ts-expect-error — a step takes no session
+const _stepSession: CompileStepOptions = { network: _stepNetwork, session: _session };
+// @ts-expect-error — compile takes no session
+const _compileSession: CompileOptions = { session: _session };
+
+void _session; void _browserSession; void _fileSession; void _asyncSession;
+void _fakeSession; void _stepSession; void _compileSession;

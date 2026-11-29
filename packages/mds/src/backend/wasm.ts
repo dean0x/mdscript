@@ -20,8 +20,10 @@ import type {
 } from '../types.js';
 import { assertResultShape, readWasmNetLimits, validateBackendMethods, WASM_EXPORTS } from './contract.js';
 import { forwardOpts } from '../util/options.js';
-import { drive, groupRound, makeRunKey, START_STATE, stepResult } from '../net/driver.js';
+import { drive, groupRound, recordRound, START_STATE, stepResult } from '../net/driver.js';
 import { wasmRequest } from '../net/request.js';
+import { networkRun, sessionOf } from '../net/session.js';
+import type { SessionState } from '../net/session.js';
 import { sendRequest } from '../net/transport.js';
 import type { LookupFunction, SendDeps, SenderKind } from '../net/transport.js';
 
@@ -563,12 +565,14 @@ export function wasmStep(wasmModule: WasmModule, source: string, options: object
 /**
  * Run the round driver of the WASM backend for the loop network option `network`:
  * `step` runs one step compile with the run key option, and the JS sender of
- * `transport` sends each round. The run key is new for each call.
+ * `transport` sends each round. The run key is new for each call; with a session, it
+ * is the run key of the session, and the effect rounds go through its record.
  */
 export async function driveWasm(
   wasmModule: WasmModule,
   transport: WasmTransport,
   network: NetworkOptions,
+  session: SessionState | undefined,
   step: (stepNetwork: StepNetworkOptions, state: FetchStateJson) => StepResult,
 ): Promise<CompileResult> {
   const limits = readWasmNetLimits(wasmModule.netLimits());
@@ -581,10 +585,11 @@ export async function driveWasm(
     lookup: transport.lookup,
     fetch: transport.fetch,
   };
-  const stepNetwork: StepNetworkOptions = { ...network, runKey: makeRunKey() };
+  const run = networkRun(network, session);
+  const send = groupRound((request, bodyCap, deadline) => sendRequest(request, run.network, deadline, bodyCap, deps), limits);
   return drive(
-    (state) => step(stepNetwork, state),
-    groupRound((request, bodyCap, deadline) => sendRequest(request, network, deadline, bodyCap, deps), limits),
+    (state) => step(run.stepNetwork, state),
+    run.record === undefined ? send : recordRound(send, run.record, limits),
     limits,
   );
 }
@@ -619,11 +624,12 @@ export function createWasmBackend(
     compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
       // Each option error throws here, before the Promise exists.
       if (options?.basePath != null) throwWasmBasePathError();
+      const session = sessionOf(options?.session);
       const network = options?.network;
       if (network == null) return (async () => compile(source, options))();
       wasmModule.checkNetwork(network);
       const forwarded = forwardOpts(options, 'compileAsync');
-      return driveWasm(wasmModule, transport, network, (stepNetwork, state) =>
+      return driveWasm(wasmModule, transport, network, session, (stepNetwork, state) =>
         wasmStep(wasmModule, source, stepOpts({ ...forwarded, network: stepNetwork }), state),
       );
     },

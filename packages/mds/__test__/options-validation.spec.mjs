@@ -1,7 +1,7 @@
 /**
  * Options-validation tests — assertKnownKeys wrapper-level enforcement, plus
  * basePath forwarding and rejection across both backends.
- * Tests: U-OV-1 through U-OV-37.
+ * Tests: U-OV-1 through U-OV-38.
  *
  * Verifies that the universal @mdscript/mds wrapper rejects unknown option keys
  * with code === 'mds::invalid_options' before dispatching to any backend.
@@ -37,6 +37,7 @@ import {
   isMdsError,
   init,
   getBackend,
+  createNetSession,
 } from '../dist/node.js';
 import { assertKnownKeys, METHOD_KEYS, NETWORK_KEYS, STEP_NETWORK_KEYS, forwardOpts } from '../dist/util/options.js';
 import { createWasmBackend, initWasmNode } from '../dist/backend/wasm.js';
@@ -67,6 +68,11 @@ describe('options-validation', () => {
   const VIRTUAL_ENTRY = 'a.mds';
   /** The start fetch state of a napi step call. */
   const START_STATE = { responses: {} };
+  /**
+   * The key list end of compileAsync and compileFile: `session` is a key of the host
+   * only, so the wrapper list is the napi list and this suffix.
+   */
+  const SESSION_SUFFIX = ', session';
 
   /**
    * Call fn(), awaiting if it returns a Promise. Returns the thrown error
@@ -319,12 +325,14 @@ describe('options-validation', () => {
         name: 'compileFile',
         wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),
         addonFn:   () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE),
+        hostKeys:  SESSION_SUFFIX,
       },
       {
         // The loop driver and the step function take the step list of napi.
         name: 'compileAsync',
         wrapperFn: () => compileAsync('', BAD_OPT),
         addonFn:   () => addon.compileStep('', BAD_OPT, START_STATE),
+        hostKeys:  SESSION_SUFFIX,
       },
       {
         name: 'compileStep',
@@ -358,7 +366,7 @@ describe('options-validation', () => {
       [{ sourceMaps: true }, 'sourceMaps'],
       [{ [HOSTILE_KEY]: true }, HOSTILE_SHOWN],
     ]) {
-      for (const { name, wrapperFn, addonFn } of casesFor(BAD_OPT)) {
+      for (const { name, wrapperFn, addonFn, hostKeys = '' } of casesFor(BAD_OPT)) {
         const wrapperMsg = await captureMsg(wrapperFn);
         const addonMsg   = await captureMsg(addonFn);
 
@@ -366,7 +374,7 @@ describe('options-validation', () => {
         assert.ok(addonMsg.length > 0,   `napi backend should have thrown for ${name}`);
         assert.strictEqual(
           wrapperMsg,
-          addonMsg,
+          `${addonMsg}${hostKeys}`,
           `byte-identical messages required for ${name} — wrapper: "${wrapperMsg}" | napi: "${addonMsg}"`,
         );
         assert.ok(
@@ -576,6 +584,7 @@ describe('options-validation', () => {
       sourcesContent: true,
       rules: { 'unused-variable': 'warn' },
       network: { allow: ['api.example'] },
+      session: createNetSession(),
     };
 
     // Build an options object with ALL keys that METHOD_KEYS[method] accepts,
@@ -672,9 +681,13 @@ describe('options-validation', () => {
       await call();
       let want = expected;
       if (runKey) {
-        // The driver adds its own run key to the network option of each step.
+        // The driver adds its own run key to the network option of each step. The
+        // session is a key of the host: it is not forwarded, and it adds the
+        // repeated-build mark to the network option.
         assert.match(lastOpts?.network?.runKey ?? '', /^[0-9a-f]{64}$/, `${name}: the driver gives a run key`);
-        want = { ...expected, network: { ...expected.network, runKey: lastOpts.network.runKey } };
+        assert.ok(Object.hasOwn(expected, 'session'), `${name}: the session is in the key list`);
+        const { session: _session, ...forwarded } = expected;
+        want = { ...forwarded, network: { ...expected.network, repeatedBuild: true, runKey: lastOpts.network.runKey } };
       }
       assert.deepStrictEqual(
         lastOpts,
@@ -940,8 +953,8 @@ describe('options-validation', () => {
     const casesFor = (BAD_OPT) => [
       { name: 'compile',     wrapperFn: () => compile('', BAD_OPT),                               addonFn: () => addon.compile('', BAD_OPT) },
       { name: 'check',       wrapperFn: () => check('', BAD_OPT),                                 addonFn: () => addon.check('', BAD_OPT) },
-      { name: 'compileFile', wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),            addonFn: () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE) },
-      { name: 'compileAsync', wrapperFn: () => compileAsync('', BAD_OPT),                         addonFn: () => addon.compileStep('', BAD_OPT, START_STATE) },
+      { name: 'compileFile', wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),            addonFn: () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE), hostKeys: SESSION_SUFFIX },
+      { name: 'compileAsync', wrapperFn: () => compileAsync('', BAD_OPT),                         addonFn: () => addon.compileStep('', BAD_OPT, START_STATE), hostKeys: SESSION_SUFFIX },
       { name: 'compileStep', wrapperFn: () => compileStep('', BAD_OPT),                           addonFn: () => addon.compileStep('', BAD_OPT, START_STATE) },
       { name: 'checkFile',   wrapperFn: () => checkFile('/nonexistent.mds', BAD_OPT),              addonFn: () => addon.checkFile('/nonexistent.mds', BAD_OPT) },
       { name: 'lint',        wrapperFn: () => lint('', BAD_OPT),                                   addonFn: () => addon.lint('', BAD_OPT) },
@@ -953,14 +966,14 @@ describe('options-validation', () => {
       [{ sourceMaps: true, varsJson: '{}' }, '"sourceMaps", "varsJson"'],
       [{ sourceMaps: true, [HOSTILE_KEY]: true }, `"sourceMaps", "${HOSTILE_SHOWN}"`],
     ]) {
-      for (const { name, wrapperFn, addonFn } of casesFor(BAD_OPT)) {
+      for (const { name, wrapperFn, addonFn, hostKeys = '' } of casesFor(BAD_OPT)) {
         const wrapperMsg = await captureMsg(wrapperFn);
         const addonMsg   = await captureMsg(addonFn);
         assert.ok(wrapperMsg.length > 0, `wrapper must throw for ${name} (positive control)`);
         assert.ok(addonMsg.length > 0,   `napi must throw for ${name} (positive control)`);
         assert.strictEqual(
           wrapperMsg,
-          addonMsg,
+          `${addonMsg}${hostKeys}`,
           `plural form must be byte-identical for ${name} — wrapper: "${wrapperMsg}" | napi: "${addonMsg}"`,
         );
         assert.ok(

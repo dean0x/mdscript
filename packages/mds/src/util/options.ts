@@ -122,18 +122,30 @@ type OptionsFor = {
  *   `compileStep`. `compileFile`: the napi `compileFile` keys, then `network`, the list
  *   of napi `compileFileStep`. Only these three methods accept `network`; each other
  *   method refuses it as an unknown key, so a compile with no network option never sends.
+ * - `compileAsync` / `compileFile`: then `session`, a key of the host only
+ *   ({@link HOST_KEYS}). The napi list does not name it, so the message of an unknown
+ *   key of these two methods is the napi message with `, session` at the end.
  */
 export const METHOD_KEYS: Readonly<Record<MethodName, readonly string[]>> = {
   compile:      keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true }),
-  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true, session: true }),
   compileStep:  keysOf<CompileStepOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true }),
   check:        keysOf<CheckOptions>({ basePath: true, vars: true }),
-  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, network: true, session: true }),
   checkFile:    keysOf<CheckFileOptions>({ vars: true }),
   lint:         keysOf<LintOptions>({ basePath: true, vars: true, rules: true }),
   lintFile:     keysOf<LintFileOptions>({ vars: true, rules: true }),
   lintVirtual:  keysOf<LintFileOptions>({ vars: true, rules: true }),
 };
+
+/** A key that the wrapper reads itself: see {@link HOST_KEYS}. */
+type HostKey = 'session';
+
+/**
+ * The keys that the wrapper reads itself and never forwards to a backend: the network
+ * session of the loop drivers. {@link forwardOpts} skips them.
+ */
+const HOST_KEYS: ReadonlySet<string> = new Set<HostKey>(['session']);
 
 /**
  * The keys of a {@link NetworkOptions}, in the order of the core list
@@ -337,7 +349,7 @@ function unknownKeysMessage(unknowns: readonly string[], known: readonly string[
 }
 
 /** An `mds::invalid_options` error with `message`. */
-function invalidOptions(message: string): Error & { code: string } {
+export function invalidOptions(message: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string };
   err.code = 'mds::invalid_options';
   return err;
@@ -350,7 +362,7 @@ type DefinedOptional<T> = { [K in keyof T]?: Exclude<T[K], undefined> };
 
 /**
  * Forward `options` to the backend, keeping only the keys listed in
- * {@link METHOD_KEYS} for `method`.
+ * {@link METHOD_KEYS} for `method`, other than the keys of the host ({@link HOST_KEYS}).
  *
  * This is the **single authoritative forwarding path** for every public method
  * that takes options. When METHOD_KEYS is updated (e.g. a new key is added to a method's
@@ -374,18 +386,19 @@ type DefinedOptional<T> = { [K in keyof T]?: Exclude<T[K], undefined> };
 export function forwardOpts<M extends MethodName>(
   options: OptionsFor[M] | null | undefined,
   method: M,
-): DefinedOptional<OptionsFor[M]> | undefined {
+): DefinedOptional<Omit<OptionsFor[M], HostKey>> | undefined {
   if (options == null) return undefined;
   const keys = METHOD_KEYS[method];
   const src = options as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   let any = false;
   for (const k of keys) {
+    if (HOST_KEYS.has(k)) continue;
     const v = src[k];
     if (v != null) {
       out[k] = v;
       any = true;
     }
   }
-  return any ? (out as DefinedOptional<OptionsFor[M]>) : undefined;
+  return any ? (out as DefinedOptional<Omit<OptionsFor[M], HostKey>>) : undefined;
 }
