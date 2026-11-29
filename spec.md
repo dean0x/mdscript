@@ -1182,7 +1182,8 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
   `http://host:port` allow item names its origin ("Network access" below). `method` is
   `GET` (the default), `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`. `accept` is `json`
   (the default), `yaml` or `text`. `cache` is a count with the unit `s`, `m`, `h` or `d`, or
-  `forever`, or `off`. `envelope` is `true` or `false` (the default).
+  `forever`, or `off`. This release checks `cache` and keeps no response cache, so each compile
+  sends the request again. `envelope` is `true` or `false` (the default).
   A header name is a literal token. A header value is a string, or a map of `secret` (an
   identifier) and `prefix` (literal header text: visible ASCII characters and spaces). A `body`
   is a mapping or a literal string, with no YAML tags. Another field fails (`unknown request field`).

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { LOCK_MEMBERS } from '../release-manifest.mjs';
+import { CRATE_CARGO_PATHS, FETCH_DEP_PATHS, LOCK_MEMBERS } from '../release-manifest.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const read = (path) => readFileSync(join(ROOT, path), 'utf8');
@@ -237,6 +237,15 @@ test('lock member names match the Cargo workspace member names', () => {
   assert.deepEqual(LOCK_MEMBERS.toSorted(), names.toSorted());
 });
 
+test('the manifest lists every workspace crate with an internal path dependency', () => {
+  const dirs = readdirSync(join(ROOT, 'crates'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map(({ name }) => `crates/${name}/Cargo.toml`);
+  const users = (pattern) => dirs.filter((path) => pattern.test(read(path))).toSorted();
+  assert.deepEqual(users(/^[ \t]*mds-fetch[ \t]*=/m), FETCH_DEP_PATHS.toSorted());
+  assert.deepEqual(users(/package[ \t]*=[ \t]*"mds-core"/), CRATE_CARGO_PATHS.toSorted());
+});
+
 test('import exposes pure lock checks and rewrites without CLI effects', (t) => {
   const repo = fixture(t);
   const imports = `
@@ -248,7 +257,7 @@ import * as manifest from './scripts/release-manifest.mjs';
 const { LOCK_MEMBERS, PKG_DIRS, PKG_PATHS, CRATE_CARGO_PATHS, FETCH_DEP_PATHS } = manifest;
 assert.equal(PKG_PATHS.length, 8);
 assert.equal(CRATE_CARGO_PATHS.length, 5);
-assert.deepEqual(FETCH_DEP_PATHS, ['crates/mds-cli/Cargo.toml']);
+assert.deepEqual(FETCH_DEP_PATHS, ['crates/mds-cli/Cargo.toml', 'crates/mds-napi/Cargo.toml', 'crates/mds-python/Cargo.toml']);
 assert.equal(PKG_DIRS.length, 8);
 const cargo = readFileSync('Cargo.lock', 'utf8');
 const npm = readFileSync('package-lock.json', 'utf8');
