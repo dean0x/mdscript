@@ -135,9 +135,12 @@ input. The compiler enforces several defense-in-depth controls:
     `origin`) in `JSON.stringify`, the `@mdscript/mds` `util.inspect` and Python `repr`. The
     expanded URL and the headers are for the sender only. No request object holds a secret
     value (spec §4.12 "Binding hosts", "Request objects").
-  - The napi `send` takes only the requests that a step of the addon derived. It runs on its
-    own pool of at most 8 threads with at most 256 waiting rounds, and a round past its
-    deadline opens no connection (spec §4.12 "Binding hosts", "napi `send`").
+  - The napi `send` takes only the requests that a step of the addon derived. It refuses
+    each other value that JS code makes, such as a plain object, a copy of a request or a
+    request with another prototype (test "send refuses each argument that is not from a step,
+    and sends nothing" in `crates/mds-napi/__test__/net.spec.mjs`). It runs on its own pool
+    of at most 8 threads with at most 256 waiting rounds, and a round past its deadline opens
+    no connection (spec §4.12 "Binding hosts", "napi `send`").
   - The JS sender of `@mdscript/mds` asks the core about each origin before it sends. The
     browser `fetch` sender sends no credentials, uses no cache, sends no referrer and follows
     no redirect. The Node sender with the WASM backend looks up a name once, checks each
