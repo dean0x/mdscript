@@ -145,7 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
 - The step functions take the run key in the network option: `network.runKey` (JS, 64
   lower-case hex digits) and `run_key` (Python). Keep one random run key for every step of one
-  compile, and never log it or show it. The loop drivers make their own key for each call.
+  compile, and never log it or show it. The JS loop drivers make a new key for each call
+  ('TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`). The Python driver also
+  makes a new key for each call, by design; no test checks this.
 - One JSON form of the fetch state for every surface: `{"responses": {<request ID>:
   <response>}}`, with each body as base64 text. Each other key fails with
   `mds::invalid_options` (the tests that spec §4.12 "JSON forms of the step API", "Fetch state",

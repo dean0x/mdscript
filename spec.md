@@ -1696,8 +1696,11 @@ network_denied with no connection, and a timer runs while compileAsync waits' in
 **JS sender.** The JS sender of the WASM backend keeps no network rule of its own. Before a send,
 it asks the core (the WASM `checkNetwork`) about the origin of the request and about the origin of
 each secret of the request. A refusal answers the request with `origin-refused` and opens no
-connection. A URL that the WHATWG parser of the platform does not read as the origin of the
-request answers `protocol`. Each platform error becomes a failure kind, never text. The sender
+connection ('AC-35: the sender fills a secret header for the origin of its secret only, and a
+missing or other secret sends nothing' in `packages/mds/__test__/net-transport.spec.mjs`). A URL
+that the WHATWG parser of the platform does not read as the origin of the request answers
+`protocol` ('AC-35: a request whose URL does not parse to its origin is not sent' in the same
+file). Each platform error becomes a failure kind, never text. The sender
 has two transports:
 
 - **Browser entry: `fetch`.** Each request has the fixed options `credentials: 'omit'`,
