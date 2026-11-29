@@ -3052,6 +3052,33 @@ fn request_identity_api_exists() {
     );
 }
 
+/// #405: a host gives the run key as 64 lower-case hex digits, the rule of a request ID.
+/// The key has no text accessor and its `Debug` shows no digit. Control: the same digits
+/// give the request ID of the same bytes.
+#[test]
+fn run_key_text_form_api_exists() {
+    let parse: fn(&str) -> Result<mds::RunKey, mds::RequestIdError> = mds::RunKey::parse_hex;
+    let text = "0123456789abcdef".repeat(4);
+    let key = parse(&text).unwrap();
+    assert!(
+        !format!("{key:?}").contains("0123"),
+        "a run key shows no digit"
+    );
+    assert_eq!(format!("{key:?}"), "RunKey(..)");
+    assert!(mds::RequestId::parse_hex(&text).is_ok());
+    let upper = text.to_uppercase();
+    let short = text[..63].to_owned();
+    let long = format!("{text}0");
+    let spaced = format!(" {}", &text[1..]);
+    for bad in [upper, short, long, spaced, String::new()] {
+        assert_eq!(
+            parse(&bad).map(|_| ()),
+            Err(mds::RequestId::parse_hex("remote").unwrap_err()),
+            "a run key is 64 lower-case hex digits"
+        );
+    }
+}
+
 /// #405: the step API is reachable from the crate root. Each step function takes the
 /// options of its compile function plus the context and the state; a match on `Step`,
 /// `Response` or `TransportFailure` needs a wildcard arm, as a new kind may be added.
