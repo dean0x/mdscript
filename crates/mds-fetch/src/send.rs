@@ -34,9 +34,10 @@ const ACCEPT_ENCODING: &str = "identity";
 
 /// The sender of the requests of step compiles.
 ///
-/// It follows no redirect, uses no proxy, checks every address of a lookup with
-/// [`NetworkPolicy::check_address`] before it connects, keeps the certificate check on,
-/// reads at most the body cap plus one byte and binds each request with a deadline.
+/// It checks the origin of each request with [`NetworkPolicy::check_allow_list`] before
+/// the name lookup, follows no redirect, uses no proxy, checks every address of a lookup
+/// with [`NetworkPolicy::check_address`] before it connects, keeps the certificate check
+/// on, reads at most the body cap plus one byte and binds each request with a deadline.
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`Fetcher::new`].
 #[non_exhaustive]
@@ -62,10 +63,11 @@ impl Fetcher {
     /// A sender for the requests of step compiles. `host_roots` join the Mozilla roots;
     /// no root comes from the environment or the system.
     ///
-    /// The sender does not examine the allow list again: it sends each request that the
-    /// core gives it. It uses `policy` only for the address check and to bind the secret
-    /// headers. Thus give the sender the same `NetworkPolicy` as the
-    /// [`mds::FetchContext`] of the step compiles.
+    /// The sender checks the allow list of `policy` again for each request, before the
+    /// name lookup and the connection, so a sender with a narrower policy than the
+    /// [`mds::FetchContext`] of the step compiles sends nothing that its own policy
+    /// refuses: such a request gets [`TransportFailure::OriginRefused`]. The sender also
+    /// uses `policy` for the address check and to bind the secret headers.
     ///
     /// # Errors
     ///
@@ -134,6 +136,11 @@ impl Fetcher {
             .ok_or(TransportFailure::Timeout)?;
         let url = request.url();
         let origin = url.origin();
+        // The sender checks its own allow list before the URI parse, the name lookup and
+        // the agent, so a refused origin gets no lookup and no connection.
+        self.policy
+            .check_allow_list(&origin)
+            .map_err(|_| TransportFailure::OriginRefused)?;
         let uri: Uri = url
             .to_text()
             .parse()

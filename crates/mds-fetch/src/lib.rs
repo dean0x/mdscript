@@ -6,6 +6,11 @@
 //! depend on none of them.
 //!
 //! The sender keeps these rules:
+//! - It checks the origin of each request against its own allow list with
+//!   [`mds::NetworkPolicy::check_allow_list`] before the name lookup. A refused origin
+//!   gets no lookup and no connection, and its response is
+//!   [`mds::TransportFailure::OriginRefused`]. So a sender with a narrower policy than
+//!   the step compiles sends nothing that its own policy refuses.
 //! - It follows no redirect. A redirect answer goes back to the core, which checks
 //!   each hop.
 //! - It uses no proxy. The agent has no proxy setting, and its connector chain has no

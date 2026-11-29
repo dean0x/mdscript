@@ -5,11 +5,12 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    answer, entry, failure, header, http, policy, read_head, reply_on, request, soon, step, Reply,
-    Scripted, Server,
+    answer, entry, failure, header, http, policy, read_head, reply_on, request, soon, step,
+    try_step, Reply, Scripted, Server,
 };
 use mds::{FetchState, Step, TransportFailure, MAX_RESPONSE_BYTES};
 use mds_fetch::Fetcher;
@@ -380,6 +381,81 @@ fn a_sent_response_completes_the_step_compile() {
     };
     assert!(result.into_markdown().unwrap().ends_with("1\n"));
     assert_eq!(server.stop().connections, 1);
+}
+
+/// TP-110: a sender whose allow list is narrower than the policy of the step compile
+/// refuses an origin that its own list does not hold, before the name lookup and the
+/// connection. The response is the origin refusal, the listener and the lookup see
+/// nothing, and the next step fails with `mds::network_denied` at the `allow-list` layer.
+/// Each host form is checked: an IP address, and a name that needs a lookup. Control: a
+/// sender with the policy of the step compile sends the same request once.
+#[test]
+fn a_narrower_sender_refuses_the_origin_before_any_lookup_or_connection() {
+    for (host, control_lookups) in [("127.0.0.1", 0), ("api.test", 1)] {
+        let allowed = ok_server();
+        let refused = ok_server();
+        let items = |server: &Server| {
+            let port = server.port();
+            [format!("http://{host}:{port}"), format!("127.0.0.1:{port}")]
+        };
+        let [allowed_origin, allowed_address] = items(&allowed);
+        let [refused_origin, refused_address] = items(&refused);
+        let step_policy = policy(&[
+            &allowed_origin,
+            &allowed_address,
+            &refused_origin,
+            &refused_address,
+        ]);
+        let sender_policy = policy(&[&allowed_origin, &allowed_address, &refused_address]);
+        let main = entry(&format!("url: '{refused_origin}/x'"));
+        let ctx = common::context(&step_policy);
+        let Step::Need(requests) = step(&main, &ctx, &FetchState::new()) else {
+            panic!("expected the request of the entry");
+        };
+        assert_eq!(requests.len(), 1, "{host}");
+
+        let (lookup, calls) = Scripted::new(&[&["127.0.0.1"]]);
+        let control = Fetcher::new(Arc::clone(&step_policy), &[])
+            .unwrap()
+            .with_lookup(lookup)
+            .send(&requests[0], soon());
+        assert_eq!(http(&control), Some((200, OK)), "control: {host}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            control_lookups,
+            "control: {host}"
+        );
+
+        let (lookup, calls) = Scripted::new(&[&["127.0.0.1"]]);
+        let response = Fetcher::new(sender_policy, &[])
+            .unwrap()
+            .with_lookup(lookup)
+            .send(&requests[0], soon());
+        assert_eq!(
+            failure(&response),
+            Some(TransportFailure::OriginRefused),
+            "{host}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{host}: no lookup");
+        assert_eq!(
+            refused.stop().connections,
+            1,
+            "{host}: only the control connects"
+        );
+        assert_eq!(allowed.stop().connections, 0, "{host}");
+
+        let state = FetchState::new()
+            .with_response(requests[0].id(), response)
+            .unwrap();
+        let error = try_step(&main, &ctx, &state).unwrap_err();
+        assert_eq!(error.serialize().code, "mds::network_denied", "{host}");
+        assert!(
+            error.to_string().ends_with(
+                "allow-list: the sender refuses an origin that is not in its allow list"
+            ),
+            "{host}: {error}"
+        );
+    }
 }
 
 /// Each run key is new: the identity of a request with a secret header differs between
