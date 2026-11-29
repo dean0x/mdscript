@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 
-use mds::{compile_virtual_fs, CompileOptions, CompileResult, MdsError, VirtualFs};
+use mds::{
+    compile_virtual_fs, AllowItem, CompileOptions, CompileResult, FetchContext, FetchState,
+    MdsError, Method, NetworkPolicy, RunKey, Step, VirtualFs,
+};
 
 const MIB: usize = 1024 * 1024;
 const FILE_BYTES: usize = 10 * MIB;
@@ -239,6 +242,55 @@ fn compile_byte_cap_passes_distinct_files_at_the_cap_and_refuses_one_more_byte()
         format!(
             "resource limit exceeded: data files exceed {} bytes per compile",
             32 * MIB
+        )
+    );
+}
+
+/// TP-138: a request body from a data value passes at the body cap and fails one byte
+/// past it, before any request exists. A data value can hold up to the file cap, so for a
+/// body with references this cap binds before the data byte caps.
+#[test]
+fn request_body_cap_passes_a_body_at_the_cap_and_refuses_one_more_byte() {
+    let main = "---\ndata:\n  s: ./s.json\n  a: {url: 'https://a.example/w', method: POST, body: {v: '{{s}}'}}\n---\n{{a}}\n";
+    let policy = NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()])
+        .unwrap()
+        .with_methods(vec![Method::Post])
+        .unwrap();
+    let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
+    let step = |length: usize| {
+        let value = format!("\"{}\"", "a".repeat(length));
+        let files = HashMap::from([
+            ("main.mds".to_owned(), main.to_owned()),
+            ("s.json".to_owned(), value),
+        ]);
+        mds::compile_step_virtual_fs(
+            VirtualFs::new(files),
+            "main.mds",
+            None,
+            CompileOptions::default(),
+            &ctx,
+            &FetchState::new(),
+        )
+    };
+    let room = MIB - r#"{"v":""}"#.len();
+    match step(room) {
+        Ok(Step::Need(requests)) => {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].body().map(<[u8]>::len), Some(MIB));
+        }
+        Ok(_) => panic!("expected the request of the entry"),
+        Err(error) => panic!("a body at the cap must pass: {}", error.serialize().code),
+    }
+    let Err(error) = step(room + 1) else {
+        panic!("a body past the cap must fail");
+    };
+    let error = error.serialize();
+    assert_eq!(error.code, "mds::resource_limit");
+    assert_eq!(
+        error.message,
+        format!(
+            "resource limit exceeded: \"main.mds\", entry \"a\", field \"body\": request body \
+             exceeds the maximum length of {MIB} bytes"
         )
     );
 }

@@ -342,3 +342,75 @@ fn an_effect_method_refusal_has_the_fixed_help_of_its_check() {
     };
     assert_eq!(requests[0].url().path(), format!("/x/{MARKER}"));
 }
+
+/// A runtime value that a request body holds.
+const BODY_MARKER: &str = "marker-from-body";
+
+/// TP-142 (core part): a request body reaches the needed request list only. The body
+/// value is absent from the `Debug` of the needed request, from the message, `Debug`
+/// and record of a failed answer, and from the warnings, remote inputs, dependencies and
+/// canonical JSON of a finished compile, each checked before any other assertion.
+/// Control: the body of the needed request holds the value, and the need form holds its
+/// base64 text.
+#[test]
+fn a_request_body_reaches_the_needed_request_list_only() {
+    let main = "---\ndata:\n  a: {url: 'https://a.example/w', method: POST, body: {v: '{{id}}'}}\n---\n{{a.n}}\n";
+    let policy = NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()])
+        .unwrap()
+        .with_methods(vec![Method::Post])
+        .unwrap();
+    let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
+    let run = |state: &FetchState| {
+        let fs = VirtualFs::new(HashMap::from([("main.mds".to_owned(), main.to_owned())]));
+        let vars = HashMap::from([("id".to_owned(), mds::Value::from(BODY_MARKER))]);
+        mds::compile_step_virtual_fs(
+            fs,
+            "main.mds",
+            Some(vars),
+            CompileOptions::default(),
+            &ctx,
+            state,
+        )
+    };
+    let start = FetchState::new();
+    let Ok(Step::Need(requests)) = run(&start) else {
+        panic!("expected the request of the entry");
+    };
+    let id = requests[0].id();
+    let debug = format!("{:?}", requests[0]);
+    let need = Step::Need(requests.clone()).to_canonical_json(&start);
+
+    let failed = FetchState::new()
+        .with_response(id, Response::http(404, Vec::new(), b"{}".to_vec()))
+        .unwrap();
+    let Err(err) = run(&failed) else {
+        panic!("a 404 answer fails the compile");
+    };
+    let answered = FetchState::new()
+        .with_response(id, Response::http(200, Vec::new(), br#"{"n": 1}"#.to_vec()))
+        .unwrap();
+    let Ok(Step::Done(result)) = run(&answered) else {
+        panic!("a 200 answer finishes the compile");
+    };
+    let sinks = [
+        debug,
+        err.to_string(),
+        format!("{err:?}"),
+        record(&err),
+        format!("{:?}", result.warnings),
+        format!("{:?}", result.remote_inputs),
+        format!("{:?}", result.dependencies),
+        result.to_canonical_json().to_string(),
+    ];
+    for sink in &sinks {
+        assert!(!sink.contains(BODY_MARKER), "a sink shows no body value");
+    }
+    assert_eq!(
+        requests[0].body(),
+        Some(format!(r#"{{"v":"{BODY_MARKER}"}}"#).as_bytes())
+    );
+    assert_eq!(
+        need["requests"][0]["body"],
+        "eyJ2IjoibWFya2VyLWZyb20tYm9keSJ9"
+    );
+}

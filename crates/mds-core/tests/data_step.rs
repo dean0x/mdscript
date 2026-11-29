@@ -303,6 +303,66 @@ fn each_shared_vector_gives_its_request_bytes_or_its_code() {
     }
 }
 
+/// TP-75 (Rust body row): each vector of the shared file with a body row, given as a
+/// runtime variable, gives a request whose body bytes are the UTF-8 bytes of the row
+/// text: a whole-leaf reference and a leaf with other text, each one JSON string with no
+/// percent-encoding. The need form holds a body for it. Control: the `abc` row has a
+/// body row, and a vector with no body row is not compiled.
+#[test]
+fn each_shared_body_vector_gives_its_body_bytes() {
+    let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let items = file["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| AllowItem::parse(item.as_str().unwrap()).unwrap())
+        .collect();
+    let methods = file["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| Method::parse(name.as_str().unwrap()).unwrap())
+        .collect();
+    let policy = NetworkPolicy::new(items)
+        .unwrap()
+        .with_methods(methods)
+        .unwrap();
+    let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
+    let variable = file["variable"].as_str().unwrap();
+    let source = file["sources"]["body"].as_str().unwrap();
+    let rows: Vec<&serde_json::Value> = file["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|vector| vector.get("body").is_some())
+        .collect();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["name"], "abc");
+    for vector in rows {
+        let name = vector["name"].as_str().unwrap();
+        let value = from_code_points(&vector["codepoints"]);
+        let fs = VirtualFs::new(HashMap::from([("main.mds".to_owned(), source.to_owned())]));
+        let runtime = HashMap::from([(variable.to_owned(), mds::Value::String(value))]);
+        let start = FetchState::new();
+        let step = mds::compile_step_virtual_fs(
+            fs,
+            "main.mds",
+            Some(runtime),
+            CompileOptions::default(),
+            &ctx,
+            &start,
+        );
+        let requests = need(step);
+        let [request] = requests.as_slice() else {
+            panic!("{name}: expected one request");
+        };
+        let text = vector["body"]["text"].as_str().unwrap();
+        assert_eq!(request.body(), Some(text.as_bytes()), "{name}");
+        let form = Step::Need(requests.clone()).to_canonical_json(&start);
+        assert!(form["requests"][0]["body"].is_string(), "{name}");
+    }
+}
+
 /// The base64 text of the body `{"n": 1}`.
 const N_ONE: &str = "eyJuIjogMX0=";
 
