@@ -227,6 +227,7 @@ mod tests {
     use super::{spawn_named, Job, SendPool};
     use mds::{FetchState, MdsError};
     use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::thread::{self, ThreadId};
     use std::time::{Duration, Instant};
 
     /// The bound of each wait of a test.
@@ -277,6 +278,24 @@ mod tests {
                 let code = result.err().map(|error| error.serialize().code);
                 settled.send(Event::Settled(id, code)).unwrap();
             }),
+        )
+    }
+
+    /// Report the thread that runs a job without a change to the pool.
+    fn observe_worker(job: Job, workers: &Sender<ThreadId>) -> Job {
+        let workers = workers.clone();
+        let Job {
+            deadline,
+            round,
+            settle,
+        } = job;
+        Job::new(
+            deadline,
+            Box::new(move |expired| {
+                workers.send(thread::current().id()).unwrap();
+                round(expired)
+            }),
+            settle,
         )
     }
 
@@ -413,6 +432,80 @@ mod tests {
         assert_eq!(next(&seen), Event::Started(2, false));
         assert_eq!(next(&seen), Event::Settled(2, None));
         wait_idle(pool);
+    }
+
+    #[test]
+    fn a_replacement_drains_jobs_after_a_panic() {
+        let pool = pool(1, 4);
+        let (events, seen) = channel();
+        let (workers, generations) = channel();
+        let (release, held) = channel();
+        let Job {
+            deadline,
+            round,
+            settle,
+        } = job(1, &events, Some(held));
+        let first = Job::new(
+            deadline,
+            Box::new(move |expired| {
+                round(expired)?;
+                panic!("a planted panic of the test");
+            }),
+            settle,
+        );
+        pool.submit(observe_worker(first, &workers));
+        assert_eq!(next(&seen), Event::Started(1, false));
+        let original = generations.recv_timeout(WAIT).unwrap();
+        pool.submit(observe_worker(job(2, &events, None), &workers));
+        pool.submit(observe_worker(job(3, &events, None), &workers));
+        release.send(()).unwrap();
+
+        assert_eq!(
+            next(&seen),
+            Event::Settled(1, Some("mds::internal".to_owned()))
+        );
+        for id in 2..=3 {
+            assert_eq!(next(&seen), Event::Started(id, false));
+            assert_eq!(next(&seen), Event::Settled(id, None));
+        }
+        let replacement = generations.recv_timeout(WAIT).unwrap();
+        assert_ne!(original, replacement);
+        assert_eq!(generations.recv_timeout(WAIT).unwrap(), replacement);
+        wait_idle(pool);
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_worker_is_replaced_after_256_rounds() {
+        const FIRST_GENERATION: usize = 256;
+        let pool = pool(1, 300);
+        let (events, seen) = channel();
+        let (workers, generations) = channel();
+        let (release, held) = channel();
+        pool.submit(observe_worker(job(1, &events, Some(held)), &workers));
+        assert_eq!(next(&seen), Event::Started(1, false));
+        let original = generations.recv_timeout(WAIT).unwrap();
+        for id in 2..=300 {
+            pool.submit(observe_worker(job(id, &events, None), &workers));
+        }
+        release.send(()).unwrap();
+        assert_eq!(next(&seen), Event::Settled(1, None));
+
+        let mut replacement = None;
+        for id in 2..=300 {
+            assert_eq!(next(&seen), Event::Started(id, false));
+            assert_eq!(next(&seen), Event::Settled(id, None));
+            let worker = generations.recv_timeout(WAIT).unwrap();
+            let expected = if id <= FIRST_GENERATION {
+                original
+            } else {
+                assert_ne!(worker, original, "round {id} must run on the replacement");
+                *replacement.get_or_insert(worker)
+            };
+            assert_eq!(worker, expected, "worker for round {id}");
+        }
+        wait_idle(pool);
+        assert!(seen.try_recv().is_err());
     }
 
     /// With no thread for it, a round fails with `mds::internal` and never runs, and the
