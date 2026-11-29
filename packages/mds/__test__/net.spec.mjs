@@ -270,7 +270,9 @@ test('TP-93 (JS part): a sync compile of an HTTP entry fails network_denied with
 // ---------------------------------------------------------------------------
 
 test('TP-94 (JS part): compileAsync renders on the Node and browser entries with the native and WASM backends', async () => {
-  const server = await listen((req, res) => reply(res, `{"n": "${req.url}"}`));
+  // The listener answers only the path /a, with a fixed body. Each other path gets 404,
+  // so a compile that asks for another path fails.
+  const server = await listen((req, res) => (req.url === '/a' ? reply(res, '{"n": "/a"}') : reply(res, '', 404)));
   try {
     const source = entry(`${server.origin}/a`);
     const network = { allow: [server.origin] };
@@ -282,6 +284,7 @@ test('TP-94 (JS part): compileAsync renders on the Node and browser entries with
     const [child] = await wasmEntry([{ method: 'compileAsync', input: source, options: { network } }]);
     assert.equal(child.output, '/a\n');
     assert.equal(server.connections(), ASYNC_SURFACES.length + 1);
+    assert.deepEqual(server.paths, Array(ASYNC_SURFACES.length + 1).fill('/a'));
   } finally {
     await server.close();
   }
