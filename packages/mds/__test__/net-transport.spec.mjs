@@ -1,7 +1,7 @@
 /**
  * The JS sender of the WASM backend (`dist/net/transport.js`) and the JS round of the
  * driver, on Node. Tests: TP-91, TP-92, TP-110 (JS part), TP-123, TP-124, TP-125, and
- * the secret header check of the sender (AC-35).
+ * the secret header and origin checks of the sender (AC-35).
  *
  * Each listener binds 127.0.0.1:0 in this process, and each name lookup is injected:
  * no test reaches another host. The `fetch` sender runs on the Node `fetch`; no real
@@ -288,6 +288,23 @@ test('AC-35: the sender fills a secret header for the origin of its secret only,
     assert.deepEqual(await send(request, network, { kind: 'fetch', fetch }), { failed: 'origin-refused' });
   }
   assert.equal(sent.length, 1, 'a missing or other secret sends nothing');
+});
+
+test('AC-35: a request whose URL does not parse to its origin is not sent', async () => {
+  const [request] = requestsOf(entry('https://api.example/a'), ['api.example']);
+  let calls = 0;
+  const fetch = async () => {
+    calls += 1;
+    return { type: 'basic', status: 200, headers: new Headers(), body: null };
+  };
+  const network = { allow: ['api.example'] };
+  // Control: the request of the step goes out once.
+  assert.equal((await send(request, network, { kind: 'fetch', fetch })).status, 200);
+  assert.equal(calls, 1);
+  const { id, method, template, url, headers } = request;
+  const other = { id, method, template, origin: 'https://other.example', url, headers };
+  assert.deepEqual(await send(other, network, { kind: 'fetch', fetch }), { failed: 'protocol' });
+  assert.equal(calls, 1, 'a request whose URL does not have its origin is not sent');
 });
 
 // ---------------------------------------------------------------------------
