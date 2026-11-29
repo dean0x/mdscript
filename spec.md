@@ -188,7 +188,7 @@ Each fails with `mds::resource_limit`:
 | `MAX_URL_BYTES` | 8 KiB (8192 bytes) per expanded URL and per redirect `location` |
 | `MAX_RESPONSE_HEADER_BYTES` | 16 KiB of status line and headers per response, counted as they arrive |
 | `MAX_RESPONSE_BYTES` | 10 MiB of body per response of every status, as received. The sender reads at most one byte more, and the core checks the length again before it follows a redirect or converts a body |
-| `MAX_RESPONSE_BODY_BYTES_PER_COMPILE` | 200 MiB (209,715,200 bytes, the compile memory budget) of raw response bodies per compile, of every status, counted as each response enters the fetch state. In `mds build`, each send of a group reads at most its share of the bytes left |
+| `MAX_RESPONSE_BODY_BYTES_PER_COMPILE` | 200 MiB (209,715,200 bytes, the compile memory budget) of raw response bodies per compile, of every status, counted as each response enters the fetch state. In each round driver (`mds build`, the napi `send`, the Python driver and the `@mdscript/mds` driver), each send of a group reads at most its share of the bytes left |
 | `REQUEST_TIMEOUT` | 10 s per request, from the name lookup to the end of the body |
 | `COMPILE_DEADLINE` | 30 s of network work per compile, from its first send |
 | `MAX_PARALLEL_SENDS` | 8 requests in flight at one time in one compile |
@@ -211,9 +211,17 @@ These bounds bind in this order:
   body of a redirect answer and of an error answer count too. For the bodies that entries
   convert, the 32 MiB data total (`MAX_DATA_BYTES_PER_COMPILE`) binds first, in the next step
   compile.
-- `mds build` sends a group of at most 8 requests at one time, and each send of the group gets
-  an equal share of the body bytes left. A body past a share that is less than 10 MiB fails
-  with the body total error, also when the other bodies of the group are smaller.
+- Each round driver (`mds build`, the napi `send`, the Python driver and the `@mdscript/mds`
+  driver) sends a group of at most 8 requests at one time, and each send of the group gets an
+  equal share of the body bytes left, at most 10 MiB. A body past a share that is less than
+  10 MiB fails with the body total error, also when the other bodies of the group are smaller.
+  The Rust drivers share one implementation in `mds-fetch`; the `@mdscript/mds` driver applies
+  the same rule ('TP-123: a group of parallel sends shares the body bytes left, and each group
+  goes in request order' in `packages/mds/__test__/net-transport.spec.mjs`).
+- The napi `send` has two more bounds for each process: at most 8 send threads and at most 256
+  waiting rounds (§4.12 "Binding hosts").
+- The browser `fetch` sender counts the body bytes after decode and can not detect the header
+  cap (§4.12 "Known limits").
 
 The request caps, the redirect cap and the body total fail with `mds::resource_limit` (exit 3):
 `too many requests (max 64 per compile)`, `<request>: too many redirects (max 5 per entry)`,
@@ -1152,8 +1160,8 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
 | Form | Example | In this release |
 |------|---------|-----------------|
 | Local file | `./settings.json`, `../shared/rows.yml` | MDS reads and converts the file. |
-| URL | `https://example.com/items/{{id}}` | MDS checks the declaration. `mds build --allow-net` and the Rust step API send a `GET` request. |
-| Request map | `{url: "https://example.com/items", method: HEAD, envelope: true}` | MDS checks the declaration. `mds build --allow-net` and the Rust step API send a `GET` or `HEAD` request. Other methods are refused. |
+| URL | `https://example.com/items/{{id}}` | MDS checks the declaration. A host with a network grant ("Replay and network access" below) sends a `GET` request. |
+| Request map | `{url: "https://example.com/items", method: HEAD, envelope: true}` | MDS checks the declaration. A host with a network grant sends a `GET` or `HEAD` request. Other methods are refused. |
 
 - A string that starts with `./` or `../` is a local file entry. The path rules are in §4.6
   "Filesystem constraints", row "Data file path".
@@ -1259,10 +1267,18 @@ entries in declaration order. The denial comes before any local data read
 `frontier_keeps_module_and_declaration_order` in `graph_tests.rs`,
 `build_denies_network_entries_without_replay_and_opens_no_connection` in `cli_data.rs`).
 
-In this release, only `mds build --allow-net` (§7.2) and the Rust step API ("Step compiles"
-below) give a network grant. The napi, WASM and Python bindings, `@mdscript/mds`, the Rust
-compile functions, `mds watch`, `mds check`, `mds lint` and `mds fmt` send no request: they
-refuse a URL entry with no replay value with `mds::network_denied`, as above.
+Three inputs give a network grant: `mds build --allow-net` (§7.2), the Rust step API ("Step
+compiles" below) and the `network` option of a binding ("Binding hosts" below). The Rust compile
+functions, `mds watch`, `mds check`, `mds lint`, `mds fmt` and each binding call with no
+`network` option send no request: they refuse a URL entry with no replay value with
+`mds::network_denied`, as above. For the bindings, the tests are 'TP-84 (JS part): with no network
+option no method opens a connection; control: with it, each sends once' in
+`packages/mds/__test__/net.spec.mjs`, 'TP-84 and TP-93 (napi part): a sync compile of an HTTP
+entry fails network_denied with zero connections' in `crates/mds-napi/__test__/net.spec.mjs`,
+`test_tp84_python_part_with_no_network_option_no_compile_connects` in
+`crates/mds-python/tests/test_net.py`, `without_a_network_option_no_export_asks_for_a_request`
+in `crates/mds-wasm/tests/web.rs` and 'TP-84 (bundler part, …)' in
+`packages/bundler-utils/__test__/net.spec.mjs`.
 
 #### Network access
 
@@ -1313,6 +1329,21 @@ exact port. Thus a name can never open such an address that no allow item names
 (`address_table_refuses_both_edges_of_each_range`,
 `only_an_exact_ip_item_with_its_port_opens_a_refused_address`).
 
+**Sender allow list.** A sender has its own policy, and it checks the origin of each request
+against its own allow list (`NetworkPolicy::check_allow_list`) before the name lookup and before
+any connection. This applies to the Rust sender of `mds-fetch` (the CLI, the napi `send` and the
+Python driver) and to the JS sender of `@mdscript/mds` ("Binding hosts" below). A sender whose
+allow list is narrower than the grant of the step opens no connection for a refused origin. It
+answers the request with the failure `origin-refused`, and the next step fails with
+`mds::network_denied` (`allow-list`, `the sender refuses an origin that is not in its allow
+list`). Tests: `the_allow_list_check_refuses_another_host_port_or_scheme` in `policy_tests.rs`,
+`an_origin_refused_answer_is_denied_at_the_allow_list_layer` in
+`crates/mds-core/tests/data_step.rs`,
+`a_narrower_sender_refuses_the_origin_before_any_lookup_or_connection` in
+`crates/mds-fetch/tests/plain.rs`, 'TP-110 (napi part): a sender narrower than the step opens no
+connection, and the step fails at the allow list' in `crates/mds-napi/__test__/net.spec.mjs`, and
+'TP-110 (fetch)' and 'TP-110 (node)' in `packages/mds/__test__/net-transport.spec.mjs`.
+
 #### Requests
 
 The core expands the URL and the header values of an entry in one pass over the literal
@@ -1341,9 +1372,16 @@ Tests: `scalars_become_text_only_as_strings_booleans_and_exact_integers`,
 in `step_tests.rs`.
 
 The strict URL parser then reads the expanded URL. A request carries the method, the URL, the
-`accept` format and the headers in declaration order. The native sender adds
-`User-Agent: mds-fetch/<version>`, `Accept: application/json, application/yaml, text/plain` and
-`Accept-Encoding: identity`.
+`accept` format and the headers in declaration order. Every sender adds
+`User-Agent: mds-fetch/<version>` and `Accept: application/json, application/yaml, text/plain`:
+the Rust sender of `mds-fetch` (the CLI, napi and Python) and the JS sender of `@mdscript/mds`
+(the browser `fetch` sender and the Node sender). A browser can drop or replace the
+`User-Agent` header. The Rust sender and the Node sender also add `Accept-Encoding: identity`.
+The `fetch` sender leaves that header to the platform ("Known limits" below). Tests:
+`a_request_sends_the_fixed_and_the_declared_headers` in `crates/mds-fetch/tests/plain.rs`, and
+'TP-91 (node): no cookie and no referer go out, …' and 'TP-91 (fetch): no cookie and no referer
+go out, …' in `packages/mds/__test__/net-transport.spec.mjs` for the `Accept` and
+`Accept-Encoding` values of the JS senders.
 
 A request cannot set the headers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`,
 `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer` and `Upgrade`, in any letter case and in any
@@ -1432,7 +1470,13 @@ and `compile_step_str`. Each takes the arguments of its compile function plus a 
   `MdsError::response_bodies_exceeded`, the error of the total. A response that the compile
   did not request fails with `mds::invalid_options` (§5).
 - A host gives a failure as a fixed `TransportFailure` kind. `AddressRefused` fails with
-  `mds::network_denied` (`transport-address`), each other kind with `mds::network`.
+  `mds::network_denied` (`transport-address`), `OriginRefused` with `mds::network_denied`
+  (`allow-list`, "Network access" above), and each other kind with `mds::network`. A binding
+  gives the same code, message and help for each kind ('AC-38: each failure kind of a planted
+  state gives the code, the message and the help of the core' in
+  `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_ac38_each_failure_kind_of_a_planted_state_gives_the_error_of_the_core` in
+  `crates/mds-python/tests/test_net.py`).
 - `CompileResult.remote_inputs` lists each bound URL entry as its module, entry, URL as declared
   and origin, never the expanded URL. `dependencies` never lists a URL. The canonical JSON writes
   `remoteInputs` only when the list is not empty, with each field WIRE-escaped (§7.5).
@@ -1443,6 +1487,231 @@ and `compile_step_str`. Each takes the arguments of its compile function plus a 
   as declared, origin and header names.
 
 Tests: `crates/mds-core/tests/data_step.rs` and `crates/mds-core/tests/net_sinks.rs`.
+
+#### JSON forms of the step API
+
+The core is the one parser and serializer of three JSON forms: the fetch state, the step form and
+the network option. napi, WASM, Python and `@mdscript/mds` read and write each form through the
+core (`a_host_runs_the_compile_through_the_json_forms` in `crates/mds-core/tests/data_step.rs`).
+Each refusal is `mds::invalid_options`. Its message names the field, and it never shows a value,
+a request ID or the run key.
+
+- **Fetch state.** `{"responses": {"<request ID>": <response>}}`. The start state is
+  `{"responses": {}}`. A key is a request ID: 64 lower-case hex digits. An HTTP answer is
+  `{"status": <n>, "headers": [["<name>", "<value>"], …], "body": "<base64>"}`: a status from
+  100 to 599, the headers in received order, and the body as RFC 4648 base64 text with padding
+  and zero pad bits. A header value has one character from U+0000 to U+00FF for each byte, so
+  each byte of a header and of a body crosses intact. A request with no HTTP answer is
+  `{"failed": "<kind>"}`, where the kind is `timeout`, `connect`, `tls`, `address-refused`,
+  `origin-refused`, `body-too-large`, `headers-too-large` or `protocol`. Each response goes
+  through `FetchState::with_response`, so the response caps and the 200 MiB body total apply,
+  and a body past the bytes left fails before it is decoded. Any other key or form fails, at
+  any level, also an `options` field: for example `invalid options: the fetch state holds a key
+  that is not a request ID` and `invalid options: the fetch state: unknown option key "options";
+  recognised keys are: responses`. Tests: `the_state_form_round_trips_each_response_kind`,
+  `the_state_form_refuses_a_bad_status_or_body`, `the_state_form_refuses_an_unknown_key_or_kind`,
+  `the_state_form_refuses_each_other_shape`, `a_state_key_that_is_not_a_request_id_is_refused`
+  and `the_state_parse_applies_the_state_caps` in `crates/mds-core/src/data/wire_tests.rs`;
+  'TP-78 (napi part)' and 'TP-90 (napi part)' in `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_tp78_python_part_a_state_key_that_is_not_a_request_id_fails` and
+  `test_tp90_python_part_a_state_with_an_unknown_field_or_failure_kind_fails` in
+  `crates/mds-python/tests/test_net.py`, and `compile_step_refuses_a_state_key_that_is_not_a_request_id`
+  and `compile_step_refuses_an_unknown_state_field_or_failure_kind` in `crates/mds-wasm/tests/web.rs`.
+- **Step form.** `{"kind": "done", "result": <result>}`, where `result` is the canonical JSON of
+  the compile result, or `{"kind": "need", "requests": [<request>, …], "bodyBytesLeft": <n>}`.
+  A request is `{"id", "method", "url", "template", "origin", "headers"}`: the request ID, `GET`
+  or `HEAD`, the expanded URL, the URL as declared, the origin and the headers in declaration
+  order. A text header is `{"name", "value"}`. A secret header is `{"name", "secret", "prefix"}`:
+  the secret name and the literal prefix, never the value. `template` and `origin` are
+  wire-escaped (§7.5). `bodyBytesLeft` is the body bytes that the state can still take. The
+  request list is for the sender only: the expanded URL and the header values reach no other
+  sink. Tests: `the_need_form_holds_the_request_fields_and_the_secret_descriptor_only` and
+  `the_need_form_gives_the_body_bytes_left_of_its_state` in `wire_tests.rs`, and
+  `the_need_form_holds_the_expanded_url_in_its_url_field_only` in
+  `crates/mds-core/tests/net_sinks.rs`.
+- **Network option.** In the JS spelling (napi, WASM and `@mdscript/mds`):
+  `{"allow": ["api.example"], "allowImports": false, "secrets": {"TOKEN": {"value": "…",
+  "origin": "api.example"}}, "runKey": "<64 lower-case hex digits>"}`. The Python spelling is
+  `allow`, `allow_imports`, `secrets` and `run_key`. `allow` is required and holds 1 to 64 allow
+  items ("Network access" above). `allowImports` is the import opt-in, false when absent.
+  `secrets` holds at most 16 host secrets, and the `origin` of a secret is the allow item of its
+  one `https` origin. A step function requires the run key. A loop driver makes its own run key,
+  so it refuses `runKey` as an unknown key. A message names the field path, such as
+  `network.allow[2]` or `network.secrets.NAME.origin`, never a secret value, an allow item or the
+  run key: for example `invalid options: network needs the key "runKey"`,
+  `invalid options: network.runKey must be 64 lower-case hex digits` and
+  `invalid options: network: unknown option key "x"; recognised keys are: allow, allowImports,
+  secrets, runKey`. Tests: `the_network_option_builds_the_grant_that_it_states`,
+  `the_network_option_names_an_unknown_key_in_the_spelling_of_its_surface` and
+  `each_network_option_error_names_its_field_path_and_no_value` in `wire_tests.rs`.
+
+The shared encoder vectors give the same request bytes or the same refusal code on each surface
+(`each_shared_vector_gives_its_request_bytes_or_its_code` in `data_step.rs`, 'TP-75 (napi row)'
+in `crates/mds-napi/__test__/net.spec.mjs`,
+`test_tp75_python_row_each_shared_vector_gives_its_request_bytes_or_its_code` in `test_net.py`,
+`compile_step_gives_each_shared_vector_its_request_bytes_or_its_code` in `web.rs`).
+
+#### Binding hosts
+
+The `network` option opens the network on napi, WASM, Python, `@mdscript/mds` and the bundler
+plugins. It is the whole grant of a binding: a binding reads no `mds.json` network section and
+has no TLS root option ("Known limits" below). With no option (absent, `undefined` or `null`, or
+Python `None`), nothing is sent ("Replay and network access" above). A smaller `allow` list or
+`allowImports: false` narrows the grant on each surface ('TP-99 (JS part)' and 'TP-121 (JS part)'
+in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi part)' in
+`crates/mds-napi/__test__/net.spec.mjs`,
+`test_tp99_python_part_a_narrower_grant_refuses_and_an_unknown_network_key_fails` and
+`test_tp121_python_part_an_http_entry_of_an_imported_module_needs_allow_imports` in
+`test_net.py`, and 'TP-99 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`).
+
+| Surface | Loop driver: the binding sends | Step API: the host sends |
+|---------|--------------------------------|--------------------------|
+| `@mdscript/mds`, Node and browser entries | `compileAsync(source, { network })`; on Node also `compileFile(path, { network })` | `compileStep(source, { network: { …, runKey } }, state?)` |
+| napi (`@mdscript/mds-napi`) | none | `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` |
+| WASM (`@mdscript/mds-wasm`) | none | `compileStep`, `checkNetwork`, `netLimits` |
+| Python (`markdown-script`) | `compile`, `compile_file` and `compile_virtual` with `network=` | `compile_step(source, *, network=…, state=…)` |
+| Bundler plugins | the `network` plugin option, given to `compileFile` | none |
+
+- **Other calls.** On napi, WASM and `@mdscript/mds`, `compile`, `check`, `lint` and their file
+  and virtual forms other than `compileFile` refuse `network` as an unknown option key
+  (`mds::invalid_options`). In Python, the check, lint and scan functions refuse the `network`
+  keyword. In such a call, a URL entry with no replay value fails with `mds::network_denied`.
+  Tests: 'TP-130: compileFile, compileAsync and compileStep throw a bad network option at once,
+  and the other methods refuse the key' in `packages/mds/__test__/net.spec.mjs`, 'TP-122 (napi
+  part): the known-key lists hold network and its keys in one order' in
+  `crates/mds-napi/__test__/net.spec.mjs`, `without_a_network_option_no_export_asks_for_a_request`
+  in `web.rs` and `test_tp122_check_lint_and_scan_refuse_the_network_keyword` in
+  `crates/mds-python/tests/test_contract.py`.
+- **Option errors.** `compileFile`, `compileAsync` and `compileStep` of `@mdscript/mds` throw a
+  bad network option synchronously, before the Promise exists and before any read or send
+  ('TP-130'). The napi `compileFileStep` and the Python `compile_file` refuse a bad option before
+  they read the file ('AC-42: compileFileStep refuses a bad network option before it reads the
+  file' in `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_ac42_compile_file_refuses_a_bad_network_option_before_it_reads_the_file` in
+  `test_net.py`).
+- **Start and resume.** A step function takes the compile options, the network option with its
+  run key, and the fetch state. `@mdscript/mds` and Python use the start state when no state is
+  given. The napi and WASM exports have no default state: give `{ responses: {} }` at the start.
+  Each call is a fresh compile, as
+  in "Step compiles" above: it derives every request again and runs every check again. A start
+  and resume run gives the same request IDs, request lists and output as the loop driver
+  ('TP-116 (JS part)' in `packages/mds/__test__/net.spec.mjs`, 'TP-116 (napi part)' in
+  `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_tp116_python_part_start_and_resume_give_equal_requests_and_the_driver_output` in
+  `test_net.py`).
+- **Run key.** The step functions take the run key in the network option: `network.runKey` on
+  napi, WASM and `@mdscript/mds` (64 lower-case hex digits), and `run_key` in Python. The ID of
+  a secret request depends on it ("Request identity" above). The loop drivers (`compileAsync`,
+  `compileFile` with `network`, and Python `network=`) make a new random run key for each call
+  and keep it for each step of that call. A manual start and resume caller of a step function
+  must keep the same run key for every step of one compile. With another key, the ID of each
+  secret request changes (`the_run_key_changes_only_secret_request_ids` in
+  `crates/mds-core/src/data/request_tests.rs`), so a response of the state under the old ID is a
+  response that the compile did not request (`mds::invalid_options`,
+  `a_response_that_the_compile_did_not_request_fails` in `step_tests.rs`). The run key is
+  sensitive. The bindings put it
+  in no log, no message, no help, no warning, no result, no envelope, no request list, no JSON
+  form and no `toJSON`, `inspect` or `repr` output. A caller must also keep it out of each such
+  place. Tests: `the_run_key_reaches_no_sink` in `net_sinks.rs`,
+  `compile_step_shows_no_run_key_and_no_secret_value` in `web.rs`, 'TP-89 (napi part) and the
+  run key' and 'the run key is absent from the message of a bad run key and of a refused option'
+  in `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_the_run_key_is_absent_from_the_message_of_a_bad_run_key_and_of_a_refused_option` and
+  `test_tp89_python_part_no_request_result_or_error_shows_a_secret_value_or_the_run_key` in
+  `test_net.py`, and 'TP-89 (JS part, native)' and 'TP-89 (JS part, wasm)' in
+  `packages/mds/__test__/net.spec.mjs`. The JS tests also show that each loop call makes one new
+  key.
+- **Request objects.** A JS request (the napi `NetRequest`, and each request of the WASM backend
+  of `@mdscript/mds`) gives the fields `id`, `method`, `template` and `origin`. `url` (the
+  expanded URL) and `headers` are not enumerable. `toJSON()` gives the template form
+  `{ id, method, template, origin }`. In `@mdscript/mds`, `util.inspect` gives the same form; on
+  the raw napi addon, a default `util.inspect` shows no field, because each getter is on the
+  prototype. JS code can not construct a `NetRequest`.
+  The raw `compileStep` export of `@mdscript/mds-wasm` gives the plain step form, and
+  `@mdscript/mds` makes each request object from it. In Python, `Step`, `Request` and
+  `RequestHeader` are frozen and Python code can not make them. `repr` of a `Request` shows the
+  template form only, and `repr` of a text `RequestHeader` shows no value. No request object
+  holds a secret value. Tests: 'TP-114: the request getters give the need form of the core, and
+  the request shows its template form only' and 'AC-33: the URL and the headers of a request are
+  not enumerable, and JS can not make a request' in `crates/mds-napi/__test__/net.spec.mjs`,
+  'TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`, and
+  `test_need_step_gives_the_need_form_of_the_core_and_its_repr_shows_the_template_form` and
+  `test_the_step_classes_are_frozen_and_python_can_not_make_a_request` in `test_net.py`.
+- **Errors.** `mds::network` and `mds::network_denied` reach napi, WASM, Python and
+  `@mdscript/mds` with the code, message and help of the core. A message shows the URL as
+  declared and the origin only ('TP-119 (JS part)' and 'TP-96 (JS part)' in
+  `packages/mds/__test__/net.spec.mjs`, 'TP-119 (napi part)' and 'TP-96 (napi part)' in
+  `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_tp119_python_part_an_unlisted_host_and_a_silent_listener_give_the_core_errors` in
+  `test_net.py`, and 'TP-96 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`).
+  `remoteInputs` lists each bound URL entry in template form ('TP-118: compileFile with the
+  network option runs the loop on both backends and lists remoteInputs in template form'). The
+  bundler `metadata` and `dependencies` hold no URL and no secret name ('TP-120 (native)' and
+  'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
+
+**napi `send`.** `send(requests, network, state, deadlineMs)` sends one round of a need step
+with the Rust sender and gives a Promise of the new fetch state. It takes only the `NetRequest`
+objects of a need step, at most 64 (`requests must be an array of the requests of a need step`,
+`one send takes at most 64 requests`). `network` is the sender option: the network option with no
+`runKey`. `deadlineMs` is from 0 to 30,000. Each send reads at most its share of the body bytes
+left, as in §4.1 "Network limits". Each argument error throws before the Promise exists, and then
+nothing is sent. The rounds run on a process pool of at most 8 threads with at most 256 waiting
+rounds, never on a libuv thread, so a slow request blocks no JS work. A round past the queue cap
+rejects with `mds::resource_limit` (`resource limit exceeded: the native sender queues at most 256
+rounds`) and sends nothing. A round that waits past its deadline opens no connection: each of its
+requests gets `timeout`. Tests: `a_full_queue_refuses_a_round_that_then_never_runs`,
+`at_most_the_worker_count_of_rounds_run_at_once` and `a_round_past_its_deadline_starts_expired`
+in `crates/mds-napi/src/pool.rs`; 'TP-117 (napi part): with eight sends held, a ninth makes no
+connection until one ends', 'TP-93 (napi part): a timer fires while a slow listener holds a send',
+'send refuses each argument that is not from a step, and sends nothing' and 'a send past its
+deadline opens no connection, and a state rule of the core rejects its Promise' in
+`crates/mds-napi/__test__/net.spec.mjs`.
+
+**Python driver.** With `network=`, `compile`, `compile_file` and `compile_virtual` run the round
+driver of `mds-fetch` with the Rust sender and release the GIL for the whole request loop
+(`test_tp94_python_part_another_python_thread_runs_while_the_compile_waits` in `test_net.py`). The
+driver has no deadline option: the request timeout and the compile deadline of §4.1 apply.
+`compile_step` gives a `Step`: `kind`, `result` for a done step, and `requests` and
+`body_bytes_left` for a need step. A `compile_step` host sends each request itself.
+
+**`@mdscript/mds` driver.** `compileAsync` and `compileFile` with `network` run one round driver
+on both backends. At most 65 rounds run, and one deadline of 30 s binds the network work from the
+first send. The driver reads its limits from `netLimits()` of the backend and sends each round in
+groups of at most 8, with the body share of §4.1 "Network limits" ('TP-123: the driver limits
+equal the core constants, and a body past a share below the cap fails with the body total' and
+'TP-123: a group of parallel sends shares the body bytes left, and each group goes in request
+order' in `packages/mds/__test__/net-transport.spec.mjs`). The native backend sends each round
+with the napi `send`. The WASM backend sends with the JS sender below. `compileAsync` keeps the
+event loop free while it waits ('TP-93 (JS part): a sync compile of an HTTP entry fails
+network_denied with no connection, and a timer runs while compileAsync waits' in
+`packages/mds/__test__/net.spec.mjs`).
+
+**JS sender.** The JS sender of the WASM backend keeps no network rule of its own. Before a send,
+it asks the core (the WASM `checkNetwork`) about the origin of the request and about the origin of
+each secret of the request. A refusal answers the request with `origin-refused` and opens no
+connection. A URL that the WHATWG parser of the platform does not read as the origin of the
+request answers `protocol`. Each platform error becomes a failure kind, never text. The sender
+has two transports:
+
+- **Browser entry: `fetch`.** Each request has the fixed options `credentials: 'omit'`,
+  `cache: 'no-store'`, `referrerPolicy: 'no-referrer'`, `mode: 'cors'` and `redirect: 'error'`,
+  and an `AbortSignal` timeout. A reader counts the body bytes and stops when the count passes
+  the cap. An opaque answer fails with `protocol`, and its body is not read ('TP-91 (fetch): no
+  cookie and no referer go out, …', 'TP-91 (fetch): an opaque answer fails with protocol and its
+  body is not read' and 'TP-123 (fetch)' in `packages/mds/__test__/net-transport.spec.mjs`). The tests run this sender under the Node
+  `fetch`; no test runs a real browser.
+- **Node entry with the WASM backend: `node:https`**, or `node:http` for an `http://host:port`
+  item. Each request has a new agent with no kept connection, no environment proxy, the Node
+  bundled root certificates, TLS 1.2 or later and the response header cap of the core. The sender
+  looks up a name once for each request. Each address of the answer passes the core address
+  check ("Network access" above), and the connection goes to the first address only. An IP host
+  gets no lookup: the core checks the address itself. A 3xx answer goes to the core as it came,
+  so the hop checks of "Redirects" run. Tests: 'TP-92: each refused address of the injected lookup
+  gives address-refused with no connection, and the napi code and message', 'TP-125: the resolver
+  looks up once, connects to the checked address only, checks an IP host with no lookup, and
+  follows no redirect', 'TP-124: with the proxy variables set, the Node sender opens no connection
+  to the proxy', 'TP-91 (node): no cookie and no referer go out, …' and 'TP-123 (node)' in
+  `packages/mds/__test__/net-transport.spec.mjs`.
 
 #### Status envelope
 
@@ -1724,6 +1993,36 @@ on a case-insensitive volume, a resolved key with no data extension
   same path between the lookup and the open, the WASM backend refuses it with `mds::io` (`the file
   changed while it was opened`), and the native backend reads it. The WASM backend never reads
   another file.
+- In a browser, the JS sender checks no address, because the browser shows no address. The
+  server must allow CORS, and a secret in a browser compile is visible to the user of the page.
+- The browser `fetch` sender reports a redirect as a `connect` failure (`mds::network`), because
+  `fetch` does not give the 3xx answer to the caller. The Node sender gives the 3xx to the core,
+  so the hop checks run ('TP-91 (node): no cookie and no referer go out, …' and 'TP-91 (fetch):
+  no cookie and no referer go out, …' in `packages/mds/__test__/net-transport.spec.mjs`).
+- The browser `fetch` sender can not detect response headers past the 16 KiB cap, because
+  `fetch` gives no header size.
+- The browser `fetch` sender counts the body bytes after the platform decodes the content
+  coding. The Rust sender and the Node sender ask for no content coding and count the bytes as
+  they come ('TP-91 (fetch): no cookie and no referer go out, …').
+- The browser `fetch` sender gives the response headers in sorted name order, because the
+  `fetch` `Headers` object keeps no received order.
+- The Node sender uses the Node bundled root certificates (`tls.rootCertificates`), not the
+  Mozilla list of the Rust sender. The two lists can differ by a few roots.
+- On Node, the name lookup of the Node sender uses the libuv thread pool, so a slow lookup can
+  wait for a pool thread. The request timeout bounds the wait.
+- The bindings have no TLS root option, so a server with a private certificate authority needs
+  `mds build --tls-root`. The bindings read no `mds.json` network section: the `network` option
+  is the grant.
+- The fetch state carries each body as base64 text, about 4/3 of the raw size. The 200 MiB body
+  total counts the raw bytes.
+- On the WASM backend of `@mdscript/mds`, `compileFile` with `network` scans the module files
+  once for each call, and each round compiles the same module map. The native surfaces read the
+  files again in each round.
+- A host of a step function picks its own run key. A fixed run key gives the same ID to the same
+  secret request in each run, so make one random run key for each run.
+- A string source has the module name `<source>` on the native backend of `@mdscript/mds` and
+  `input.mds` on the WASM backend. This name also shows in the messages and in `remoteInputs`
+  ('TP-116 (JS part)' in `packages/mds/__test__/net.spec.mjs`).
 
 ---
 
@@ -1954,7 +2253,7 @@ and I/O failures are described below the table.
 | `mds::json` | Malformed JSON, or a non-object root, in `load_vars_str` and other JSON sites except data files | `mds-core` vars API | 1 / 2 | Rust, CLI |
 | `mds::data` | Invalid data declaration or a data value that violates the data rules, such as a duplicate key or a number outside the supported range. The message names the project-relative module and, where applicable, the entry and field. These labels are escaped. The error has no source span. | resolver | 1 / 2 | CLI, Rust, napi, WASM, Python |
 | `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check` or `method`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
-| `mds::network` | A request of a network data entry failed in transport, or its answer has a status that is not 2xx and the entry has no status envelope (`the server answered with HTTP status <n>`). The message names the project-relative module, the entry, the URL as declared and the origin, escaped, with no source span. It never holds the expanded URL, a header value or a body. | resolver | 2 / 2 | CLI, Rust |
+| `mds::network` | A request of a network data entry failed in transport, or its answer has a status that is not 2xx and the entry has no status envelope (`the server answered with HTTP status <n>`). The message names the project-relative module, the entry, the URL as declared and the origin, escaped, with no source span. It never holds the expanded URL, a header value or a body. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python, `@mdscript/mds` |
 | `mds::invalid_vars` | `--vars` file is malformed JSON or not an object (`load_vars_file`) | `mds-core` vars API | 1 / 2 | CLI, Rust |
 | `mds::var_conflict` | Same key given to both `--set` and `--set-string` | CLI | 1 / 1 | CLI |
 | `mds::module_not_found` | Virtual backend: a key absent from the module map. For a data file: `data file '<key>' is not in the virtual module map` (§4.12) | `VirtualFs`, `@mdscript/mds` WASM backend | 1 / 2 | napi, WASM, Python, Rust, `@mdscript/mds` |
@@ -1966,7 +2265,7 @@ and I/O failures are described below the table.
 | `mds::expected_messages` | Rust API only: `CompileResult::into_messages()` on a markdown result | `mds-core` API | n/a | Rust |
 | `mds::formatter_invariant` | The formatter's rewrite failed the compile-equivalence gate — a formatter defect; nothing is written | formatter | 1 / n/a | CLI (`fmt`), Rust |
 | `mds::internal` | A lexer step that does not advance or a failed memory-counter check at the end of a compile (§5 "Compile memory budget"), or an evaluator read of a pending data entry, which the check calls never do (§4.12). Each gives `internal compiler error` with no help and no span. Also: a panic caught at a binding boundary, or a result that could not be serialised; the raw payload is attached as `detail` only under the off-by-default `debug-panics` feature (`SECURITY.md`). On the CLI, also the error `mds lint --format json` records for an input whose analysis panicked, with the fixed message `internal compiler error` and nothing of the panic (§5 "Panics on the CLI") | lexer (the progress check); resolver (the counter check); napi, WASM, Python; `mds lint` | 101 / 101 | all |
-| `mds::invalid_options` | Malformed or type-incorrect options: unknown keys, wrong types, `basePath` on file methods or on the WASM backend, source-map options on `check`, an empty `basePath`, a WASM `moduleAliases` entry that is not a normalized module key or names no module (`options.moduleAliases["<alias>"]: <reason>`). In the core, a step compile whose fetch state holds a response that the compile did not request (`invalid options: the fetch state holds a response that this compile did not request`), and a second response for one request ID in a fetch state (`invalid options: the fetch state already holds a response for this request`), fixed text with no source span (§4.12 "Step compiles"). In `mds build`, a network flag or a `network` key of `mds.json` that the policy refuses: an allow item, a `--secret` value, a `--tls-root` file that is not a PEM list of valid roots, or a `network` section that is wider than the flags (§7.2, §7.8). The message names the flag or the field, never a secret value | napi, WASM, Python, `@mdscript/mds`; resolver (step compile); CLI (`mds build`) | 2 / n/a | napi, WASM, Python, `@mdscript/mds`, Rust, CLI |
+| `mds::invalid_options` | Malformed or type-incorrect options: unknown keys, wrong types, `basePath` on file methods or on the WASM backend, source-map options on `check`, an empty `basePath`, a WASM `moduleAliases` entry that is not a normalized module key or names no module (`options.moduleAliases["<alias>"]: <reason>`). In the core, a step compile whose fetch state holds a response that the compile did not request (`invalid options: the fetch state holds a response that this compile did not request`), and a second response for one request ID in a fetch state (`invalid options: the fetch state already holds a response for this request`), fixed text with no source span (§4.12 "Step compiles"). In the bindings, a `network` option or a fetch state that the JSON forms refuse, and a bad `requests` or `deadlineMs` argument of the napi `send`; the message names the field, never a value or the run key (§4.12 "JSON forms of the step API", "Binding hosts"). In `mds build`, a network flag or a `network` key of `mds.json` that the policy refuses: an allow item, a `--secret` value, a `--tls-root` file that is not a PEM list of valid roots, or a `network` section that is wider than the flags (§7.2, §7.8). The message names the flag or the field, never a secret value | napi, WASM, Python, `@mdscript/mds`; resolver (step compile); CLI (`mds build`) | 2 / n/a | napi, WASM, Python, `@mdscript/mds`, Rust, CLI |
 | `mds::filename_collision` | `options.modules` already contains the entry `filename` | WASM (surfaced through `@mdscript/mds`) | n/a | WASM, `@mdscript/mds` |
 | `mds::invalid_backend_result` | The selected backend returned a result of an unexpected shape | `@mdscript/mds` | n/a | `@mdscript/mds` |
 
@@ -3011,7 +3310,7 @@ These are intentionally deferred to keep the language simple and the compiler fo
 - TypeScript/JS *language* features (note: runtime bindings for calling the compiler from JS/TS *are* provided via the `@mdscript/mds` npm package; this item refers to in-template scripting, which is out of scope)
 - Unbounded recursion: direct recursion is rejected; indirect chains are capped at depth 128 (see §4.5)
 - Macros, async functions, streaming
-- URL-based imports (remote modules). A `data:` URL entry (§4.12) names data, not a module. Only `mds build --allow-net` and the Rust step API fetch it; elsewhere a URL entry needs a replay value.
+- URL-based imports (remote modules). A `data:` URL entry (§4.12) names data, not a module. Only a host with a network grant (§4.12 "Replay and network access") fetches it; elsewhere a URL entry needs a replay value.
 - Function calls in `@if` conditions (e.g. `@if length(items) == 0:`) — not supported
 - Function calls in `@for` iterables (e.g. `@for item in split(csv, ","):`) — not supported
 - Parenthesized sub-expressions in conditions (e.g. `@if (a || b) && c:`) — not supported
