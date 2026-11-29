@@ -12,7 +12,14 @@ import type {
   MdsNodeBackend,
 } from '../types.js';
 import { forwardOpts, getBasePathError } from '../util/options.js';
-import { assertResultShape, validateBackendMethods, BASE_METHODS, NODE_METHODS } from './contract.js';
+import {
+  assertResultShape,
+  validateBackendMethods,
+  BASE_METHODS,
+  NAPI_NET_CLASSES,
+  NAPI_NET_METHODS,
+  NODE_METHODS,
+} from './contract.js';
 
 /** Options forwarded to the napi addon for source-string compile (accepts basePath). */
 type NapiCompileOpts = {
@@ -61,6 +68,18 @@ interface NapiAddon {
   lint(source: string, opts?: NapiLintOpts): unknown;
   lintFile(path: string, opts?: NapiLintFileOpts): unknown;
   lintVirtual(modules: Record<string, string>, entry: string, opts?: NapiLintFileOpts): unknown;
+  /** One step compile of a source: the `compile` options and the step network option. */
+  compileStep(source: string, opts: object | undefined, state: unknown): unknown;
+  /** One step compile of a file: the `compileFile` options and the step network option. */
+  compileFileStep(path: string, opts: object | undefined, state: unknown): unknown;
+  /** One round of the requests of a need step, on the sender pool of the addon. */
+  send(requests: readonly unknown[], network: unknown, state: unknown, deadlineMs: number): Promise<unknown>;
+  /** Check a network option with no run key; throws `mds::invalid_options` on a bad one. */
+  checkNetwork(network: unknown): unknown;
+  /** The network limits of the core. */
+  netLimits(): unknown;
+  /** The request class of a need step. JS code can not construct it. */
+  NetRequest: { readonly prototype: object };
 }
 
 /**
@@ -76,7 +95,11 @@ interface NapiAddon {
 export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
   // Validate addon method presence at construction time using the canonical
   // manifest — catches native-layer ABI drift before any method is called.
-  validateBackendMethods(addon, [...BASE_METHODS, ...NODE_METHODS], 'native addon');
+  validateBackendMethods(
+    addon,
+    [...BASE_METHODS, ...NODE_METHODS, ...NAPI_NET_METHODS, ...NAPI_NET_CLASSES],
+    'native addon',
+  );
 
   return {
     compile(source: string, options?: CompileOptions): CompileResult {

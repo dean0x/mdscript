@@ -1,10 +1,14 @@
 import type {
   CheckFileOptions,
   CheckOptions,
+  CompileAsyncOptions,
   CompileFileOptions,
   CompileOptions,
+  CompileStepOptions,
   LintFileOptions,
   LintOptions,
+  NetworkOptions,
+  StepNetworkOptions,
 } from '../types.js';
 import { sanitizeControlCharsWire } from './path-chars.js';
 
@@ -57,6 +61,8 @@ function keysOf<T extends object>(witness: Record<RuntimeKeys<T>, true>): readon
  */
 export type MethodName =
   | 'compile'
+  | 'compileAsync'
+  | 'compileStep'
   | 'check'
   | 'compileFile'
   | 'checkFile'
@@ -74,8 +80,10 @@ export type MethodName =
  * mismatches (e.g. passing `CompileOptions` to a `'checkFile'` call).
  */
 type OptionsFor = {
-  compile:     CompileOptions;
-  check:       CheckOptions;
+  compile:      CompileOptions;
+  compileAsync: CompileAsyncOptions;
+  compileStep:  CompileStepOptions;
+  check:        CheckOptions;
   compileFile: CompileFileOptions;
   checkFile:   CheckFileOptions;
   lint:        LintOptions;
@@ -110,16 +118,45 @@ type OptionsFor = {
  *   passes a non-undefined `basePath`, the wrapper emits a purpose-built rejection via
  *   {@link BASEPATH_REJECTORS} — the backend never receives it. `undefined` is treated
  *   as "key absent" for parity with compileFile/checkFile.
+ * - `compileAsync` / `compileStep`: the `compile` keys, then `network`, the list of napi
+ *   `compileStep`. `compileFile`: the napi `compileFile` keys, then `network`, the list
+ *   of napi `compileFileStep`. Only these three methods accept `network`; each other
+ *   method refuses it as an unknown key, so a compile with no network option never sends.
  */
 export const METHOD_KEYS: Readonly<Record<MethodName, readonly string[]>> = {
-  compile:     keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true }),
-  check:       keysOf<CheckOptions>({ basePath: true, vars: true }),
-  compileFile: keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true }),
-  checkFile:   keysOf<CheckFileOptions>({ vars: true }),
-  lint:        keysOf<LintOptions>({ basePath: true, vars: true, rules: true }),
-  lintFile:    keysOf<LintFileOptions>({ vars: true, rules: true }),
-  lintVirtual: keysOf<LintFileOptions>({ vars: true, rules: true }),
+  compile:      keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true }),
+  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  compileStep:  keysOf<CompileStepOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  check:        keysOf<CheckOptions>({ basePath: true, vars: true }),
+  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  checkFile:    keysOf<CheckFileOptions>({ vars: true }),
+  lint:         keysOf<LintOptions>({ basePath: true, vars: true, rules: true }),
+  lintFile:     keysOf<LintFileOptions>({ vars: true, rules: true }),
+  lintVirtual:  keysOf<LintFileOptions>({ vars: true, rules: true }),
 };
+
+/**
+ * The keys of a {@link NetworkOptions}, in the order of the core list
+ * (`NetworkKeys::JS`): the `recognised keys are:` list of an unknown network key.
+ */
+export const NETWORK_KEYS: readonly string[] = keysOf<NetworkOptions>({ allow: true, allowImports: true, secrets: true });
+
+/** The keys of a {@link StepNetworkOptions}: {@link NETWORK_KEYS}, then `runKey`. */
+export const STEP_NETWORK_KEYS: readonly string[] = [
+  ...NETWORK_KEYS,
+  ...keysOf<Omit<StepNetworkOptions, keyof NetworkOptions>>({ runKey: true }),
+];
+
+/**
+ * The key list of the `network` option of each method that accepts it. The loop
+ * drivers (`compileAsync`, `compileFile`) make their own run key, so a `runKey` there
+ * is an unknown key.
+ */
+const NETWORK_KEYS_OF: ReadonlyMap<MethodName, readonly string[]> = new Map([
+  ['compileAsync', NETWORK_KEYS],
+  ['compileStep',  STEP_NETWORK_KEYS],
+  ['compileFile',  NETWORK_KEYS],
+] as const);
 
 // ── basePath error factory for file-surface methods ────────────────────────────
 
@@ -237,6 +274,11 @@ export function getBasePathError(
  *
  * Throws `Error & { code: 'mds::invalid_options' }` — satisfies `isMdsError`.
  *
+ * For the methods that accept `network`, the keys of a `network` object are checked
+ * too, with the message of the core for an unknown network key (prefix
+ * `invalid options: network: `), so the wrapper and napi give the same text. A
+ * `network` value that is not an object is left to the core check of the backend.
+ *
  * @param options - The caller-supplied options object (never null/undefined; guard before calling).
  * @param method  - Public method name, restricted to {@link MethodName} at compile time.
  */
@@ -252,19 +294,38 @@ export function assertKnownKeys(options: object, method: MethodName): void {
     if (BASEPATH_REJECTORS.has(method) && k === 'basePath') return false;
     return !known.includes(k);
   });
-  if (unknowns.length === 0) return;
+  if (unknowns.length > 0) throw invalidOptions(unknownKeysMessage(unknowns, known));
+
+  const networkKeys = NETWORK_KEYS_OF.get(method);
+  if (networkKeys === undefined) return;
+  const network: unknown = (options as Record<string, unknown>)['network'];
+  if (typeof network !== 'object' || network === null || Array.isArray(network)) return;
+  const unknownNetworkKeys = Object.keys(network).filter((k) => !networkKeys.includes(k));
+  if (unknownNetworkKeys.length > 0) {
+    throw invalidOptions(`invalid options: network: ${unknownKeysMessage(unknownNetworkKeys, networkKeys)}`);
+  }
+}
+
+/**
+ * The message of `format_unknown_keys_error` (`crates/mds-core/src/options.rs`) for
+ * `unknowns`, with the `known` list.
+ */
+function unknownKeysMessage(unknowns: readonly string[], known: readonly string[]): string {
   const recognised = known.join(', ');
   // A key is the caller's text: WIRE-escaped exactly as `format_unknown_keys_error`
   // escapes it, so the two messages stay byte-identical for any key that is valid
   // Unicode (#418). A lone surrogate is shown as is here; napi receives it as U+FFFD.
   const quoted = unknowns.map((k) => `"${sanitizeControlCharsWire(k)}"`);
-  const message =
-    quoted.length === 1
-      ? `unknown option key ${quoted[0]}; recognised keys are: ${recognised}`
-      : `unknown option keys: ${quoted.join(', ')}; recognised keys are: ${recognised}`;
+  return quoted.length === 1
+    ? `unknown option key ${quoted[0]}; recognised keys are: ${recognised}`
+    : `unknown option keys: ${quoted.join(', ')}; recognised keys are: ${recognised}`;
+}
+
+/** An `mds::invalid_options` error with `message`. */
+function invalidOptions(message: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string };
   err.code = 'mds::invalid_options';
-  throw err;
+  return err;
 }
 
 // ── Option forwarding ──────────────────────────────────────────────────────────
@@ -276,8 +337,8 @@ type DefinedOptional<T> = { [K in keyof T]?: Exclude<T[K], undefined> };
  * Forward `options` to the backend, keeping only the keys listed in
  * {@link METHOD_KEYS} for `method`.
  *
- * This is the **single authoritative forwarding path** for all seven public
- * methods. When METHOD_KEYS is updated (e.g. a new key is added to a method's
+ * This is the **single authoritative forwarding path** for every public method
+ * that takes options. When METHOD_KEYS is updated (e.g. a new key is added to a method's
  * option interface and its {@link keysOf} witness is updated), forwarding picks
  * it up automatically with no additional edit. Per-surface builders that each
  * hardcoded their own key array could drift from METHOD_KEYS without a compile

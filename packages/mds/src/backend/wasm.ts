@@ -100,6 +100,21 @@ export interface WasmModule {
    * bytes, as for `preflightModule`.
    */
   preflightData(bytes: Uint8Array, display: string): string;
+  /**
+   * One step compile: the `compile` options and `network` (with its run key), and the
+   * fetch state. Returns the step form: `{ kind: 'need', requests, bodyBytesLeft }` or
+   * `{ kind: 'done', result }`.
+   */
+  compileStep(source: string, options: object, state: unknown): unknown;
+  /**
+   * Check a network option with no run key, and with `url` or `address` a request URL
+   * or a resolved address of it. Returns `null` when each check passes, else
+   * `'origin-refused'` or `'address-refused'`. Throws `mds::invalid_options` on a bad
+   * option.
+   */
+  checkNetwork(network: unknown, url?: string, address?: { ip: string; port: number }): unknown;
+  /** The network limits of the core: the driver limits and the transport caps. */
+  netLimits(): unknown;
   default?: (input?: unknown) => Promise<void>;
 }
 

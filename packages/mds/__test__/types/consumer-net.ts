@@ -1,0 +1,108 @@
+/**
+ * Type checks for the network option, the step API types and the request objects, on
+ * both entries (one option type set for both entries).
+ *
+ * Each `@ts-expect-error` is a negative case: if the type accepts the code below it,
+ * tsc reports "Unused '@ts-expect-error' directive" and the run fails. The code below
+ * each one must cause a type error with and without exact optional property types.
+ */
+import type {
+  CheckOptions,
+  CompileAsyncOptions,
+  CompileFileOptions,
+  CompileOptions,
+  CompileStepOptions,
+  FetchStateJson,
+  LintOptions,
+  NetRequest,
+  NetRequestTemplate,
+  NetworkOptions,
+  RemoteInput,
+  StepNetworkOptions,
+  StepResult,
+  TransportFailureKind,
+} from '../../dist/node.js';
+import type * as browser from '../../dist/browser.js';
+
+// ── The network option ────────────────────────────────────────────────────────
+
+const _network: NetworkOptions = {
+  allow: ['api.example', 'http://127.0.0.1:8080'],
+  allowImports: true,
+  secrets: { TOKEN: { value: 'v', origin: 'api.example' } },
+};
+const _stepNetwork: StepNetworkOptions = { ..._network, runKey: '0'.repeat(64) };
+const _fileNetwork: CompileFileOptions = { vars: {}, network: _network };
+const _asyncNetwork: CompileAsyncOptions = { basePath: '/dir', sourceMap: true, network: _network };
+const _asyncNoNetwork: CompileAsyncOptions = { vars: {} };
+const _stepOptions: CompileStepOptions = { basePath: '/dir', network: _stepNetwork };
+
+// The browser entry names the same types.
+const _browserNetwork: browser.NetworkOptions = _network;
+const _browserStep: browser.CompileStepOptions = _stepOptions;
+
+// @ts-expect-error — the allow list is required
+const _noAllow: NetworkOptions = {};
+// @ts-expect-error — a secret needs its origin
+const _secretNoOrigin: NetworkOptions = { allow: [], secrets: { TOKEN: { value: 'v' } } };
+// @ts-expect-error — a step network option needs the run key
+const _stepNoKey: CompileStepOptions = { network: _network };
+// @ts-expect-error — a step needs the network option
+const _stepNoNetwork: CompileStepOptions = {};
+// @ts-expect-error — compile takes no network option
+const _compileNetwork: CompileOptions = { network: _network };
+// @ts-expect-error — check takes no network option
+const _checkNetwork: CheckOptions = { network: _network };
+// @ts-expect-error — lint takes no network option
+const _lintNetwork: LintOptions = { network: _network };
+
+// ── The fetch state ───────────────────────────────────────────────────────────
+
+const _failure: TransportFailureKind = 'address-refused';
+const _state: FetchStateJson = {
+  responses: {
+    ['a'.repeat(64)]: { status: 200, headers: [['content-type', 'application/json']], body: 'e30=' },
+    ['b'.repeat(64)]: { failed: _failure },
+  },
+};
+// @ts-expect-error — not a failure kind
+const _badFailure: FetchStateJson = { responses: { x: { failed: 'refused' } } };
+// @ts-expect-error — the body of an HTTP answer is base64 text
+const _badBody: FetchStateJson = { responses: { x: { status: 200, headers: [], body: new Uint8Array(0) } } };
+
+// ── Step results and requests ─────────────────────────────────────────────────
+
+declare const _step: StepResult;
+if (_step.kind === 'need') {
+  const requests: readonly NetRequest[] = _step.requests;
+  const left: number = _step.bodyBytesLeft;
+  const first = requests[0];
+  if (first !== undefined) {
+    const template: NetRequestTemplate = first.toJSON();
+    const url: string = first.url;
+    for (const header of first.headers) {
+      const name: string = header.name;
+      if ('secret' in header) {
+        const prefix: string = header.prefix;
+        void prefix;
+      }
+      void name;
+    }
+    // @ts-expect-error — a request is read only
+    first.url = 'https://other.example/';
+    void template; void url;
+  }
+  void left;
+  // @ts-expect-error — a need step has no result
+  void _step.result;
+} else {
+  const result = _step.result;
+  const inputs: RemoteInput[] | undefined = result.remoteInputs;
+  void inputs;
+}
+
+void _network; void _stepNetwork; void _fileNetwork; void _asyncNetwork; void _asyncNoNetwork;
+void _stepOptions; void _browserNetwork; void _browserStep;
+void _noAllow; void _secretNoOrigin; void _stepNoKey; void _stepNoNetwork;
+void _compileNetwork; void _checkNetwork; void _lintNetwork;
+void _state; void _badFailure; void _badBody;

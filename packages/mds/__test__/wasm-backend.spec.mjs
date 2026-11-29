@@ -361,7 +361,7 @@ describe('wasm backend — browser shape validation', () => {
     _resetForTesting(0);
   });
 
-  test('U-WB17: validateWasmShape accepts a well-formed module (compile, check, lint, lintVirtual, scanImportRecords, preflightModule, preflightData)', () => {
+  test('U-WB17: validateWasmShape accepts a well-formed module (compile, check, lint, lintVirtual, scanImportRecords, preflightModule, preflightData and the step API)', () => {
     const validMod = {
       compile: () => {},
       check: () => {},
@@ -370,6 +370,9 @@ describe('wasm backend — browser shape validation', () => {
       scanImportRecords: () => [],
       preflightModule: () => '',
       preflightData: () => '',
+      compileStep: () => {},
+      checkNetwork: () => null,
+      netLimits: () => ({}),
     };
     assert.doesNotThrow(
       () => validateWasmShape(validMod),
