@@ -699,16 +699,18 @@ def test_tp99_python_part_a_narrower_grant_refuses_and_an_unknown_network_key_fa
 
 
 def test_ac42_compile_file_refuses_a_bad_network_option_before_it_reads_the_file(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    missing = tmp_path / "absent.mds"
+    monkeypatch.chdir(tmp_path)
+    missing = pathlib.Path("absent.mds")
     assert_options_error(
         lambda: m.compile_file(missing, network={"allow": ["a.example"], "allow_imports": "yes"}),
         "invalid options: network.allow_imports must be a boolean, got string",
     )
-    # Control: with a good option, the read of the missing file fails.
+    # Control: a valid option reaches the missing entry.
     err = raised(lambda: m.compile_file(missing, network={"allow": ["a.example"]}))
-    assert err.code != "mds::invalid_options"
+    assert err.code == "mds::file_not_found"
+    assert err.message == "file not found: absent.mds"
 
 
 def test_tp116_python_part_start_and_resume_give_equal_requests_and_the_driver_output() -> None:
