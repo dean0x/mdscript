@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde_json::{json, Map, Value as Json};
 
 use super::policy::{AllowItem, Layer, NetworkPolicy, Secret, SecretValue};
-use super::request::{RequestId, RunKey};
+use super::request::{Method, RequestId, RunKey};
 use super::step::{FetchContext, FetchState, Response, Step, TransportFailure};
 use super::wire::{decode, encode, parse_response, NetworkKeys, NetworkOptions, RunKeyRule};
 use crate::limits::MAX_RESPONSE_BODY_BYTES_PER_COMPILE;
@@ -23,12 +23,13 @@ fn key_bytes() -> [u8; 32] {
 }
 
 /// The failure kinds and their names in the state form.
-const KINDS: [(TransportFailure, &str); 8] = [
+const KINDS: [(TransportFailure, &str); 9] = [
     (TransportFailure::Timeout, "timeout"),
     (TransportFailure::Connect, "connect"),
     (TransportFailure::Tls, "tls"),
     (TransportFailure::AddressRefused, "address-refused"),
     (TransportFailure::OriginRefused, "origin-refused"),
+    (TransportFailure::MethodRefused, "method-refused"),
     (TransportFailure::BodyTooLarge, "body-too-large"),
     (TransportFailure::HeadersTooLarge, "headers-too-large"),
     (TransportFailure::Protocol, "protocol"),
@@ -247,11 +248,11 @@ fn the_state_form_refuses_an_unknown_key_or_kind() {
         ),
         (
             json!({"failed": "marker-kind"}),
-            "a fetch state response failure must be one of: timeout, connect, tls, address-refused, origin-refused, body-too-large, headers-too-large, protocol",
+            "a fetch state response failure must be one of: timeout, connect, tls, address-refused, origin-refused, method-refused, body-too-large, headers-too-large, protocol",
         ),
         (
             json!({"failed": 3}),
-            "a fetch state response failure must be one of: timeout, connect, tls, address-refused, origin-refused, body-too-large, headers-too-large, protocol",
+            "a fetch state response failure must be one of: timeout, connect, tls, address-refused, origin-refused, method-refused, body-too-large, headers-too-large, protocol",
         ),
     ];
     for (response, expected) in cases {
@@ -521,19 +522,19 @@ fn the_network_option_names_an_unknown_key_in_the_spelling_of_its_surface() {
             json!({"allow": ["a.example"], "allow_imports": true, "runKey": KEY_HEX}),
             NetworkKeys::JS,
             RunKeyRule::Required,
-            r#"network: unknown option key "allow_imports"; recognised keys are: allow, allowImports, secrets, runKey"#,
+            r#"network: unknown option key "allow_imports"; recognised keys are: allow, allowImports, secrets, runKey, allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins"#,
         ),
         (
             json!({"allow": ["a.example"], "allowImports": true, "run_key": KEY_HEX}),
             NetworkKeys::PYTHON,
             RunKeyRule::Required,
-            r#"network: unknown option key "allowImports"; recognised keys are: allow, allow_imports, secrets, run_key"#,
+            r#"network: unknown option key "allowImports"; recognised keys are: allow, allow_imports, secrets, run_key, allow_methods, strict_origins"#,
         ),
         (
             json!({"allow": ["a.example"], "runKey": KEY_HEX}),
             NetworkKeys::JS,
             RunKeyRule::Refused,
-            r#"network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets"#,
+            r#"network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets, allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins"#,
         ),
         (
             json!({"allow": ["a.example"], "secrets": {"TOKEN": {"value": PLANTED, "origin": "a.example", "prefix": "x"}}}),
@@ -713,4 +714,160 @@ fn each_network_option_error_names_its_field_path_and_no_value() {
             sanitize_control_chars_wire(&name)
         )
     );
+}
+
+/// The layer of the refusal of `method`, or `None` when the method passes.
+fn method_layer(policy: &NetworkPolicy, method: Method) -> Option<Layer> {
+    policy
+        .check_method(method)
+        .err()
+        .map(|refusal| refusal.layer())
+}
+
+/// The policy of a good loop driver option.
+fn driver_policy(option: &Json, keys: NetworkKeys) -> NetworkPolicy {
+    NetworkOptions::from_json(option, keys, RunKeyRule::Refused)
+        .unwrap_or_else(|error| panic!("the option fails: {}", error.serialize().code))
+        .into_policy()
+}
+
+/// TP-131 (wire part): the method keys build the grant that they state, in the spelling
+/// of each surface, and the strict origin key parses. With the repeated-build mark, an
+/// effect method needs the separate grant; the separate grant alone has no effect, and it
+/// opens no method that the method grant does not hold. Control: with no method key,
+/// each effect method is refused at the method check, and GET passes.
+#[test]
+fn the_network_option_builds_the_method_grant_and_the_repeated_build_mark() {
+    for (keys, methods, strict) in [
+        (NetworkKeys::JS, "allowMethods", "strictOrigins"),
+        (NetworkKeys::PYTHON, "allow_methods", "strict_origins"),
+    ] {
+        let mut option = json!({"allow": ["a.example"]});
+        option[methods] = json!(["POST", "DELETE"]);
+        option[strict] = json!(true);
+        let policy = driver_policy(&option, keys);
+        assert_eq!(method_layer(&policy, Method::Post), None);
+        assert_eq!(method_layer(&policy, Method::Delete), None);
+        assert_eq!(method_layer(&policy, Method::Put), Some(Layer::Method));
+        let mut empty = json!({"allow": ["a.example"]});
+        empty[methods] = json!([]);
+        empty[strict] = json!(false);
+        let empty = driver_policy(&empty, keys);
+        assert_eq!(method_layer(&empty, Method::Post), Some(Layer::Method));
+        let plain = driver_policy(&json!({"allow": ["a.example"]}), keys);
+        assert_eq!(method_layer(&plain, Method::Post), Some(Layer::Method));
+        assert_eq!(method_layer(&plain, Method::Get), None);
+    }
+    let post = |extra: Json| {
+        let mut option = json!({"allow": ["a.example"], "allowMethods": ["POST"]});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            option[key] = value.clone();
+        }
+        method_layer(&driver_policy(&option, NetworkKeys::JS), Method::Post)
+    };
+    assert_eq!(
+        post(json!({"repeatedBuild": true})),
+        Some(Layer::RepeatedBuild)
+    );
+    assert_eq!(
+        post(json!({"repeatedBuild": true, "allowRepeatedMethods": false})),
+        Some(Layer::RepeatedBuild)
+    );
+    assert_eq!(
+        post(json!({"repeatedBuild": true, "allowRepeatedMethods": true})),
+        None
+    );
+    assert_eq!(post(json!({"allowRepeatedMethods": true})), None);
+    assert_eq!(post(json!({"repeatedBuild": false})), None);
+    let open = driver_policy(
+        &json!({"allow": ["a.example"], "repeatedBuild": true, "allowRepeatedMethods": true}),
+        NetworkKeys::JS,
+    );
+    assert_eq!(method_layer(&open, Method::Post), Some(Layer::Method));
+}
+
+/// TP-131 (wire part): each method key error names its field path and never a value: a
+/// planted method name is checked absent first. The list length binds before a name.
+/// Python has no repeated build, so it refuses the two repeated-build keys as unknown
+/// keys. Control: the good keys of each surface parse (above).
+#[test]
+fn each_method_option_error_names_its_field_path_and_no_value() {
+    let six = json!(["POST", "PUT", "PATCH", "DELETE", "OPTIONS", PLANTED]);
+    let js = [
+        (
+            json!({"allowMethods": "POST"}),
+            "network.allowMethods must be an array, got string",
+        ),
+        (
+            json!({ "allowMethods": six }),
+            "network.allowMethods: a method grant has at most 5 methods",
+        ),
+        (
+            json!({"allowMethods": ["POST", 1]}),
+            "network.allowMethods[1] must be a string, got number",
+        ),
+        (
+            json!({"allowMethods": ["POST", PLANTED]}),
+            "network.allowMethods[1]: expected POST, PUT, PATCH, DELETE or OPTIONS",
+        ),
+        (
+            json!({"allowMethods": ["post"]}),
+            "network.allowMethods[0]: expected POST, PUT, PATCH, DELETE or OPTIONS",
+        ),
+        (
+            json!({"allowMethods": ["POST", "GET"]}),
+            "network.allowMethods: GET and HEAD need no method grant",
+        ),
+        (
+            json!({"allowMethods": ["PUT", "PUT"]}),
+            "network.allowMethods: a method grant names a method twice",
+        ),
+        (
+            json!({"repeatedBuild": "yes"}),
+            "network.repeatedBuild must be a boolean, got string",
+        ),
+        (
+            json!({"allowRepeatedMethods": 1}),
+            "network.allowRepeatedMethods must be a boolean, got number",
+        ),
+        (
+            json!({"strictOrigins": null}),
+            "network.strictOrigins must be a boolean, got null",
+        ),
+    ];
+    let python = [
+        (
+            json!({"repeated_build": true}),
+            r#"network: unknown option key "repeated_build"; recognised keys are: allow, allow_imports, secrets, allow_methods, strict_origins"#,
+        ),
+        (
+            json!({"allow_repeated_methods": true}),
+            r#"network: unknown option key "allow_repeated_methods"; recognised keys are: allow, allow_imports, secrets, allow_methods, strict_origins"#,
+        ),
+        (
+            json!({"allow_methods": ["DELETE", PLANTED]}),
+            "network.allow_methods[1]: expected POST, PUT, PATCH, DELETE or OPTIONS",
+        ),
+        (
+            json!({"strict_origins": 1}),
+            "network.strict_origins must be a boolean, got number",
+        ),
+    ];
+    let cases = js
+        .into_iter()
+        .map(|case| (case, NetworkKeys::JS))
+        .chain(python.into_iter().map(|case| (case, NetworkKeys::PYTHON)));
+    for ((extra, expected), keys) in cases {
+        let mut option = json!({"allow": ["a.example"]});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            option[key] = value.clone();
+        }
+        let message = refusal(NetworkOptions::from_json(
+            &option,
+            keys,
+            RunKeyRule::Refused,
+        ));
+        assert!(!message.contains(PLANTED), "a message shows no method name");
+        assert_eq!(message, expected);
+    }
 }

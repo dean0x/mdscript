@@ -85,11 +85,20 @@ pub(crate) const SENDER_REFUSED: Refusal = Refusal::new(
     "the sender refuses an origin that is not in its allow list",
 );
 
+/// The refusal of a method that a sender refused with its own method grant.
+pub(crate) const SENDER_METHOD_REFUSED: Refusal = Refusal::new(
+    Layer::Method,
+    "the sender refuses a method that its own grant does not allow",
+);
+
 /// The refusal of an effect method that a module other than the entry module declares.
 pub(crate) const EFFECT_OUTSIDE_ENTRY_MODULE: Refusal = Refusal::new(
     Layer::Method,
     "an effect method is allowed in the entry module only",
 );
+
+/// The text of a method grant item that is not a method name.
+pub(crate) const GRANT_GRAMMAR: &str = "expected POST, PUT, PATCH, DELETE or OPTIONS";
 
 impl Refusal {
     pub(crate) const fn new(layer: Layer, reason: &'static str) -> Self {

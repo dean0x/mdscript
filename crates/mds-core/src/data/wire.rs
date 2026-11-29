@@ -14,10 +14,10 @@
 
 use serde_json::{json, Map, Value as Json};
 
-use super::policy::{AllowItem, NetworkPolicy, PolicyError, Secret, SecretValue};
-use super::request::{HeaderValue, Request, RequestId, RunKey};
+use super::policy::{AllowItem, NetworkPolicy, PolicyError, Secret, SecretValue, GRANT_GRAMMAR};
+use super::request::{HeaderValue, Method, Request, RequestId, RunKey};
 use super::step::{FetchState, Response, Step, TransportFailure};
-use crate::limits::{MAX_ALLOW_ITEMS, MAX_SECRETS};
+use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_SECRETS};
 use crate::lint::sanitize_control_chars_wire;
 use crate::options::{json_type_name, reject_unknown_json_keys};
 use crate::MdsError;
@@ -35,12 +35,13 @@ const STATUS_RANGE: std::ops::RangeInclusive<u64> = 100..=599;
 const _: () = assert!(*STATUS_RANGE.start() == 100 && *STATUS_RANGE.end() == 599);
 
 /// The failure kinds of the state form, in the order of their names in a message.
-const FAILURES: [TransportFailure; 8] = [
+const FAILURES: [TransportFailure; 9] = [
     TransportFailure::Timeout,
     TransportFailure::Connect,
     TransportFailure::Tls,
     TransportFailure::AddressRefused,
     TransportFailure::OriginRefused,
+    TransportFailure::MethodRefused,
     TransportFailure::BodyTooLarge,
     TransportFailure::HeadersTooLarge,
     TransportFailure::Protocol,
@@ -55,6 +56,7 @@ impl TransportFailure {
             TransportFailure::Tls => "tls",
             TransportFailure::AddressRefused => "address-refused",
             TransportFailure::OriginRefused => "origin-refused",
+            TransportFailure::MethodRefused => "method-refused",
             TransportFailure::BodyTooLarge => "body-too-large",
             TransportFailure::HeadersTooLarge => "headers-too-large",
             TransportFailure::Protocol => "protocol",
@@ -76,8 +78,8 @@ impl FetchState {
     /// order as `[name, value]` string pairs, and the body as RFC 4648 base64 text with
     /// padding. A header value has one character from U+0000 to U+00FF for each byte. A
     /// request with no HTTP answer is `{"failed": "<kind>"}`, where the kind is `timeout`,
-    /// `connect`, `tls`, `address-refused`, `origin-refused`, `body-too-large`,
-    /// `headers-too-large` or `protocol`.
+    /// `connect`, `tls`, `address-refused`, `origin-refused`, `method-refused`,
+    /// `body-too-large`, `headers-too-large` or `protocol`.
     ///
     /// Each response goes through [`FetchState::with_response`], so its rules and caps
     /// apply. A step checks the header and body caps of a response again when it reads
@@ -219,13 +221,14 @@ impl Step {
     /// share of it, so the bodies in flight can not pass the total.
     ///
     /// Each request is `{"id", "method", "url", "template", "origin", "headers"}`: the
-    /// request ID, `GET` or `HEAD`, the expanded URL to send, the URL as declared, the
+    /// request ID, the method name, the expanded URL to send, the URL as declared, the
     /// origin of the request and the headers in declaration order. A text header is
     /// `{"name", "value"}`. A secret header is `{"name", "secret", "prefix"}`: the secret
     /// name and the literal prefix, never the value; the sender binds the value with
     /// [`NetworkPolicy::bind_secret`]. The request list is for the sender only: the
     /// expanded URL and the header values reach no other sink. `template` and `origin`
-    /// are display text and are wire-escaped.
+    /// are display text and are wire-escaped. A need holds effect requests only when it
+    /// holds no other request ([`crate::Method::is_effect`]).
     #[must_use]
     pub fn to_canonical_json(self, state: &FetchState) -> Json {
         match self {
@@ -282,11 +285,19 @@ pub struct NetworkKeys {
     run_key: &'static str,
     value: &'static str,
     origin: &'static str,
+    allow_methods: &'static str,
+    /// `None` on a surface that has no repeated build: the key is then unknown.
+    repeated_build: Option<&'static str>,
+    /// `None` on a surface that has no repeated build: the key is then unknown.
+    allow_repeated_methods: Option<&'static str>,
+    strict_origins: &'static str,
 }
 
 impl NetworkKeys {
     /// The spelling of the JavaScript surfaces (napi, WASM and `@mdscript/mds`): `allow`,
-    /// `allowImports`, `secrets` and `runKey`, and `value` and `origin` in each secret.
+    /// `allowImports`, `secrets`, `runKey`, `allowMethods`, `repeatedBuild`,
+    /// `allowRepeatedMethods` and `strictOrigins`, and `value` and `origin` in each
+    /// secret.
     pub const JS: Self = Self {
         allow: "allow",
         allow_imports: "allowImports",
@@ -294,10 +305,16 @@ impl NetworkKeys {
         run_key: "runKey",
         value: "value",
         origin: "origin",
+        allow_methods: "allowMethods",
+        repeated_build: Some("repeatedBuild"),
+        allow_repeated_methods: Some("allowRepeatedMethods"),
+        strict_origins: "strictOrigins",
     };
 
-    /// The spelling of the Python surface: `allow`, `allow_imports`, `secrets` and
-    /// `run_key`, and `value` and `origin` in each secret.
+    /// The spelling of the Python surface: `allow`, `allow_imports`, `secrets`,
+    /// `run_key`, `allow_methods` and `strict_origins`, and `value` and `origin` in each
+    /// secret. Python has no repeated build, so it has no key for the mark or its
+    /// separate grant.
     pub const PYTHON: Self = Self {
         allow: "allow",
         allow_imports: "allow_imports",
@@ -305,6 +322,10 @@ impl NetworkKeys {
         run_key: "run_key",
         value: "value",
         origin: "origin",
+        allow_methods: "allow_methods",
+        repeated_build: None,
+        allow_repeated_methods: None,
+        strict_origins: "strict_origins",
     };
 }
 
@@ -339,20 +360,29 @@ impl NetworkOptions {
     /// ```json
     /// {"allow": ["api.example"], "allowImports": false,
     ///  "secrets": {"TOKEN": {"value": "...", "origin": "api.example"}},
-    ///  "runKey": "<64 lower-case hex digits>"}
+    ///  "runKey": "<64 lower-case hex digits>",
+    ///  "allowMethods": ["POST"], "repeatedBuild": false,
+    ///  "allowRepeatedMethods": false, "strictOrigins": false}
     /// ```
     ///
     /// `allow` holds 1 to 64 allow items ([`AllowItem::parse`]). `allowImports` is the
     /// import opt-in, false when absent. `secrets` holds at most 16 host secrets, each
     /// with its value ([`SecretValue::new`]) and the allow item of its one origin
-    /// ([`Secret::new`]). `rule` sets the run key key ([`RunKeyRule`]). `keys` gives the
-    /// spelling of each key.
+    /// ([`Secret::new`]). `rule` sets the run key key ([`RunKeyRule`]). `allowMethods`
+    /// is the method grant ([`NetworkPolicy::with_methods`]): 0 to 5 effect method
+    /// names, empty when absent. `repeatedBuild` marks a repeated build and
+    /// `allowRepeatedMethods` is its separate grant
+    /// ([`NetworkPolicy::for_repeated_build`]); the separate grant has no effect without
+    /// the mark. `strictOrigins` is the strict origin option
+    /// ([`NetworkPolicy::with_strict_origins`]). Each of these is false when absent.
+    /// `keys` gives the spelling of each key; a key that a surface does not have is
+    /// unknown there.
     ///
     /// # Errors
     /// `mds::invalid_options` for an unknown key, a missing key or a value that a rule
     /// refuses. The message names the field path, such as `network.allow[2]` or
     /// `network.secrets.NAME.origin`, with a secret name wire-escaped. It never shows a
-    /// secret value, an allow item or the run key.
+    /// secret value, an allow item, a method name or the run key.
     #[must_use = "a network option can be refused"]
     pub fn from_json(json: &Json, keys: NetworkKeys, rule: RunKeyRule) -> Result<Self, MdsError> {
         let fields = object(json, NETWORK)?;
@@ -360,18 +390,15 @@ impl NetworkOptions {
         if matches!(rule, RunKeyRule::Required) {
             known.push(keys.run_key);
         }
+        known.push(keys.allow_methods);
+        known.extend(keys.repeated_build);
+        known.extend(keys.allow_repeated_methods);
+        known.push(keys.strict_origins);
         known_keys(fields, NETWORK, &known)?;
 
         let allow_path = format!("{NETWORK}.{}", keys.allow);
         let items = allow_items(required(fields, NETWORK, keys.allow)?, &allow_path)?;
-        let imports = match fields.get(keys.allow_imports) {
-            None => false,
-            Some(Json::Bool(allow)) => *allow,
-            Some(other) => {
-                let path = format!("{NETWORK}.{}", keys.allow_imports);
-                return Err(type_error(&path, "a boolean", other));
-            }
-        };
+        let imports = flag(fields, Some(keys.allow_imports))?;
         let mut policy = NetworkPolicy::new(items)
             .map_err(|error| invalid(format!("{allow_path}: {error}")))?
             .with_imports(imports);
@@ -379,6 +406,17 @@ impl NetworkOptions {
             let path = format!("{NETWORK}.{}", keys.secrets);
             policy = with_secrets(policy, secrets, keys, &path)?;
         }
+        if let Some(methods) = fields.get(keys.allow_methods) {
+            let path = format!("{NETWORK}.{}", keys.allow_methods);
+            policy = policy
+                .with_methods(method_names(methods, &path)?)
+                .map_err(|error| invalid(format!("{path}: {error}")))?;
+        }
+        let repeated_methods = flag(fields, keys.allow_repeated_methods)?;
+        if flag(fields, keys.repeated_build)? {
+            policy = policy.for_repeated_build(repeated_methods);
+        }
+        policy = policy.with_strict_origins(flag(fields, Some(keys.strict_origins))?);
         let run_key = match rule {
             RunKeyRule::Required => {
                 let path = format!("{NETWORK}.{}", keys.run_key);
@@ -430,6 +468,41 @@ fn allow_items(json: &Json, path: &str) -> Result<Vec<AllowItem>, MdsError> {
             AllowItem::parse(text).map_err(|error| invalid(format!("{at}: {error}")))
         })
         .collect()
+}
+
+/// The effect methods of `json`, an array of at most 5 method names. The length check
+/// binds first, then each name; the grant rules come after, in
+/// [`NetworkPolicy::with_methods`]. A message never shows a name.
+fn method_names(json: &Json, path: &str) -> Result<Vec<Method>, MdsError> {
+    let list = json
+        .as_array()
+        .ok_or_else(|| type_error(path, "an array", json))?;
+    if list.len() > MAX_ALLOW_METHODS {
+        return Err(invalid(format!("{path}: {}", PolicyError::TooManyMethods)));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let at = format!("{path}[{index}]");
+            let text = item
+                .as_str()
+                .ok_or_else(|| type_error(&at, "a string", item))?;
+            Method::parse(text).ok_or_else(|| invalid(format!("{at}: {GRANT_GRAMMAR}")))
+        })
+        .collect()
+}
+
+/// The boolean of the key `key` of `fields`, false when the key is absent or the surface
+/// has no such key.
+fn flag(fields: &Map<String, Json>, key: Option<&str>) -> Result<bool, MdsError> {
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    match fields.get(key) {
+        None => Ok(false),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(other) => Err(type_error(&format!("{NETWORK}.{key}"), "a boolean", other)),
+    }
 }
 
 /// `policy` with each host secret of `json`, an object of at most 16 secrets.

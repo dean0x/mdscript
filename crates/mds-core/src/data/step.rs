@@ -67,7 +67,7 @@ use super::encode::{self, FieldLabel, Target};
 use super::graph::Node;
 use super::policy::{
     HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, EFFECT_OUTSIDE_ENTRY_MODULE,
-    SENDER_REFUSED,
+    SENDER_METHOD_REFUSED, SENDER_REFUSED,
 };
 use super::request::RunKey;
 use super::request::{identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId};
@@ -156,6 +156,9 @@ pub enum TransportFailure {
     /// The sender refused the origin before any lookup: the origin is not in the allow
     /// list of the sender ([`NetworkPolicy::check_allow_list`]).
     OriginRefused,
+    /// The sender refused the method before any lookup: the method grant of the sender
+    /// does not allow it ([`NetworkPolicy::check_method`]).
+    MethodRefused,
     /// The body is longer than 10 MiB.
     BodyTooLarge,
     /// The status line and the headers are longer than 16 KiB.
@@ -180,6 +183,7 @@ impl TransportFailure {
             TransportFailure::HeadersTooLarge => "the response headers exceed 16384 bytes",
             TransportFailure::AddressRefused => ADDRESS_REFUSED.reason(),
             TransportFailure::OriginRefused => SENDER_REFUSED.reason(),
+            TransportFailure::MethodRefused => SENDER_METHOD_REFUSED.reason(),
         }
     }
 }
@@ -799,6 +803,9 @@ fn follow(
             }
             Response::Failed(TransportFailure::OriginRefused) => {
                 return Err(label.refused(SENDER_REFUSED, None));
+            }
+            Response::Failed(TransportFailure::MethodRefused) => {
+                return Err(label.refused(SENDER_METHOD_REFUSED, None));
             }
             Response::Failed(failure) => return Err(label.network(failure.kind())),
             Response::Http {

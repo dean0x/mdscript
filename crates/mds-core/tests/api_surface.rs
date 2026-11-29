@@ -3285,3 +3285,98 @@ fn wire_form_api_exists() {
         other => assert_eq!(other, mds::RunKeyRule::Refused),
     }
 }
+
+/// #405: the effect method API is reachable from the crate root: the seven methods and
+/// their names, the method grant and its errors, the repeated-build mark with its
+/// separate grant, the narrower method grant, the strict origin option, the method check
+/// of a sender and its failure kind, and the method keys of the network option on each
+/// surface. A match on `Method` needs a wildcard arm, as a new method may be added.
+#[test]
+fn effect_method_api_exists() {
+    for name in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        let method: mds::Method = mds::Method::parse(name).unwrap();
+        assert_eq!(method.as_str(), name);
+        assert_eq!(method.is_effect(), !matches!(name, "GET" | "HEAD"));
+    }
+    assert_eq!(mds::Method::parse("post"), None);
+    match mds::Method::Options {
+        mds::Method::Get | mds::Method::Head => panic!("unexpected method"),
+        mds::Method::Post | mds::Method::Put | mds::Method::Patch | mds::Method::Delete => {
+            panic!("unexpected method")
+        }
+        other => assert_eq!(other.as_str(), "OPTIONS"),
+    }
+
+    type Policy = mds::NetworkPolicy;
+    let grant: fn(Policy, Vec<mds::Method>) -> Result<Policy, mds::PolicyError> =
+        Policy::with_methods;
+    let mark: fn(Policy, bool) -> Policy = Policy::for_repeated_build;
+    let strict: fn(Policy, bool) -> Policy = Policy::with_strict_origins;
+    let narrow: fn(&Policy, Vec<mds::Method>) -> Result<Policy, mds::NarrowError> =
+        Policy::narrow_methods;
+    let check: fn(&Policy, mds::Method) -> Result<(), mds::Refusal> = Policy::check_method;
+
+    let base = || Policy::new(vec![mds::AllowItem::parse("a.example").unwrap()]).unwrap();
+    let six = vec![
+        mds::Method::Post,
+        mds::Method::Put,
+        mds::Method::Patch,
+        mds::Method::Delete,
+        mds::Method::Options,
+        mds::Method::Get,
+    ];
+    for (methods, error) in [
+        (six, mds::PolicyError::TooManyMethods),
+        (
+            vec![mds::Method::Head],
+            mds::PolicyError::MethodNeedsNoGrant,
+        ),
+        (
+            vec![mds::Method::Post, mds::Method::Post],
+            mds::PolicyError::DuplicateMethod,
+        ),
+    ] {
+        assert_eq!(grant(base(), methods).unwrap_err(), error);
+    }
+    let policy = strict(grant(base(), vec![mds::Method::Post]).unwrap(), true);
+    assert!(check(&policy, mds::Method::Post).is_ok());
+    assert!(check(&policy, mds::Method::Get).is_ok());
+    let refusal = check(&policy, mds::Method::Put).unwrap_err();
+    assert_eq!(refusal.layer(), mds::Layer::Method);
+    let refusal = check(&mark(policy.clone(), false), mds::Method::Post).unwrap_err();
+    assert_eq!(refusal.layer(), mds::Layer::RepeatedBuild);
+    assert_eq!(refusal.layer().name(), "repeated-build");
+    assert!(check(&mark(policy.clone(), true), mds::Method::Post).is_ok());
+    assert_eq!(
+        narrow(&policy, vec![mds::Method::Put]).unwrap_err(),
+        mds::NarrowError::MethodNotAllowed { index: 0 }
+    );
+    assert!(narrow(&policy, Vec::new()).is_ok());
+
+    match mds::TransportFailure::MethodRefused {
+        mds::TransportFailure::MethodRefused => {}
+        _ => panic!("unexpected failure kind"),
+    }
+
+    let parse = |option: serde_json::Value, keys| {
+        mds::NetworkOptions::from_json(&option, keys, mds::RunKeyRule::Refused)
+    };
+    let js = parse(
+        serde_json::json!({"allow": ["a.example"], "allowMethods": ["POST"], "repeatedBuild": true, "allowRepeatedMethods": true, "strictOrigins": true}),
+        mds::NetworkKeys::JS,
+    )
+    .unwrap();
+    assert!(js.policy().check_method(mds::Method::Post).is_ok());
+    let python = parse(
+        serde_json::json!({"allow": ["a.example"], "allow_methods": ["POST"], "strict_origins": true}),
+        mds::NetworkKeys::PYTHON,
+    )
+    .unwrap();
+    assert!(python.policy().check_method(mds::Method::Post).is_ok());
+    let err = parse(
+        serde_json::json!({"allow": ["a.example"], "repeated_build": true}),
+        mds::NetworkKeys::PYTHON,
+    )
+    .unwrap_err();
+    assert_eq!(err.serialize().code, "mds::invalid_options");
+}

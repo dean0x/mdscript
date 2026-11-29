@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NetworkKeys,
-    NetworkOptions, NetworkPolicy, Request, Response, RunKey, RunKeyRule, Step, VirtualFs,
+    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, Method,
+    NetworkKeys, NetworkOptions, NetworkPolicy, Request, Response, RunKey, RunKeyRule, Step,
+    VirtualFs,
 };
 
 const MARKER: &str = "marker-from-response";
@@ -285,4 +286,59 @@ fn a_value_error_of_a_response_names_no_key_path() {
     .unwrap_err();
     assert_eq!(err.serialize().code, "mds::data");
     assert!(err.to_string().contains(MARKER), "{err}");
+}
+
+/// An effect method refusal has the fixed help of its check, and its message, `Debug`
+/// and record show the URL as declared, never a runtime value of the URL, checked first.
+/// The method grant check and the repeated-build check each have their own help.
+/// Control: with both grants, the needed request holds the value in its URL.
+#[test]
+fn an_effect_method_refusal_has_the_fixed_help_of_its_check() {
+    let main = "---\ndata:\n  a: {url: 'https://a.example/x/{{id}}', method: POST}\n---\n{{a.n}}\n";
+    let run = |policy: NetworkPolicy| {
+        let fs = VirtualFs::new(HashMap::from([("main.mds".to_owned(), main.to_owned())]));
+        let vars = HashMap::from([("id".to_owned(), mds::Value::from(MARKER))]);
+        let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
+        mds::compile_step_virtual_fs(
+            fs,
+            "main.mds",
+            Some(vars),
+            CompileOptions::default(),
+            &ctx,
+            &FetchState::new(),
+        )
+    };
+    let base = || NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()]).unwrap();
+    let post = || base().with_methods(vec![Method::Post]).unwrap();
+    for (policy, tail, help) in [
+        (
+            base(),
+            "method: the method is not in the method grant of the host",
+            "allow the method with the method grant of the host, in a request of the entry module",
+        ),
+        (
+            post().for_repeated_build(false),
+            "repeated-build: an effect method in a repeated build needs its separate grant",
+            "a build that compiles again sends an effect method only with the separate grant of the host for repeated builds",
+        ),
+    ] {
+        let err = run(policy).unwrap_err();
+        let sinks = [err.to_string(), format!("{err:?}"), record(&err)];
+        for sink in &sinks {
+            assert!(!sink.contains(MARKER), "an effect refusal shows no URL value");
+        }
+        let serialized = err.serialize();
+        assert_eq!(serialized.code, "mds::network_denied");
+        assert_eq!(
+            serialized.message,
+            format!(
+                r#"network access denied for data entries: "main.mds", entry "a", URL "https://a.example/x/{{{{id}}}}", origin "https://a.example": {tail}"#
+            )
+        );
+        assert_eq!(serialized.help.as_deref(), Some(help));
+    }
+    let Ok(Step::Need(requests)) = run(post().for_repeated_build(true)) else {
+        panic!("expected one needed request");
+    };
+    assert_eq!(requests[0].url().path(), format!("/x/{MARKER}"));
 }

@@ -583,3 +583,33 @@ fn an_effect_method_in_an_imported_module_is_refused() {
     let result = done(step_files(&[("main.mds", EFFECT_MODULE)], replay(), &ctx));
     assert_eq!(result.into_markdown().unwrap(), "replayed\n");
 }
+
+/// An answer that the sender refused for its own method grant gives the policy code at
+/// the method check, with the help of that check. Control: a 200 answer to the same
+/// request completes.
+#[test]
+fn a_method_refused_answer_is_denied_at_the_method_layer() {
+    let ctx = effect_context();
+    let requests = need(step(EFFECT_MODULE, &ctx, &FetchState::new()));
+    let refused = FetchState::new()
+        .with_response(
+            requests[0].id(),
+            Response::failed(TransportFailure::MethodRefused),
+        )
+        .unwrap();
+    let err = step(EFFECT_MODULE, &ctx, &refused).unwrap_err();
+    assert_eq!(code(&err), "mds::network_denied", "{err}");
+    assert_eq!(
+        err.to_string(),
+        r#"network access denied for data entries: "main.mds", entry "a", URL "https://a.example/write", origin "https://a.example": method: the sender refuses a method that its own grant does not allow"#
+    );
+    assert_eq!(
+        err.serialize().help.as_deref(),
+        Some(
+            "allow the method with the method grant of the host, in a request of the entry module"
+        )
+    );
+
+    let result = done(step(EFFECT_MODULE, &ctx, &answered(&requests, r#""sent""#)));
+    assert_eq!(result.into_markdown().unwrap(), "sent\n");
+}
