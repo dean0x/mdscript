@@ -1377,11 +1377,15 @@ The strict URL parser then reads the expanded URL. A request carries the method,
 the Rust sender of `mds-fetch` (the CLI, napi and Python) and the JS sender of `@mdscript/mds`
 (the browser `fetch` sender and the Node sender). A browser can drop or replace the
 `User-Agent` header. The Rust sender and the Node sender also add `Accept-Encoding: identity`.
-The `fetch` sender leaves that header to the platform ("Known limits" below). Tests:
-`a_request_sends_the_fixed_and_the_declared_headers` in `crates/mds-fetch/tests/plain.rs`, and
-'TP-91 (node): no cookie and no referer go out, …' and 'TP-91 (fetch): no cookie and no referer
-go out, …' in `packages/mds/__test__/net-transport.spec.mjs` for the `Accept` and
-`Accept-Encoding` values of the JS senders.
+The `fetch` sender leaves that header to the platform ("Known limits" below). The JS sender gets
+the `User-Agent` text from the WASM `netLimits` (`net_limits_are_the_core_constants` in
+`crates/mds-wasm/tests/web.rs`). Tests: `a_request_sends_the_fixed_and_the_declared_headers` in
+`crates/mds-fetch/tests/plain.rs`; in `packages/mds/__test__/net-transport.spec.mjs`, 'TP-91
+(node): the listener gets the user agent mds-fetch and the version of the release' and 'TP-91
+(fetch): fetch gets the user agent mds-fetch and the version of the release' for the
+`User-Agent` value of the JS senders, and 'TP-91 (node): no cookie and no referer go out, …' and
+'TP-91 (fetch): no cookie and no referer go out, …' for their `Accept` and `Accept-Encoding`
+values.
 
 A request cannot set the headers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`,
 `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer` and `Upgrade`, in any letter case and in any
