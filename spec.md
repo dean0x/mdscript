@@ -1475,12 +1475,14 @@ and `compile_step_str`. Each takes the arguments of its compile function plus a 
   did not request fails with `mds::invalid_options` (§5).
 - A host gives a failure as a fixed `TransportFailure` kind. `AddressRefused` fails with
   `mds::network_denied` (`transport-address`), `OriginRefused` with `mds::network_denied`
-  (`allow-list`, "Network access" above), and each other kind with `mds::network`. A binding
-  gives the same code, message and help for each kind ('AC-38: each failure kind of a planted
-  state gives the code, the message and the help of the core' in
+  (`allow-list`, "Network access" above), and each other kind with `mds::network`. napi and
+  Python give the same code, message and help for each kind ('AC-38: each failure kind of a
+  planted state gives the code, the message and the help of the core' in
   `crates/mds-napi/__test__/net.spec.mjs`,
   `test_ac38_each_failure_kind_of_a_planted_state_gives_the_error_of_the_core` in
-  `crates/mds-python/tests/test_net.py`).
+  `crates/mds-python/tests/test_net.py`). WASM and `@mdscript/mds` use the same core mapping
+  by design, and 'TP-119 (JS part)' in `packages/mds/__test__/net.spec.mjs` checks two kinds
+  there.
 - `CompileResult.remote_inputs` lists each bound URL entry as its module, entry, URL as declared
   and origin, never the expanded URL. `dependencies` never lists a URL. The canonical JSON writes
   `remoteInputs` only when the list is not empty, with each field WIRE-escaped (§7.5).
@@ -1609,9 +1611,11 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   napi, WASM and `@mdscript/mds` (64 lower-case hex digits), and `run_key` in Python. The ID of
   a secret request depends on it ("Request identity" above). The loop drivers (`compileAsync`,
   `compileFile` with `network`, and Python `network=`) make a new random run key for each call
-  and keep it for each step of that call. A manual start and resume caller of a step function
-  must keep the same run key for every step of one compile. With another key, the ID of each
-  secret request changes (`the_run_key_changes_only_secret_request_ids` in
+  and keep it for each step of that call ('TP-89 (JS part, …)' in
+  `packages/mds/__test__/net.spec.mjs` for the JS drivers). The Python driver also makes a new
+  key for each call, by design; no test checks this. A manual start and resume caller of a step
+  function must keep the same run key for every step of one compile. With another key, the ID
+  of each secret request changes (`the_run_key_changes_only_secret_request_ids` in
   `crates/mds-core/src/data/request_tests.rs`), so a response of the state under the old ID is a
   response that the compile did not request (`mds::invalid_options`,
   `a_response_that_the_compile_did_not_request_fails` in `step_tests.rs`). The run key is
@@ -1625,8 +1629,8 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   `test_the_run_key_is_absent_from_the_message_of_a_bad_run_key_and_of_a_refused_option` and
   `test_tp89_python_part_no_request_result_or_error_shows_a_secret_value_or_the_run_key` in
   `test_net.py`, and 'TP-89 (JS part, native)' and 'TP-89 (JS part, wasm)' in
-  `packages/mds/__test__/net.spec.mjs`. The JS tests also show that each loop call makes one new
-  key.
+  `packages/mds/__test__/net.spec.mjs`. The JS tests also show that each JS loop call makes one
+  new key.
 - **Request objects.** A JS request (the napi `NetRequest`, and each request of the WASM backend
   of `@mdscript/mds`) gives the fields `id`, `method`, `template` and `origin`. `url` (the
   expanded URL) and `headers` are not enumerable. `toJSON()` gives the template form
@@ -1687,17 +1691,20 @@ first send. The driver reads its limits from `netLimits()` of the backend and se
 groups of at most 8, with the body share of §4.1 "Network limits" ('TP-123: the driver limits
 equal the core constants, and a body past a share below the cap fails with the body total' and
 'TP-123: a group of parallel sends shares the body bytes left, and each group goes in request
-order' in `packages/mds/__test__/net-transport.spec.mjs`). The native backend sends each round
-with the napi `send`. The WASM backend sends with the JS sender below. `compileAsync` keeps the
-event loop free while it waits ('TP-93 (JS part): a sync compile of an HTTP entry fails
-network_denied with no connection, and a timer runs while compileAsync waits' in
-`packages/mds/__test__/net.spec.mjs`).
+order' in `packages/mds/__test__/net-transport.spec.mjs`). The first TP-123 test checks the
+limit values of the round cap and the deadline. No test runs the round cap or checks the start
+of the deadline yet. The native backend sends each round with the napi `send`. The WASM backend
+sends with the JS sender below. `compileAsync` keeps the event loop free while it waits
+('TP-93 (JS part): a sync compile of an HTTP entry fails network_denied with no connection, and
+a timer runs while compileAsync waits' in `packages/mds/__test__/net.spec.mjs`).
 
-**JS sender.** The JS sender of the WASM backend keeps no network rule of its own. Before a send,
-it asks the core (the WASM `checkNetwork`) about the origin of the request and about the origin of
-each secret of the request. A refusal answers the request with `origin-refused` and opens no
-connection ('AC-35: the sender fills a secret header for the origin of its secret only, and a
-missing or other secret sends nothing' in `packages/mds/__test__/net-transport.spec.mjs`). A URL
+**JS sender.** The JS sender of the WASM backend keeps no network rule of its own, by design.
+Before a send, it asks the core (the WASM `checkNetwork`) about the origin of the request and
+about the origin of each secret of the request. A refusal answers the request with
+`origin-refused` and opens no connection ('AC-35: the sender fills a secret header for the origin
+of its secret only, and a missing or other secret sends nothing' in
+`packages/mds/__test__/net-transport.spec.mjs` for a secret, and 'TP-110 (fetch)' and
+'TP-110 (node)' in the same file for the origin of the request). A URL
 that the WHATWG parser of the platform does not read as the origin of the request answers
 `protocol` ('AC-35: a request whose URL does not parse to its origin is not sent' in the same
 file). Each platform error becomes a failure kind, never text. The sender
@@ -1709,11 +1716,12 @@ has two transports:
   the cap. An opaque answer fails with `protocol`, and its body is not read ('TP-91 (fetch): no
   cookie and no referer go out, …', 'TP-91 (fetch): an opaque answer fails with protocol and its
   body is not read' and 'TP-123 (fetch)' in `packages/mds/__test__/net-transport.spec.mjs`). The tests run this sender under the Node
-  `fetch`; no test runs a real browser.
+  `fetch`; no test runs a real browser. No test checks the `cache` and `mode` options yet.
 - **Node entry with the WASM backend: `node:https`**, or `node:http` for an `http://host:port`
   item. Each request has a new agent with no kept connection, no environment proxy, the Node
-  bundled root certificates, TLS 1.2 or later and the response header cap of the core. The sender
-  looks up a name once for each request. Each address of the answer passes the core address
+  bundled root certificates, TLS 1.2 or later and the response header cap of the core. No test
+  checks the kept connection, the TLS version or the header cap yet. The sender looks up a name
+  once for each request. Each address of the answer passes the core address
   check ("Network access" above), and the connection goes to the first address only. An IP host
   gets no lookup: the core checks the address itself. A 3xx answer goes to the core as it came,
   so the hop checks of "Redirects" run. Tests: 'TP-92: each refused address of the injected lookup

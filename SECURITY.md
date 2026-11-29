@@ -123,14 +123,16 @@ input. The compiler enforces several defense-in-depth controls:
     (Python `allow_imports`) refuses the requests that it does not allow (the TP-99 and TP-121
     tests of spec §4.12 "Binding hosts").
   - The fetch state of the step API holds responses only, keyed by request ID. Each other key
-    and form fails with `mds::invalid_options`, and each step runs every check again. A message
+    and form fails with `mds::invalid_options`, and each step runs every check again
+    (`every_resume_runs_every_check_again` in `crates/mds-core/tests/data_step.rs`). A message
     of the JSON forms names the field, never a value, a request ID or the run key (spec §4.12
     "JSON forms of the step API").
-  - The run key of a step compile is sensitive. The loop drivers make a new random key for each
-    call. The bindings put the key in no message, result, request list, JSON form or `toJSON`,
-    `inspect` or `repr` output. A caller of a step function must keep one random key for each
-    compile and must also keep it out of logs, messages and outputs (the run key tests of spec
-    §4.12 "Binding hosts").
+  - The run key of a step compile is sensitive. The JS loop drivers make a new random key for
+    each call ('TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`). The Python driver
+    also makes a new key for each call, by design; no test checks this. The bindings put the
+    key in no message, result, request list, JSON form or `toJSON`, `inspect` or `repr` output.
+    A caller of a step function must keep one random key for each compile and must also keep
+    it out of logs, messages and outputs (the run key tests of spec §4.12 "Binding hosts").
   - A request object of a binding shows its template form only (`id`, `method`, `template`,
     `origin`) in `JSON.stringify`, the `@mdscript/mds` `util.inspect` and Python `repr`. The
     expanded URL and the headers are for the sender only. No request object holds a secret
@@ -145,10 +147,11 @@ input. The compiler enforces several defense-in-depth controls:
     ('TP-110 (fetch)' and 'TP-110 (node)', which spec §4.12 "Network access", "Sender allow
     list", lists). The browser `fetch` sender sends no credentials, uses no cache, sends no
     referrer and follows no redirect (the tests that spec §4.12 "JS sender", "Browser entry",
-    lists). The Node sender with the WASM backend looks up a name once, checks each address
-    with the core before it connects, follows no redirect, ignores the proxy environment
-    variables and keeps no connection (the tests that spec §4.12 "JS sender", "Node entry",
-    lists).
+    lists). No test checks the `cache` and `mode` options yet. The Node sender with the WASM
+    backend looks up a name once, checks each address with the core before it connects,
+    follows no redirect, ignores the proxy environment variables and keeps no connection (the
+    tests that spec §4.12 "JS sender", "Node entry", lists). No test checks the kept
+    connection, the TLS version or the header cap of the Node sender yet.
   - **Residual:** in a browser, the JS sender checks no address, and a secret in a browser
     compile is visible to the user of the page. The Node sender uses the Node bundled root
     certificates, not the Mozilla list of the Rust sender. The bindings have no TLS root
