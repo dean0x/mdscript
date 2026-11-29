@@ -88,8 +88,8 @@ input. The compiler enforces several defense-in-depth controls:
   `mds::network_denied`. `mds watch`, `mds check`, `mds lint`, `mds fmt` and each binding call
   with no `network` option send no request (the TP-84 tests that spec §4.12 "Replay and network
   access" lists). The `network` section of `mds.json` can only narrow the flags, and it can never
-  open the network (`crates/mds-cli/tests/cli_net.rs`). A binding reads no `mds.json` file: its
-  `network` option is the whole grant.
+  open the network (`crates/mds-cli/tests/cli_net.rs`). By design, a binding has no code that
+  reads a `mds.json` file, and no test checks this: its `network` option is the whole grant.
   - Each allow item names one exact origin: scheme, host and port, with no wildcard. An `http`
     origin needs an `http://host:port` item. A URL entry of an imported module or an
     `@extends` base needs `--allow-net-imports`. A request cannot set the `Host` header or a
@@ -141,11 +141,14 @@ input. The compiler enforces several defense-in-depth controls:
     and sends nothing" in `crates/mds-napi/__test__/net.spec.mjs`). It runs on its own pool
     of at most 8 threads with at most 256 waiting rounds, and a round past its deadline opens
     no connection (spec §4.12 "Binding hosts", "napi `send`").
-  - The JS sender of `@mdscript/mds` asks the core about each origin before it sends. The
-    browser `fetch` sender sends no credentials, uses no cache, sends no referrer and follows
-    no redirect. The Node sender with the WASM backend looks up a name once, checks each
-    address with the core before it connects, follows no redirect, ignores the proxy
-    environment variables and keeps no connection (spec §4.12 "JS sender").
+  - The JS sender of `@mdscript/mds` asks the core about each origin before it sends
+    ('TP-110 (fetch)' and 'TP-110 (node)', which spec §4.12 "Network access", "Sender allow
+    list", lists). The browser `fetch` sender sends no credentials, uses no cache, sends no
+    referrer and follows no redirect (the tests that spec §4.12 "JS sender", "Browser entry",
+    lists). The Node sender with the WASM backend looks up a name once, checks each address
+    with the core before it connects, follows no redirect, ignores the proxy environment
+    variables and keeps no connection (the tests that spec §4.12 "JS sender", "Node entry",
+    lists).
   - **Residual:** in a browser, the JS sender checks no address, and a secret in a browser
     compile is visible to the user of the page. The Node sender uses the Node bundled root
     certificates, not the Mozilla list of the Rust sender. The bindings have no TLS root

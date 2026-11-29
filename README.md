@@ -452,7 +452,7 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/webpack-loader`](packages/webpack-loader/README.md) | Webpack | ^5 |
 | [`@mdscript/rspack-loader`](packages/rspack-loader/README.md) | Rspack | ^1 |
 
-All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent. See each package README for configuration details.
+All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). See each package README for configuration details.
 
 TypeScript module declarations (`.mds` → `string | MdsMessage[]`) are provided by `@mdscript/bundler-utils/mds`. The kind is intrinsic to the template content: Markdown templates produce a `string`; templates with `@message` blocks produce an `MdsMessage[]`.
 
@@ -506,14 +506,20 @@ try {
 ### URL data entries in the libraries
 
 The `network` option is the network grant of a library call. Without it, nothing is sent, and a
-URL data entry with no runtime value fails with `mds::network_denied`. The core checks the
-option, each request and each response. The option can only narrow what a compile sends.
+URL data entry with no runtime value fails with `mds::network_denied` (the TP-84 tests that spec
+§4.12 "Replay and network access" lists). The core checks the option (the tests that spec §4.12
+"JSON forms of the step API", "Network option", lists). It checks each request and each response
+(the tests that spec §4.12 "Network access" lists). The option opens the network to the origins
+of its `allow` list, and `allowImports` opens it to a URL entry of an imported module (the tests
+that spec §4.12 "Network access", "Allow list" and "Import opt-in", list). A smaller `allow` list
+or `allowImports: false` narrows it (the TP-99 and TP-121 tests that spec §4.12 "Binding hosts"
+lists).
 
 | Key (JS) | Key (Python) | Value |
 |----------|--------------|-------|
 | `allow` | `allow` | 1 to 64 allow items, such as `api.example` or `http://127.0.0.1:8080`. Required |
 | `allowImports` | `allow_imports` | The opt-in for a URL entry of an imported module or an `@extends` base. `false` when absent |
-| `secrets` | `secrets` | At most 16 host secrets: `{ NAME: { value, origin } }`. A value goes only into a secret header of a request to its one `https` origin |
+| `secrets` | `secrets` | At most 16 host secrets: `{ NAME: { value, origin } }`. A value goes only into a secret header of a request to its one `https` origin (the tests that spec §4.12 "Network access", "Secrets", lists) |
 | `runKey` | `run_key` | The step functions only: 64 lower-case hex digits |
 
 | Surface | The library sends the requests | Your code sends the requests |

@@ -115,16 +115,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`Driver`, `send_round`, `body_share`, `add_group`). `mds-cli`, the napi addon and the Python
   extension depend on it. `mds-core` and the WASM build depend on no network crate.
 - The `network` option of the bindings (#405): napi, WASM, Python, `@mdscript/mds` and the
-  bundler plugins send the requests of URL entries only with it. Its keys are `allow` (1 to 64
-  allow items), `allowImports` (Python `allow_imports`) and `secrets` (at most 16). A smaller
-  `allow` list or `allowImports: false` narrows the grant on each surface. A bad option fails
-  with `mds::invalid_options` before any read or send, and its message names the field, never
-  a value. See spec §4.12 "Binding hosts".
+  bundler plugins send the requests of URL entries only with it (the TP-84 tests that spec
+  §4.12 "Replay and network access" lists). Its keys are `allow` (1 to 64 allow items),
+  `allowImports` (Python `allow_imports`) and `secrets` (at most 16). A smaller `allow` list or
+  `allowImports: false` narrows the grant on each surface (the TP-99 and TP-121 tests that spec
+  §4.12 "Binding hosts" lists). A bad option fails with `mds::invalid_options` before any read
+  or send, and its message names the field, never a value (the tests that spec §4.12 "Binding
+  hosts", "Option errors", and §4.12 "JSON forms of the step API", "Network option", list).
 - `@mdscript/mds`: `compileAsync(source, options)` on the Node and browser entries, and
   `compileFile(path, { network })` on Node, send the requests and compile again until the
   result is done. `compileStep(source, options, state)` runs one step compile for code that
   sends the requests itself. A request object shows its template form only in
-  `JSON.stringify` and `util.inspect`. On the WASM backend, the requests go through `fetch` in a
+  `JSON.stringify` and `util.inspect` (the tests that spec §4.12 "Binding hosts", "Request
+  objects", lists). On the WASM backend, the requests go through `fetch` in a
   browser and through `node:https` on Node. In a browser, the server must allow CORS, a
   redirect fails, and a secret in the compile is visible to the user of the page.
 - napi: `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` and the class
@@ -135,13 +138,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the whole request loop), `compile_step`, and the classes `Step`, `Request` and
   `RequestHeader`. A source build now needs a C compiler.
 - Bundler plugins: the `network` option, which the plugin gives to `compileFile`. The
-  `metadata` and the dependencies of a module hold no URL and no secret name.
+  `metadata` and the dependencies of a module hold no URL and no secret name ('TP-120 (native)'
+  and 'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
 - The step functions take the run key in the network option: `network.runKey` (JS, 64
   lower-case hex digits) and `run_key` (Python). Keep one random run key for every step of one
   compile, and never log it or show it. The loop drivers make their own key for each call.
 - One JSON form of the fetch state for every surface: `{"responses": {<request ID>:
   <response>}}`, with each body as base64 text. Each other key fails with
-  `mds::invalid_options`, and each step runs every check again.
+  `mds::invalid_options` (the tests that spec §4.12 "JSON forms of the step API", "Fetch state",
+  lists), and each step runs every check again (`every_resume_runs_every_check_again` in
+  `crates/mds-core/tests/data_step.rs`).
 - Rust API: `NetworkPolicy::check_allow_list`, `TransportFailure::OriginRefused`,
   `FetchState::from_json` and `FetchState::to_json`, `Step::to_canonical_json`,
   `NetworkOptions`, `NetworkKeys`, `RunKeyRule`, `RunKey::parse_hex`, `CheckedUrl::parse` and
@@ -160,9 +166,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The core sets the request method; headers that change it are refused. A request map cannot
   set `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`, with the same error (#405).
 - The native sender checks the origin of each request against its own allow list before the
-  name lookup and the connection. A sender with a narrower allow list than the step opens no
+  name lookup and the connection
+  (`a_narrower_sender_refuses_the_origin_before_any_lookup_or_connection` in
+  `crates/mds-fetch/tests/plain.rs`). A sender with a narrower allow list than the step opens no
   connection for a refused origin, and the step fails with `mds::network_denied` at
-  `allow-list` (#405).
+  `allow-list` (#405; the tests that spec §4.12 "Network access", "Sender allow list", lists).
 
 ### Fixed
 
