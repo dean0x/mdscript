@@ -30,6 +30,9 @@ const STATE: &str = "the fetch state";
 const RESPONSE: &str = "a fetch state response";
 /// The lowest and the highest status of a response in the state form.
 const STATUS_RANGE: std::ops::RangeInclusive<u64> = 100..=599;
+// The status text of `parse_response` names these two numbers. A range change stops the
+// build until the text changes too.
+const _: () = assert!(*STATUS_RANGE.start() == 100 && *STATUS_RANGE.end() == 599);
 
 /// The failure kinds of the state form, in the order of their names in a message.
 const FAILURES: [TransportFailure; 8] = [
@@ -138,30 +141,28 @@ pub(super) fn parse_response(json: &Json, body_bytes_left: usize) -> Result<Resp
         .filter(|status| STATUS_RANGE.contains(status))
         .and_then(|status| u16::try_from(status).ok())
         .ok_or_else(|| {
-            invalid(format!(
-                "{RESPONSE} status must be an integer from {} to {}",
-                STATUS_RANGE.start(),
-                STATUS_RANGE.end()
-            ))
+            MdsError::invalid_options(
+                "a fetch state response status must be an integer from 100 to 599",
+            )
         })?;
     let headers = required(fields, RESPONSE, "headers")?;
     let headers = headers
         .as_array()
-        .ok_or_else(|| type_error(&format!("{RESPONSE} headers"), "an array", headers))?
+        .ok_or_else(|| type_error("a fetch state response headers", "an array", headers))?
         .iter()
         .map(parse_header)
         .collect::<Result<Vec<_>, _>>()?;
     let body = required(fields, RESPONSE, "body")?;
     let body = body
         .as_str()
-        .ok_or_else(|| type_error(&format!("{RESPONSE} body"), "a string", body))?;
+        .ok_or_else(|| type_error("a fetch state response body", "a string", body))?;
     if decoded_len(body) > body_bytes_left {
         return Err(MdsError::response_bodies_exceeded());
     }
     let body = decode(body).ok_or_else(|| {
-        invalid(format!(
-            "{RESPONSE} body must be RFC 4648 base64 text with padding"
-        ))
+        MdsError::invalid_options(
+            "a fetch state response body must be RFC 4648 base64 text with padding",
+        )
     })?;
     Ok(Response::http(status, headers, body))
 }
@@ -170,18 +171,18 @@ pub(super) fn parse_response(json: &Json, body_bytes_left: usize) -> Result<Resp
 /// U+0000 to U+00FF for each byte.
 fn parse_header(json: &Json) -> Result<(String, Vec<u8>), MdsError> {
     let Some([Json::String(name), Json::String(value)]) = json.as_array().map(Vec::as_slice) else {
-        return Err(invalid(format!(
-            "{RESPONSE} header must be an array of two strings"
-        )));
+        return Err(MdsError::invalid_options(
+            "a fetch state response header must be an array of two strings",
+        ));
     };
     let bytes = value
         .chars()
         .map(|ch| u8::try_from(u32::from(ch)).ok())
         .collect::<Option<Vec<u8>>>()
         .ok_or_else(|| {
-            invalid(format!(
-                "{RESPONSE} header value must have characters from U+0000 to U+00FF only"
-            ))
+            MdsError::invalid_options(
+                "a fetch state response header value must have characters from U+0000 to U+00FF only",
+            )
         })?;
     Ok((name.clone(), bytes))
 }
