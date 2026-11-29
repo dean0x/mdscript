@@ -1602,7 +1602,9 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   ('TP-116 (JS part)' in `packages/mds/__test__/net.spec.mjs`, 'TP-116 (napi part)' in
   `crates/mds-napi/__test__/net.spec.mjs`,
   `test_tp116_python_part_start_and_resume_give_equal_requests_and_the_driver_output` in
-  `test_net.py`).
+  `test_net.py`, and in the Rust core
+  `a_two_level_template_gives_equal_requests_and_output_through_start_and_resume` in
+  `crates/mds-core/tests/data_step.rs`).
 - **Run key.** The step functions take the run key in the network option: `network.runKey` on
   napi, WASM and `@mdscript/mds` (64 lower-case hex digits), and `run_key` in Python. The ID of
   a secret request depends on it ("Request identity" above). The loop drivers (`compileAsync`,
