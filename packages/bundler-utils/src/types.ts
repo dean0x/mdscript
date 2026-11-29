@@ -1,3 +1,5 @@
+import type { NetworkOptions } from '@mdscript/mds';
+
 /**
  * Minimal interface for the MDS compiler API required by bundler plugins.
  * Both the native Node.js backend and the WASM backend satisfy this interface.
@@ -14,7 +16,10 @@
  */
 export interface MdsApi {
   /** Compile a file at the given absolute path and return the compiled output. */
-  compileFile(path: string, options?: { vars?: Record<string, unknown> | undefined }): Promise<CompileResult>;
+  compileFile(
+    path: string,
+    options?: { vars?: Record<string, unknown> | undefined; network?: NetworkOptions | undefined },
+  ): Promise<CompileResult>;
   /** Initialize the compiler backend. Must be awaited before calling compileFile. */
   init(): Promise<void>;
 }
@@ -84,6 +89,13 @@ export interface TransformResult {
 export interface MdsPluginOptions {
   /** Runtime variables made available for interpolation in .mds templates. */
   vars?: Record<string, unknown> | undefined;
+  /**
+   * The network grant of each compile. With it, the URL data entries of a template are
+   * sent to the origins that it allows. With no option, nothing is sent, and a URL data
+   * entry with no runtime value fails with `mds::network_denied`. The `metadata` export
+   * and the watched files never show a URL or a secret name.
+   */
+  network?: NetworkOptions | undefined;
 }
 
 /**

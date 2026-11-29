@@ -52,6 +52,24 @@ export function safeJsonForJs(value: unknown): string {
   return JSON.stringify(value).replace(SAFE_JSON_RE, (ch) => SAFE_JSON_MAP[ch] ?? ch);
 }
 
+type CompileFileOptions = NonNullable<Parameters<MdsApi['compileFile']>[1]>;
+
+/**
+ * The options of each {@link MdsApi.compileFile} call: `vars` and `network`, each only
+ * when the plugin options set it. A `network` value other than `undefined` goes to
+ * `compileFile` as given, because `compileFile` checks it. With neither key, the call
+ * gets no options.
+ */
+function compileFileOptions(options: MdsPluginOptions | undefined): CompileFileOptions | undefined {
+  if (options == null) return undefined;
+  const { vars, network } = options;
+  if (vars === undefined && network === undefined) return undefined;
+  return {
+    ...(vars !== undefined ? { vars } : {}),
+    ...(network !== undefined ? { network } : {}),
+  };
+}
+
 /**
  * Create a transformer object that bundler plugins (Vite, Rollup, Webpack) use
  * to decide which module IDs to handle and to perform the actual compilation.
@@ -61,8 +79,9 @@ export function safeJsonForJs(value: unknown): string {
  *
  * @param mds - The MDS compiler API (satisfies {@link MdsApi}).  Pass the result
  *   of `import('@mdscript/mds')` or a compatible test double.
- * @param options - Optional plugin options.  `options.vars` are forwarded to
- *   every {@link MdsApi.compileFile} call as runtime template variables.
+ * @param options - Optional plugin options.  `options.vars` (the runtime template
+ *   variables) and `options.network` (the network grant) go to every
+ *   {@link MdsApi.compileFile} call.
  * @returns An object with two methods:
  *   - `shouldTransform(id)` — returns `true` when `id` refers to an `.mds` file.
  *   - `transform(id)` — compiles the file and returns the generated JS module source.
@@ -81,10 +100,7 @@ export function createMdsTransformer(mds: MdsApi, options?: MdsPluginOptions): {
       // id is trusted — sourced from the bundler's module resolution pipeline.
       // Callers (vite-plugin, rollup-plugin, webpack-loader) are responsible for
       // stripping query/hash before calling transform().
-      const result = await mds.compileFile(
-        id,
-        options?.vars !== undefined ? { vars: options.vars } : undefined,
-      );
+      const result = await mds.compileFile(id, compileFileOptions(options));
 
       // Branch on the intrinsic kind to emit the correct default export.
       // kind='markdown' → export default "<escaped string>"
@@ -119,6 +135,8 @@ export function createMdsTransformer(mds: MdsApi, options?: MdsPluginOptions): {
       // - The emitted `metadata` literal lands in production bundles — an
       //   absolute host path there is an information leak, so it carries
       //   project-root-relative POSIX paths instead.
+      // The `remoteInputs` of a result (URL templates and origins) go into neither
+      // form: the literal holds the warnings and the local file dependencies only.
       const root = findProjectRoot(dirname(id));
       const absoluteDeps = result.dependencies.map((dep) => toAbsoluteDependency(root, dep));
       const metadataDeps = absoluteDeps.map((dep) => toRootRelativePosix(root, dep));
