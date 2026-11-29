@@ -53,8 +53,10 @@ pub(super) fn build_directory_mode(
         flag_embed_sources,
     );
     warn_build_flags(&flags, false, quiet);
-    // One network grant for the whole run: its request count covers every file.
-    let net = NetRun::from_flags(&net, dir_config.as_ref())?;
+    // One network grant for the whole run: its request count covers every file. The run
+    // compiles more than one template, so it is a repeated build: an effect method needs
+    // the separate grant, and the one driver sends an unchanged effect request once.
+    let net = NetRun::from_flags(&net, dir_config.as_ref(), true)?;
 
     let write = WriteFlags {
         quiet,

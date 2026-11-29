@@ -5,7 +5,13 @@
 //! With no `--allow-net` the network stays off: each compile is a plain compile, and a
 //! URL entry with no runtime value fails with `mds::network_denied`, whatever `mds.json`
 //! holds. `mds watch`, `mds check`, `mds lint` and `mds fmt` have no network flags and
-//! never send.
+//! never send. `mds watch` keeps the network off, so it never sends an effect request.
+//!
+//! An effect method (each method other than GET and HEAD) needs `--allow-methods`. A
+//! directory build is a repeated build: it compiles more than one template, so an
+//! effect method there needs `--allow-repeated-methods` too, and the one driver of the
+//! run sends an unchanged effect request once. `mds.json` can not change the method
+//! grant, the separate grant or `--strict-origins`: its narrowing keeps all three.
 //!
 //! This module and the driver print nothing. Each refusal is an `MdsError` that names a
 //! flag, a field, a file or a limit, never a secret value; the core builds every message
@@ -16,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, MdsError, NarrowError, NativeFs, NetworkPolicy,
-    Secret, SecretValue, Value,
+    AllowItem, CompileOptions, CompileResult, MdsError, Method, NarrowError, NativeFs,
+    NetworkPolicy, Secret, SecretValue, Value,
 };
 use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
@@ -38,7 +44,18 @@ pub(crate) struct NetFlags {
     pub(crate) secrets: Vec<String>,
     /// `--tls-root`: PEM files of extra trust roots.
     pub(crate) tls_roots: Vec<PathBuf>,
+    /// `--allow-methods`: the effect methods of the method grant, as typed.
+    pub(crate) methods: Vec<String>,
+    /// `--allow-repeated-methods`: the separate grant of effect methods in a directory
+    /// build.
+    pub(crate) repeated_methods: bool,
+    /// `--strict-origins`: the strict origin option.
+    pub(crate) strict_origins: bool,
 }
+
+/// The text of a `--allow-methods` item that is not an effect method name. The names
+/// are the effect methods of `mds::Method` (`method_grammar_names_each_effect_method`).
+const METHOD_GRAMMAR: &str = "expected POST, PUT, PATCH, DELETE or OPTIONS";
 
 /// The network grant of one `mds build` run: the round driver of its step compiles, with
 /// the policy and the per-run key of every step compile, the sender and the run cap.
@@ -49,7 +66,8 @@ pub(crate) struct NetRun {
 impl NetRun {
     /// The network of a run: `None` with no `--allow-net`. Otherwise the flag grant,
     /// narrowed by the `network` section of the `mds.json` in force, with the host roots
-    /// of `--tls-root` and a new run key.
+    /// of `--tls-root` and a new run key. With `repeated` (a directory build) the policy
+    /// has the repeated-build mark, with the separate grant of `--allow-repeated-methods`.
     ///
     /// # Errors
     ///
@@ -59,8 +77,9 @@ impl NetRun {
     pub(crate) fn from_flags(
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
+        repeated: bool,
     ) -> Result<Option<Self>, MdsError> {
-        let Some(policy) = effective_policy(flags, config)? else {
+        let Some(policy) = effective_policy(flags, config, repeated)? else {
             return Ok(None);
         };
         let (roots, owners) = read_roots(&flags.tls_roots)?;
@@ -119,10 +138,12 @@ pub(crate) fn compile_source_text(
 }
 
 /// The policy of a run: `None` with no `--allow-net`, so `mds.json` never opens the
-/// network. Otherwise the flag grant, narrowed by the `network` section of `config`.
+/// network. Otherwise the flag grant, narrowed by the `network` section of `config`; with
+/// `repeated`, the policy of a repeated build.
 fn effective_policy(
     flags: &NetFlags,
     config: Option<&ProjectConfig>,
+    repeated: bool,
 ) -> Result<Option<NetworkPolicy>, MdsError> {
     if flags.allow.is_empty() {
         return Ok(None);
@@ -141,7 +162,13 @@ fn effective_policy(
     }
     let mut policy = NetworkPolicy::new(items.clone())
         .map_err(|reason| refused(format!("--allow-net: {reason}")))?
-        .with_imports(flags.allow_imports);
+        .with_imports(flags.allow_imports)
+        .with_methods(parse_methods(&flags.methods)?)
+        .map_err(|reason| refused(format!("--allow-methods: {reason}")))?
+        .with_strict_origins(flags.strict_origins);
+    if repeated {
+        policy = policy.for_repeated_build(flags.repeated_methods);
+    }
     for (index, text) in flags.secrets.iter().enumerate() {
         let (name, secret) = parse_secret(index, text)?;
         policy = policy.with_secret(secret).map_err(|reason| {
@@ -174,6 +201,23 @@ fn effective_policy(
                 other => format!("{shown} network.allow: {other}"),
             })
         })
+}
+
+/// The methods of the `--allow-methods` items. An item that is not an exact upper-case
+/// method name fails, and the message shows that item only. The list rules (at most 5
+/// methods, no GET or HEAD, no repeat) are the rules of `NetworkPolicy::with_methods`.
+fn parse_methods(texts: &[String]) -> Result<Vec<Method>, MdsError> {
+    texts
+        .iter()
+        .map(|text| {
+            Method::parse(text).ok_or_else(|| {
+                refused(format!(
+                    "--allow-methods item \"{}\": {METHOD_GRAMMAR}",
+                    safe_inline(text)
+                ))
+            })
+        })
+        .collect()
 }
 
 /// One `--secret NAME=env:VAR@ORIGIN` at `index`: the host secret `NAME`, with the
@@ -328,6 +372,189 @@ mod tests {
         error.serialize().code
     }
 
+    /// `allow` with the method grant `methods`.
+    fn granted(allow: &[&str], methods: &[&str]) -> NetFlags {
+        NetFlags {
+            methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+            ..flags(allow)
+        }
+    }
+
+    /// The policy of `flags` with no `mds.json`.
+    fn policy_of(flags: &NetFlags, repeated: bool) -> NetworkPolicy {
+        effective_policy(flags, None, repeated)
+            .unwrap()
+            .expect("the flags open the network")
+    }
+
+    /// The layer name of the method check of `method` under `policy`, or `None` when the
+    /// check passes.
+    fn method_layer(policy: &NetworkPolicy, method: Method) -> Option<&'static str> {
+        policy
+            .check_method(method)
+            .err()
+            .map(|refusal| refusal.layer().name())
+    }
+
+    /// The first step of `source` with the runtime variables `vars` under `run`: the
+    /// request count of its `Need`, or the error of the step. The probe stops the drive
+    /// before any send.
+    fn first_step(
+        run: &NetRun,
+        source: &str,
+        vars: &HashMap<String, Value>,
+    ) -> Result<usize, MdsError> {
+        let mut count = None;
+        let result = run.driver.drive(|ctx, state| {
+            let step = mds::compile_step_str(
+                source,
+                None,
+                Some(vars.clone()),
+                CompileOptions::default(),
+                ctx,
+                state,
+            )?;
+            let mds::Step::Need(requests) = step else {
+                panic!("the fixture must need a request");
+            };
+            count = Some(requests.len());
+            Err(MdsError::Internal)
+        });
+        match (result, count) {
+            (Err(MdsError::Internal), Some(count)) => Ok(count),
+            (Err(error), None) => Err(error),
+            _ => panic!("the probe must stop before the send"),
+        }
+    }
+
+    /// A directory build marks the policy as the policy of a repeated build: an effect
+    /// method in the grant then needs the separate grant, at `repeated-build`. With
+    /// `--allow-repeated-methods` it passes, and a method that is not in the grant still
+    /// fails at `method`. Control: a single-file build gets no mark, also with the
+    /// separate grant.
+    #[test]
+    fn a_directory_build_needs_the_separate_grant() {
+        let grant = granted(&["api.example"], &["POST"]);
+        let single = policy_of(&grant, false);
+        assert!(!single.is_repeated_build(), "control: no mark");
+        assert_eq!(method_layer(&single, Method::Post), None, "control: POST");
+
+        let directory = policy_of(&grant, true);
+        assert!(directory.is_repeated_build());
+        assert_eq!(
+            method_layer(&directory, Method::Post),
+            Some("repeated-build")
+        );
+        assert_eq!(method_layer(&directory, Method::Get), None);
+
+        let separate = NetFlags {
+            repeated_methods: true,
+            ..grant
+        };
+        let directory = policy_of(&separate, true);
+        assert_eq!(method_layer(&directory, Method::Post), None);
+        assert_eq!(method_layer(&directory, Method::Delete), Some("method"));
+        assert!(
+            !policy_of(&separate, false).is_repeated_build(),
+            "the separate grant marks no single-file build"
+        );
+    }
+
+    /// The `mds.json` narrowing keeps the method grant, the repeated-build mark with its
+    /// separate grant, and the strict origin option: with a narrower `network.allow`, a
+    /// DELETE that references a runtime value fails at `reference-origin` before its
+    /// request. Control: with no strict option the same step needs the request.
+    #[test]
+    fn the_mds_json_narrowing_keeps_the_method_grant_and_the_strict_option() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mds.json"),
+            r#"{"network": {"allow": ["api.example"]}}"#,
+        )
+        .unwrap();
+        let config = super::super::load_config(dir.path()).unwrap();
+        let grant = || NetFlags {
+            repeated_methods: true,
+            ..granted(&["api.example", "other.example"], &["DELETE"])
+        };
+        let strict = NetFlags {
+            strict_origins: true,
+            ..grant()
+        };
+        let policy = effective_policy(&strict, config.as_ref(), true)
+            .unwrap()
+            .expect("the flags open the network");
+        assert!(policy.is_repeated_build());
+        assert_eq!(method_layer(&policy, Method::Delete), None);
+        assert_eq!(method_layer(&policy, Method::Post), Some("method"));
+
+        let source = "---\ndata:\n  d: {url: 'https://api.example/items/{{id}}', method: DELETE}\n---\n{{d}}\n";
+        let vars = HashMap::from([("id".to_owned(), Value::Number(7.0))]);
+        let run = |flags: &NetFlags| {
+            NetRun::from_flags(flags, config.as_ref(), true)
+                .unwrap()
+                .expect("the flags open the network")
+        };
+        assert_eq!(
+            first_step(&run(&grant()), source, &vars).unwrap(),
+            1,
+            "control: with no strict option the step needs the DELETE"
+        );
+        let error = first_step(&run(&strict), source, &vars).unwrap_err();
+        assert_eq!(code(&error), "mds::network_denied");
+        assert!(
+            error.to_string().contains("reference-origin"),
+            "the narrowed policy keeps the strict option: {error}"
+        );
+    }
+
+    /// A `--allow-methods` item that is not an effect method name fails with
+    /// `mds::invalid_options` and shows that item only; a list rule of the core names the
+    /// flag. Control: POST passes.
+    #[test]
+    fn a_refused_method_item_names_the_flag_and_the_item() {
+        assert!(effective_policy(&granted(&["api.example"], &["POST"]), None, false).is_ok());
+        let error = effective_policy(&granted(&["api.example"], &["POST", "TRACE"]), None, false)
+            .unwrap_err();
+        assert_eq!(code(&error), "mds::invalid_options");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("--allow-methods item \"TRACE\": {METHOD_GRAMMAR}")),
+            "{error}"
+        );
+        let error =
+            effective_policy(&granted(&["api.example"], &["HEAD"]), None, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--allow-methods: GET and HEAD need no method grant"),
+            "{error}"
+        );
+    }
+
+    /// The names of [`METHOD_GRAMMAR`] are the effect methods: each one parses as an
+    /// effect method, and one grant takes all of them, so none is a repeat and the list
+    /// is not longer than a grant.
+    #[test]
+    fn method_grammar_names_each_effect_method() {
+        let names = METHOD_GRAMMAR
+            .trim_start_matches("expected ")
+            .split([',', ' '])
+            .filter(|word| !word.is_empty() && *word != "or")
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+        let methods = names
+            .iter()
+            .map(|name| Method::parse(name).expect("a method name"))
+            .collect::<Vec<_>>();
+        assert!(methods.iter().all(|method| method.is_effect()));
+        let policy = NetworkPolicy::new(vec![AllowItem::parse("api.example").unwrap()])
+            .unwrap()
+            .with_methods(methods);
+        assert!(policy.is_ok(), "one grant takes every effect method");
+    }
+
     /// The network stays off with no `--allow-net`, also when `mds.json` names an
     /// origin and the import opt-in. Control: with the flag the run has a sender.
     #[test]
@@ -339,7 +566,7 @@ mod tests {
         )
         .unwrap();
         let config = super::super::load_config(dir.path()).unwrap();
-        assert!(NetRun::from_flags(&flags(&[]), config.as_ref())
+        assert!(NetRun::from_flags(&flags(&[]), config.as_ref(), false)
             .unwrap()
             .is_none());
         let control = NetRun::from_flags(
@@ -348,6 +575,7 @@ mod tests {
                 ..flags(&["api.example"])
             },
             config.as_ref(),
+            false,
         );
         assert!(
             control.unwrap().is_some(),
@@ -415,13 +643,14 @@ mod tests {
     /// reason. Control: a valid item passes.
     #[test]
     fn a_refused_allow_item_names_the_flag() {
-        let error = effective_policy(&flags(&["api.example", "HTTP://x"]), None).unwrap_err();
+        let error =
+            effective_policy(&flags(&["api.example", "HTTP://x"]), None, false).unwrap_err();
         assert_eq!(code(&error), "mds::invalid_options");
         assert!(
             error.to_string().contains("--allow-net item \"HTTP://x\""),
             "{error}"
         );
-        assert!(effective_policy(&flags(&["api.example"]), None).is_ok());
+        assert!(effective_policy(&flags(&["api.example"]), None, false).is_ok());
     }
 
     /// A `--secret` with no variable set names the secret and the variable; a value typed
@@ -433,7 +662,7 @@ mod tests {
             secrets: vec!["TOKEN=env:MDS_TEST_UNSET_VARIABLE_405@https://api.example".into()],
             ..flags(&["api.example"])
         };
-        let error = effective_policy(&unset, None).unwrap_err();
+        let error = effective_policy(&unset, None, false).unwrap_err();
         assert_eq!(
             code(&error),
             "mds::invalid_options",
@@ -453,7 +682,7 @@ mod tests {
             secrets: vec!["TOKEN=planted-secret-value".into()],
             ..flags(&["api.example"])
         };
-        let Err(error) = effective_policy(&typed_value, None) else {
+        let Err(error) = effective_policy(&typed_value, None, false) else {
             panic!("a value typed in place of env:VAR must be refused");
         };
         let text = error.to_string();
@@ -470,7 +699,7 @@ mod tests {
             secrets: vec!["TOKEN=env:planted-secret-value@https://api.example".into()],
             ..flags(&["api.example"])
         };
-        let Err(error) = effective_policy(&value_as_var, None) else {
+        let Err(error) = effective_policy(&value_as_var, None, false) else {
             panic!("a value typed in place of VAR must be refused");
         };
         let text = error.to_string();
