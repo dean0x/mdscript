@@ -68,6 +68,11 @@ export interface MarkdownResult {
    * to the compile function. Absent (not `null`) when not requested.
    */
   sourceMap?: SourceMapV3;
+  /**
+   * The URL data entries that the compile filled, in template form. Present only when
+   * the compile filled one or more.
+   */
+  remoteInputs?: RemoteInput[];
 }
 
 /**
@@ -90,6 +95,23 @@ export interface MessagesResult {
    * — resolve relative entries against the project root before filesystem use.
    */
   dependencies: string[];
+  /**
+   * The URL data entries that the compile filled, in template form. Present only when
+   * the compile filled one or more.
+   */
+  remoteInputs?: RemoteInput[];
+}
+
+/**
+ * A URL data entry that a compile filled, in template form: the module that declares
+ * it, the entry name, the URL as declared (with its `{{…}}` text) and the origin. It
+ * holds no expanded URL, no header and no response text.
+ */
+export interface RemoteInput {
+  module: string;
+  entry: string;
+  template: string;
+  origin: string;
 }
 
 /**
@@ -182,6 +204,13 @@ export interface CompileFileOptions {
    */
   sourcesContent?: boolean | undefined;
   /**
+   * The network grant of the compile ({@link NetworkOptions}). With it, `compileFile`
+   * sends the requests of the URL data entries and compiles again until the result is
+   * done. With no option (`undefined` or `null`), nothing is sent, and a URL data entry
+   * with no runtime value fails with `mds::network_denied`.
+   */
+  network?: NetworkOptions | undefined;
+  /**
    * Not accepted on file operations: the base directory is derived from the file
    * path. The wrapper treats `undefined` as absent.
    * For other values, including `null`, it throws `mds::invalid_options`.
@@ -207,6 +236,140 @@ export interface CheckFileOptions {
    */
   basePath?: never;
 }
+
+// ---------------------------------------------------------------------------
+// URL data entries: the network option, the step API and the request objects
+// ---------------------------------------------------------------------------
+
+/**
+ * One host secret of a {@link NetworkOptions}: its value and the allow item of the one
+ * origin that it goes to. The origin of a secret is always an `https` origin.
+ */
+export interface NetworkSecret {
+  /** The secret value. It goes only into a header of a request to `origin`. */
+  value: string;
+  /** The allow item of the one origin of the secret, such as `api.example`. */
+  origin: string;
+}
+
+/**
+ * The network option of a compile: the grant. With no option, nothing is sent. The
+ * core checks the option, each request and each response; an option can only narrow
+ * what a compile can send.
+ */
+export interface NetworkOptions {
+  /** 1 to 64 allow items, such as `api.example` or `http://127.0.0.1:8080`. */
+  allow: readonly string[];
+  /** The opt-in for a URL data entry of an imported module. `false` when absent. */
+  allowImports?: boolean | undefined;
+  /** At most 16 host secrets, by the name that a template header names. */
+  secrets?: Readonly<Record<string, NetworkSecret>> | undefined;
+}
+
+/**
+ * The network option of `compileStep`: a {@link NetworkOptions} and the run key.
+ *
+ * `runKey` is 64 lower-case hex digits. Make one random key for each compile, and keep
+ * it for every step of that compile: the request IDs of a compile depend on it. Never
+ * log the run key or show it to a user.
+ */
+export interface StepNetworkOptions extends NetworkOptions {
+  runKey: string;
+}
+
+/**
+ * Options of `compileAsync`: the {@link CompileOptions} and the network grant.
+ * With `network`, `compileAsync` sends the requests of the URL data entries and compiles
+ * again until the result is done. With no option, nothing is sent.
+ */
+export interface CompileAsyncOptions extends CompileOptions {
+  network?: NetworkOptions | undefined;
+}
+
+/** Options of `compileStep`: the {@link CompileOptions} and the network option, with its run key. */
+export interface CompileStepOptions extends CompileOptions {
+  network: StepNetworkOptions;
+}
+
+/** The failure kind of a request that got no HTTP answer, in the fetch state. */
+export type TransportFailureKind =
+  | 'timeout'
+  | 'connect'
+  | 'tls'
+  | 'address-refused'
+  | 'origin-refused'
+  | 'body-too-large'
+  | 'headers-too-large'
+  | 'protocol';
+
+/**
+ * One response of the fetch state: an HTTP answer, or the failure kind of a request
+ * with no HTTP answer.
+ *
+ * An HTTP answer has a status from 100 to 599, the headers in received order as
+ * `[name, value]` pairs (a value has one character from U+0000 to U+00FF for each byte)
+ * and the body as RFC 4648 base64 text with padding.
+ */
+export type FetchResponseJson =
+  | {
+      status: number;
+      headers: ReadonlyArray<readonly [string, string]>;
+      body: string;
+    }
+  | { failed: TransportFailureKind };
+
+/**
+ * The fetch state of a step compile: the responses of the host, by request ID (64
+ * lower-case hex digits). The start state is `{ responses: {} }`. Each other key is
+ * refused with `mds::invalid_options`, and every check runs again on each step.
+ */
+export interface FetchStateJson {
+  responses: Readonly<Record<string, FetchResponseJson>>;
+}
+
+/**
+ * One header of a {@link NetRequest}: a text header, or a secret header as its
+ * descriptor (the secret name and the literal prefix). A request holds no secret value.
+ */
+export type NetRequestHeader =
+  | { readonly name: string; readonly value: string }
+  | { readonly name: string; readonly secret: string; readonly prefix: string };
+
+/** The template form of a {@link NetRequest}: the form that `toJSON` and `inspect` give. */
+export interface NetRequestTemplate {
+  /** The request ID: 64 lower-case hex digits. */
+  id: string;
+  method: 'GET' | 'HEAD';
+  /** The URL as declared, with its `{{…}}` text. */
+  template: string;
+  origin: string;
+}
+
+/**
+ * One request of a `need` step. `JSON.stringify` and `util.inspect` give the template
+ * form only. `url` (the expanded URL) and `headers` are for the host that sends the
+ * request, and are not enumerable: show them to no other sink.
+ */
+export interface NetRequest {
+  readonly id: string;
+  readonly method: 'GET' | 'HEAD';
+  readonly template: string;
+  readonly origin: string;
+  /** The expanded URL to send. */
+  readonly url: string;
+  /** The headers to send, in declaration order. */
+  readonly headers: readonly NetRequestHeader[];
+  toJSON(): NetRequestTemplate;
+}
+
+/**
+ * The result of one `compileStep`: the compile result, or the requests that the
+ * compile needs and the body bytes that the state can still take. A host that sends
+ * the requests in parallel gives each send a share of `bodyBytesLeft`.
+ */
+export type StepResult =
+  | { kind: 'done'; result: CompileResult }
+  | { kind: 'need'; requests: readonly NetRequest[]; bodyBytesLeft: number };
 
 // ---------------------------------------------------------------------------
 // Lint types
@@ -445,6 +608,22 @@ export interface InitOptions {
  */
 export interface MdsBaseBackend {
   compile(source: string, options?: CompileOptions): CompileResult;
+  /**
+   * Compile with the round driver: with `network`, send the requests of the URL data
+   * entries and compile again until the result is done. With no `network`, the result
+   * of `compile`. An option error throws before the Promise is returned.
+   */
+  compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult>;
+  /**
+   * One step compile with the fetch state `state` (the start state when `undefined`).
+   * Each error throws.
+   */
+  compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult;
+  /**
+   * Check the network option of a loop driver (no run key). Throws
+   * `mds::invalid_options` on a bad option.
+   */
+  checkNetwork(network: unknown): void;
   check(source: string, options?: CheckOptions): CheckResult;
   /**
    * Lint an MDS source string.

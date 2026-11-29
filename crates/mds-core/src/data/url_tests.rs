@@ -1,9 +1,9 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use super::url::{parse_absolute, parse_location, CheckedUrl, Host, Scheme, UrlRefusal};
+use super::url::{parse_absolute, parse_location, CheckedUrl, Host, Scheme, UrlError};
 use crate::limits::MAX_URL_BYTES;
 
-fn refused(text: &str) -> UrlRefusal {
+fn refused(text: &str) -> UrlError {
     match parse_absolute(text) {
         Ok(url) => panic!("{text:?} was accepted as {url:?}"),
         Err(refusal) => refusal,
@@ -54,7 +54,7 @@ fn an_explicit_default_port_names_the_same_origin_as_no_port() {
 fn a_url_with_no_path_has_the_root_path_and_a_query_needs_a_path() {
     let bare = accepted("https://a.example");
     assert_eq!((bare.path.as_str(), bare.query.as_deref()), ("/", None));
-    assert_eq!(refused("https://a.example?q=1"), UrlRefusal::Path);
+    assert_eq!(refused("https://a.example?q=1"), UrlError::Path);
     assert_eq!(accepted("https://a.example/?").query.as_deref(), Some(""));
 }
 
@@ -69,7 +69,7 @@ fn only_the_lower_case_https_and_http_schemes_are_accepted() {
         "//a.example/",
         "a.example/",
     ] {
-        assert_eq!(refused(text), UrlRefusal::Scheme, "{text}");
+        assert_eq!(refused(text), UrlError::Scheme, "{text}");
     }
 }
 
@@ -83,7 +83,7 @@ fn user_information_backslashes_and_fragments_are_refused_anywhere() {
         "https://a.example/#top",
         "https://a.example/x?q=1#top",
     ] {
-        assert_eq!(refused(text), UrlRefusal::ForbiddenChar, "{text}");
+        assert_eq!(refused(text), UrlError::ForbiddenChar, "{text}");
     }
 }
 
@@ -97,7 +97,7 @@ fn only_visible_ascii_is_accepted() {
         "https://a.example/\u{e9}",
         "https://\u{430}.example/",
     ] {
-        assert_eq!(refused(text), UrlRefusal::NotVisibleAscii, "{text:?}");
+        assert_eq!(refused(text), UrlError::NotVisibleAscii, "{text:?}");
     }
 }
 
@@ -108,10 +108,10 @@ fn the_length_cap_admits_a_url_of_exactly_the_cap() {
     assert_eq!(at_cap.len(), MAX_URL_BYTES);
     assert!(parse_absolute(&at_cap).is_ok());
     let over = format!("{at_cap}a");
-    assert_eq!(refused(&over), UrlRefusal::TooLong);
+    assert_eq!(refused(&over), UrlError::TooLong);
     // The cap is checked first: an over-cap URL with another fault gets the length reason.
-    assert_eq!(refused(&format!("{over} ")), UrlRefusal::TooLong);
-    assert!(UrlRefusal::TooLong
+    assert_eq!(refused(&format!("{over} ")), UrlError::TooLong);
+    assert!(UrlError::TooLong
         .reason()
         .contains(&MAX_URL_BYTES.to_string()));
 }
@@ -119,16 +119,16 @@ fn the_length_cap_admits_a_url_of_exactly_the_cap() {
 #[test]
 fn host_names_are_lower_case_letter_digit_hyphen_labels() {
     for (text, refusal) in [
-        ("https:///x", UrlRefusal::EmptyHost),
-        ("https://:443/", UrlRefusal::EmptyHost),
-        ("https://a..example/", UrlRefusal::HostName),
-        ("https://.a.example/", UrlRefusal::HostName),
-        ("https://A.example/", UrlRefusal::HostName),
-        ("https://-a.example/", UrlRefusal::HostName),
-        ("https://a-.example/", UrlRefusal::HostName),
-        ("https://a_b.example/", UrlRefusal::HostName),
-        ("https://a.example./", UrlRefusal::TrailingDot),
-        ("https://a.example.:443/", UrlRefusal::TrailingDot),
+        ("https:///x", UrlError::EmptyHost),
+        ("https://:443/", UrlError::EmptyHost),
+        ("https://a..example/", UrlError::HostName),
+        ("https://.a.example/", UrlError::HostName),
+        ("https://A.example/", UrlError::HostName),
+        ("https://-a.example/", UrlError::HostName),
+        ("https://a-.example/", UrlError::HostName),
+        ("https://a_b.example/", UrlError::HostName),
+        ("https://a.example./", UrlError::TrailingDot),
+        ("https://a.example.:443/", UrlError::TrailingDot),
     ] {
         assert_eq!(refused(text), refusal, "{text}");
     }
@@ -136,7 +136,7 @@ fn host_names_are_lower_case_letter_digit_hyphen_labels() {
     assert!(parse_absolute(&format!("https://{label}.example/")).is_ok());
     assert_eq!(
         refused(&format!("https://{label}a.example/")),
-        UrlRefusal::HostName
+        UrlError::HostName
     );
     assert!(parse_absolute("https://xn--d1acufc.xn--p1ai/").is_ok());
     assert!(parse_absolute("https://a-b.example/").is_ok());
@@ -151,7 +151,7 @@ fn a_host_name_has_at_most_253_bytes() {
     assert!(parse_absolute(&format!("https://{at_cap}/")).is_ok());
     assert_eq!(
         refused(&format!("https://{at_cap}g/")),
-        UrlRefusal::HostTooLong
+        UrlError::HostTooLong
     );
 }
 
@@ -172,9 +172,9 @@ fn ipv4_literals_need_four_canonical_decimal_parts() {
         "https://a.0x/",
     ] {
         let expected = if text.ends_with("./") {
-            UrlRefusal::TrailingDot
+            UrlError::TrailingDot
         } else {
-            UrlRefusal::Ipv4
+            UrlError::Ipv4
         };
         assert_eq!(refused(text), expected, "{text}");
     }
@@ -193,13 +193,13 @@ fn ipv4_literals_need_four_canonical_decimal_parts() {
 #[test]
 fn ipv6_literals_need_brackets_and_no_zone() {
     for (text, refusal) in [
-        ("https://[::1%25eth0]/", UrlRefusal::Zone),
-        ("https://[fe80::1%251]/", UrlRefusal::Zone),
-        ("https://[::1/", UrlRefusal::Ipv6),
-        ("https://[not-v6]/", UrlRefusal::Ipv6),
-        ("https://[::1]x/", UrlRefusal::Ipv6),
-        ("https://[127.0.0.1]/", UrlRefusal::Ipv6),
-        ("https://::1/", UrlRefusal::EmptyHost),
+        ("https://[::1%25eth0]/", UrlError::Zone),
+        ("https://[fe80::1%251]/", UrlError::Zone),
+        ("https://[::1/", UrlError::Ipv6),
+        ("https://[not-v6]/", UrlError::Ipv6),
+        ("https://[::1]x/", UrlError::Ipv6),
+        ("https://[127.0.0.1]/", UrlError::Ipv6),
+        ("https://::1/", UrlError::EmptyHost),
     ] {
         assert_eq!(refused(text), refusal, "{text}");
     }
@@ -221,7 +221,7 @@ fn ports_are_decimal_from_1_to_65535() {
         "https://[::1]:/",
         "https://[::1]:0/",
     ] {
-        assert_eq!(refused(text), UrlRefusal::Port, "{text}");
+        assert_eq!(refused(text), UrlError::Port, "{text}");
     }
     assert_eq!(accepted("https://a.example:65535/").port, Some(65535));
     assert_eq!(accepted("https://a.example:1/").port, Some(1));
@@ -236,7 +236,7 @@ fn each_percent_sign_needs_two_hex_digits() {
         "https://a.example/x?y=%",
         "https://a.example/x?y=%g0",
     ] {
-        assert_eq!(refused(text), UrlRefusal::Percent, "{text}");
+        assert_eq!(refused(text), UrlError::Percent, "{text}");
     }
     assert_eq!(accepted("https://a.example/%2F%2e").path, "/%2F%2e");
 }
@@ -255,17 +255,17 @@ fn a_location_is_an_absolute_url_or_an_absolute_path_on_the_base_origin() {
     for text in ["//b.example/z", "next", "../x", "./x", "?q=1", ""] {
         assert_eq!(
             parse_location(&base, text).unwrap_err(),
-            UrlRefusal::NotAbsolute,
+            UrlError::NotAbsolute,
             "{text}"
         );
     }
     // Each form goes through the one strict parser.
     for (text, refusal) in [
-        ("/\\b.example/", UrlRefusal::ForbiddenChar),
-        ("/x#top", UrlRefusal::ForbiddenChar),
-        ("/a b", UrlRefusal::NotVisibleAscii),
-        ("javascript:alert", UrlRefusal::Scheme),
-        ("https://127.1/", UrlRefusal::Ipv4),
+        ("/\\b.example/", UrlError::ForbiddenChar),
+        ("/x#top", UrlError::ForbiddenChar),
+        ("/a b", UrlError::NotVisibleAscii),
+        ("javascript:alert", UrlError::Scheme),
+        ("https://127.1/", UrlError::Ipv4),
     ] {
         assert_eq!(parse_location(&base, text).unwrap_err(), refusal, "{text}");
     }
@@ -278,30 +278,27 @@ fn an_absolute_path_location_counts_the_base_origin_in_the_length_cap() {
     let fits = format!("/{}", "a".repeat(MAX_URL_BYTES - origin_len - 1));
     assert!(parse_location(&base, &fits).is_ok());
     let over = format!("{fits}a");
-    assert_eq!(
-        parse_location(&base, &over).unwrap_err(),
-        UrlRefusal::TooLong
-    );
+    assert_eq!(parse_location(&base, &over).unwrap_err(), UrlError::TooLong);
 }
 
 #[test]
 fn each_refusal_has_its_own_fixed_reason() {
     let all = [
-        UrlRefusal::TooLong,
-        UrlRefusal::NotVisibleAscii,
-        UrlRefusal::ForbiddenChar,
-        UrlRefusal::Percent,
-        UrlRefusal::Scheme,
-        UrlRefusal::EmptyHost,
-        UrlRefusal::HostName,
-        UrlRefusal::TrailingDot,
-        UrlRefusal::HostTooLong,
-        UrlRefusal::Ipv4,
-        UrlRefusal::Ipv6,
-        UrlRefusal::Zone,
-        UrlRefusal::Port,
-        UrlRefusal::Path,
-        UrlRefusal::NotAbsolute,
+        UrlError::TooLong,
+        UrlError::NotVisibleAscii,
+        UrlError::ForbiddenChar,
+        UrlError::Percent,
+        UrlError::Scheme,
+        UrlError::EmptyHost,
+        UrlError::HostName,
+        UrlError::TrailingDot,
+        UrlError::HostTooLong,
+        UrlError::Ipv4,
+        UrlError::Ipv6,
+        UrlError::Zone,
+        UrlError::Port,
+        UrlError::Path,
+        UrlError::NotAbsolute,
     ];
     let mut reasons: Vec<&str> = all.iter().map(|refusal| refusal.reason()).collect();
     assert!(reasons.iter().all(|reason| !reason.is_empty()));

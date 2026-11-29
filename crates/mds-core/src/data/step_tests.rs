@@ -253,24 +253,63 @@ fn assert_table_row(row: &Vector, expected: &[Result<String, String>; 3]) {
     }
 }
 
+/// The entry `t` of each placement of the value `v`: a path segment, a query and a
+/// header value.
+const TARGETS: [&str; 3] = [
+    "'https://a.example/items/{{v}}'",
+    "'https://a.example/items?q={{v}}'",
+    "{url: 'https://a.example/h', headers: {X-V: 'Bearer {{v}}'}}",
+];
+
+/// The shared vector file of the binding tests holds the rows of the encoder table in
+/// table order, with the expectation of each placement, and its sources are the targets
+/// of the table test. So the file can not drift from the table.
+#[test]
+fn the_shared_vector_file_holds_the_encoder_table() {
+    let file: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/encode-vectors.json")).unwrap();
+    for (placement, target) in ["path", "query", "header"].iter().zip(TARGETS) {
+        let source = format!("---\ndata:\n  t: {target}\n---\n{{{{t}}}}\n");
+        assert_eq!(file["sources"][placement], source.as_str(), "{placement}");
+    }
+    let rows = file["vectors"].as_array().unwrap();
+    let table = vectors();
+    assert_eq!(rows.len(), table.len());
+    let refused = serde_json::json!({"code": "mds::data"});
+    for (row, (value, path, query, header)) in rows.iter().zip(&table) {
+        let points: Vec<String> = value
+            .chars()
+            .map(|ch| format!("U+{:04X}", u32::from(ch)))
+            .collect();
+        assert_eq!(row["codepoints"], serde_json::json!(points), "{value:?}");
+        let path_row = match path {
+            Ok(bytes) => serde_json::json!({ "url": format!("https://a.example/items/{bytes}") }),
+            Err(_) => refused.clone(),
+        };
+        assert_eq!(row["path"], path_row, "{value:?}");
+        let url = format!("https://a.example/items?q={query}");
+        assert_eq!(row["query"], serde_json::json!({ "url": url }), "{value:?}");
+        let header_row = match header {
+            Some(bytes) => serde_json::json!({ "value": format!("Bearer {bytes}") }),
+            None => refused.clone(),
+        };
+        assert_eq!(row["header"], header_row, "{value:?}");
+    }
+}
+
 /// TP-75: each vector of the encoder table gives the same request bytes, or the same
 /// refusal, from a frontmatter variable, a runtime variable, a replayed entry, a data
 /// file and a response. A data file and a response change CR LF to LF, so their
 /// expectation is the one of the changed value.
 #[test]
 fn each_value_source_gives_the_same_request_bytes_or_refusal() {
-    let targets = [
-        "'https://a.example/items/{{v}}'",
-        "'https://a.example/items?q={{v}}'",
-        "{url: 'https://a.example/h', headers: {X-V: 'Bearer {{v}}'}}",
-    ];
     let net = policy(&["a.example"]);
     for (value, path, query, header) in vectors() {
         let raw_expected = expected(&value);
         assert_table_row(&(value.clone(), path, query, header), &raw_expected);
         let data_expected = expected(&value.replace("\r\n", "\n"));
         let json = quoted(&value);
-        for (index, target) in targets.iter().enumerate() {
+        for (index, target) in TARGETS.iter().enumerate() {
             let header = index == 2;
             let with = |data: &str| format!("---\ndata:\n{data}  t: {target}\n---\n{{{{t}}}}\n");
             let runtime = Runtime::from([("v".to_owned(), Value::String(value.clone()))]);
@@ -1395,7 +1434,7 @@ fn each_redirect_status_runs_the_hop_checks() {
 }
 
 /// The names that only the step engine may use. A use outside the engine files links
-/// engine code into a build that never starts a step compile, such as the WASM build.
+/// engine code into a build that calls no step entry point.
 const ENGINE_NAMES: [&str; 12] = [
     "StepCtx::new",
     "bind_with_engine",
@@ -1632,8 +1671,9 @@ fn source_files(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
 }
 
 /// Resolver code reaches the step engine only through the `StepCtx.bind` pointer, so a
-/// build that never starts a step compile keeps no engine code. The scan pins the code
-/// shape; the WASM size limit of CI stays the measure of the linked code.
+/// build that calls no step entry point keeps no engine code. The scan pins the code
+/// shape. The WASM build calls a step entry point, so it keeps the engine, and the WASM
+/// size limit of CI measures the linked code.
 #[test]
 fn code_outside_the_engine_reaches_it_through_the_bind_pointer_only() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1651,7 +1691,12 @@ fn code_outside_the_engine_reaches_it_through_the_bind_pointer_only() {
             .map(|(_, text)| text.as_str())
             .unwrap_or_else(|| panic!("the walk must read {path}"))
     };
-    for path in ["data/step.rs", "resolver/process.rs", "lib.rs"] {
+    for path in [
+        "data/step.rs",
+        "data/wire.rs",
+        "resolver/process.rs",
+        "lib.rs",
+    ] {
         assert!(!read(path).is_empty(), "{path} must hold code");
     }
     let module_scope = code_only(read("resolver/module_scope.rs"));

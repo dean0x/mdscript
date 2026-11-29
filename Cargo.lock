@@ -737,6 +737,7 @@ name = "mds-napi"
 version = "0.7.0"
 dependencies = [
  "mds-core",
+ "mds-fetch",
  "napi",
  "napi-build",
  "napi-derive",
@@ -748,6 +749,7 @@ name = "mds-python"
 version = "0.7.0"
 dependencies = [
  "mds-core",
+ "mds-fetch",
  "pyo3",
  "pythonize",
  "serde_json",

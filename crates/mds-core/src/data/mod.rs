@@ -13,6 +13,7 @@ pub(crate) mod request;
 pub(crate) mod resolve;
 pub(crate) mod step;
 pub(crate) mod url;
+pub(crate) mod wire;
 
 pub(crate) use convert::{convert, Accept, DataInput, DataLabel};
 
@@ -34,3 +35,5 @@ mod request_tests;
 mod step_tests;
 #[cfg(test)]
 mod url_tests;
+#[cfg(test)]
+mod wire_tests;

@@ -14,13 +14,22 @@ import path from 'node:path';
 import { compileFileOutcomes } from './helpers.mjs';
 import {
   assertResultShape,
+  readNetLimits,
+  readWasmNetLimits,
   validateBackendMethods,
   BASE_METHODS,
+  DRIVER_LIMIT_KEYS,
+  NAPI_NET_CLASSES,
+  NAPI_NET_METHODS,
   NODE_METHODS,
   WASM_EXPORTS,
+  WASM_LIMIT_KEYS,
+  WASM_NET_EXPORTS,
 } from '../dist/backend/contract.js';
-import { createWasmBackend, initWasmNode } from '../dist/backend/wasm.js';
+import { createWasmBackend, initWasmNode, validateWasmShape } from '../dist/backend/wasm.js';
 import { createNativeBackend } from '../dist/backend/native.js';
+import { roundState } from '../dist/net/driver.js';
+import { wasmRequest } from '../dist/net/request.js';
 
 // Both live backends must reject the same unsupported value at the same field.
 test('native and WASM conversion errors share their code and field prefix', async () => {
@@ -489,9 +498,49 @@ describe('backend contract — method manifest', () => {
     );
   });
 
-  test('U-BC3: WASM_EXPORTS contains BASE_METHODS plus lintVirtual, scanImportRecords, preflightModule and preflightData', () => {
-    const expected = [...BASE_METHODS, 'lintVirtual', 'scanImportRecords', 'preflightModule', 'preflightData'].sort();
+  test('U-BC3: WASM_EXPORTS contains BASE_METHODS plus lintVirtual, scanImportRecords, preflightModule, preflightData and the step API', () => {
+    const expected = [
+      ...BASE_METHODS,
+      'lintVirtual',
+      'scanImportRecords',
+      'preflightModule',
+      'preflightData',
+      'compileStep',
+      'checkNetwork',
+      'netLimits',
+    ].sort();
     assert.deepEqual([...WASM_EXPORTS].sort(), expected);
+  });
+
+  test('U-BC3b: the step API lists name the napi and WASM exports that the network driver calls', () => {
+    assert.deepEqual([...NAPI_NET_METHODS], ['compileStep', 'compileFileStep', 'send', 'checkNetwork', 'netLimits']);
+    assert.deepEqual([...NAPI_NET_CLASSES], ['NetRequest']);
+    assert.deepEqual([...WASM_NET_EXPORTS], ['compileStep', 'checkNetwork', 'netLimits']);
+    for (const name of WASM_NET_EXPORTS) assert.ok(WASM_EXPORTS.includes(name), `WASM_EXPORTS holds ${name}`);
+  });
+
+  test('U-BC3c: the live addon and WASM module export every name of the step API lists', async () => {
+    const require = createRequire(import.meta.url);
+    const addon = require('../../../crates/mds-napi/mds-napi.node');
+    const wasm = await initWasmNode();
+    for (const name of [...NAPI_NET_METHODS, ...NAPI_NET_CLASSES]) {
+      assert.equal(typeof addon[name], 'function', `the addon exports ${name}`);
+    }
+    for (const name of WASM_NET_EXPORTS) assert.equal(typeof wasm[name], 'function', `the WASM module exports ${name}`);
+  });
+
+  test('U-BC3d: a WASM module without a step export is refused at load', async () => {
+    const wasm = { ...(await initWasmNode()) };
+    // Control: the complete module passes.
+    assert.doesNotThrow(() => validateWasmShape(wasm));
+    for (const name of WASM_NET_EXPORTS) {
+      const { [name]: _missing, ...incomplete } = wasm;
+      assert.throws(
+        () => validateWasmShape(incomplete),
+        (err) => err instanceof Error && err.message.includes(`"${name}"`),
+        `a missing ${name} is refused at load`,
+      );
+    }
   });
 
   test('U-BC3a: WASM_EXPORTS does NOT include compileMessages', () => {
@@ -800,6 +849,93 @@ describe('backend contract — assertResultShape lint', () => {
 });
 
 // ---------------------------------------------------------------------------
+// assertResultShape — step results and remoteInputs; readNetLimits
+// ---------------------------------------------------------------------------
+
+/** Assert that `fn` throws mds::invalid_backend_result and names `field`. */
+function assertShapeError(fn, field) {
+  assert.throws(fn, (err) => {
+    assert.equal(err.code, 'mds::invalid_backend_result');
+    assert.ok(err.message.includes(field), `the message names ${field}`);
+    return true;
+  });
+}
+
+describe('backend contract — assertResultShape step and readNetLimits', () => {
+  const markdown = { kind: 'markdown', output: '', warnings: [], dependencies: [] };
+
+  test('U-BC21: a done step with a compile result and a need step pass', () => {
+    assert.doesNotThrow(() => assertResultShape({ kind: 'done', result: markdown }, 'step'));
+    assert.doesNotThrow(() => assertResultShape({ kind: 'need', requests: [], bodyBytesLeft: 0 }, 'step'));
+  });
+
+  test('U-BC21a: a step with an unknown kind, a bad done result or a bad need field is refused', () => {
+    assertShapeError(() => assertResultShape({ kind: 'waiting' }, 'step'), '"kind"');
+    assertShapeError(() => assertResultShape({ kind: 'done', result: { kind: 'markdown' } }, 'step'), 'output');
+    assertShapeError(() => assertResultShape({ kind: 'need', requests: {}, bodyBytesLeft: 1 }, 'step'), 'requests');
+    for (const left of [-1, 1.5, '1', undefined]) {
+      assertShapeError(() => assertResultShape({ kind: 'need', requests: [], bodyBytesLeft: left }, 'step'), 'bodyBytesLeft');
+    }
+  });
+
+  test('U-BC21b: remoteInputs is optional on a compile result, and must be an array when present', () => {
+    assert.doesNotThrow(() => assertResultShape({ ...markdown, remoteInputs: [] }, 'compile'));
+    const messages = { kind: 'messages', messages: [], warnings: [], dependencies: [] };
+    assert.doesNotThrow(() => assertResultShape({ ...messages, remoteInputs: [] }, 'compile'));
+    assertShapeError(() => assertResultShape({ ...markdown, remoteInputs: {} }, 'compile'), 'remoteInputs');
+    assertShapeError(() => assertResultShape({ ...messages, remoteInputs: 'x' }, 'compile'), 'remoteInputs');
+  });
+
+  test('U-BC22: readNetLimits reads each limit as a positive integer and refuses each other value', () => {
+    const limits = Object.fromEntries(DRIVER_LIMIT_KEYS.map((key, i) => [key, i + 1]));
+    assert.deepEqual(readNetLimits({ ...limits, extra: 'kept out' }, DRIVER_LIMIT_KEYS), limits);
+    assert.ok(Object.isFrozen(readNetLimits(limits, DRIVER_LIMIT_KEYS)));
+    assertShapeError(() => readNetLimits(null, DRIVER_LIMIT_KEYS), 'netLimits');
+    for (const bad of [0, -1, 1.5, '8', undefined, Number.NaN]) {
+      assertShapeError(() => readNetLimits({ ...limits, maxParallelSends: bad }, DRIVER_LIMIT_KEYS), 'maxParallelSends');
+    }
+    // The WASM list holds the driver list, the two transport caps and the body total.
+    assert.deepEqual([...WASM_LIMIT_KEYS], [
+      ...DRIVER_LIMIT_KEYS,
+      'maxResponseHeaderBytes',
+      'maxResolvedAddrs',
+      'maxResponseBodyBytesPerCompile',
+    ]);
+    assertShapeError(() => readNetLimits(limits, WASM_LIMIT_KEYS), 'maxResponseHeaderBytes');
+  });
+
+  test('U-BC22b: readWasmNetLimits reads the WASM limits and the user agent, and refuses each other user agent', () => {
+    const limits = Object.fromEntries(WASM_LIMIT_KEYS.map((key, i) => [key, i + 1]));
+    const userAgent = 'mds-fetch/1.2.3-rc.1+b5';
+    const read = readWasmNetLimits({ ...limits, userAgent, extra: 'kept out' });
+    assert.deepEqual(read, { ...limits, userAgent });
+    assert.ok(Object.isFrozen(read));
+    assertShapeError(() => readWasmNetLimits({ userAgent }), 'requestTimeoutMs');
+    const refused = [
+      undefined, null, 7, '', 'mds-fetch', 'mds-fetch/', '/1.0.0', 'mds fetch/1.0.0',
+      'mds-fetch/1.0.0 extra', 'mds-fetch/1.0.0\r\nx-extra: 1', `mds-fetch/${'1'.repeat(65)}`,
+    ];
+    for (const bad of refused) {
+      assertShapeError(() => readWasmNetLimits({ ...limits, userAgent: bad }), 'userAgent');
+    }
+  });
+
+  test('U-BC22a: the live napi and WASM limits read, and the driver limits of both equal the core fixture', async () => {
+    const require = createRequire(import.meta.url);
+    const addon = require('../../../crates/mds-napi/mds-napi.node');
+    const core = require('../../../crates/mds-napi/__test__/fixtures/step-core.json');
+    const napi = readNetLimits(addon.netLimits(), DRIVER_LIMIT_KEYS);
+    const wasm = readWasmNetLimits((await initWasmNode()).netLimits());
+    assert.deepEqual(napi, core.outputs.limits);
+    assert.deepEqual(Object.fromEntries(DRIVER_LIMIT_KEYS.map((key) => [key, wasm[key]])), core.outputs.limits);
+    // The body total holds more than one full share of each parallel send.
+    assert.ok(wasm.maxResponseBodyBytesPerCompile >= wasm.maxResponseBytes * wasm.maxParallelSends);
+    // The user agent is mds-fetch and the version of the release.
+    assert.equal(wasm.userAgent, `mds-fetch/${require('../package.json').version}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Performance: O(1) validation — no per-element array traversal (AC-PERF-04)
 // ---------------------------------------------------------------------------
 
@@ -928,12 +1064,12 @@ describe('backend contract — parity: WASM backend exposes BASE_METHODS (AC-API
   });
 });
 
-describe('backend contract — parity: native backend exposes BASE_METHODS + NODE_METHODS (AC-API-09)', () => {
+function nativeAddonStub(overrides = {}) {
   const validMarkdownResult = { kind: 'markdown', output: '', warnings: [], dependencies: [] };
   const validCheckResult = { warnings: [] };
   const validLintResult = { version: 1, files: [], truncated: false };
 
-  const stubAddon = {
+  return {
     compile: () => validMarkdownResult,
     check: () => validCheckResult,
     compileFile: () => validMarkdownResult,
@@ -941,9 +1077,126 @@ describe('backend contract — parity: native backend exposes BASE_METHODS + NOD
     lint: () => validLintResult,
     lintFile: () => validLintResult,
     lintVirtual: () => validLintResult,
+    compileStep: () => ({ kind: 'done', result: validMarkdownResult }),
+    compileFileStep: () => ({ kind: 'done', result: validMarkdownResult }),
+    send: () => Promise.resolve({ responses: {} }),
+    checkNetwork: () => null,
+    netLimits: () => ({}),
+    NetRequest: class NetRequest {},
+    ...overrides,
   };
+}
 
+describe('backend contract — network shapes', () => {
+  const template = {
+    id: 'a'.repeat(64),
+    method: 'GET',
+    template: 'https://example.test/{{item}}',
+    origin: 'https://example.test',
+  };
+  const url = 'https://example.test/item';
+  const headers = [{ name: 'accept', value: 'text/plain' }];
+  const rawRequest = { ...template, url, headers };
+  const need = (request) => ({ kind: 'need', requests: [request], bodyBytesLeft: 1 });
+
+  describe('wasmRequest refuses malformed fields', () => {
+    const cases = [
+      ['refuses a short id', { id: 'a'.repeat(63) }, '"id"'],
+      ['refuses a non-hex digit in the id', { id: 'a'.repeat(63) + 'g' }, '"id"'],
+      ['refuses a method other than GET or HEAD', { method: 'POST' }, '"method"'],
+      ['refuses headers that are not an array', { headers: {} }, '"headers"'],
+      ['refuses a header item that is not an object', { headers: ['text'] }, 'a header must be an object'],
+    ];
+    for (const [name, fields, detail] of cases) {
+      test(name, () => assertShapeError(() => wasmRequest({ ...rawRequest, ...fields }), detail));
+    }
+  });
+
+  test('WASM step gives a frozen request with only the template fields enumerable', () => {
+    const backend = createWasmBackend({ compileStep: () => need(rawRequest) });
+    const { requests: [request] } = backend.compileStep('ok');
+    assert.ok(Object.isFrozen(request));
+    assert.deepEqual({ ...request }, template);
+    assert.equal(request.url, url);
+    assert.deepEqual(request.headers, headers);
+    assert.equal(Object.getOwnPropertyDescriptor(request, 'url')?.enumerable, false);
+    assert.equal(Object.getOwnPropertyDescriptor(request, 'headers')?.enumerable, false);
+  });
+
+  test('native step requires a NetRequest', () => {
+    class NetRequest {}
+    const step = (request) => createNativeBackend(nativeAddonStub({
+      NetRequest,
+      compileStep: () => need(request),
+    })).compileStep('ok');
+    const request = Object.assign(new NetRequest(), rawRequest);
+    assert.equal(step(request).requests[0], request);
+    assertShapeError(() => step({ ...request }), 'must be a NetRequest');
+  });
+
+  test('roundState requires a responses object', () => {
+    const state = { responses: {} };
+    assert.deepEqual(roundState(state), state);
+    for (const bad of [{}, { responses: null }, { responses: [] }]) {
+      assertShapeError(() => roundState(bad), '"responses"');
+    }
+  });
+
+  test('no random source stops the driver before send', async () => {
+    const result = { kind: 'markdown', output: 'ok', warnings: [], dependencies: [] };
+    const addon = nativeAddonStub({
+      netLimits: () => ({
+        requestTimeoutMs: 1000,
+        compileDeadlineMs: 1000,
+        maxParallelSends: 1,
+        maxRequestsPerCompile: 1,
+        maxResponseBytes: 1,
+      }),
+      compileStep: (_source, _options, { responses }) => Object.hasOwn(responses, rawRequest.id)
+        ? { kind: 'done', result }
+        : need(request),
+      send: async () => {
+        sends += 1;
+        return { responses: { [request.id]: { failed: 'timeout' } } };
+      },
+    });
+    let sends = 0;
+    const request = Object.assign(new addon.NetRequest(), rawRequest);
+    const backend = createNativeBackend(addon);
+    const options = { network: { allow: [template.origin] } };
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const randomSource = { getRandomValues: (bytes) => bytes };
+    try {
+      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} });
+      await assert.rejects(backend.compileAsync('ok', options), { code: 'mds::internal' });
+      assert.equal(sends, 0);
+
+      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: randomSource });
+      assert.deepEqual(await backend.compileAsync('ok', options), result);
+      assert.equal(sends, 1);
+    } finally {
+      if (original === undefined) delete globalThis.crypto;
+      else Object.defineProperty(globalThis, 'crypto', original);
+    }
+  });
+});
+
+describe('backend contract — parity: native backend exposes BASE_METHODS + NODE_METHODS (AC-API-09)', () => {
+  const stubAddon = nativeAddonStub();
   const nativeBackend = createNativeBackend(stubAddon);
+
+  test('U-BC14g: createNativeBackend throws when a step export of the addon is missing', () => {
+    // Control: the complete stub loads.
+    assert.doesNotThrow(() => createNativeBackend({ ...stubAddon }));
+    for (const name of [...NAPI_NET_METHODS, ...NAPI_NET_CLASSES]) {
+      const { [name]: _missing, ...incomplete } = stubAddon;
+      assert.throws(
+        () => createNativeBackend(incomplete),
+        (err) => err instanceof Error && err.message.includes(`"${name}"`),
+        `a missing ${name} is refused at load`,
+      );
+    }
+  });
 
   test('U-BC14: native backend exposes every BASE_METHODS name as a function', () => {
     for (const method of BASE_METHODS) {

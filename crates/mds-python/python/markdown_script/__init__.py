@@ -14,6 +14,11 @@ Example
 Errors raise :class:`MdsError`, which carries ``.code``, ``.message``, ``.help``,
 and ``.span``. Compilation is synchronous CPU work and releases the GIL, so it
 parallelises across threads; wrap a call in ``asyncio.to_thread`` for async code.
+
+URL data entries send nothing unless a call gives the ``network`` keyword. With it,
+``compile``, ``compile_file`` and ``compile_virtual`` send the requests and release the
+GIL for the whole request loop. ``compile_step`` runs one step for a host that sends the
+requests itself.
 """
 
 from __future__ import annotations
@@ -28,12 +33,16 @@ from ._markdown_script import (
     LintResult,
     MdsError,
     Message,
+    Request,
+    RequestHeader,
     Span,
+    Step,
     check,
     check_file,
     check_virtual,
     compile,
     compile_file,
+    compile_step,
     compile_virtual,
     lint,
     lint_file,
@@ -59,13 +68,17 @@ __all__ = [
     "LintResult",
     "MdsError",
     "Message",
+    "Request",
+    "RequestHeader",
     "Span",
+    "Step",
     "__version__",
     "check",
     "check_file",
     "check_virtual",
     "compile",
     "compile_file",
+    "compile_step",
     "compile_virtual",
     "lint",
     "lint_file",

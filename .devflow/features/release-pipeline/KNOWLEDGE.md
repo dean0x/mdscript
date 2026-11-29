@@ -1,14 +1,38 @@
 ---
 feature: release-pipeline
 name: Release pipeline gates (release.yml, verify-pr-checks.mjs, gate specs)
-description: "Use when modifying release.yml, adding CI jobs, updating TIER_B_EXPECTED_SKIPPED, adjusting the pull_request surface trigger, debugging a publish failure, running the pre-merge verifier, reasoning about the publish job ordering, or adding a required CI context to branch protection. Keywords: release, release.yml, verify-pr-checks, TIER_B_EXPECTED_SKIPPED, RELEASE_SURFACE, rehearse-publish-python, tag-push, TestPyPI, publish-crates, publish-npm, publish-python, github-release, version-gate, stage-and-verify-napi, ADR-013, PF-040, EXPECTED_CONTEXTS, Tier A+, required_status_checks, branch protection PATCH, app_id 15368, rust-windows, Rust — clippy, test (windows-latest)."
+description: "Use when changing release.yml or ci.yml jobs, required contexts, the pre-merge verifier, WASM size limit, Alpine probe exports or wheel builds. Keywords: TIER_B_EXPECTED_SKIPPED, RELEASE_SURFACE, maturin."
 category: architecture
 directories: [.github/workflows, .github/actions, scripts, scripts/__test__]
 created: 2026-09-07
-updated: 2026-11-22
+updated: 2026-11-29
 ---
 
 # Release Pipeline Gates
+
+## Rules
+
+- **KB-AP-1** Do not skip a PR-inapplicable job with a job-level `if:`: its `skipped` result fails the pre-merge verifier. Put the guard on the step.
+- **KB-AP-2** Do not add a tag or dispatch guard to a `release.yml` job and not add its name to `TIER_B_EXPECTED_SKIPPED`: each branch dry run then fails the verifier.
+- **KB-AP-3** Do not add a `needs:` edge to `publish-crates` without a `result == 'success'` term in its `if:`: the `!cancelled()` opener lets a failed dependency through.
+- **KB-AP-4** Do not SHA-pin `pypa/gh-action-pypi-publish`: GHCR has no image for a tag object SHA. Pin a `vX.Y.Z` tag. SHA-pin all other third-party actions.
+- **KB-AP-5** Do not remove `with: key:` from a matrix rust-cache step: the legs restore the target files of other legs (spec S20).
+- **KB-AP-6** Do not set a `CARGO_TARGET_*_MUSL_LINKER` value: cargo-zigbuild yields to it, and the musl build silently goes back to the old linker (spec S22).
+- **KB-AP-7** Do not install a pinned cargo binary after `Swatinem/rust-cache`: on a warm cache the step removes it, and napi then installs an unpinned one.
+- **KB-AP-8** Do not write `${{` in a `run:` comment: the workflow becomes invalid and runs zero jobs, and the local YAML linters pass it.
+- **KB-AP-9** Do not change the napi addon exports and not change `EXPECTED_EXPORTS` in `scripts/musl-load-probe.cjs`: both Alpine load tests stop the release. The `Alpine load probe` test in `crates/mds-napi/__test__/index.spec.mjs` pins the list.
+- **KB-AP-10** Do not move the aarch64 glibc wheel leg to a manylinux 2_28 container to fix a C build: the wheel tag changes. Keep `CFLAGS_aarch64_unknown_linux_gnu` on `Build wheel`.
+- **KB-AP-11** Do not set or judge the WASM size limit from a local build: only the CI-measured size counts.
+- **KB-AP-12** Do not use the whole-protection `PUT` to change required contexts: it resets the fields that it does not send. PATCH only `required_status_checks`.
+- **KB-AP-13** Do not test the musl addon through `@mdscript/mds`, or from a fixture with a `.node` file beside `index.js`: the test passes and does not reach the native addon.
+- **KB-INV-1** The release concurrency group keeps `cancel-in-progress: false`: a cancelled run looks non-failing and can leave a partial publish.
+- **KB-INV-2** `RELEASE_SURFACE` in `verify-pr-checks.mjs` and `on.pull_request.paths:` in `release.yml` are the same set (spec S10).
+- **KB-INV-3** A required `ci.yml` job is in three places: the workflow, branch protection and `EXPECTED_CONTEXTS`, with the length assertion in `verify-pr-checks.spec.mjs`.
+- **KB-INV-4** `WASM_SIZE_LIMIT` has the same value in `ci.yml` and `release.yml` (`scripts/__test__/wasm-build-parity.spec.mjs`). Raise it only in a separate PR with a written reason.
+- **KB-INV-5** Each absence gate has a planted positive control and a non-vacuity floor: a gate that asserts only absence passes vacuously.
+- **KB-INV-6** Every failure that can stop a release occurs before the first permanent registry write: `publish-crates` needs the build, rehearsal and Alpine load jobs.
+- **KB-INV-7** Every spec that `npm run test:gates` runs is buildless: it runs in `version-gate`, which has no build step.
+- **KB-INV-8** Analysis contexts such as CodeQL are not required contexts: do not add them to branch protection or to `EXPECTED_CONTEXTS`.
 
 ## Overview
 
@@ -23,7 +47,7 @@ except for the opt-in TestPyPI job.
 `scripts/verify-pr-checks.mjs` is the mandatory pre-merge gate for EVERY PR; it asserts
 that every required context is `completed+success` and emits the exact `gh pr merge`
 command to use verbatim. Adding a job to either workflow is a multi-place change (see
-ADR-013 below). `scripts/__test__/release-auth-probe.spec.mjs` and
+the three-place rule below). `scripts/__test__/release-auth-probe.spec.mjs` and
 `scripts/__test__/verify-pr-checks.spec.mjs` enforce those multi-place rules as
 CI-checked specs.
 
@@ -45,8 +69,8 @@ Three entry points, one workflow:
   REQUIRES the three `RELEASE_SURFACE_CONTEXTS` jobs to be `completed+success`.
 
 `concurrency: release-${{ github.ref }}` with `cancel-in-progress: false` is load-bearing
-(avoids PF-017's cancelled-run-as-green shape mid-sequence and prevents a partial-publish
-state between `cargo publish` and `npm publish`).
+(KB-INV-1): a run cancelled mid-sequence reads as non-failing, and it can leave a
+partial-publish state between `cargo publish` and `npm publish`.
 
 ## Component Architecture — Twelve Jobs and Their DAG
 
@@ -83,23 +107,25 @@ Job details:
 
 `load-test-musl-arm64` proves the `linux-arm64-musl` addon dlopens on `node:22-alpine`
 (the readelf gate proves ELF metadata but not runtime loadability — a missing NEEDED
-entry like `libunwind.so.1` is invisible to readelf; PF-038 shape). The x64 equivalent
+entry like `libunwind.so.1` is invisible to readelf). The x64 equivalent
 runs as the last step of `stage-and-verify-napi` after the staged artifact upload, so
 an x64 failure never suppresses the artifact; `load-test-musl-arm64` is skipped when
-x64 fails (both are re-run together after the fix).
+x64 fails (both are re-run together after the fix). Both load tests copy
+`scripts/musl-load-probe.cjs` into the fixture and run it in the container (see
+"Alpine load probe — export list" below).
 
 Key ordering constraints:
 - `version-gate` checks both NOTICE files in a read-only job on all release events (#136).
-  The CI-history floor is 17 required contexts.
+  The CI-history floor `MIN_CI_JOBS` in that step mirrors the count of required contexts on `main`; change it when the required set changes.
 - `build-python` checks the sdist NOTICE before it uploads the archive (#136).
 - `stage-and-verify-napi` adds `LICENSE` and `NOTICE` to seven platform packages and checks their pack lists before A3 (#136).
   `publish-npm` repeats the list check before the A3 re-run. No step separates the two npm publishes.
-- `publish-crates` blocks on `rehearse-publish-python`: a failed OIDC exchange aborts before the irreversible crates.io write (PF-039).
-- `publish-crates` blocks on `build-python`: a Python wheel build failure aborts before ANY registry write (PF-023).
+- `publish-crates` blocks on `rehearse-publish-python`: a failed OIDC exchange aborts before the irreversible crates.io write. Tag-guarded steps are the least-tested lines, because a dry run skips each `if:` guard; give each guarded step a dispatch-mode path that runs the same check.
+- `publish-crates` blocks on `build-python`: a Python wheel build failure aborts before ANY registry write (KB-INV-6). crates.io and npm forbid unpublish, so the release must stay re-runnable to completion on the same tag.
 - `publish-python` blocks on `publish-crates` AND `publish-npm`: PyPI is last because it is the only surface with OIDC revocability; losing npm is less recoverable than losing PyPI.
-- `github-release` is gated on all three publish jobs; a partial failure leaves no Release page (see ADR-014 on backfilling).
+- `github-release` is gated on all three publish jobs; a partial failure leaves no Release page. Each tag that reached a registry still gets a GitHub Release: backfill the page by hand (RELEASING.md recovery table).
 
-## Component Interactions — RELEASE_SURFACE and the Three-Place Rule (ADR-013)
+## Component Interactions — RELEASE_SURFACE and the Three-Place Rule
 
 The `pull_request` trigger fires on exactly six paths (the **release surface**):
 
@@ -131,9 +157,9 @@ Update the length assertion in `verify-pr-checks.spec.mjs` for each new required
 For a `release.yml` job that runs only on a tag or opt-in dispatch, update
 `TIER_B_EXPECTED_SKIPPED` instead. Do not add that job to branch protection.
 
-**ADR-013 in practice (v0.5.0 Wave 1, #147)**: the `rust-windows` job (`Rust — clippy, test (windows-latest)`) is the first `ci.yml` job added under the three-place rule with a written procedure: `EXPECTED_CONTEXTS` first (Tier A+ = 5, spec length assertion 4 → 5) in the PR that adds the job, so the job gates that PR before protection knows it; then — with the head fully green, immediately before merge — save protection JSON, PATCH only `required_status_checks` (`checks[]` with `app_id` 15368, `strict` unchanged, never the whole-protection PUT), GET-verify 16 contexts and `enforce_admins: false`; roll back from the saved JSON if the merge slips, because until the job is on `main` every open PR (Dependabot included) runs the old `ci.yml` and cannot report the new context. RELEASING.md "Adding a required CI context" is the runbook.
+**The three-place rule in practice (v0.5.0 Wave 1, #147)**: the `rust-windows` job (`Rust — clippy, test (windows-latest)`) is the first `ci.yml` job added under the three-place rule with a written procedure: `EXPECTED_CONTEXTS` first (Tier A+ = 5, spec length assertion 4 → 5) in the PR that adds the job, so the job gates that PR before protection knows it; then — with the head fully green, immediately before merge — save protection JSON, PATCH only `required_status_checks` (`checks[]` with `app_id` 15368, `strict` unchanged, never the whole-protection PUT), GET-verify 16 contexts and `enforce_admins: false`; roll back from the saved JSON if the merge slips, because until the job is on `main` every open PR (Dependabot included) runs the old `ci.yml` and cannot report the new context. RELEASING.md "Adding a required CI context" is the runbook.
 
-**ADR-013 amendment (2026-09-06 — step-level guard rule)**: On a PR-triggered release run,
+**Step-level guard rule (2026-09-06, KB-AP-1)**: On a PR-triggered release run,
 disable PR-inapplicable behaviour at **step** level, never at **job** level. Any job present
 on a PR head must run through to `conclusion=success` — a job-level `if:` that produces
 `conclusion=skipped` for an unlisted name hard-fails the mandatory verifier on the PR that
@@ -162,9 +188,17 @@ bounded `GET /actions/runs?head_sha=` call maps each check-suite id to its workf
 
 Any `skipped` conclusion under any other name, or for a name in the list whose check-suite
 is NOT a `release.yml` run, fails Tier B. Any `cancelled`, `neutral`, `in_progress`, or
-`queued` conclusion fails regardless of name (PF-017). A Tier-B-only rejection
+`queued` conclusion fails regardless of name: a cancelled run reads as non-failing, and
+`--admin` merges bypass the required checks, so the verifier is the only remaining gate. A Tier-B-only rejection
 (e.g. an advisory CodeQL `neutral`) must be adjudicated against the required-context set
 before it is believed — it is never license to merge unverified.
+
+**CodeQL is not a required context (KB-INV-8).** `main` requires the repo-owned `ci.yml`
+contexts. Third-party and analysis contexts (CodeQL, Snyk) report, but they are
+deliberately not required, so a vendor outage cannot block a merge (RELEASING.md,
+"Branch protection"). `EXPECTED_CONTEXTS` does not name CodeQL. The suite mapping keeps
+only runs whose path is `release.yml`, so the dynamic CodeQL run never adds a suite id to
+the Tier B skip allowance.
 
 **D-PR7 release-surface presence check**: When any changed file matches `RELEASE_SURFACE`,
 the verifier additionally requires `Version gate`, `Stage + verify platform packages`, and
@@ -176,7 +210,7 @@ under each name must pass (duplicate names = all-must-pass).
 unguarded check-run on release-surface PRs — it reaches `conclusion=success` on every PR
 and dispatch run. It is deliberately NOT listed in `RELEASE_SURFACE_CONTEXTS` (the 2026-09
 verifier fixtures predate it); spec S21 pins its existence, runner, guard shape, wiring,
-and step order instead (ADR-013). It is not a branch-protection required context.
+and step order instead. It is not a branch-protection required context.
 
 **Dependency advisory check (#136).** `.github/workflows/deny-advisories.yml` runs on a
 schedule, on manual dispatch, and on pull requests with dependency changes. Its pull request
@@ -189,7 +223,7 @@ check reads only `ci.yml` runs, so it does not require an advisories run.
 The verifier prints `gh pr merge N --squash --admin --match-head-commit <sha>` on PASS.
 Always use this command verbatim — confirm the current branch resolves to the intended PR
 before running it (the command names a SHA but not a PR; `gh pr merge` re-resolves the
-subject from the current branch at execution time; avoids PF-017).
+subject from the current branch at execution time).
 
 ## Integration Patterns — Gate Details
 
@@ -229,7 +263,7 @@ one mutation control for each condition. The step does not use
 registry inputs. Replace the PR with a maintainer PR. Changes outside the release
 surface do not start this workflow on a PR.
 
-### rehearse-publish-python — Four Gates with Positive Controls (PF-013)
+### rehearse-publish-python — Four Gates with Positive Controls (KB-INV-5)
 
 `rehearse-publish-python` holds `permissions: contents: read` — no `id-token: write`, so it
 structurally cannot upload even if an upload step were re-introduced. It NEVER `uses:` the
@@ -251,7 +285,7 @@ Four gates, each with an in-step positive control:
 
 The gate asserts 7 wheels + 1 sdist are present before running (non-vacuity guard).
 
-### GHCR image rule for pypa/gh-action-pypi-publish (PF-040)
+### GHCR image rule for pypa/gh-action-pypi-publish (KB-AP-4)
 
 This action resolves `github.action_ref` to `ghcr.io/pypa/gh-action-pypi-publish:<ref>`.
 GHCR holds images for release tags (`v1.14.3`) and commit SHAs on release branches, but
@@ -260,7 +294,7 @@ not the commit sha `dc37677b`). Both look like valid git refs but only one resol
 Docker image.
 
 Policy: use a `vX.Y.Z` release tag pin for this one action. All other third-party actions
-stay commit-SHA-pinned per PF-040's general rule.
+stay commit-SHA-pinned: that is the general rule, and a Docker-trampoline action is the one exception.
 
 ### publish-testpypi (opt-in)
 
@@ -271,7 +305,7 @@ repo `mdscript`, workflow `release.yml`, environment blank). A missing record ca
 `Trusted publishing exchange failure: invalid-publisher`. The pending publisher expires ~30
 days unused.
 
-### publish-crates — Irreversibility and Ordering (PF-023)
+### publish-crates — Irreversibility and Ordering (KB-INV-6)
 
 The first successful crates.io publish is the first permanent registry change.
 `Publish mds-core` accepts a version that already exists. The crates.io index
@@ -292,6 +326,24 @@ host install guard and per-leg keys. Revisit them only after an upstream fix
 ships and a release rehearsal with that fix passes. Confirm the cache hit in a
 second run in the same cache scope.
 
+### build-python — aarch64 glibc wheel and ring (KB-AP-10)
+
+`mds-python` depends on `mds-fetch`, and `mds-fetch` uses `rustls` with the `ring`
+provider (root `Cargo.toml`). Thus each wheel leg compiles the C and assembly code of
+ring. The `aarch64-unknown-linux-gnu` leg builds in the manylinux 2_17 cross container.
+Its C cross compiler does not define the ACLE macro `__ARM_ARCH`, and the ring assembly
+stops without it. Thus the `Build wheel` step sets
+`CFLAGS_aarch64_unknown_linux_gnu: -D__ARM_ARCH=8` (the ARMv8 value).
+
+- The target suffix in the variable name limits it to that target. No other leg reads it.
+- `maturin-action` passes `CFLAGS*` variables into its container (the step comment
+  records this).
+- Do not move the leg to manylinux 2_28 to get a newer compiler: the matrix `plat-tag`
+  `manylinux_2_17_aarch64` then changes, and the wheel tag changes with it.
+- `crates/mds-fetch/**` and the root `Cargo.toml` are not on the release surface. A PR
+  that changes ring or its build does not start `release.yml`. Run a `workflow_dispatch`
+  dry run to build the wheels before the merge.
+
 ### build-napi — musl legs with cargo-zigbuild (#339)
 
 Both musl matrix entries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) use
@@ -301,13 +353,13 @@ it cannot be combined with `--use-napi-cross`.
 
 **cargo-zigbuild 0.23.0** is pinned via `taiki-e/install-action` at SHA
 `5b4d68e2e660441203ab128a23676f1e4faf1532` (= v2.86.3, composite action; SHA pin is correct
-per PF-040) with `tool: cargo-zigbuild@0.23.0`, `fallback: none`, placed BEFORE
+by the general rule of KB-AP-4) with `tool: cargo-zigbuild@0.23.0`, `fallback: none`, placed BEFORE
 `Swatinem/rust-cache`. Step ordering in `build-napi` (musl legs):
 
 | Index | Step | Purpose |
 |---|---|---|
 | 3 | `Install cargo-zigbuild (pinned)` | SHA-pinned taiki-e/install-action, `fallback: none` |
-| 4 | `Swatinem/rust-cache` | `key: matrix.settings.target` (PF-041, S20) |
+| 4 | `Swatinem/rust-cache` | `key: matrix.settings.target` (KB-AP-5, S20) |
 | 5 | `Install zig` | SHA-pinned mlugg/setup-zig, version 0.16.0 |
 | 6 | `Assert cargo-zigbuild is the pinned version` | `cargo help zigbuild` + `cargo-zigbuild --version` + 0.23.0 check |
 | 9 | `Verify no lingering musl linker export or wrapper (no-op detector)` | reads MUSL_LINKER env vars in `[ -z ]` guards; asserts the wrapper cache absent |
@@ -330,7 +382,7 @@ recursive because of the `wrappers/<exe-hash>/` level. Spec S22 pins the XDG-awa
 (a hard-coded `$HOME/.cache` path is rejected, with a planted control).
 
 The readelf gate uses `ALLOWED_NEEDED='libc\.so|libgcc_s\.so\.1'` with a planted
-`libunwind.so.1` positive control (spec S22, PF-013, PF-038). Spec S22 asserts the
+`libunwind.so.1` positive control (spec S22, KB-INV-5). Spec S22 asserts the
 ALLOWED_NEEDED assignment literal (not a comment) contains both patterns.
 The expected DT_NEEDED set for a dynamic musl cdylib is just `libc.so`; `libgcc_s.so.1`
 is tolerated because `node:22-alpine` ships it. `libunwind.so.1` is the control precisely
@@ -339,6 +391,24 @@ into the artifact — a `libunwind.so.1` DT_NEEDED would mean a shared object Al
 not ship, invisible to readelf and fatal at dlopen. The allowlist has not yet been observed
 against a real cargo-zigbuild-linked artifact; the first dry run is where it earns its keep,
 and the Alpine load tests (#340) are the acceptance instrument for any linkage delta.
+
+### Alpine load probe — export list (KB-AP-9)
+
+`scripts/musl-load-probe.cjs` runs inside `node:22-alpine` for `linux-x64-musl` (the last
+step of `stage-and-verify-napi`) and for `linux-arm64-musl` (`load-test-musl-arm64`).
+Step 6 loads the addon and compares `Object.keys(addon).sort().join(',')` with the
+literal `EXPECTED_EXPORTS`. A difference stops the job, and thus the release. The list
+holds the compile, check and lint functions, the step API (`compileStep`,
+`compileFileStep`, `send`, `checkNetwork`, `netLimits`) and the `NetRequest` class (13
+names on 2026-11-29). The sorted order puts the upper-case class name first.
+
+- A change to the napi exports must change this list in the same change.
+- The `Alpine load probe` test in `crates/mds-napi/__test__/index.spec.mjs` reads the
+  literal with a regex (`const EXPECTED_EXPORTS =`, then one quoted string, then `;`) and
+  compares it with the exports of the built addon. Keep the list as one quoted string: a
+  concatenation does not match the regex, and the test fails.
+- The probe is on the release surface, so a PR that changes only the probe runs both
+  load tests.
 
 ### GitHub expression preprocessor trap
 
@@ -401,10 +471,33 @@ integration block; it was removed for exactly this reason. Rule for future gates
 spec picked up by `test:gates` must be buildless; a check that needs built artifacts
 belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
 
+### WASM size limit (KB-INV-4, KB-AP-11)
+
+Two steps set `WASM_SIZE_LIMIT` and fail when a raw `mds_wasm_bg.wasm` is larger:
+`Report WASM binary sizes` in the `ci.yml` job `WASM — build & test` (it checks
+`crates/mds-wasm/pkg` and `pkg-web`), and `Assert WASM binary size limit` in
+`publish-npm` (it checks `packages/mds-wasm/dist/node` and `dist/web` before any npm
+upload). `scripts/__test__/wasm-build-parity.spec.mjs` requires one `WASM_SIZE_LIMIT=`
+line in each file, the same value in both, and a `-gt "$WASM_SIZE_LIMIT"` comparison.
+The value is 1,104,000 B on 2026-11-29 (raised for PR #542, the WASM step API); read
+the current value in `ci.yml`.
+
+The "WHY THIS LIMIT EXISTS" comment in the `ci.yml` step is the rule for a change:
+
+- The limit catches growth that no change asked for: a lost codegen setting, toolchain
+  or wasm-bindgen drift with no source change, or a new dependency path. It is not a
+  feature budget.
+- A new limit is the CI size of the PR plus 30,000 B, rounded up to the next 1,000 B.
+  If a PR leaves less than the design margin in that comment, state its size cost in
+  the PR body.
+- Raise the limit only in a separate PR, with an entry in the size ledger of that step.
+- Use only CI-measured sizes. The local wasm-opt, Binaryen and rustc are not the CI
+  versions, so a local size is not the number that CI enforces.
+
 ## Constraints
 
 - `cancel-in-progress: false` is non-negotiable; `true` would produce a cancelled run that
-  reads as non-failing under `--admin` merge (PF-017) while leaving registries in a partial state.
+  reads as non-failing under `--admin` merge while leaving registries in a partial state (KB-INV-1).
 - `publish-testpypi` is intentionally NOT in `publish-crates`'s `needs:` — a TestPyPI failure
   should not abort the live release.
 - The 2026-08 fixture `scripts/__test__/fixtures/protection-main.json` holds 6 contexts (15
@@ -418,21 +511,21 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
 
 ## Anti-Patterns
 
-- **Job-level `if:` to skip PR-inapplicable behaviour**: produces `skipped` under a name the
+- **KB-AP-1 — Job-level `if:` to skip PR-inapplicable behaviour**: produces `skipped` under a name the
   verifier does not allow, hard-failing the mandatory pre-merge check on the very PR that adds
   the trigger. Use step-level guards instead.
 - **Reformatting `needs:` from inline array to block list**: `extractNeeds` in the spec parser
   reads INLINE arrays only; a block list breaks the spec.
-- **Adding a `startsWith(ref, 'refs/tags/v')` guard without adding the job name to
+- **KB-AP-2 — Adding a `startsWith(ref, 'refs/tags/v')` guard without adding the job name to
   `TIER_B_EXPECTED_SKIPPED`**: that job's `skipped` conclusion will hard-fail the verifier on
   every branch dry-run.
-- **Adding a `ci.yml` job without updating branch protection**: the new job is decorative —
-  it can never block a merge (ADR-013).
+- **KB-INV-3 — Adding a `ci.yml` job without updating branch protection**: the new job is decorative —
+  it can never block a merge.
 - **PATCHing a required context in before the job exists on `main`, then letting the merge
   slip**: every open PR — Dependabot's included — runs the old `ci.yml`, never reports the
   new context, and is blocked. Roll back from the saved JSON; after the merge, open PRs need
   a rebase onto the new `main`.
-- **Using the whole-protection `PUT .../branches/main/protection`**: it resets every field
+- **KB-AP-12 — Using the whole-protection `PUT .../branches/main/protection`**: it resets every field
   not sent (the pull-request review rules included). Use the scoped
   `PATCH .../protection/required_status_checks`; it leaves `enforce_admins` (must stay
   `false`) untouched.
@@ -440,37 +533,37 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
   banner comment above `publish-crates` contains `startsWith(github.ref, 'refs/tags/v')` and
   lands inside the preceding job's section when `extractJobSection` runs. Use `extractJobIf`
   (4-space `    if:` only) to read job-level guards.
-- **SHA-pinning `pypa/gh-action-pypi-publish`**: this is a Docker-trampoline action; GHCR
-  holds no image for annotated tag object SHAs. Use a `vX.Y.Z` release tag (PF-040).
+- **KB-AP-4 — SHA-pinning `pypa/gh-action-pypi-publish`**: this is a Docker-trampoline action; GHCR
+  holds no image for annotated tag object SHAs. Use a `vX.Y.Z` release tag.
 - **Dispatching a dry run before that ref's `ci.yml` finishes**: the CI-history gate in
   `version-gate` fails closed on an in-progress or absent run.
-- **Dropping `with: key:` from a matrix job's rust-cache step**: without a per-leg key all
+- **KB-AP-5 — Dropping `with: key:` from a matrix job's rust-cache step**: without a per-leg key all
   legs on the same runner OS restore each other's `target/<triple>/` artifacts and
-  host-built build scripts (PF-041). Confirmed live in run 34065573775: every Linux leg in
+  host-built build scripts. Confirmed live in run 34065573775: every Linux leg in
   `build-napi` restored `v0-rust-build-napi-Linux-x64-6ff13d87-4c33221b`. Spec S20 in
   `release-auth-probe.spec.mjs` fails `Version gate` if a key is removed (#347, #352).
 - **Using `job-level container:` on an arm64 runner for Alpine load tests**: GitHub-hosted
   arm64 runners reject `container:` at job level with "JavaScript Actions in Alpine
   containers are only supported on x64 Linux runners". Use `docker run` from a host job
   instead.
-- **Adding a `needs:` edge to `publish-crates` without a matching `result == 'success'`
-  conjunct in its `if:`** (PF-047): the `!cancelled()` opener removes the implicit
+- **KB-AP-3 — Adding a `needs:` edge to `publish-crates` without a matching `result == 'success'`
+  conjunct in its `if:`**: the `!cancelled()` opener removes the implicit
   success-of-needs gate, so a failed load-test job would not block crates.io publish;
   both `needs:` AND `if:` must name the dependency.
 - **Counting `positive control` occurrences without `stripCommentLines` first**: the
   `build-python` banner comment contains the phrase `positive control`; stripping comment
   lines before counting is required to get the correct count.
-- **Building a load-test fixture from the crate directory or the artifact root**: `napi
+- **KB-AP-13 — Building a load-test fixture from the crate directory or the artifact root**: `napi
   artifacts --output-dir .` writes every `.node` into the crate root; the artifact also carries
   root-level `*.node` files — either source activates candidate 2 of the loader (`.node`
   beside `index.js`) and short-circuits the fixture, making the test vacuous.
-- **Testing the musl addon through `@mdscript/mds`**: its WASM fallback makes the test
+- **KB-AP-13 — Testing the musl addon through `@mdscript/mds`**: its WASM fallback makes the test
   vacuous — a successful load does not prove the native addon was reached.
-- **Installing a pinned cargo binary (e.g. cargo-zigbuild) AFTER `Swatinem/rust-cache`**:
+- **KB-AP-7 — Installing a pinned cargo binary (e.g. cargo-zigbuild) AFTER `Swatinem/rust-cache`**:
   rust-cache deletes every pre-existing `~/.cargo/bin` binary before saving; on a warm cache
   hit it restores nothing to `~/.cargo/bin`, so a binary installed after the step is wiped.
   Place `taiki-e/install-action` with `fallback: none` BEFORE `Swatinem/rust-cache`.
-- **Setting any musl linker export (`CARGO_TARGET_*_MUSL_LINKER`)**: cargo-zigbuild's
+- **KB-AP-6 — Setting any musl linker export (`CARGO_TARGET_*_MUSL_LINKER`)**: cargo-zigbuild's
   `add_env_if_missing` yields to a pre-set `CARGO_TARGET_*_LINKER` value; a leftover export
   from an old wrapper step silently reverts the migration with every gate green. The no-op
   detector step reads both musl linker vars inside `[ -z "${...:-}" ]` guards before the build.
@@ -478,6 +571,15 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
   (`~/.cache/cargo-zigbuild/<version>/…`); presence after the build proves cargo-zigbuild
   0.23.0 ran in THAT job. Caching it would allow a prior version's wrappers to persist through
   an upgrade, defeating the version assertion.
+- **KB-AP-9 — Changing the napi exports without the probe list**: the PR CI can pass, but
+  both Alpine load tests then fail at step 6 of `musl-load-probe.cjs`, and `publish-crates`
+  does not start. The `Alpine load probe` test in the napi suite catches the gap first.
+- **KB-AP-10 — Changing the manylinux image of the aarch64 glibc leg**: a newer image can
+  define `__ARM_ARCH`, but the published wheel tag changes with it. Keep the image and the
+  target-scoped `CFLAGS_aarch64_unknown_linux_gnu`.
+- **KB-AP-11 — Judging the WASM size from a local build**: the local toolchain and
+  wasm-opt are not the CI versions, so the local number is not the one that CI enforces.
+  Read the size that the CI step prints in its `::notice::` line.
 
 ## Gotchas
 
@@ -542,8 +644,8 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
   and returns HTTP 403 for any API token. The only token-accepting read route
   (`GET /api/v1/me/tokens/{id}`) rejects scoped tokens with HTTP 403. The non-empty guard
   in `credential-probe` is therefore the strongest check available. A revoked token is first
-  detected at `cargo publish` (fail-before-write, after the build matrix is paid for); see
-  PF-023 and the v0.4.0 precedent (`gh run rerun --failed`). Durable fix tracked in #368.
+  detected at `cargo publish` (fail-before-write, after the build matrix is paid for). The
+  release stays re-runnable on the same tag: see the v0.4.0 precedent (`gh run rerun --failed`). Durable fix tracked in #368.
 - **`napi-staged` artifact carries root-level `*.node` files** in addition to `npm/**`: the
   artifact upload captures the crate root, which may contain multiple addon vintages from
   prior `build:native` or `napi build --platform` calls. Never place a `.node` file beside
@@ -581,6 +683,12 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
   #398–#402). Adopt the version to bump from the PR's diff, not its title or branch
   name, and close the superseded PR by hand once you've confirmed which one actually
   merged.
+- **The local twin of `rust-windows` does not cover `mds-cli`**: a CI step with no local
+  counterpart cannot be checked locally. The closest local check is a cross-compiled
+  `cargo clippy -p mds-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  (the same command as CLAUDE.md). `mds-cli` builds `mds-fetch`, and the ring C build
+  needs the MSVC headers, so only the CI job covers `mds-cli`. A clean local cross-clippy
+  is necessary, not sufficient: it cannot catch a test that fails at runtime.
 
 ## Key Files
 
@@ -595,6 +703,9 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
 - `scripts/musl-load-probe.cjs` — Alpine container smoke-test for musl napi addons; accepts
   `linux-x64-musl` or `linux-arm64-musl` as argv[2]; run inside `node:22-alpine` via
   `docker run --rm --network none --pull=never -w /w -v <staged-dir>:/w:ro <image> node /w/probe.cjs <platform>`.
+  Step 6 holds `EXPECTED_EXPORTS`, the exact addon export list.
+- `crates/mds-napi/__test__/index.spec.mjs` — its `Alpine load probe` test pins `EXPECTED_EXPORTS` to the built addon.
+- `scripts/__test__/wasm-build-parity.spec.mjs` — requires the same `WASM_SIZE_LIMIT` in `ci.yml` and `release.yml`.
 - `scripts/verify-pack-contents.mjs` — reject dangling source maps and require WASM license files (#136).
 - `scripts/__test__/verify-pack-contents.spec.mjs` — tests for the pack gate's pure helpers.
 - `scripts/__test__/notice.spec.mjs` — tests for NOTICE content, package settings, and release checks (#136).
@@ -620,18 +731,10 @@ belongs in a built CI job (here, `ci.yml`'s `js` job), never in `test:gates`.
 
 ## Related
 
-- **ADR-013** — Branch protection / three-place rule; step-level guard amendment (2026-09-06).
-- **ADR-014** — Every tag that reached a registry gets a GitHub Release; backfill protocol.
-- **PF-013** — Positive-control discipline in security/gate tests; every absence assertion
-  needs a paired presence assertion and a non-vacuity guard.
-- **PF-017** — Cancelled runs read as non-failing; `--admin` bypasses required checks;
-  `verify-pr-checks.mjs` is the remedy; always confirm current branch before running the
-  emitted merge command.
-- **PF-023** — `publish-npm` has no idempotency guard; a partial npm failure is unrecoverable
-  by re-run; ordering (publish-crates then publish-npm) is load-bearing.
-- **PF-036** — CI steps with no local counterpart are undetectable locally; the intra-doc-link
-  gate is an example.
-- **PF-039** — Tag-guarded steps are the LEAST-tested lines; every `if:` guard is a hole in
-  the dry run; give each a dispatch-mode execution path.
-- **PF-040** — SHA-pinning breaks Docker-trampoline actions; `pypa/gh-action-pypi-publish`
-  requires a `vX.Y.Z` tag, not a commit SHA or annotated tag object SHA.
+- `.devflow/features/mds-napi/KNOWLEDGE.md` — the napi addon API surface; its exports feed
+  the probe list of KB-AP-9.
+- `.devflow/features/mds-compiler/KNOWLEDGE.md` — covers `crates/mds-fetch/`, the source
+  of the ring dependency in the wheel and Windows builds.
+- `RELEASING.md` — "Branch protection" and "Adding a required CI context" runbooks, and
+  the partial-release recovery table.
+- `CLAUDE.md` — the local cross-clippy command for the Windows target.

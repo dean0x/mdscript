@@ -6,7 +6,7 @@ use serde_yaml_ng::{Mapping, Value};
 
 use super::encode::{check_header_value, EncodeRefusal};
 use super::refs::{pieces, references, Piece};
-use super::url::{self, UrlRefusal};
+use super::url::{self, UrlError};
 use super::{Accept, DataLabel};
 use crate::error::data_location;
 use crate::evaluator::budget::{MemBudget, Part};
@@ -499,7 +499,7 @@ impl DataLabel<'_> {
         mem.release_to(mark);
         match parsed {
             Ok(_) => Ok(()),
-            Err(UrlRefusal::TooLong) => Err(MdsError::resource_limit(format!(
+            Err(UrlError::TooLong) => Err(MdsError::resource_limit(format!(
                 "{}: URL exceeds the maximum length of {MAX_URL_BYTES} bytes",
                 data_location(self.module, Some(self.entry), Some("url"))
             ))),

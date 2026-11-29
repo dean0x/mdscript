@@ -157,6 +157,36 @@ describe('createMdsTransformer', () => {
     assert.equal(mds.compileFileCalls[0].options, undefined);
   });
 
+  test('network forwarded to compileFile with vars', async () => {
+    const mds = createMockMds();
+    const network = { allow: ['http://127.0.0.1:9'], allowImports: true };
+    const transformer = createMdsTransformer(mds, { vars: { name: 'Alice' }, network });
+
+    await transformer.transform('/file.mds');
+
+    assert.deepEqual(mds.compileFileCalls[0].options, { vars: { name: 'Alice' }, network });
+    assert.equal(mds.compileFileCalls[0].options.network, network, 'the grant goes to compileFile as given');
+  });
+
+  test('network forwarded to compileFile with no vars', async () => {
+    const mds = createMockMds();
+    const network = { allow: ['http://127.0.0.1:9'] };
+    const transformer = createMdsTransformer(mds, { network });
+
+    await transformer.transform('/file.mds');
+
+    assert.deepEqual(mds.compileFileCalls[0].options, { network });
+  });
+
+  test('a network value other than undefined goes to compileFile, which checks it', async () => {
+    const mds = createMockMds();
+    const transformer = createMdsTransformer(mds, { network: null });
+
+    await transformer.transform('/file.mds');
+
+    assert.deepEqual(mds.compileFileCalls[0].options, { network: null });
+  });
+
   test('empty output produces valid JS', async () => {
     const mds = createMockMds({
       async compileFile() {
@@ -474,6 +504,40 @@ describe('dependency path contracts (J1)', () => {
       // PF-013 positive control: the predicate must catch a planted absolute path.
       assert.equal(leaks(result.code + root), true,
         'positive control: leak predicate must detect an injected absolute path');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('TP-120 (unit): the remote inputs of a result enter neither the metadata literal nor the dependencies', async () => {
+    const root = makeTmpRoot('remote');
+    try {
+      const origin = 'http://127.0.0.1:9';
+      const template = `${origin}/b/{{a.x}}`;
+      const data = join(root, 'conf', 'site.json');
+      const mds = createMockMds({
+        async compileFile() {
+          return {
+            kind: 'markdown',
+            output: 'content',
+            warnings: [],
+            dependencies: [data],
+            remoteInputs: [{ module: 'src/module.mds', entry: 'b', template, origin }],
+          };
+        },
+      });
+      const result = await createMdsTransformer(mds).transform(join(root, 'src', 'module.mds'));
+      const metadata = parseMetadata(result.code);
+
+      const holdsUrl = (text) => text.includes('127.0.0.1:9');
+      assert.equal(holdsUrl(result.code), false, 'the emitted code holds no URL');
+      assert.equal(holdsUrl(JSON.stringify(result)), false, 'the transform result holds no URL');
+      // Control: the check finds a planted template.
+      assert.equal(holdsUrl(result.code + template), true, 'control: the check finds a planted template');
+      assert.deepEqual(Object.keys(metadata), ['warnings', 'dependencies']);
+      // Control: the data file of the same result is listed.
+      assert.deepEqual(metadata.dependencies, ['conf/site.json']);
+      assert.deepEqual(result.dependencies, [data]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

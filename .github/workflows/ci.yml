@@ -145,13 +145,14 @@ jobs:
   # ubuntu-only above — both are platform-independent checks, so running them
   # here would be pure duplication, not new coverage.
   #
-  # PF-036 local partial twin: there is no way to link or run the test suite
+  # Local partial twin: there is no way to link or run the test suite
   # for this target locally (macOS/Linux dev boxes can't execute a
   # windows-msvc binary), so the closest local check is clippy-only, cross-
-  # compiled:
+  # compiled (the same command as CLAUDE.md):
   #   rustup target add x86_64-pc-windows-msvc
-  #   cargo clippy -p mds-core -p mds-cli --all-targets \
-  #     --target x86_64-pc-windows-msvc -- -D warnings
+  #   cargo clippy -p mds-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+  # mds-cli is not in the local twin: it builds mds-fetch, whose ring C build
+  # needs the MSVC headers. This job covers it.
   # That command cannot catch a test that merely fails to PASS at runtime (only
   # this CI job can) — treat a local-clean cross-clippy as necessary, not
   # sufficient.

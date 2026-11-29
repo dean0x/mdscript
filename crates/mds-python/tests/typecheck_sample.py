@@ -19,7 +19,10 @@ from markdown_script import (
     LintResult,
     MdsError,
     Message,
+    Request,
+    RequestHeader,
     Span,
+    Step,
 )
 
 
@@ -153,3 +156,56 @@ def lint_virtual_graph() -> bool:
     j: str = result.to_json()
     _ = (files, j)
     return result.truncated
+
+
+# ---------------------------------------------------------------------------
+# URL data entries: the network keyword and compile_step
+# ---------------------------------------------------------------------------
+
+
+def compile_with_network(source: str, path: pathlib.Path) -> list[CompileResult]:
+    """Compile with the network keyword on each compile function."""
+    network: dict[str, Any] = {"allow": ["a.example"], "allow_imports": True}
+    return [
+        markdown_script.compile(source, network=network),
+        markdown_script.compile_file(path, network=network),
+        markdown_script.compile_virtual({"main.mds": source}, "main.mds", network=network),
+        markdown_script.compile(source, network=None),
+    ]
+
+
+def step_urls(source: str, run_key: str) -> list[str]:
+    """Run one step and read each field of a need step."""
+    network: dict[str, Any] = {"allow": ["a.example"], "run_key": run_key}
+    step: Step = markdown_script.compile_step(source, network=network)
+    if step.kind == "done":
+        result: CompileResult | None = step.result
+        return [] if result is None or result.output is None else [result.output]
+    left: int | None = step.body_bytes_left
+    _ = left
+    urls: list[str] = []
+    request: Request
+    for request in step.requests:
+        header: RequestHeader
+        for header in request.headers:
+            value: str | None = header.value
+            secret: str | None = header.secret
+            prefix: str | None = header.prefix
+            _ = (header.name, value, secret, prefix)
+        method: str = request.method
+        _ = (request.id, method, request.template, request.origin)
+        urls.append(request.url)
+    return urls
+
+
+def resume_step(source: str, state: dict[str, Any], run_key: str) -> Step:
+    """Resume a step compile with every keyword argument."""
+    return markdown_script.compile_step(
+        source,
+        vars={"id": "7"},
+        base_path="/tmp",
+        network={"allow": ["a.example"], "run_key": run_key},
+        state=state,
+        source_map=True,
+        sources_content=False,
+    )

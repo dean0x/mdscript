@@ -120,8 +120,10 @@ try {
 | Function | Description |
 |----------|-------------|
 | `compile(source, options?)` | Compile MDS source string to Markdown or messages |
+| `compileAsync(source, options?)` | Compile MDS source string. With `options.network`, send the requests of the URL data entries and compile again until the result is done (Node.js and browser) |
+| `compileStep(source, options, state?)` | Run one step compile with the fetch state `state`: the result (`done`), or the requests that your code sends (`need`) (Node.js and browser) |
 | `check(source, options?)` | Validate MDS source without rendering |
-| `compileFile(path, options?)` | Compile an MDS file, resolving imports |
+| `compileFile(path, options?)` | Compile an MDS file, resolving imports. With `options.network`, fill the URL data entries as `compileAsync` does |
 | `checkFile(path, options?)` | Validate an MDS file, resolving imports |
 | `lint(source, options?)` | Static analysis on a source string |
 | `lintFile(path, options?)` | Static analysis on a file |
@@ -137,11 +139,16 @@ try {
 Each cell names the accepted option type. `basePath` is a string-surface option only;
 file-path methods derive the base directory from the file argument.
 
-|           | String source    | File path            |
-|-----------|------------------|----------------------|
-| `compile` | `CompileOptions` | `CompileFileOptions` |
-| `check`   | `CheckOptions`   | `CheckFileOptions`   |
-| `lint`    | `LintOptions`    | `LintFileOptions`    |
+|                | String source         | File path            |
+|----------------|-----------------------|----------------------|
+| `compile`      | `CompileOptions`      | `CompileFileOptions` |
+| `compileAsync` | `CompileAsyncOptions` | none                 |
+| `compileStep`  | `CompileStepOptions`  | none                 |
+| `check`        | `CheckOptions`        | `CheckFileOptions`   |
+| `lint`         | `LintOptions`         | `LintFileOptions`    |
+
+`network` is a key of `CompileAsyncOptions`, `CompileStepOptions` and `CompileFileOptions` only.
+Each other method refuses it as an unknown key.
 
 #### Option types
 
@@ -181,7 +188,30 @@ interface CompileFileOptions {
   vars?: Record<string, unknown> | undefined;
   sourceMap?: boolean | undefined;
   sourcesContent?: boolean | undefined;
+  // The network grant: with it, compileFile sends the requests of the URL data entries.
+  network?: NetworkOptions | undefined;
   basePath?: never; // not accepted; present to produce a compile-time error when a string-surface variable is passed
+}
+
+// NetworkOptions — the network grant of compileAsync and compileFile.
+// Without it (absent, undefined or null), nothing is sent.
+interface NetworkOptions {
+  allow: readonly string[];          // 1 to 64 allow items, such as 'api.example'
+  allowImports?: boolean | undefined; // opt-in for URL entries of imported modules
+  secrets?: Readonly<Record<string, { value: string; origin: string }>> | undefined; // at most 16
+}
+
+// CompileAsyncOptions — accepted by compileAsync()
+interface CompileAsyncOptions extends CompileOptions {
+  network?: NetworkOptions | undefined;
+}
+
+// CompileStepOptions — accepted by compileStep()
+// runKey: 64 lower-case hex digits. Make one random key for each compile, keep it for
+// every step of that compile, and never log it or show it. compileAsync and compileFile
+// make their own key and refuse runKey.
+interface CompileStepOptions extends CompileOptions {
+  network: NetworkOptions & { runKey: string };
 }
 
 // CheckFileOptions — accepted by checkFile()
@@ -228,9 +258,18 @@ interface InitOptions {
 the offending key(s) and lists the accepted keys. **All option-validation errors throw
 synchronously** before any I/O begins — this includes unknown-key rejection from every
 method and the `basePath`-rejection guard on `compileFile`/`checkFile`. For the
-Promise-returning file-path methods (`compileFile`, `checkFile`, `lintFile`), `.catch()`
+Promise-returning methods (`compileAsync`, `compileFile`, `checkFile`, `lintFile`), `.catch()`
 on the returned promise does **not** capture option-validation errors — use `try/catch`
-around the call.
+around the call. A bad `network` option of `compileAsync`, `compileStep` and `compileFile`
+also throws synchronously, before any read or send.
+
+**URL data entries:** `compileAsync` and `compileFile` with `network` send through the native
+addon on Node.js, and through a JS sender on the WASM backend (`node:https` on Node.js, `fetch`
+in a browser). In a browser, the server must allow CORS, a redirect fails, and a secret in the
+compile is visible to the user of the page. A request object of `compileStep` shows its template
+form only (`id`, `method`, `template`, `origin`) in `JSON.stringify` and `util.inspect`. The
+fetch state form, the run key rules and the other limits are in
+[spec §4.12](../../spec.md#412-data-sources-data) "Binding hosts".
 
 **Source maps:** for string-source compiles (`compile`) the source string is named
 `"input.mds"` in the generated map's `sources` (`"<stdin>"` for stdin builds via the

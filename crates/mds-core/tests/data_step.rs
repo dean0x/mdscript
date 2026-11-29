@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use serde_json::{json, Map};
+
 use mds::{
     AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NativeFs,
     NetworkPolicy, Request, RequestId, Response, RunKey, Step, TransportFailure, VirtualFs,
@@ -171,7 +173,7 @@ fn remote_inputs_are_in_template_form_and_dependencies_hold_no_url() {
 }
 
 /// A transport failure enters as a fixed kind: a refused address gives the policy code
-/// and any other failure gives `mds::network`.
+/// and a failure that is not a refusal gives `mds::network`.
 #[test]
 fn a_transport_failure_enters_as_a_fixed_kind() {
     let main = "---\ndata:\n  a: https://a.example/a\n---\n{{a.n}}\n";
@@ -196,6 +198,234 @@ fn a_transport_failure_enters_as_a_fixed_kind() {
         assert_eq!(code(&err), expected, "{err}");
         assert!(err.to_string().ends_with(tail), "{err}");
     }
+}
+
+/// TP-111: an answer that the sender refused for its own allow list gives the policy
+/// code at the allow-list layer, with the help of that check. Control: a 200 answer to
+/// the same request completes.
+#[test]
+fn an_origin_refused_answer_is_denied_at_the_allow_list_layer() {
+    let main = "---\ndata:\n  a: https://a.example/a\n---\n{{a.n}}\n";
+    let ctx = context(&["a.example"]);
+    let requests = need(step(main, &ctx, &FetchState::new()));
+    let refused = FetchState::new()
+        .with_response(
+            requests[0].id(),
+            Response::failed(TransportFailure::OriginRefused),
+        )
+        .unwrap();
+    let err = step(main, &ctx, &refused).unwrap_err();
+    assert_eq!(code(&err), "mds::network_denied", "{err}");
+    assert_eq!(
+        err.to_string(),
+        r#"network access denied for data entries: "main.mds", entry "a", URL "https://a.example/a", origin "https://a.example": allow-list: the sender refuses an origin that is not in its allow list"#
+    );
+    assert_eq!(
+        err.serialize().help.as_deref(),
+        Some("add the origin to the network allow list of the host")
+    );
+
+    let result = done(step(main, &ctx, &answered(&requests, r#"{"n": 1}"#)));
+    assert_eq!(result.into_markdown().unwrap(), "1\n");
+}
+
+/// The shared encoder vector file, which the napi, Python and WASM step tests read too.
+const VECTORS: &str = include_str!("fixtures/encode-vectors.json");
+
+/// A vector value from its code points, each written as `U+` and hex digits.
+fn from_code_points(points: &serde_json::Value) -> String {
+    points
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            let hex = point.as_str().unwrap().strip_prefix("U+").unwrap();
+            char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// TP-75 (Rust row): each vector of the shared file, given as a runtime variable, gives
+/// the expected request bytes in the path, the query and a header of the need form, or
+/// the expected error code. Control: the first vector, `abc`, gives its bytes in each
+/// placement.
+#[test]
+fn each_shared_vector_gives_its_request_bytes_or_its_code() {
+    let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let allow: Vec<&str> = file["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap())
+        .collect();
+    let ctx = context(&allow);
+    let variable = file["variable"].as_str().unwrap();
+    let vectors = file["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 12);
+    assert_eq!(vectors[0]["name"], "abc");
+    assert!(["path", "query", "header"]
+        .iter()
+        .all(|placement| vectors[0][placement].get("code").is_none()));
+    for vector in vectors {
+        let name = vector["name"].as_str().unwrap();
+        let value = from_code_points(&vector["codepoints"]);
+        for placement in ["path", "query", "header"] {
+            let source = file["sources"][placement].as_str().unwrap();
+            let fs = VirtualFs::new(HashMap::from([("main.mds".to_owned(), source.to_owned())]));
+            let runtime = HashMap::from([(variable.to_owned(), mds::Value::String(value.clone()))]);
+            let start = FetchState::new();
+            let options = CompileOptions::default();
+            let result =
+                mds::compile_step_virtual_fs(fs, "main.mds", Some(runtime), options, &ctx, &start);
+            let expected = &vector[placement];
+            match result {
+                Ok(step) => {
+                    let need = step.to_canonical_json(&start);
+                    assert_eq!(need["kind"], "need", "{name} {placement}");
+                    let [request] = need["requests"].as_array().unwrap().as_slice() else {
+                        panic!("{name} {placement}: expected one request");
+                    };
+                    let (got, key) = if placement == "header" {
+                        assert_eq!(request["headers"][0]["name"], "X-V");
+                        (&request["headers"][0]["value"], "value")
+                    } else {
+                        (&request["url"], "url")
+                    };
+                    assert_eq!(got, &expected[key], "{name} {placement}");
+                }
+                Err(error) => assert_eq!(
+                    error.serialize().code,
+                    expected["code"],
+                    "{name} {placement}"
+                ),
+            }
+        }
+    }
+}
+
+/// The base64 text of the body `{"n": 1}`.
+const N_ONE: &str = "eyJuIjogMX0=";
+
+/// TP-78 and TP-90: a host runs the compile through the JSON forms only. A state whose
+/// response key is an entry name fails with one message that does not show the key, and
+/// so does a state with an options field. Control: the exact hex keys of the need form
+/// complete with the expected output, and an identical resume gives the same result.
+#[test]
+fn a_host_runs_the_compile_through_the_json_forms() {
+    let ctx = context(&["a.example", "b.example"]);
+    let start = FetchState::from_json(&json!({"responses": {}})).unwrap();
+    let need = step(TWO, &ctx, &start).unwrap().to_canonical_json(&start);
+    assert_eq!(need["kind"], "need");
+    let answer = json!({"status": 200, "headers": [], "body": N_ONE});
+    let mut responses = Map::new();
+    for request in need["requests"].as_array().unwrap() {
+        let id = request["id"].as_str().unwrap();
+        responses.insert(id.to_owned(), answer.clone());
+    }
+    assert_eq!(responses.len(), 2);
+    let state = json!({ "responses": responses });
+
+    let mut named = Map::new();
+    named.insert("a".to_owned(), answer.clone());
+    let err = FetchState::from_json(&json!({ "responses": named })).unwrap_err();
+    assert_eq!(code(&err), "mds::invalid_options");
+    assert_eq!(
+        err.to_string(),
+        "invalid options: the fetch state holds a key that is not a request ID"
+    );
+    let mut options = state.clone();
+    options["options"] = json!({"allow": ["c.example"]});
+    let err = FetchState::from_json(&options).unwrap_err();
+    assert_eq!(code(&err), "mds::invalid_options");
+    assert_eq!(
+        err.to_string(),
+        r#"invalid options: the fetch state: unknown option key "options"; recognised keys are: responses"#
+    );
+
+    let parsed = FetchState::from_json(&state).unwrap();
+    let first = step(TWO, &ctx, &parsed).unwrap().to_canonical_json(&parsed);
+    let again = FetchState::from_json(&parsed.to_json()).unwrap();
+    let second = step(TWO, &ctx, &again).unwrap().to_canonical_json(&again);
+    assert_eq!(first, second);
+    assert_eq!(first["kind"], "done");
+    assert_eq!(first["result"]["output"], "11\n");
+}
+
+/// Two URL entries of two levels: the URL of `repos` holds a value of `user`.
+const LEVELS: &str = "---\ndata:\n  user:\n    url: \"https://a.example/user\"\n  repos:\n    url: \"https://a.example/users/{{user.id}}/repos\"\n---\n{{repos.count}}\n";
+
+/// The base64 texts of the bodies `{"id": "u1"}`, `{"id": "u2"}` and `{"count": 3}`.
+const USER_U1: &str = "eyJpZCI6ICJ1MSJ9";
+const USER_U2: &str = "eyJpZCI6ICJ1MiJ9";
+const COUNT_3: &str = "eyJjb3VudCI6IDN9";
+
+/// One step through the JSON forms: the state from its JSON form, the step in its JSON form.
+fn json_step(main: &str, ctx: &FetchContext, state: &serde_json::Value) -> serde_json::Value {
+    let state = FetchState::from_json(state).unwrap();
+    step(main, ctx, &state).unwrap().to_canonical_json(&state)
+}
+
+/// The JSON state `state` with an HTTP 200 answer of `body` to each request of `need`.
+fn answer_each(
+    need: &serde_json::Value,
+    body: &str,
+    state: &serde_json::Value,
+) -> serde_json::Value {
+    let mut responses = state["responses"].as_object().unwrap().clone();
+    for request in need["requests"].as_array().unwrap() {
+        let id = request["id"].as_str().unwrap().to_owned();
+        responses.insert(id, json!({"status": 200, "headers": [], "body": body}));
+    }
+    json!({ "responses": responses })
+}
+
+/// The values of one field of each request of a need form.
+fn fields(need: &serde_json::Value, field: &str) -> Vec<serde_json::Value> {
+    need["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request[field].clone())
+        .collect()
+}
+
+/// TP-116 (Rust part): the two-level template of the napi and JS parts gives equal
+/// request IDs and request lists through start and resume, and the output `3`. Control:
+/// another first response gives another second request ID.
+#[test]
+fn a_two_level_template_gives_equal_requests_and_output_through_start_and_resume() {
+    let ctx = context(&["a.example"]);
+    let start = json!({"responses": {}});
+    let first = json_step(LEVELS, &ctx, &start);
+    assert_eq!(first["kind"], "need");
+    assert_eq!(
+        first["requests"],
+        json_step(LEVELS, &ctx, &start)["requests"]
+    );
+    assert_eq!(fields(&first, "url"), [json!("https://a.example/user")]);
+
+    let after_user = answer_each(&first, USER_U1, &start);
+    let second = json_step(LEVELS, &ctx, &after_user);
+    assert_eq!(second["kind"], "need");
+    assert_eq!(
+        second["requests"],
+        json_step(LEVELS, &ctx, &after_user)["requests"]
+    );
+    assert_eq!(
+        fields(&second, "url"),
+        [json!("https://a.example/users/u1/repos")]
+    );
+
+    let done = json_step(LEVELS, &ctx, &answer_each(&second, COUNT_3, &after_user));
+    assert_eq!(done["kind"], "done");
+    assert_eq!(done["result"]["output"], "3\n");
+
+    let other = json_step(LEVELS, &ctx, &answer_each(&first, USER_U2, &start));
+    assert_eq!(
+        fields(&other, "url"),
+        [json!("https://a.example/users/u2/repos")]
+    );
+    assert_ne!(fields(&other, "id"), fields(&second, "id"));
 }
 
 /// The value depth cap of the data values.

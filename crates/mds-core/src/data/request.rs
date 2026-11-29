@@ -14,10 +14,20 @@ use super::policy::{NetworkPolicy, Refusal, SecretValue};
 use super::url::{CheckedUrl, Host};
 use super::Accept;
 
+/// The `User-Agent` of every request of every sender: `mds-fetch/` and the release
+/// version, for example `mds-fetch/0.7.0`. All crates of the workspace share one
+/// version. The Rust sender of `mds-fetch` sends this text, and the WASM `netLimits`
+/// gives it to the JS sender of `@mdscript/mds`, so a server sees one name for all
+/// hosts.
+pub const USER_AGENT: &str = concat!("mds-fetch/", env!("CARGO_PKG_VERSION"));
+
 /// The per-run key of the keyed hash of secret header values. The host makes it from a
-/// random source once per run. Its `Debug` shows no key.
+/// random source once per run and keeps it for every step of one compile. Its `Debug`
+/// shows no key, and it has no text form: the core never writes it to a message, a
+/// warning, a result or a JSON form.
 ///
-/// This type is `#[non_exhaustive]`: obtain keys from [`RunKey::from_bytes`].
+/// This type is `#[non_exhaustive]`: obtain keys from [`RunKey::from_bytes`] or
+/// [`RunKey::parse_hex`].
 #[non_exhaustive]
 pub struct RunKey([u8; 32]);
 
@@ -26,6 +36,13 @@ impl RunKey {
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    /// Parse a key from exactly 64 lower-case hex digits, the rule of
+    /// [`RequestId::parse_hex`].
+    #[must_use = "a run key can be refused"]
+    pub fn parse_hex(text: &str) -> Result<Self, RequestIdError> {
+        parse_hex_32(text).map(Self)
     }
 }
 
@@ -70,19 +87,24 @@ impl RequestId {
     /// Parse an ID from exactly 64 lower-case hex digits.
     #[must_use = "an ID can be refused"]
     pub fn parse_hex(text: &str) -> Result<Self, RequestIdError> {
-        let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
-            return Err(RequestIdError);
-        };
-        let mut id = [0u8; 32];
-        if pairs.len() != id.len() {
-            return Err(RequestIdError);
-        }
-        for (byte, &[high, low]) in id.iter_mut().zip(pairs) {
-            *byte = (lower_hex_digit(high).ok_or(RequestIdError)? << 4)
-                | lower_hex_digit(low).ok_or(RequestIdError)?;
-        }
-        Ok(Self(id))
+        parse_hex_32(text).map(Self)
     }
+}
+
+/// The 32 bytes of exactly 64 lower-case hex digits.
+fn parse_hex_32(text: &str) -> Result<[u8; 32], RequestIdError> {
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return Err(RequestIdError);
+    };
+    let mut bytes = [0u8; 32];
+    if pairs.len() != bytes.len() {
+        return Err(RequestIdError);
+    }
+    for (byte, &[high, low]) in bytes.iter_mut().zip(pairs) {
+        *byte = (lower_hex_digit(high).ok_or(RequestIdError)? << 4)
+            | lower_hex_digit(low).ok_or(RequestIdError)?;
+    }
+    Ok(bytes)
 }
 
 impl fmt::Debug for RequestId {

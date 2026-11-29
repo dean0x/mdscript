@@ -14,7 +14,10 @@
  */
 export interface MdsApi {
   /** Compile a file at the given absolute path and return the compiled output. */
-  compileFile(path: string, options?: { vars?: Record<string, unknown> | undefined }): Promise<CompileResult>;
+  compileFile(
+    path: string,
+    options?: { vars?: Record<string, unknown> | undefined; network?: NetworkOptions | undefined },
+  ): Promise<CompileResult>;
   /** Initialize the compiler backend. Must be awaited before calling compileFile. */
   init(): Promise<void>;
 }
@@ -84,6 +87,13 @@ export interface TransformResult {
 export interface MdsPluginOptions {
   /** Runtime variables made available for interpolation in .mds templates. */
   vars?: Record<string, unknown> | undefined;
+  /**
+   * The network grant of each compile. With it, the URL data entries of a template are
+   * sent to the origins that it allows. With no option, nothing is sent, and a URL data
+   * entry with no runtime value fails with `mds::network_denied`. The `metadata` export
+   * and the watched files never show a URL or a secret name.
+   */
+  network?: NetworkOptions | undefined;
 }
 
 /**
@@ -101,4 +111,29 @@ export interface FormattedError {
   column?: number;
   /** Source code frame for inline display, if available. */
   frame?: string;
+}
+
+/**
+ * One host secret of a {@link NetworkOptions}: its value and the allow item of the one
+ * origin that it goes to. This is the `NetworkSecret` shape of `@mdscript/mds`.
+ */
+export interface NetworkSecret {
+  /** The secret value. It goes only into a header of a request to `origin`. */
+  value: string;
+  /** The allow item of the one origin of the secret, such as `api.example`. */
+  origin: string;
+}
+
+/**
+ * The network grant that a plugin gives to `compileFile`. This is the `NetworkOptions`
+ * shape of `@mdscript/mds`. bundler-utils does not check the value: `compileFile`
+ * checks it, and refuses an unknown key or a bad value.
+ */
+export interface NetworkOptions {
+  /** 1 to 64 allow items, such as `api.example` or `http://127.0.0.1:8080`. */
+  allow: readonly string[];
+  /** The opt-in for a URL data entry of an imported module. `false` when absent. */
+  allowImports?: boolean | undefined;
+  /** At most 16 host secrets, by the name that a template header names. */
+  secrets?: Readonly<Record<string, NetworkSecret>> | undefined;
 }

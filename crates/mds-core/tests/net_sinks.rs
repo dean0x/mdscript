@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NetworkPolicy,
-    Request, Response, RunKey, Step, VirtualFs,
+    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NetworkKeys,
+    NetworkOptions, NetworkPolicy, Request, Response, RunKey, RunKeyRule, Step, VirtualFs,
 };
 
 const MARKER: &str = "marker-from-response";
@@ -169,6 +169,94 @@ fn a_refusal_has_the_fixed_help_of_its_check() {
     assert_eq!(
         frontier.serialize().help.as_deref(),
         Some("provide a runtime value for each entry to replay it without network access")
+    );
+}
+
+/// The need form is the one sink of the expanded URL: the need form of the next request
+/// holds the response value in its `url` field only, and its `template` holds the URL
+/// as declared. Control: the `url` field holds the value.
+#[test]
+fn the_need_form_holds_the_expanded_url_in_its_url_field_only() {
+    let ctx = context(&["a.example"]);
+    let start = FetchState::new();
+    let Ok(Step::Need(first)) = step(&[("main.mds", CHAIN)], &ctx, &start) else {
+        panic!("expected the request of the first entry");
+    };
+    let state = start
+        .with_response(first[0].id(), serve_chain(200)(&first[0]))
+        .unwrap();
+    let mut need = step(&[("main.mds", CHAIN)], &ctx, &state)
+        .unwrap()
+        .to_canonical_json(&state);
+    let request = &mut need["requests"][0];
+    assert_eq!(request["url"], format!("https://a.example/b/{MARKER}"));
+    assert_eq!(request["template"], TEMPLATE);
+    request["url"] = serde_json::Value::Null;
+    assert!(
+        !need.to_string().contains(MARKER),
+        "only the url field holds the expanded URL"
+    );
+}
+
+/// The run key reaches no sink. A host gives it in the network option, and it is absent
+/// from the `Debug` of the option and of the context, from the need, done and state
+/// forms, and from the message of a malformed key, each checked before any other
+/// assertion. Control: the need form holds the request of the compile.
+#[test]
+fn the_run_key_reaches_no_sink() {
+    let key = "0f1e2d3c4b5a6978".repeat(4);
+    let option = serde_json::json!({
+        "allow": ["a.example"],
+        "secrets": {"TOKEN": {"value": "planted-value", "origin": "a.example"}},
+        "runKey": key,
+    });
+    let options = NetworkOptions::from_json(&option, NetworkKeys::JS, RunKeyRule::Required)
+        .unwrap_or_else(|error| panic!("the option fails: {}", error.serialize().code));
+    let debug = format!("{options:?}");
+    let (policy, run_key) = options.into_parts();
+    let ctx = FetchContext::new(policy, run_key.unwrap());
+    let main = "---\ndata:\n  a:\n    url: https://a.example/x\n    headers:\n      Authorization: {secret: TOKEN, prefix: 'Bearer '}\n---\n{{a.n}}\n";
+    let start = FetchState::new();
+    let need = step(&[("main.mds", main)], &ctx, &start).unwrap();
+    let Step::Need(requests) = &need else {
+        panic!("expected the request of the entry");
+    };
+    let id = requests[0].id();
+    let need = need.to_canonical_json(&start).to_string();
+    let answer = Response::http(200, Vec::new(), br#"{"n": 1}"#.to_vec());
+    let state = FetchState::new().with_response(id, answer).unwrap();
+    let done = step(&[("main.mds", main)], &ctx, &state)
+        .unwrap()
+        .to_canonical_json(&state)
+        .to_string();
+    let mut bad = option.clone();
+    bad["runKey"] = serde_json::json!(format!("{}A", &key[..63]));
+    let error = NetworkOptions::from_json(&bad, NetworkKeys::JS, RunKeyRule::Required)
+        .err()
+        .unwrap_or_else(|| panic!("a malformed run key is refused"));
+    let sinks = [
+        debug,
+        format!("{ctx:?}"),
+        need.clone(),
+        done,
+        state.to_json().to_string(),
+        error.to_string(),
+        record(&error),
+    ];
+    for sink in &sinks {
+        assert!(!sink.contains(&key[..16]), "a sink shows no run key");
+        assert!(
+            !sink.contains("planted-value"),
+            "a sink shows no secret value"
+        );
+    }
+    assert!(
+        need.contains(&id.as_hex()),
+        "the need form holds the request"
+    );
+    assert_eq!(
+        error.to_string(),
+        "invalid options: network.runKey must be 64 lower-case hex digits"
     );
 }
 

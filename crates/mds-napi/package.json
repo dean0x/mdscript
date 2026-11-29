@@ -7,7 +7,7 @@
   "license": "MIT",
   "scripts": {
     "build:native": "napi build --release --no-js",
-    "test": "node --test __test__/index.spec.mjs"
+    "test": "node --test __test__/net.spec.mjs __test__/index.spec.mjs"
   },
   "repository": {
     "type": "git",

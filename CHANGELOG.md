@@ -89,9 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mds build --allow-net` follows redirects through the allow list, up to 5 per entry. It
   ignores the proxy environment variables and uses TLS 1.2 or 1.3 with the Mozilla roots and the
   `--tls-root` files. Stdin and directory builds send too. `mds watch`, `mds check`, `mds lint`
-  and `mds fmt` have no network flags and send nothing. The napi, WASM and Python bindings and
-  `@mdscript/mds` do not send in this release: a URL entry with no runtime value fails with
-  `mds::network_denied`, as before.
+  and `mds fmt` have no network flags and send nothing. The bindings send only with their
+  `network` option (below).
 - A request map can set `envelope: true` to bind `{status, headers, body}` for a final status
   from 200 to 599. Without it, a status that is not 2xx fails.
 - The new code `mds::network` (exit 2) reports a failed send or a status that is not 2xx. A
@@ -112,8 +111,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still take, and `MdsError::response_bodies_exceeded` gives the error of that total.
   `CompileResult.remote_inputs` lists the bound URL entries in template form. The canonical
   JSON writes `remoteInputs` only when the list is not empty.
-- The new crate `mds-fetch` holds the native sender of URL entries. `mds-cli` depends on it,
-  and `mds-core` and the WASM build depend on no network crate.
+- The new crate `mds-fetch` holds the native sender of URL entries and the one round driver
+  (`Driver`, `send_round`, `body_share`, `add_group`). `mds-cli`, the napi addon and the Python
+  extension depend on it. `mds-core` and the WASM build depend on no network crate.
+- The `network` option of the bindings (#405): napi, WASM, Python, `@mdscript/mds` and the
+  bundler plugins send the requests of URL entries only with it (the TP-84 tests that spec
+  §4.12 "Replay and network access" lists). Its keys are `allow` (1 to 64 allow items),
+  `allowImports` (Python `allow_imports`) and `secrets` (at most 16). A smaller `allow` list or
+  `allowImports: false` narrows the grant on each surface (the TP-99 and TP-121 tests that spec
+  §4.12 "Binding hosts" lists). A bad option fails with `mds::invalid_options` before any read
+  or send, and its message names the field, never a value (the tests that spec §4.12 "Binding
+  hosts", "Option errors", and §4.12 "JSON forms of the step API", "Network option", list).
+- `@mdscript/mds`: `compileAsync(source, options)` on the Node and browser entries, and
+  `compileFile(path, { network })` on Node, send the requests and compile again until the
+  result is done. `compileStep(source, options, state)` runs one step compile for code that
+  sends the requests itself. A request object shows its template form only in
+  `JSON.stringify` and `util.inspect` (the tests that spec §4.12 "Binding hosts", "Request
+  objects", lists). On the WASM backend, the requests go through `fetch` in a
+  browser and through `node:https` on Node. In a browser, the server must allow CORS, a
+  redirect fails, and a secret in the compile is visible to the user of the page.
+- napi: `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` and the class
+  `NetRequest`. The `send` pool runs up to 8 rounds per process at once, with up to 8 requests
+  in flight per round. This gives up to 8 pool workers, 64 send threads and 64 connections.
+  Up to 256 more rounds can wait. These limits do not cap all process threads or name lookup
+  threads. See 'eight rounds hold 64 connections and the ninth waits' in
+  `crates/mds-napi/__test__/net.spec.mjs`. See `a_full_queue_refuses_a_round_that_then_never_runs`
+  in `crates/mds-napi/src/pool.rs` for the queue cap.
+- WASM: `compileStep`, `checkNetwork` and `netLimits`.
+- Python: `network=` on `compile`, `compile_file` and `compile_virtual` (the GIL is released
+  for the whole request loop,
+  `test_tp94_python_part_another_python_thread_runs_while_the_compile_waits`), `compile_step`,
+  and the classes `Step`, `Request` and `RequestHeader`. A source build now needs a C compiler.
+- Bundler plugins: the `network` option, which the plugin gives to `compileFile`. The
+  `metadata` and the dependencies of a module hold no URL and no secret name ('TP-120 (native)'
+  and 'TP-120 (wasm)' in `packages/bundler-utils/__test__/net.spec.mjs`).
+- The step functions take the run key in the network option: `network.runKey` (JS, 64
+  lower-case hex digits) and `run_key` (Python). Keep one random run key for every step of one
+  compile. Do not log or show it. The JS and Python loop drivers make a new key for each call.
+  Each `mds build` run also gets a new key. See the JS tests and the shared Rust driver and CLI
+  tests in spec §4.12 "Binding hosts", "Run key".
+- One JSON form of the fetch state for every surface: `{"responses": {<request ID>:
+  <response>}}`, with each body as base64 text. Each other key fails with
+  `mds::invalid_options` (the tests that spec §4.12 "JSON forms of the step API", "Fetch state",
+  lists), and each step runs every check again (`every_resume_runs_every_check_again` in
+  `crates/mds-core/tests/data_step.rs`).
+- Rust API: `NetworkPolicy::check_allow_list`, `TransportFailure::OriginRefused`,
+  `FetchState::from_json` and `FetchState::to_json`, `Step::to_canonical_json`,
+  `NetworkOptions`, `NetworkKeys`, `RunKeyRule`, `RunKey::parse_hex`, `CheckedUrl::parse` and
+  `UrlError`.
 
 ### Changed
 
@@ -127,6 +172,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails with `mds::data` before it sends (#405).
 - The core sets the request method; headers that change it are refused. A request map cannot
   set `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`, with the same error (#405).
+- The native sender checks the origin of each request against its own allow list before the
+  name lookup and the connection
+  (`a_narrower_sender_refuses_the_origin_before_any_lookup_or_connection` in
+  `crates/mds-fetch/tests/plain.rs`). A sender with a narrower allow list than the step opens no
+  connection for a refused origin, and the step fails with `mds::network_denied` at
+  `allow-list` (#405; the tests that spec §4.12 "Network access", "Sender allow list", lists).
 
 ### Fixed
 

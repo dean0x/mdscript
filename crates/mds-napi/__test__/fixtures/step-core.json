@@ -1,0 +1,99 @@
+{
+  "about": "The output of the core for fixed inputs. The Rust test the_step_fixture_is_the_core_output (crates/mds-napi/src/net.rs) builds 'outputs' from 'inputs' with the core types and compares it with this file. The napi step tests (__test__/net.spec.mjs) compare the addon output with 'outputs'. 'need' is the need form of a source with a secret header and a text header. 'refusals' holds the error of each failure kind of a planted state, and 'denied' the error of an origin that is not in the allow list. 'limits' holds the network limits of the core.",
+  "inputs": {
+    "runKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "secretValue": "planted-napi-secret-value",
+    "need": {
+      "source": "---\nid: 7\ndata:\n  a:\n    url: https://a.example/items/{{id}}\n    headers:\n      Authorization: {secret: TOKEN, prefix: 'Bearer '}\n      X-Plain: kept\n---\n{{a.n}}\n",
+      "allow": ["a.example"]
+    },
+    "refusal": {
+      "source": "---\ndata:\n  a:\n    url: \"http://127.0.0.1:9/a\"\n---\n{{a.n}}\n",
+      "allow": ["http://127.0.0.1:9"]
+    },
+    "denied": {
+      "source": "---\ndata:\n  a:\n    url: \"http://127.0.0.1:9/a\"\n---\n{{a.n}}\n",
+      "allow": ["http://127.0.0.1:8"]
+    }
+  },
+  "outputs": {
+    "denied": {
+      "code": "mds::network_denied",
+      "help": "add the origin to the network allow list of the host",
+      "message": "network access denied for data entries: \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": allow-list: the origin is not in the allow list"
+    },
+    "limits": {
+      "requestTimeoutMs": 10000,
+      "compileDeadlineMs": 30000,
+      "maxParallelSends": 8,
+      "maxRequestsPerCompile": 64,
+      "maxResponseBytes": 10485760
+    },
+    "need": {
+      "bodyBytesLeft": 209715200,
+      "kind": "need",
+      "requests": [
+        {
+          "headers": [
+            {
+              "name": "Authorization",
+              "prefix": "Bearer ",
+              "secret": "TOKEN"
+            },
+            {
+              "name": "X-Plain",
+              "value": "kept"
+            }
+          ],
+          "id": "761731bd6420e0ed0f26c6e72c0f2f69ab35eb3ab08e57c2ca474aa053d1cc27",
+          "method": "GET",
+          "origin": "https://a.example",
+          "template": "https://a.example/items/{{id}}",
+          "url": "https://a.example/items/7"
+        }
+      ]
+    },
+    "refusals": {
+      "address-refused": {
+        "code": "mds::network_denied",
+        "help": "to reach an address in a refused range, add its exact IP address and port to the allow list",
+        "message": "network access denied for data entries: \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": transport-address: the address is in a refused range"
+      },
+      "body-too-large": {
+        "code": "mds::network",
+        "help": null,
+        "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the response body exceeds 10485760 bytes"
+      },
+      "connect": {
+        "code": "mds::network",
+        "help": null,
+        "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the connection failed"
+      },
+      "headers-too-large": {
+        "code": "mds::network",
+        "help": null,
+        "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the response headers exceed 16384 bytes"
+      },
+      "origin-refused": {
+        "code": "mds::network_denied",
+        "help": "add the origin to the network allow list of the host",
+        "message": "network access denied for data entries: \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": allow-list: the sender refuses an origin that is not in its allow list"
+      },
+      "protocol": {
+        "code": "mds::network",
+        "help": null,
+        "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the response is not valid HTTP"
+      },
+      "timeout": {
+        "code": "mds::network",
+        "help": null,
+        "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the request timed out"
+      },
+      "tls": {
+        "code": "mds::network",
+        "help": null,
+        "message": "network error in \"<source>\", entry \"a\", URL \"http://127.0.0.1:9/a\", origin \"http://127.0.0.1:9\": the TLS handshake failed"
+      }
+    }
+  }
+}

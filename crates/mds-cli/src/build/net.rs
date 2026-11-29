@@ -1,28 +1,25 @@
 //! The network of `mds build`: the `--allow-net` flags, the `mds.json` `network` section
-//! that can only narrow them, and the driver loop of step compiles over the native sender.
+//! that can only narrow them, and the step compiles of a run over the round driver of
+//! mds-fetch.
 //!
 //! With no `--allow-net` the network stays off: each compile is a plain compile, and a
 //! URL entry with no runtime value fails with `mds::network_denied`, whatever `mds.json`
 //! holds. `mds watch`, `mds check`, `mds lint` and `mds fmt` have no network flags and
 //! never send.
 //!
-//! The driver prints nothing. Each refusal is an `MdsError` that names a flag, a field
-//! or a file, never a secret value; the core builds every message about a request.
+//! This module and the driver print nothing. Each refusal is an `MdsError` that names a
+//! flag, a field, a file or a limit, never a secret value; the core builds every message
+//! about a request.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, NarrowError,
-    NativeFs, NetworkPolicy, Request, Response, Secret, SecretValue, Step, TransportFailure, Value,
-    COMPILE_DEADLINE, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_COMPILE, MAX_REQUESTS_PER_RUN,
-    MAX_RESPONSE_BYTES,
+    AllowItem, CompileOptions, CompileResult, MdsError, NarrowError, NativeFs, NetworkPolicy,
+    Secret, SecretValue, Value,
 };
-use mds_fetch::{CertificateDer, Fetcher, SetupError};
+use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
 use super::config::ProjectConfig;
 use crate::output::{io_cause, safe_inline, safe_path};
@@ -43,16 +40,10 @@ pub(crate) struct NetFlags {
     pub(crate) tls_roots: Vec<PathBuf>,
 }
 
-/// The network grant of one `mds build` run: the policy and the per-run key of every
-/// step compile, the sender, the count of the requests that the run sent, and the time
-/// that the network work of one compile can take.
+/// The network grant of one `mds build` run: the round driver of its step compiles, with
+/// the policy and the per-run key of every step compile, the sender and the run cap.
 pub(crate) struct NetRun {
-    ctx: FetchContext,
-    fetcher: Fetcher,
-    sent: AtomicUsize,
-    /// The time of the network work of one compile, from its first send:
-    /// [`COMPILE_DEADLINE`] in a run.
-    deadline: Duration,
+    driver: Driver,
 }
 
 impl NetRun {
@@ -64,7 +55,7 @@ impl NetRun {
     ///
     /// `mds::invalid_options` for a flag or a `network` key that the narrowing rule
     /// refuses, and `mds::io` or `mds::resource_limit` for a root file that can not be
-    /// read.
+    /// read. `mds::io` when the system random source fails.
     pub(crate) fn from_flags(
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
@@ -75,161 +66,15 @@ impl NetRun {
         let (roots, owners) = read_roots(&flags.tls_roots)?;
         let fetcher = Fetcher::new(Arc::new(policy.clone()), &roots)
             .map_err(|reason| root_error(&flags.tls_roots, &owners, reason))?;
-        let key = mds_fetch::run_key().map_err(|reason| MdsError::Io {
+        Self::new(policy, fetcher).map(Some)
+    }
+
+    fn new(policy: NetworkPolicy, fetcher: Fetcher) -> Result<Self, MdsError> {
+        let driver = Driver::for_new_run(policy, fetcher).map_err(|reason| MdsError::Io {
             message: format!("cannot start the network sender: {reason}"),
         })?;
-        Ok(Some(Self {
-            ctx: FetchContext::new(policy, key),
-            fetcher,
-            sent: AtomicUsize::new(0),
-            deadline: COMPILE_DEADLINE,
-        }))
+        Ok(Self { driver })
     }
-
-    /// The run with a compile deadline of `deadline`, so that a test can make it short.
-    #[cfg(test)]
-    #[must_use]
-    fn with_deadline(self, deadline: Duration) -> Self {
-        Self { deadline, ..self }
-    }
-
-    /// Run step compiles to the end: each round sends the requests that the compile
-    /// needs and runs the compile again with every response. At most one round per
-    /// request of a compile and one more. One deadline binds the network work of the
-    /// compile from its first send; each request is sent once, with no retry. The state
-    /// counts the raw bodies of the compile against one total, and each send reads at
-    /// most its share of the bytes left.
-    fn drive(
-        &self,
-        mut step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
-    ) -> Result<CompileResult, MdsError> {
-        let mut deadline = None;
-        let mut state = FetchState::new();
-        for _ in 0..=MAX_REQUESTS_PER_COMPILE {
-            let requests = match step(&self.ctx, &state)? {
-                Step::Done(result) => return Ok(*result),
-                Step::Need(requests) if !requests.is_empty() => requests,
-                // A round that needs nothing and is not done can not end.
-                _ => return Err(MdsError::Internal),
-            };
-            let deadline = match deadline {
-                Some(deadline) => deadline,
-                None => *deadline.insert(
-                    Instant::now()
-                        .checked_add(self.deadline)
-                        .ok_or(MdsError::Internal)?,
-                ),
-            };
-            self.reserve(requests.len())?;
-            state = self.send_round(&requests, deadline, state)?;
-        }
-        // The core needs at most one round per request of a compile and one more.
-        Err(MdsError::Internal)
-    }
-
-    /// Count `count` more requests of the run. Past the run cap, the round sends
-    /// nothing and fails.
-    fn reserve(&self, count: usize) -> Result<(), MdsError> {
-        let before = self.sent.fetch_add(count, Ordering::SeqCst);
-        if before.saturating_add(count) > MAX_REQUESTS_PER_RUN {
-            return Err(MdsError::ResourceLimit {
-                message: format!("one run sends at most {MAX_REQUESTS_PER_RUN} requests"),
-            });
-        }
-        Ok(())
-    }
-
-    /// Send the requests of one round, at most [`MAX_PARALLEL_SENDS`] at a time, and add
-    /// their responses to `state` in request order. Each group enters the state before
-    /// the next group starts, and each send of a group reads at most its share of the
-    /// body bytes that the state can still take, so a group in flight can not take the
-    /// compile past its body total.
-    ///
-    /// # Errors
-    ///
-    /// The refusals of [`FetchState::with_response`] and of [`add_group`], and
-    /// `MdsError::Internal` when a send thread panics. In `mds` the panic hook ends the
-    /// process with the internal code first, as on any thread that catches nothing, so
-    /// the error is the way out only where no hook is set.
-    fn send_round(
-        &self,
-        requests: &[Request],
-        deadline: Instant,
-        mut state: FetchState,
-    ) -> Result<FetchState, MdsError> {
-        for group in requests.chunks(MAX_PARALLEL_SENDS) {
-            let share = body_share(state.body_bytes_left(), group.len());
-            let fetcher = self.fetcher.clone().with_body_cap(share);
-            let fetcher = &fetcher;
-            let mut responses = Vec::with_capacity(group.len());
-            thread::scope(|scope| {
-                let sends: Vec<_> = group
-                    .iter()
-                    .map(|request| {
-                        thread::Builder::new()
-                            .spawn_scoped(scope, move || send(fetcher, request, deadline))
-                            .map_err(|_| request)
-                    })
-                    .collect();
-                for send_thread in sends {
-                    responses.push(match send_thread {
-                        // Each thread is joined, so the scope itself never panics.
-                        Ok(handle) => handle.join().map_err(|_| MdsError::Internal),
-                        // With no thread for it, the request is sent on this thread.
-                        Err(request) => Ok(send(fetcher, request, deadline)),
-                    });
-                }
-            });
-            state = add_group(state, group, responses, share)?;
-        }
-        Ok(state)
-    }
-}
-
-/// Send one request before `deadline`. With no time left, it is not sent.
-fn send(fetcher: &Fetcher, request: &Request, deadline: Instant) -> Response {
-    if Instant::now() >= deadline {
-        // The `mds::` path keeps this call apart from the `failed` methods of
-        // mds-cli's lint sinks, which tests/panic_hook.rs follows by name.
-        return mds::Response::failed(TransportFailure::Timeout);
-    }
-    fetcher.send(request, deadline)
-}
-
-/// The body cap of each of `sends` sends of one group: an equal share of the `left` body
-/// bytes of the compile, at most the cap of one response. The shares of a group add up
-/// to at most `left`.
-fn body_share(left: usize, sends: usize) -> u64 {
-    let share = left.checked_div(sends).unwrap_or(0);
-    u64::try_from(share).map_or(MAX_RESPONSE_BYTES, |share| share.min(MAX_RESPONSE_BYTES))
-}
-
-/// Add the responses of one group, sent with a body cap of `share`, to `state` in
-/// request order. A body past a share below the cap of one response would take the
-/// compile past its body total, so it fails with the error of that total.
-fn add_group(
-    mut state: FetchState,
-    group: &[Request],
-    responses: Vec<Result<Response, MdsError>>,
-    share: u64,
-) -> Result<FetchState, MdsError> {
-    for (request, response) in group.iter().zip(responses) {
-        let response = response?;
-        // A `#[non_exhaustive]` tuple variant of another crate matches in brace form.
-        if share < MAX_RESPONSE_BYTES
-            && matches!(
-                response,
-                Response::Failed {
-                    0: TransportFailure::BodyTooLarge,
-                    ..
-                }
-            )
-        {
-            return Err(MdsError::response_bodies_exceeded());
-        }
-        state = state.with_response(request.id(), response)?;
-    }
-    Ok(state)
 }
 
 /// Compile the native entry `input` with the filesystem that `fs` gives each compile.
@@ -244,7 +89,7 @@ pub(crate) fn compile_native(
 ) -> Result<CompileResult, MdsError> {
     match net {
         None => mds::compile_native_fs(fs()?, input, runtime_vars, opts),
-        Some(net) => net.drive(|ctx, state| {
+        Some(net) => net.driver.drive(|ctx, state| {
             mds::compile_step_native_fs(
                 fs()?,
                 input,
@@ -267,7 +112,7 @@ pub(crate) fn compile_source_text(
 ) -> Result<CompileResult, MdsError> {
     match net {
         None => mds::compile_str_with_deps_opts(source, None, runtime_vars, opts),
-        Some(net) => net.drive(|ctx, state| {
+        Some(net) => net.driver.drive(|ctx, state| {
             mds::compile_step_str(source, None, runtime_vars.clone(), opts.clone(), ctx, state)
         }),
     }
@@ -470,10 +315,6 @@ fn refused(message: String) -> MdsError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::AtomicBool;
-
     use super::*;
 
     fn flags(allow: &[&str]) -> NetFlags {
@@ -514,228 +355,59 @@ mod tests {
         );
     }
 
-    /// A run sends at most 512 requests: request 513 fails with `mds::resource_limit`
-    /// before it is sent. Control: 512 pass.
     #[test]
-    fn the_run_cap_refuses_request_513() {
-        let run = NetRun::from_flags(&flags(&["api.example"]), None)
-            .unwrap()
-            .unwrap();
-        assert!(
-            run.reserve(MAX_REQUESTS_PER_RUN).is_ok(),
-            "control: 512 pass"
-        );
-        let error = run.reserve(1).unwrap_err();
-        assert_eq!(code(&error), "mds::resource_limit");
-        assert!(
-            error.to_string().contains("at most 512 requests"),
-            "{error}"
-        );
-    }
-
-    /// Each send of a group reads at most its share of the body bytes that the compile
-    /// can still take, so the shares of a group add up to at most the bytes left.
-    /// Control: with room, each send keeps the cap of one response.
-    #[test]
-    fn each_send_reads_at_most_its_share_of_the_bytes_left() {
-        let total = FetchState::new().body_bytes_left();
-        assert_eq!(
-            body_share(total, MAX_PARALLEL_SENDS),
-            MAX_RESPONSE_BYTES,
-            "control: with room, a send keeps the cap of one response"
-        );
-        assert_eq!(
-            body_share(40 * 1024 * 1024, MAX_PARALLEL_SENDS),
-            5 * 1024 * 1024
-        );
-        for left in [0, 7, 8 * 1024, 79 * 1024 * 1024, total] {
-            for sends in 1..=MAX_PARALLEL_SENDS {
-                let share = body_share(left, sends);
-                assert!(share <= MAX_RESPONSE_BYTES, "{left} bytes, {sends} sends");
-                let shares = share * u64::try_from(sends).unwrap();
-                assert!(
-                    shares <= u64::try_from(left).unwrap(),
-                    "{left} bytes, {sends} sends"
-                );
-            }
-        }
-    }
-
-    /// A body past a share below the cap of one response fails with the body total error
-    /// of the core, not the 10 MiB network text. Control: at the full cap the failure
-    /// enters the state, and the core reports it for its entry.
-    #[test]
-    fn a_body_past_its_share_fails_with_the_body_total_error() {
-        let policy = NetworkPolicy::new(vec![AllowItem::parse("api.example").unwrap()]).unwrap();
-        let ctx = FetchContext::new(policy, mds::RunKey::from_bytes([7; 32]));
-        let source = "---\ndata:\n  a: https://api.example/x\n---\n{{a}}\n";
-        let step = mds::compile_step_str(
-            source,
-            None,
-            None,
-            CompileOptions::default(),
-            &ctx,
-            &FetchState::new(),
+    fn two_cli_runs_get_distinct_secret_request_ids() {
+        let item = AllowItem::parse("api.test").unwrap();
+        let secret = Secret::new(
+            "token",
+            SecretValue::new("fixture-value".into()).unwrap(),
+            item.origin(),
         )
         .unwrap();
-        let Step::Need(requests) = step else {
-            panic!("expected the request of the entry");
+        let policy = NetworkPolicy::new(vec![item])
+            .unwrap()
+            .with_secret(secret)
+            .unwrap();
+        let source = "---\ndata:\n  item: {url: 'https://api.test/item', headers: {Authorization: {secret: token, prefix: 'Bearer '}}}\n---\n{{item}}\n";
+        let new_run = || {
+            let fetcher = Fetcher::new(Arc::new(policy.clone()), &[]).unwrap();
+            NetRun::new(policy.clone(), fetcher).expect("the CLI run must start")
         };
-        assert_eq!(requests.len(), 1);
-        let too_large = || vec![Ok(mds::Response::failed(TransportFailure::BodyTooLarge))];
-        let error = add_group(
-            FetchState::new(),
-            &requests,
-            too_large(),
-            MAX_RESPONSE_BYTES - 1,
-        )
-        .unwrap_err();
-        assert_eq!(code(&error), "mds::resource_limit");
-        assert_eq!(
-            error.to_string(),
-            "resource limit exceeded: response bodies exceed 209715200 bytes per compile"
-        );
-        let state = add_group(
-            FetchState::new(),
-            &requests,
-            too_large(),
-            MAX_RESPONSE_BYTES,
-        );
-        assert_eq!(
-            state.unwrap().len(),
-            1,
-            "control: at the full cap the failure enters the state"
-        );
-    }
-
-    /// The wait of [`SlowServer`] before each answer.
-    const ANSWER_WAIT: Duration = Duration::from_millis(600);
-    /// The poll interval of [`SlowServer`] and of the wait for its end.
-    const POLL: Duration = Duration::from_millis(5);
-
-    /// A listener thread on `127.0.0.1:0` that answers each request [`ANSWER_WAIT`]
-    /// after its head: `{"x": "next"}` for `/a` and `{"n": 1}` for another path. The
-    /// thread ends at a stop, and at the latest after 10 s.
-    struct SlowServer {
-        port: u16,
-        stop: Arc<AtomicBool>,
-        thread: thread::JoinHandle<Vec<String>>,
-    }
-
-    impl SlowServer {
-        fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stop = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&stop);
-            let thread = thread::spawn(move || {
-                let end = Instant::now() + Duration::from_secs(10);
-                let mut lines = Vec::new();
-                while Instant::now() < end && !flag.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((stream, _)) => lines.extend(answer_late(stream)),
-                        Err(_) => thread::sleep(POLL),
-                    }
-                }
-                lines
+        let request_id = |run: &NetRun| {
+            let mut id = None;
+            let result = run.driver.drive(|ctx, state| {
+                let Ok(mds::Step::Need(requests)) = mds::compile_step_str(
+                    source,
+                    None,
+                    None,
+                    CompileOptions::default(),
+                    ctx,
+                    state,
+                ) else {
+                    panic!("the fixture must need a request");
+                };
+                let [request] = requests.as_slice() else {
+                    panic!("the fixture must need exactly one request");
+                };
+                id = Some(request.id());
+                Err(MdsError::Internal)
             });
-            Self { port, stop, thread }
-        }
-
-        /// Stop the listener and give the request line of each request that it read. The
-        /// wait for the thread has a bound: its read and its write each have a limit.
-        fn stop(self) -> Vec<String> {
-            self.stop.store(true, Ordering::SeqCst);
-            for _ in 0..1_000 {
-                if self.thread.is_finished() {
-                    break;
-                }
-                thread::sleep(POLL);
-            }
             assert!(
-                self.thread.is_finished(),
-                "the listener thread must end within 5 s"
+                matches!(result, Err(MdsError::Internal)),
+                "the probe must stop before the send"
             );
-            self.thread.join().unwrap()
-        }
-    }
-
-    /// Read the head of one request, wait [`ANSWER_WAIT`], answer, and give the request
-    /// line.
-    fn answer_late(mut stream: TcpStream) -> Option<String> {
-        stream.set_nonblocking(false).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .ok()?;
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while head.len() < 16 * 1024 && !head.ends_with(b"\r\n\r\n") {
-            if stream.read(&mut byte).ok()? == 0 {
-                break;
-            }
-            head.push(byte[0]);
-        }
-        let line = String::from_utf8_lossy(&head).lines().next()?.to_owned();
-        let body = if line.starts_with("GET /a ") {
-            r#"{"x": "next"}"#
-        } else {
-            r#"{"n": 1}"#
+            id.expect("the step must give an ID")
         };
-        thread::sleep(ANSWER_WAIT);
-        // The client can have stopped its wait, and then the answer is lost.
-        let _ = stream.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .as_bytes(),
-        );
-        Some(line)
-    }
-
-    /// One deadline binds the network work of a compile from its first send, so round 2
-    /// gets only the time that is left. `b` reads `a`, so it is sent in round 2, and the
-    /// listener answers each request 600 ms after it. With a 900 ms deadline, `a` passes
-    /// (300 ms of slack for a slow runner) and `b` fails with the timeout, because at most
-    /// 300 ms are left for it. Control: with a 5 s deadline the chain renders.
-    #[test]
-    fn round_two_gets_only_the_time_left_of_the_compile_deadline() {
-        let chain = |deadline: Duration| {
-            let server = SlowServer::start();
-            let item = format!("http://127.0.0.1:{}", server.port);
-            let run = NetRun::from_flags(&flags(&[&item]), None)
-                .unwrap()
-                .unwrap()
-                .with_deadline(deadline);
-            let source = format!(
-                "---\ndata:\n  a:\n    url: \"{item}/a\"\n  b:\n    url: \"{item}/{{{{a.x}}}}\"\n---\n{{{{b.n}}}}\n"
-            );
-            let result = compile_source_text(&source, None, CompileOptions::default(), Some(&run));
-            (item, result, server.stop())
-        };
-
-        let (_, result, lines) = chain(Duration::from_secs(5));
-        assert_eq!(
-            result.unwrap().output,
-            mds::CompiledOutput::Markdown("1\n".into()),
-            "control: with time left the chain renders"
-        );
-        assert_eq!(lines.len(), 2, "control: the listener gets a and b");
-
-        let (item, result, lines) = chain(Duration::from_millis(900));
-        let error = result.unwrap_err();
-        assert_eq!(code(&error), "mds::network");
-        let text = error.to_string();
+        let first = new_run();
+        let second = new_run();
+        let id = request_id(&first);
         assert!(
-            text.contains(&format!("URL \"{item}/{{{{a.x}}}}\"")),
-            "round 2, the entry b, must fail: {text}"
+            id == request_id(&first),
+            "one CLI run must keep its request ID"
         );
-        assert!(text.ends_with("the request timed out"), "{text}");
         assert!(
-            lines.len() == 2 && lines[1].starts_with("GET /next "),
-            "round 2 must be sent with the time that is left: {lines:?}"
+            id != request_id(&second),
+            "each CLI run must have a distinct request ID"
         );
     }
 

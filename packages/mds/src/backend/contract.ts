@@ -33,10 +33,31 @@ export const BASE_METHODS = ['compile', 'check', 'lint'] as const;
 export const NODE_METHODS = ['compileFile', 'checkFile', 'lintFile'] as const;
 
 /**
+ * The step API of the native addon that the network driver calls: one step compile of
+ * a source or a file, one round of sends on the sender pool of the addon, the option
+ * check and the network limits of the core.
+ */
+export const NAPI_NET_METHODS = ['compileStep', 'compileFileStep', 'send', 'checkNetwork', 'netLimits'] as const;
+
+/**
+ * The request class of the native addon. Its prototype gets the template-form
+ * `inspect` hook once at load.
+ */
+export const NAPI_NET_CLASSES = ['NetRequest'] as const;
+
+/**
+ * The step API of the WASM module that the network driver and the transport call: one
+ * step compile, the option, origin and address check of the core, and the network
+ * limits of the core.
+ */
+export const WASM_NET_EXPORTS = ['compileStep', 'checkNetwork', 'netLimits'] as const;
+
+/**
  * WASM module exports @mdscript/mds calls — BASE_METHODS, lintVirtual for
- * multi-module lint, and the three calls the JS-side file pre-scanner makes
- * (scanImportRecords, preflightModule, preflightData). The module may export more (the
- * @mdscript/mds-wasm package also exports scanImports); only these are required.
+ * multi-module lint, the three calls the JS-side file pre-scanner makes
+ * (scanImportRecords, preflightModule, preflightData), and WASM_NET_EXPORTS. The module
+ * may export more (the @mdscript/mds-wasm package also exports scanImports); only these
+ * are required.
  */
 export const WASM_EXPORTS = [
   ...BASE_METHODS,
@@ -44,11 +65,92 @@ export const WASM_EXPORTS = [
   'scanImportRecords',
   'preflightModule',
   'preflightData',
+  ...WASM_NET_EXPORTS,
 ] as const;
 
 export type BaseMethodName = (typeof BASE_METHODS)[number];
 export type NodeMethodName = (typeof NODE_METHODS)[number];
 export type WasmExportName = (typeof WASM_EXPORTS)[number];
+
+// ---------------------------------------------------------------------------
+// Network limits
+// ---------------------------------------------------------------------------
+
+/**
+ * The network limits of the core that the round driver reads from `netLimits()` of
+ * each backend, so that this package keeps no copy of them.
+ */
+export const DRIVER_LIMIT_KEYS = [
+  'requestTimeoutMs',
+  'compileDeadlineMs',
+  'maxParallelSends',
+  'maxRequestsPerCompile',
+  'maxResponseBytes',
+] as const;
+
+/**
+ * The network limits that the WASM `netLimits()` gives: the driver limits, the header
+ * cap and the address cap of the JS transport, and the body total of one compile.
+ */
+export const WASM_LIMIT_KEYS = [
+  ...DRIVER_LIMIT_KEYS,
+  'maxResponseHeaderBytes',
+  'maxResolvedAddrs',
+  'maxResponseBodyBytesPerCompile',
+] as const;
+
+export type DriverLimitName = (typeof DRIVER_LIMIT_KEYS)[number];
+export type WasmLimitName = (typeof WASM_LIMIT_KEYS)[number];
+
+/** Network limits by name, each a positive integer. */
+export type NetLimits<K extends string = DriverLimitName> = Readonly<Record<K, number>>;
+
+/**
+ * Read the limits `keys` of a `netLimits()` value. Each must be a positive safe
+ * integer; any other value throws `mds::invalid_backend_result`, so the driver never
+ * runs with a missing or broken bound.
+ */
+export function readNetLimits<K extends string>(value: unknown, keys: readonly K[]): NetLimits<K> {
+  if (value === null || typeof value !== 'object') {
+    throw makeShapeError('netLimits', 'result is not an object');
+  }
+  const limits = {} as Record<K, number>;
+  for (const key of keys) {
+    const limit: unknown = (value as Record<string, unknown>)[key];
+    if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit <= 0) {
+      throw makeShapeError('netLimits', `"${key}" must be a positive integer`);
+    }
+    limits[key] = limit;
+  }
+  return Object.freeze(limits);
+}
+
+/**
+ * What the WASM `netLimits()` gives: the limits of {@link WASM_LIMIT_KEYS} and the
+ * `User-Agent` text of the JS senders, so that this package keeps no copy of it.
+ */
+export type WasmNetLimits = NetLimits<WasmLimitName> & { readonly userAgent: string };
+
+/**
+ * The form of the user agent: a product name, `/` and a version, each of 1 to 64
+ * letters, digits, `.` or `-` (the version can also have `+`).
+ */
+const USER_AGENT_FORM = /^[A-Za-z0-9.-]{1,64}\/[A-Za-z0-9.+-]{1,64}$/;
+
+/**
+ * Read a WASM `netLimits()` value: each limit of {@link WASM_LIMIT_KEYS} as
+ * {@link readNetLimits} reads it, and `userAgent` as a product name and a version. Any
+ * other value throws `mds::invalid_backend_result`, so a sender never sends a missing
+ * or malformed user agent.
+ */
+export function readWasmNetLimits(value: unknown): WasmNetLimits {
+  const limits = readNetLimits(value, WASM_LIMIT_KEYS);
+  const userAgent: unknown = (value as Record<string, unknown>).userAgent;
+  if (typeof userAgent !== 'string' || !USER_AGENT_FORM.test(userAgent)) {
+    throw makeShapeError('netLimits', '"userAgent" must be a product name and a version');
+  }
+  return Object.freeze({ ...limits, userAgent });
+}
 
 // ---------------------------------------------------------------------------
 // Method-presence validator
@@ -92,8 +194,9 @@ export function validateBackendMethods(
  * 'compile' covers both MarkdownResult and MessagesResult — the function
  * branches on `result.kind` to validate the correct shape variant.
  * 'lint' validates the canonical lint JSON shape (version/files/truncated).
+ * 'step' validates a step: a done step with a compile result, or a need step.
  */
-export type ResultKind = 'compile' | 'check' | 'lint';
+export type ResultKind = 'compile' | 'check' | 'lint' | 'step';
 
 // ---------------------------------------------------------------------------
 // Shallow return-shape validator (AC-PERF-04 — O(1), no element access)
@@ -119,6 +222,12 @@ export type ResultKind = 'compile' | 'check' | 'lint';
  * For kind='lint':
  *   assert version is number; assert files is array; assert truncated is boolean.
  *
+ * For kind='step':
+ *   kind='done': assert result has the 'compile' shape.
+ *   kind='need': assert requests is an array; assert bodyBytesLeft is an integer of 0
+ *                or more.
+ *
+ * For kind='compile', an optional remoteInputs field must be an array.
  * Extra fields on a valid result are silently tolerated.
  * Throws an Error with code `mds::invalid_backend_result` on mismatch.
  */
@@ -177,6 +286,31 @@ export function assertResultShape(result: unknown, kind: ResultKind): void {
           `unknown or missing "kind" field: expected "markdown" or "messages", got ${JSON.stringify(resultKind)}`,
         );
       }
+      // remoteInputs is optional on both kinds; when present it must be an array
+      // (O(1) — its elements are never read).
+      if ('remoteInputs' in r && !Array.isArray(r['remoteInputs'])) {
+        throw makeShapeError(kind, `"remoteInputs" must be an array when present`);
+      }
+      break;
+    }
+    case 'step': {
+      const stepKind = r['kind'];
+      if (stepKind === 'done') {
+        assertResultShape(r['result'], 'compile');
+      } else if (stepKind === 'need') {
+        if (!Array.isArray(r['requests'])) {
+          throw makeShapeError(kind, `kind='need': "requests" must be an array`);
+        }
+        const left = r['bodyBytesLeft'];
+        if (typeof left !== 'number' || !Number.isSafeInteger(left) || left < 0) {
+          throw makeShapeError(kind, `kind='need': "bodyBytesLeft" must be an integer of 0 or more`);
+        }
+      } else {
+        throw makeShapeError(
+          kind,
+          `unknown or missing "kind" field: expected "done" or "need", got ${JSON.stringify(stepKind)}`,
+        );
+      }
       break;
     }
     case 'check': {
@@ -209,10 +343,14 @@ export function assertResultShape(result: unknown, kind: ResultKind): void {
 }
 
 // ---------------------------------------------------------------------------
-// Internal helper
+// Shape error
 // ---------------------------------------------------------------------------
 
-function makeShapeError(kind: ResultKind, detail: string): Error {
+/**
+ * The `mds::invalid_backend_result` error of a backend value of `kind` that does not
+ * have the expected shape.
+ */
+export function makeShapeError(kind: ResultKind | 'netLimits' | 'request', detail: string): Error {
   const err = new Error(
     `@mdscript/mds: backend returned unexpected shape for "${kind}": ${detail}`,
   ) as Error & { code: string };

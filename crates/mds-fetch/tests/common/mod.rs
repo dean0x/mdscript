@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mds::{
-    AllowItem, CompileOptions, FetchContext, FetchState, NetworkPolicy, Request, Response, RunKey,
-    Step, TransportFailure, VirtualFs,
+    AllowItem, CompileOptions, FetchContext, FetchState, MdsError, NetworkPolicy, Request,
+    Response, RunKey, Step, TransportFailure, VirtualFs,
 };
 use mds_fetch::Lookup;
 
@@ -44,9 +44,13 @@ pub fn context(policy: &NetworkPolicy) -> FetchContext {
 
 /// The result of a step compile of `main` under `ctx` with `state`.
 pub fn step(main: &str, ctx: &FetchContext, state: &FetchState) -> Step {
+    try_step(main, ctx, state).unwrap()
+}
+
+/// The result of a step compile of `main` under `ctx` with `state`, or its error.
+pub fn try_step(main: &str, ctx: &FetchContext, state: &FetchState) -> Result<Step, MdsError> {
     let fs = VirtualFs::new(HashMap::from([("main.mds".to_owned(), main.to_owned())]));
     mds::compile_step_virtual_fs(fs, "main.mds", None, CompileOptions::default(), ctx, state)
-        .unwrap()
 }
 
 /// The one request that the first step compile of `main` needs.

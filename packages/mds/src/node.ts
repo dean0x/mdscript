@@ -3,19 +3,23 @@ import type {
   CheckFileOptions,
   CheckOptions,
   CheckResult,
+  CompileAsyncOptions,
   CompileFileOptions,
   CompileOptions,
   CompileResult,
+  CompileStepOptions,
+  FetchStateJson,
   InitOptions,
   LintFileOptions,
   LintOptions,
   LintResult,
   MdsBaseBackend,
   MdsNodeBackend,
+  StepResult,
 } from './types.js';
 import { assertResultShape } from './backend/contract.js';
-import { initWasmNode, createWasmBackend, fileOpts } from './backend/wasm.js';
-import type { WasmModule } from './backend/wasm.js';
+import { initWasmNode, createWasmBackend, driveWasm, fileOpts, wasmStep } from './backend/wasm.js';
+import type { WasmModule, WasmTransport } from './backend/wasm.js';
 import { buildModulesMap, restoreDataRefusal } from './util/module-scanner.js';
 import { assertKnownKeys, forwardOpts, getBasePathError } from './util/options.js';
 
@@ -26,6 +30,9 @@ const forceBackend: BackendType | undefined =
 if (rawBackend !== undefined && forceBackend === undefined) {
   console.warn(`@mdscript/mds: ignoring unknown MDS_BACKEND value "${rawBackend}"; expected "native" or "wasm"`);
 }
+
+/** The sender of the WASM backend on Node: `node:https` and `node:http`. */
+const NODE_TRANSPORT: WasmTransport = Object.freeze({ kind: 'node' });
 
 // ---------------------------------------------------------------------------
 // Module-level lazy-init state (no TLA)
@@ -67,6 +74,7 @@ export function _resetForTesting(): void {
 function wrapWithFileOps(
   base: MdsBaseBackend,
   wasmModule: WasmModule,
+  transport: WasmTransport,
 ): MdsNodeBackend {
   /**
    * Build the modules map for a file entry point and extract the entry source,
@@ -107,6 +115,17 @@ function wrapWithFileOps(
         if (bpErr != null) throw bpErr;
       }
       const { source, opts, dataRefusals } = await prepareFileArgs(path, options, true);
+      const network = options?.network;
+      if (network != null) {
+        // One scan: each round compiles the same module map again (known limit).
+        return driveWasm(wasmModule, transport, network, (stepNetwork, state) => {
+          try {
+            return wasmStep(wasmModule, source, { ...opts, network: stepNetwork }, state);
+          } catch (err) {
+            throw restoreDataRefusal(err, dataRefusals);
+          }
+        });
+      }
       let result: unknown;
       try {
         result = wasmModule.compile(source, opts);
@@ -212,8 +231,8 @@ async function loadNativeBackend(): Promise<{ backend: MdsNodeBackend; error: nu
  */
 async function loadWasmNodeBackend(options?: InitOptions): Promise<MdsNodeBackend> {
   const wasmModule = await initWasmNode(options);
-  const base = createWasmBackend(wasmModule);
-  return wrapWithFileOps(base, wasmModule);
+  const base = createWasmBackend(wasmModule, NODE_TRANSPORT);
+  return wrapWithFileOps(base, wasmModule, NODE_TRANSPORT);
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +311,34 @@ export function compile(source: string, options?: CompileOptions): CompileResult
   return assertReady().compile(source, options);
 }
 
+/**
+ * Compile an MDS source string, with the URL data entries filled from the network.
+ * With `options.network`, the requests of the URL data entries are sent, and the
+ * source is compiled again until the result is done. With no `network`, nothing is
+ * sent: the result is the result of `compile`. Requires init() to have been called and
+ * awaited first.
+ *
+ * Non-async: each option error — an unknown key, `basePath` on the WASM backend, or
+ * a bad network option — throws synchronously before any send.
+ */
+export function compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
+  if (options != null) assertKnownKeys(options, 'compileAsync');
+  return assertReady().compileAsync(source, options);
+}
+
+/**
+ * Run one step compile of an MDS source string: the start (`state` absent) or the
+ * resume of a compile with URL data entries. Returns the compile result (`done`), or
+ * the requests to send (`need`): add a response for each request to the state, under
+ * its request ID, and call again with the same options. `options.network.runKey` is
+ * required: make one random key for each compile, and never log it. Requires init() to
+ * have been called and awaited first.
+ */
+export function compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {
+  if (options != null) assertKnownKeys(options, 'compileStep');
+  return assertReady().compileStep(source, options, state);
+}
+
 /** Validate an MDS source string without rendering. Requires init() to have been called and awaited first. */
 export function check(source: string, options?: CheckOptions): CheckResult {
   if (options != null) assertKnownKeys(options, 'check');
@@ -301,11 +348,12 @@ export function check(source: string, options?: CheckOptions): CheckResult {
 /**
  * Compile an MDS file, resolving @import directives relative to the file.
  * Returns a discriminated-union CompileResult. Requires init() to have been called and awaited first.
+ * With `options.network`, the URL data entries are filled as `compileAsync` fills them.
  *
- * Non-async: all option-validation errors — unknown keys and basePath — throw
- * synchronously before any I/O. Callers using `try { compileFile(f, opts) } catch`
- * capture both error classes. `.catch()` on the returned promise does NOT receive
- * option-validation errors.
+ * Non-async: all option-validation errors — unknown keys, basePath and a bad network
+ * option — throw synchronously before any I/O. Callers using
+ * `try { compileFile(f, opts) } catch` capture each of these error classes. `.catch()`
+ * on the returned promise does NOT receive option-validation errors.
  */
 export function compileFile(path: string, options?: CompileFileOptions): Promise<CompileResult> {
   if (options != null) {
@@ -316,7 +364,10 @@ export function compileFile(path: string, options?: CompileFileOptions): Promise
     const bpErr = getBasePathError(options, 'compileFile');
     if (bpErr != null) throw bpErr;
   }
-  return assertReady().compileFile(path, options);
+  const ready = assertReady();
+  // A bad network option throws here too, before any read or send.
+  if (options?.network != null) ready.checkNetwork(options.network);
+  return ready.compileFile(path, options);
 }
 
 /**

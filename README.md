@@ -82,9 +82,11 @@ data:
 Each path starts with `./` or `../` and stays inside the [project root](#project-root). A runtime
 variable with the same name (`--set team=...`, `--vars`) replaces the entry, and then MDS reads
 no file. `mds check`, `mds lint` and `mds fmt` read no data file. A URL entry sends a `GET` or
-`HEAD` request only with `mds build --allow-net <origins>`, to the listed origins only. Elsewhere,
-give it a runtime value. See [spec §4.12](spec.md#412-data-sources-data) for the forms, the
-conversion rules, the network rules and the limits.
+`HEAD` request only with a network grant, to the listed origins only: `mds build --allow-net
+<origins>`, or the `network` option of a library or a bundler plugin ([URL data entries in the
+libraries](#url-data-entries-in-the-libraries)). Elsewhere, give it a runtime value. See
+[spec §4.12](spec.md#412-data-sources-data) for the forms, the conversion rules, the network
+rules and the limits.
 
 ## Features
 
@@ -450,7 +452,7 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/webpack-loader`](packages/webpack-loader/README.md) | Webpack | ^5 |
 | [`@mdscript/rspack-loader`](packages/rspack-loader/README.md) | Rspack | ^1 |
 
-All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown> }` for runtime template variables. See each package README for configuration details.
+All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). See each package README for configuration details.
 
 TypeScript module declarations (`.mds` → `string | MdsMessage[]`) are provided by `@mdscript/bundler-utils/mds`. The kind is intrinsic to the template content: Markdown templates produce a `string`; templates with `@message` blocks produce an `MdsMessage[]`.
 
@@ -500,6 +502,68 @@ try {
 ```
 
 `@mdscript/mds` uses a native addon on Node.js with an automatic WASM fallback, and runs in the browser via WASM.
+
+### URL data entries in the libraries
+
+The `network` option is the network grant of a library call. Without it, nothing is sent, and a
+URL data entry with no runtime value fails with `mds::network_denied` (the TP-84 tests that spec
+§4.12 "Replay and network access" lists). The core checks the option (the tests that spec §4.12
+"JSON forms of the step API", "Network option", lists). It checks each request and each response
+(the tests that spec §4.12 "Network access" lists). The option opens the network to the origins
+of its `allow` list, and `allowImports` opens it to a URL entry of an imported module (the tests
+that spec §4.12 "Network access", "Allow list" and "Import opt-in", list). A smaller `allow` list
+or `allowImports: false` narrows it (the TP-99 and TP-121 tests that spec §4.12 "Binding hosts"
+lists).
+
+| Key (JS) | Key (Python) | Value |
+|----------|--------------|-------|
+| `allow` | `allow` | 1 to 64 allow items, such as `api.example` or `http://127.0.0.1:8080`. Required |
+| `allowImports` | `allow_imports` | The opt-in for a URL entry of an imported module or an `@extends` base. `false` when absent |
+| `secrets` | `secrets` | At most 16 host secrets: `{ NAME: { value, origin } }`. A value goes only into a secret header of a request to its one `https` origin (the tests that spec §4.12 "Network access", "Secrets", lists) |
+| `runKey` | `run_key` | The step functions only: 64 lower-case hex digits |
+
+| Surface | The library sends the requests | Your code sends the requests |
+|---------|--------------------------------|------------------------------|
+| `@mdscript/mds` | `compileAsync(source, { network })`; on Node also `compileFile(path, { network })` | `compileStep(source, { network: { …, runKey } }, state)` |
+| `@mdscript/mds-napi` | none | `compileStep`, `compileFileStep`, `send` |
+| `@mdscript/mds-wasm` | none | `compileStep` |
+| Python `markdown-script` | `compile`, `compile_file`, `compile_virtual` with `network=` | `compile_step(source, network=…, state=…)` |
+| Bundler plugins | the `network` plugin option | none |
+
+```ts
+import { init, compileAsync, compileStep } from '@mdscript/mds';
+
+await init();
+
+const source = '---\ndata:\n  user: https://api.example/user\n---\nHi {{user.name}}!\n';
+
+// The library sends the requests and compiles again until the result is done.
+const result = await compileAsync(source, { network: { allow: ['api.example'] } });
+
+// The step API: your code sends each request. Make one random run key for each compile,
+// keep it for every step of that compile, and never log it or show it.
+const runKey = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+  b.toString(16).padStart(2, '0'),
+).join('');
+let step = compileStep(source, { network: { allow: ['api.example'], runKey } });
+// step.kind === 'need': send step.requests, add each response under its request ID to
+// the state, and call compileStep again with the same options and the new state.
+```
+
+```python
+import markdown_script
+
+source = "---\ndata:\n  user: https://api.example/user\n---\nHi {{user.name}}!\n"
+r = markdown_script.compile(source, network={"allow": ["api.example"]})
+```
+
+The Python call releases the GIL for the whole request loop
+(`test_tp94_python_part_another_python_thread_runs_while_the_compile_waits` in
+`crates/mds-python/tests/test_net.py`). In a browser, `compileAsync` sends
+through `fetch`: the server must allow CORS, a redirect fails, and a secret in the compile is
+visible to the user of the page. The libraries have no TLS root option; a private certificate
+authority needs `mds build --tls-root`. See spec §4.12 "Binding hosts" for the fetch state
+form, the run key rules and the other limits.
 
 ### Rust
 

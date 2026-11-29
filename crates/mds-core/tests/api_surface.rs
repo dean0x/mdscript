@@ -3052,6 +3052,33 @@ fn request_identity_api_exists() {
     );
 }
 
+/// #405: a host gives the run key as 64 lower-case hex digits, the rule of a request ID.
+/// The key has no text accessor and its `Debug` shows no digit. Control: the same digits
+/// give the request ID of the same bytes.
+#[test]
+fn run_key_text_form_api_exists() {
+    let parse: fn(&str) -> Result<mds::RunKey, mds::RequestIdError> = mds::RunKey::parse_hex;
+    let text = "0123456789abcdef".repeat(4);
+    let key = parse(&text).unwrap();
+    assert!(
+        !format!("{key:?}").contains("0123"),
+        "a run key shows no digit"
+    );
+    assert_eq!(format!("{key:?}"), "RunKey(..)");
+    assert!(mds::RequestId::parse_hex(&text).is_ok());
+    let upper = text.to_uppercase();
+    let short = text[..63].to_owned();
+    let long = format!("{text}0");
+    let spaced = format!(" {}", &text[1..]);
+    for bad in [upper, short, long, spaced, String::new()] {
+        assert_eq!(
+            parse(&bad).map(|_| ()),
+            Err(mds::RequestId::parse_hex("remote").unwrap_err()),
+            "a run key is 64 lower-case hex digits"
+        );
+    }
+}
+
 /// #405: the step API is reachable from the crate root. Each step function takes the
 /// options of its compile function plus the context and the state; a match on `Step`,
 /// `Response` or `TransportFailure` needs a wildcard arm, as a new kind may be added.
@@ -3155,5 +3182,106 @@ fn secret_binding_api_exists() {
     for (name, at) in [("token", &other), ("missing", &origin)] {
         let refusal: mds::Refusal = policy.bind_secret(name, at).unwrap_err();
         assert_eq!(refusal.layer(), mds::Layer::SecretBinding, "{name}");
+    }
+}
+
+/// #405: a host sender checks the allow list and parses a URL through the core. The
+/// allow-list check gives the fixed refusal of the core origin check, and a URL error is
+/// fixed text that does not hold the input. A match on `UrlError` needs a wildcard arm,
+/// as a new error may be added.
+#[test]
+fn sender_check_api_exists() {
+    let policy =
+        mds::NetworkPolicy::new(vec![mds::AllowItem::parse("a.example").unwrap()]).unwrap();
+    let check: fn(&mds::NetworkPolicy, &mds::Origin) -> Result<(), mds::Refusal> =
+        mds::NetworkPolicy::check_allow_list;
+    let url: mds::CheckedUrl = mds::CheckedUrl::parse("https://a.example/x?y=1").unwrap();
+    assert_eq!(url.to_text(), "https://a.example/x?y=1");
+    assert!(check(&policy, &url.origin()).is_ok());
+    let other = mds::CheckedUrl::parse("https://b.example/").unwrap();
+    let refusal = check(&policy, &other.origin()).unwrap_err();
+    assert_eq!(
+        (refusal.layer(), refusal.reason()),
+        (mds::Layer::AllowList, "the origin is not in the allow list")
+    );
+
+    let error: mds::UrlError = mds::CheckedUrl::parse("https://user@a.example/").unwrap_err();
+    assert_eq!(error.reason(), "URL cannot contain `@`, a backslash or `#`");
+    match error {
+        mds::UrlError::ForbiddenChar => {}
+        other => panic!("unexpected URL error: {}", other.reason()),
+    }
+    assert!(!format!("{error:?}").contains("user"));
+    let error: &dyn std::error::Error = &error;
+    assert_eq!(
+        error.to_string(),
+        "URL cannot contain `@`, a backslash or `#`"
+    );
+
+    match mds::TransportFailure::OriginRefused {
+        mds::TransportFailure::OriginRefused => {}
+        _ => panic!("unexpected failure kind"),
+    }
+}
+
+/// #405: the JSON forms of the step API are reachable from the crate root: the state
+/// form, the need form and the network option with the key spelling of each surface. A
+/// match on `RunKeyRule` needs a wildcard arm, as a new rule may be added.
+#[test]
+fn wire_form_api_exists() {
+    type Json = serde_json::Value;
+    let from: fn(&Json) -> Result<mds::FetchState, MdsError> = mds::FetchState::from_json;
+    let to: fn(&mds::FetchState) -> Json = mds::FetchState::to_json;
+    let need: fn(mds::Step, &mds::FetchState) -> Json = mds::Step::to_canonical_json;
+    let parse: fn(
+        &Json,
+        mds::NetworkKeys,
+        mds::RunKeyRule,
+    ) -> Result<mds::NetworkOptions, MdsError> = mds::NetworkOptions::from_json;
+    let state = from(&serde_json::json!({"responses": {}})).unwrap();
+    assert_eq!(to(&state), serde_json::json!({"responses": {}}));
+
+    let hex = "0123456789abcdef".repeat(4);
+    for (keys, option) in [
+        (
+            mds::NetworkKeys::JS,
+            serde_json::json!({"allow": ["a.example"], "runKey": hex}),
+        ),
+        (
+            mds::NetworkKeys::PYTHON,
+            serde_json::json!({"allow": ["a.example"], "run_key": hex}),
+        ),
+    ] {
+        let options = parse(&option, keys, mds::RunKeyRule::Required).unwrap();
+        let _: &mds::NetworkPolicy = options.policy();
+        assert!(options.run_key().is_some());
+        let (policy, key): (mds::NetworkPolicy, Option<mds::RunKey>) = options.into_parts();
+        let ctx = mds::FetchContext::new(policy, key.unwrap());
+        let fs = mds::VirtualFs::new(HashMap::from([(
+            "main.mds".to_string(),
+            "Hi!\n".to_string(),
+        )]));
+        let step = mds::compile_step_virtual_fs(
+            fs,
+            "main.mds",
+            None,
+            mds::CompileOptions::default(),
+            &ctx,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(need(step, &state)["kind"], "done");
+    }
+    let driver = parse(
+        &serde_json::json!({"allow": ["a.example"]}),
+        mds::NetworkKeys::JS,
+        mds::RunKeyRule::Refused,
+    )
+    .unwrap();
+    assert!(driver.run_key().is_none());
+    let _: mds::NetworkPolicy = driver.into_policy();
+    match mds::RunKeyRule::Refused {
+        mds::RunKeyRule::Required => panic!("unexpected rule"),
+        other => assert_eq!(other, mds::RunKeyRule::Refused),
     }
 }

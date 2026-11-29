@@ -13,12 +13,16 @@ from ._markdown_script import LintFileReport as LintFileReport
 from ._markdown_script import LintResult as LintResult
 from ._markdown_script import MdsError as MdsError
 from ._markdown_script import Message as Message
+from ._markdown_script import Request as Request
+from ._markdown_script import RequestHeader as RequestHeader
 from ._markdown_script import Span as Span
+from ._markdown_script import Step as Step
 from ._markdown_script import check as check
 from ._markdown_script import check_file as check_file
 from ._markdown_script import check_virtual as check_virtual
 from ._markdown_script import compile as compile
 from ._markdown_script import compile_file as compile_file
+from ._markdown_script import compile_step as compile_step
 from ._markdown_script import compile_virtual as compile_virtual
 from ._markdown_script import lint as lint
 from ._markdown_script import lint_file as lint_file
@@ -34,13 +38,17 @@ __all__ = [
     "LintResult",
     "MdsError",
     "Message",
+    "Request",
+    "RequestHeader",
     "Span",
+    "Step",
     "__version__",
     "check",
     "check_file",
     "check_virtual",
     "compile",
     "compile_file",
+    "compile_step",
     "compile_virtual",
     "lint",
     "lint_file",

@@ -61,6 +61,11 @@ Add the module declaration to your `tsconfig.json` so TypeScript recognises
 interface MdsPluginOptions {
   /** Variables available for interpolation in .mds templates. */
   vars?: Record<string, unknown>;
+  /**
+   * The network grant (the `NetworkOptions` of @mdscript/mds). Without it, nothing is
+   * sent, and a URL data entry with no runtime value fails with `mds::network_denied`.
+   */
+  network?: NetworkOptions;
 }
 ```
 

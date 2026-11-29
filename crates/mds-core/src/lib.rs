@@ -69,10 +69,11 @@ pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
 };
 pub use data::request::{
-    HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey,
+    HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey, USER_AGENT,
 };
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
-pub use data::url::{CheckedUrl, Host, Origin, Scheme};
+pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
+pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
 pub use formatter::{format_str, format_str_named, format_str_with};
 pub use fs::{
     check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, EntryPin,

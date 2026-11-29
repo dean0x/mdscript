@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -177,3 +180,86 @@ def test_lint_result_frozen() -> None:
         LR.version = 2  # type: ignore[misc]
     with pytest.raises(AttributeError):
         LR.truncated = True  # type: ignore[misc]
+
+
+# ── TP-122: network and its keys hold one order ─────────────────────────────────
+
+# The network keys of the JavaScript surfaces (napi, WASM and the wrapper), in the order
+# of their known-key lists. Python spells each key in snake case.
+JS_NETWORK_KEYS = ["allow", "allowImports", "secrets", "runKey"]
+PYTHON_NETWORK_KEYS = ["allow", "allow_imports", "secrets", "run_key"]
+
+
+def keyword_names(fn: object) -> list[str]:
+    """The keyword-only parameter names of a binding function, in signature order."""
+    return [
+        p.name
+        for p in inspect.signature(fn).parameters.values()  # type: ignore[arg-type]
+        if p.kind is inspect.Parameter.KEYWORD_ONLY
+    ]
+
+
+def recognised_keys(fn: object, network: dict[str, object]) -> list[str]:
+    """The key list of the unknown-key message for the network option ``network``."""
+    with pytest.raises(m.MdsError) as info:
+        fn(network=network)  # type: ignore[operator]
+    assert info.value.code == "mds::invalid_options"
+    message = info.value.message
+    assert message.startswith('invalid options: network: unknown option key "extra"')
+    return message.split("recognised keys are: ", 1)[1].split(", ")
+
+
+def test_tp122_the_compile_functions_take_network_after_the_input_options() -> None:
+    assert keyword_names(m.compile) == [
+        "vars",
+        "base_path",
+        "network",
+        "source_map",
+        "sources_content",
+    ]
+    assert keyword_names(m.compile_file) == ["vars", "network", "source_map", "sources_content"]
+    assert keyword_names(m.compile_virtual) == ["vars", "network", "source_map", "sources_content"]
+    # compile_step takes the keywords of compile and the state after network.
+    assert keyword_names(m.compile_step) == [
+        "vars",
+        "base_path",
+        "network",
+        "state",
+        "source_map",
+        "sources_content",
+    ]
+
+
+def test_tp122_the_network_keys_are_the_javascript_keys_in_snake_case() -> None:
+    snake = [re.sub(r"[A-Z]", lambda c: "_" + c.group().lower(), key) for key in JS_NETWORK_KEYS]
+    assert snake == PYTHON_NETWORK_KEYS
+    extra = {"allow": ["a.example"], "extra": 1}
+    step = recognised_keys(lambda **kw: m.compile_step("Hi\n", **kw), extra)
+    assert step == PYTHON_NETWORK_KEYS
+    # The loop drivers make their own run key, so their list ends before it.
+    for fn in (
+        lambda **kw: m.compile("Hi\n", **kw),
+        lambda **kw: m.compile_virtual({"main.mds": "Hi\n"}, "main.mds", **kw),
+    ):
+        assert recognised_keys(fn, extra) == PYTHON_NETWORK_KEYS[:3]
+
+
+def test_tp122_check_lint_and_scan_refuse_the_network_keyword(tmp_path: Path) -> None:
+    path = tmp_path / "main.mds"
+    path.write_bytes(b"Hi\n")
+    modules = {"main.mds": "Hi\n"}
+    calls = [
+        ("check", lambda **kw: m.check("Hi\n", **kw)),
+        ("check_file", lambda **kw: m.check_file(path, **kw)),
+        ("check_virtual", lambda **kw: m.check_virtual(modules, "main.mds", **kw)),
+        ("lint", lambda **kw: m.lint("Hi\n", **kw)),
+        ("lint_file", lambda **kw: m.lint_file(path, **kw)),
+        ("lint_virtual", lambda **kw: m.lint_virtual(modules, "main.mds", **kw)),
+        ("scan_imports", lambda **kw: m.scan_imports("Hi\n", **kw)),
+    ]
+    for name, call in calls:
+        with pytest.raises(TypeError) as info:
+            call(network={"allow": ["a.example"]})
+        assert str(info.value) == f"{name}() got an unexpected keyword argument 'network'"
+        # Control: the same call with no network keyword runs.
+        call()

@@ -11,7 +11,8 @@
 //! # Sinks of request text
 //!
 //! The expanded URL, a header value, a secret value and response text reach no sink but
-//! the needed [`Request`] list, which is for the sender only. Each other sink has one
+//! the needed [`Request`] list, which is for the sender only. Its JSON form, the need
+//! form of [`Step::to_canonical_json`], is the same list. Each other sink has one
 //! builder:
 //!
 //! - Error messages: [`request_label`] builds every message about a request
@@ -29,6 +30,29 @@
 //!   files only.
 //! - Lint JSON: the data rules read the declarations, never a response, and name the
 //!   entry and the header name, never a value.
+//! - JSON form messages: `wire.rs` builds every message of the state, need and network
+//!   option forms. A message names a field, with a key that the host wrote wire-escaped,
+//!   and shows no value, no request ID and no run key.
+//! - The round driver of mds-fetch: its run cap message names the limit only, and each
+//!   other error that it gives comes from the core.
+//! - The napi request class `NetRequest`: `toJSON` gives the template form, and the
+//!   `url` and `headers` getters are for the sender and are not enumerable. A secret
+//!   header holds its descriptor only.
+//! - The napi `send`: its Promise gives the state form of the core, or rejects with a
+//!   core error. Its argument and queue messages name a field or a limit only.
+//! - The Python classes `Step`, `Request` and `RequestHeader`: `repr` and `str` give the
+//!   template form, and a header shows its name, with the secret name and the prefix of
+//!   a secret header, never a value. The `url`, `headers` and `value` getters are for a
+//!   host that sends the request itself. A value of the `network` or `state` keyword that
+//!   does not convert fails with fixed text that names the keyword only.
+//! - The `@mdscript/mds` request object of the WASM backend: `toJSON` and the Node
+//!   `inspect` hook give the template form, and `url` and `headers` are not enumerable.
+//!   The package adds the same `inspect` hook to the napi `NetRequest`.
+//! - The `@mdscript/mds` sender: each platform error becomes a failure kind of the state
+//!   form, and no platform error text enters the state or a message.
+//! - The `@mdscript/mds` round driver: its body total message names the limit only, and
+//!   each other error that it gives comes from the core. It makes the run key and gives
+//!   it to no sink.
 //! - CLI stderr: the CLI prints the messages above.
 
 use std::collections::hash_map::Entry;
@@ -41,7 +65,7 @@ use indexmap::IndexMap;
 use super::decl::{is_sender_header, HeaderSource, RequestTemplate};
 use super::encode::{self, FieldLabel, Target};
 use super::graph::Node;
-use super::policy::{HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED};
+use super::policy::{HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, SENDER_REFUSED};
 use super::request::RunKey;
 use super::request::{identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId};
 use super::url::{self, CheckedUrl, Host, Origin};
@@ -126,6 +150,9 @@ pub enum TransportFailure {
     /// An address that the name lookup gave is in a refused range: see
     /// [`NetworkPolicy::check_address`]. One such address fails the request.
     AddressRefused,
+    /// The sender refused the origin before any lookup: the origin is not in the allow
+    /// list of the sender ([`NetworkPolicy::check_allow_list`]).
+    OriginRefused,
     /// The body is longer than 10 MiB.
     BodyTooLarge,
     /// The status line and the headers are longer than 16 KiB.
@@ -134,21 +161,22 @@ pub enum TransportFailure {
     Protocol,
 }
 
+// The size texts of `TransportFailure::kind` name these two caps. A cap change stops the
+// build until its text changes too.
+const _: () = assert!(MAX_RESPONSE_BYTES == 10_485_760 && MAX_RESPONSE_HEADER_BYTES == 16_384);
+
 impl TransportFailure {
     /// The fixed text of the failure. It never holds response text.
-    fn kind(self) -> String {
+    fn kind(self) -> &'static str {
         match self {
-            TransportFailure::Timeout => "the request timed out".into(),
-            TransportFailure::Connect => "the connection failed".into(),
-            TransportFailure::Tls => "the TLS handshake failed".into(),
-            TransportFailure::Protocol => "the response is not valid HTTP".into(),
-            TransportFailure::BodyTooLarge => {
-                format!("the response body exceeds {MAX_RESPONSE_BYTES} bytes")
-            }
-            TransportFailure::HeadersTooLarge => {
-                format!("the response headers exceed {MAX_RESPONSE_HEADER_BYTES} bytes")
-            }
-            TransportFailure::AddressRefused => ADDRESS_REFUSED.reason().into(),
+            TransportFailure::Timeout => "the request timed out",
+            TransportFailure::Connect => "the connection failed",
+            TransportFailure::Tls => "the TLS handshake failed",
+            TransportFailure::Protocol => "the response is not valid HTTP",
+            TransportFailure::BodyTooLarge => "the response body exceeds 10485760 bytes",
+            TransportFailure::HeadersTooLarge => "the response headers exceed 16384 bytes",
+            TransportFailure::AddressRefused => ADDRESS_REFUSED.reason(),
+            TransportFailure::OriginRefused => SENDER_REFUSED.reason(),
         }
     }
 }
@@ -275,6 +303,11 @@ impl FetchState {
     pub fn is_empty(&self) -> bool {
         self.responses.is_empty()
     }
+
+    /// Each request ID and its response, for the JSON form of the state.
+    pub(crate) fn responses(&self) -> impl Iterator<Item = (&RequestId, &Response)> {
+        self.responses.iter()
+    }
 }
 
 impl fmt::Debug for FetchState {
@@ -302,8 +335,9 @@ pub enum Step {
 /// The network state of one step compile.
 pub(crate) struct StepCtx {
     /// The engine that binds a URL entry. A compile reaches the engine through this
-    /// pointer only, and only [`StepCtx::new`] sets it. So a build that never starts a
-    /// step compile, such as the WASM build, keeps none of the engine code.
+    /// pointer only, and only [`StepCtx::new`] sets it. So a build that calls no step
+    /// entry point keeps none of the engine code. The WASM build calls one
+    /// (`compileStep`), so it keeps the engine.
     bind: BindFn,
     policy: Arc<NetworkPolicy>,
     key: Arc<RunKey>,
@@ -582,7 +616,7 @@ fn derive(
     };
     // The writer can grow its buffer to twice the cap before the cap check refuses.
     mem.charge(Part::Temp, Some(2 * MAX_URL_BYTES))?;
-    let text = encode::expand(&template.url, Target::Url, url_field, |path| {
+    let text = encode::expand(&template.url, Target::Url, url_field, &mut |path| {
         reference(scope, url_field, path)
     })?;
     mem.charge(Part::Temp, Some(text.len()))?;
@@ -633,7 +667,7 @@ fn request_headers(
         let value = match &header.value {
             HeaderSource::Text(text) => {
                 mem.charge(Part::Temp, Some(2 * MAX_HEADER_VALUE_BYTES))?;
-                HeaderValue::Text(encode::expand(text, Target::Header, field, |path| {
+                HeaderValue::Text(encode::expand(text, Target::Header, field, &mut |path| {
                     reference(scope, field, path)
                 })?)
             }
@@ -725,7 +759,10 @@ fn follow(
             Response::Failed(TransportFailure::AddressRefused) => {
                 return Err(label.refused(ADDRESS_REFUSED, None));
             }
-            Response::Failed(failure) => return Err(label.network(&failure.kind())),
+            Response::Failed(TransportFailure::OriginRefused) => {
+                return Err(label.refused(SENDER_REFUSED, None));
+            }
+            Response::Failed(failure) => return Err(label.network(failure.kind())),
             Response::Http {
                 status,
                 headers,
@@ -736,11 +773,11 @@ fn follow(
             sum.checked_add(name.len())?.checked_add(value.len() + 4)
         });
         if header_bytes.is_none_or(|bytes| bytes > MAX_RESPONSE_HEADER_BYTES) {
-            return Err(label.network(&TransportFailure::HeadersTooLarge.kind()));
+            return Err(label.network(TransportFailure::HeadersTooLarge.kind()));
         }
         // The body cap applies to every status, a redirect answer too.
         if u64::try_from(body.len()).map_or(true, |len| len > MAX_RESPONSE_BYTES) {
-            return Err(label.network(&TransportFailure::BodyTooLarge.kind()));
+            return Err(label.network(TransportFailure::BodyTooLarge.kind()));
         }
         let bound = match status {
             301 | 302 | 303 | 307 | 308 => {

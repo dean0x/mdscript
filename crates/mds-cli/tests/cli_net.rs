@@ -649,6 +649,95 @@ fn a_response_value_in_a_failed_url_never_reaches_stderr() {
     first.stop();
 }
 
+/// TP-96, the lint JSON: `mds lint --format json` of a project whose next URL holds a
+/// response value shows no response value. Lint reads the declarations and sends
+/// nothing, so its JSON names the entry of the URL template, with a span on its key.
+/// Non-vacuity: `mds build --allow-net` of the same project first sends the value in the
+/// URL of the next request. Test-side control: the same check finds the value when a
+/// declaration of the project holds it.
+#[test]
+fn the_lint_json_names_the_entry_of_a_failed_url_and_no_response_value() {
+    const MARKER: &str = "marker_from_response_405";
+    let first = Server::plain(|_| Some(answer("200 OK", "", &format!("{{\"x\": \"{MARKER}\"}}"))));
+    let second = Server::plain(|_| Some(answer("404 Not Found", "", "")));
+    let template = format!("{}/{{{{a.x}}}}", http_url(&second, "/b"));
+    let source = format!(
+        "---\ndata:\n  a:\n    url: \"{}\"\n  b:\n    url: \"{template}\"\n---\n{{{{b.n}}}}\n",
+        http_url(&first, "/a")
+    );
+    let dir = project(&[("main.mds", &source)]);
+    // Check for the value first in each run, with fixed messages, so that no failure
+    // message below can show it.
+    let lint_json = |dir: &Path| {
+        let out = run(dir, &["lint", "main.mds", "--format", "json"]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        (stdout, stderr_of(&out))
+    };
+
+    let out = build(dir.path(), &[&http_item(&first), &http_item(&second)], &[]);
+    assert!(
+        !stderr_of(&out).contains(MARKER),
+        "the build stderr must not show the response value"
+    );
+    assert_fails(&out, "mds::network", &format!("URL \"{template}\""));
+    let seen = second.stop();
+    assert!(
+        seen.heads.len() == 1 && seen.heads[0].starts_with(&format!("GET /b/{MARKER} ")),
+        "non-vacuity: the next request must hold the response value"
+    );
+    first.stop();
+
+    let (stdout, stderr) = lint_json(dir.path());
+    assert!(
+        !stdout.contains(MARKER),
+        "the lint JSON must not show the response value"
+    );
+    assert!(
+        !stderr.contains(MARKER),
+        "the lint stderr must not show the response value"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("lint --format json must give JSON");
+    assert!(
+        !json.to_string().contains(MARKER),
+        "the decoded lint JSON must not show the response value"
+    );
+    let diagnostics = json["files"][0]["diagnostics"]
+        .as_array()
+        .expect("the lint JSON must list the diagnostics of main.mds");
+    let messages: Vec<&str> = diagnostics
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Data entry 'a' requests an http URL.",
+            "Data entry 'b' requests an http URL."
+        ],
+        "control: the lint JSON names the entry of each URL"
+    );
+    let offset = diagnostics[1]["span"]["offset"]
+        .as_u64()
+        .and_then(|offset| usize::try_from(offset).ok())
+        .expect("the finding of b must have a span");
+    assert_eq!(
+        source.get(offset..offset + 2),
+        Some("b:"),
+        "control: the span of b is on its key"
+    );
+
+    let declared = source
+        .replace("  b:\n", &format!("  {MARKER}:\n"))
+        .replace("{{b.n}}", &format!("{{{{{MARKER}.n}}}}"));
+    let declared = project(&[("main.mds", &declared)]);
+    let (stdout, _) = lint_json(declared.path());
+    assert!(
+        stdout.contains(&format!("Data entry '{MARKER}' requests an http URL.")),
+        "control: the check finds the value in a declaration"
+    );
+}
+
 /// TP-97: a URL entry of an imported module fails without `--allow-net-imports`
 /// (`import-opt-in`) and sends nothing. Control: with the opt-in it sends once.
 #[test]

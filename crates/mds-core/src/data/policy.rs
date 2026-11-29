@@ -73,6 +73,12 @@ pub struct Refusal {
 pub(crate) const ADDRESS_REFUSED: Refusal =
     Refusal::new(Layer::TransportAddress, "the address is in a refused range");
 
+/// The refusal of an origin that a sender refused with its own allow list.
+pub(crate) const SENDER_REFUSED: Refusal = Refusal::new(
+    Layer::AllowList,
+    "the sender refuses an origin that is not in its allow list",
+);
+
 impl Refusal {
     pub(crate) const fn new(layer: Layer, reason: &'static str) -> Self {
         Self { layer, reason }
@@ -404,6 +410,23 @@ impl NetworkPolicy {
             Err(ADDRESS_REFUSED)
         }
     }
+
+    /// Check that the allow list holds `origin`: the same scheme and host, and the same
+    /// port, where the default port and no port are equal. The core origin check of each
+    /// request uses this rule, and a sender calls it again before any name lookup or
+    /// connection, so a sender with a narrower policy opens no connection for an origin
+    /// that its own list refuses.
+    #[must_use = "an origin can be refused"]
+    pub fn check_allow_list(&self, origin: &Origin) -> Result<(), Refusal> {
+        if self.allows(origin) {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                Layer::AllowList,
+                "the origin is not in the allow list",
+            ))
+        }
+    }
 }
 
 impl NetworkPolicy {
@@ -414,12 +437,7 @@ impl NetworkPolicy {
         origin: &Origin,
         from_entry_module: bool,
     ) -> Result<(), Refusal> {
-        if !self.allows(origin) {
-            return Err(Refusal::new(
-                Layer::AllowList,
-                "the origin is not in the allow list",
-            ));
-        }
+        self.check_allow_list(origin)?;
         if !from_entry_module && !self.imports {
             return Err(Refusal::new(
                 Layer::ImportOptIn,

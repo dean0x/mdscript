@@ -1465,9 +1465,9 @@ const SPAWN_HELPERS: &[&str] = &[
 /// of `ICE_TEXT`; no print or format macro, no miette, no `.payload()` or `.location()`,
 /// nothing that can panic; the hook's `PanicHookInfo` named only on the lines the
 /// `debug-panics` feature gates. `main` installs it first. The panic machinery stays
-/// where [`CLI_PANIC_MACHINERY`] and [`CORE_PANIC_MACHINERY`] list it: only
-/// `install_panic_hook` sets a hook and only `catch_panic` catches a panic, so no catch
-/// site can report one a second time, and nothing unwinds without the hook.
+/// where [`CLI_PANIC_MACHINERY`], [`CORE_PANIC_MACHINERY`] and [`FETCH_PANIC_MACHINERY`]
+/// list it: only `install_panic_hook` sets a hook and only `catch_panic` catches a panic,
+/// so no catch site can report one a second time, and nothing unwinds without the hook.
 ///
 /// Controls: each of those, planted into the real hook's body or the real sources, is
 /// reported.
@@ -1536,13 +1536,15 @@ fn the_hook_writes_one_constant_and_nothing_about_the_panic() {
         &first[..first.len().min(120)]
     );
 
-    // The panic machinery, in mds-cli and in mds-core, whose code runs inside the CLI's
-    // catch.
+    // The panic machinery, in mds-cli, mds-core and mds-fetch, whose code runs inside the
+    // CLI's catch.
     let cli = crate_sources();
     let core = core_sources();
+    let fetch = fetch_sources();
     for (krate, sources, allowed) in [
         ("mds-cli", &cli, CLI_PANIC_MACHINERY),
         ("mds-core", &core, CORE_PANIC_MACHINERY),
+        ("mds-fetch", &fetch, FETCH_PANIC_MACHINERY),
     ] {
         let found = machinery_findings(sources, allowed);
         assert!(
@@ -1602,6 +1604,17 @@ fn the_hook_writes_one_constant_and_nothing_about_the_panic() {
                 CORE_PANIC_MACHINERY,
             ),
             "a `resume_unwind` in mds-core's lib.rs",
+        ),
+        (
+            machinery_findings(
+                &plant(
+                    &fetch,
+                    "drive.rs",
+                    "let _ = std::panic::catch_unwind(|| ());",
+                ),
+                FETCH_PANIC_MACHINERY,
+            ),
+            "a `catch_unwind` in mds-fetch's drive.rs",
         ),
         (
             machinery_findings(
@@ -2556,6 +2569,12 @@ fn core_sources() -> Vec<(String, String)> {
     rust_sources("../mds-core/src", "lib.rs", 20)
 }
 
+/// Every `.rs` file under `crates/mds-fetch/src/`, by its path below `src/`, with its
+/// text: the sender and the round driver, whose code runs inside the CLI's catch.
+fn fetch_sources() -> Vec<(String, String)> {
+    rust_sources("../mds-fetch/src", "lib.rs", 5)
+}
+
 /// A copy of `sources` with the text of `file` changed by `edit`: a control planted into
 /// the real sources, which are left as they are.
 fn plant_in(
@@ -2643,6 +2662,11 @@ const CORE_PANIC_MACHINERY: &[(&str, &str, &str)] = &[
         "check_child_only_blocks_non_boundary_offset_degrades",
     ),
 ];
+
+/// Where mds-fetch's sources name the [`PANIC_MACHINERY`]: nowhere. The driver joins its
+/// send threads, so a send that panics gives `MdsError::Internal` where no hook ends the
+/// process, and the sender catches no panic.
+const FETCH_PANIC_MACHINERY: &[(&str, &str, &str)] = &[];
 
 /// What is wrong with the panic machinery in `sources` (see
 /// [`the_hook_writes_one_constant_and_nothing_about_the_panic`]); empty when nothing is:
@@ -2738,9 +2762,15 @@ const WRITES: &[&str] = &[
 ];
 
 /// The first path segments of a call into another crate — mds-cli's dependencies and the
-/// standard library — which [`compile_reach_findings`] does not follow.
+/// standard library — which [`compile_reach_findings`] does not follow. The round driver
+/// and the sender of `mds build --allow-net` are in mds-fetch, so this walk does not see
+/// them: `crates/mds-fetch/tests/print_scan.rs` refuses a print, a stream, a file write
+/// and a process exit in the mds-fetch sources, and
+/// [`the_hook_writes_one_constant_and_nothing_about_the_panic`] checks their panic
+/// machinery.
 const OTHER_CRATES: &[&str] = &[
     "mds",
+    "mds_fetch",
     "std",
     "core",
     "alloc",

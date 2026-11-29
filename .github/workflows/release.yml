@@ -922,9 +922,16 @@ jobs:
         with:
           key: ${{ matrix.target }}-${{ matrix.manylinux }}
       # --- build wheel ---
+      # The C cross compiler of the manylinux 2_17 aarch64 container does not define
+      # the ACLE macro __ARM_ARCH, and the assembly of ring stops without it. The
+      # variable gives the ARMv8 value. Its name limits it to the
+      # aarch64-unknown-linux-gnu target, so no other leg reads it. maturin-action
+      # passes CFLAGS* variables into its container.
       - name: Build wheel
         if: ${{ !matrix.sdist }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+        env:
+          CFLAGS_aarch64_unknown_linux_gnu: -D__ARM_ARCH=8
         with:
           command: build
           args: --release --locked --compatibility pypi -m crates/mds-python/Cargo.toml --out dist

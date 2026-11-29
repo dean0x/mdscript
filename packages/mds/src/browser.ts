@@ -2,13 +2,17 @@ import type {
   BackendType,
   CheckOptions,
   CheckResult,
+  CompileAsyncOptions,
   CompileOptions,
   CompileResult,
+  CompileStepOptions,
+  FetchStateJson,
   InitOptions,
   LintFileOptions,
   LintOptions,
   LintResult,
   MdsBaseBackend,
+  StepResult,
 } from './types.js';
 import { initWasmBrowser, createWasmBackend } from './backend/wasm.js';
 import { assertKnownKeys, getBasePathError } from './util/options.js';
@@ -82,6 +86,33 @@ function assertReady(): MdsBaseBackend {
 export function compile(source: string, options?: CompileOptions): CompileResult {
   if (options != null) assertKnownKeys(options, 'compile');
   return assertReady().compile(source, options);
+}
+
+/**
+ * Compile an MDS source string, with the URL data entries filled from the network
+ * through `fetch`. With `options.network`, the requests of the URL data entries are
+ * sent, and the source is compiled again until the result is done. With no `network`,
+ * nothing is sent: the result is the result of `compile`. Requires init() to have been
+ * called and awaited first.
+ *
+ * Non-async: each option error throws synchronously before any send.
+ */
+export function compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
+  if (options != null) assertKnownKeys(options, 'compileAsync');
+  return assertReady().compileAsync(source, options);
+}
+
+/**
+ * Run one step compile of an MDS source string: the start (`state` absent) or the
+ * resume of a compile with URL data entries. Returns the compile result (`done`), or
+ * the requests to send (`need`): add a response for each request to the state, under
+ * its request ID, and call again with the same options. `options.network.runKey` is
+ * required: make one random key for each compile, and never log it. Requires init() to
+ * have been called and awaited first.
+ */
+export function compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {
+  if (options != null) assertKnownKeys(options, 'compileStep');
+  return assertReady().compileStep(source, options, state);
 }
 
 /** Validate an MDS source string without rendering. Requires init() to have been called and awaited first. */
