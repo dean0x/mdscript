@@ -7,6 +7,8 @@ export type {
   TransformResult,
   MdsPluginOptions,
   FormattedError,
+  NetworkOptions,
+  NetworkSecret,
 } from './types.js';
 export type { LoaderContext, MdsLoaderApi } from './loader.js';
 export { shouldTransform, isMdsExtension, cleanId } from './frontmatter.js';
