@@ -13,13 +13,23 @@
  * is replaced wholesale on rebuild. The plugin has no HMR hooks to add.
  *
  * These tests are mock-based — no filesystem watchers, no FSEvents.
- * Runs cross-platform without MDS_HMR gate.
+ * Runs cross-platform without MDS_HMR gate. The build mode tests (#405) bind a
+ * listener on 127.0.0.1:0 in this process.
  */
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve, dirname } from 'node:path';
+import { rmSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mdsPlugin, { _setTransformerForTesting } from '../dist/index.js';
+import {
+  REPEATED_REFUSAL,
+  exportOf,
+  listen,
+  postEntry,
+  postNetwork,
+  project,
+} from '../../bundler-utils/__test__/net-harness.mjs';
 
 process.env.NODE_ENV = 'test';
 
@@ -185,5 +195,81 @@ describe('mdsPlugin watch contract (rollup)', () => {
 
     assert.ok(result2 !== null, 'shouldTransform=true → transform returns result');
     assert.ok(result2.code.includes('export default'), 'result has export default');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #405: the build mode — only `this.meta.watchMode === false` is a one-time build
+// ---------------------------------------------------------------------------
+describe('mdsPlugin build mode (rollup)', () => {
+  /** One build of `plugin` with the context field `meta` (none when `undefined`): the module code, or the error message. */
+  async function buildOnce(plugin, file, meta) {
+    const ctx = createPluginContext(meta === undefined ? {} : { meta });
+    await plugin.buildStart.call(ctx);
+    try {
+      return { code: (await plugin.transform.call(ctx, '', file)).code };
+    } catch (err) {
+      return { error: String(err?.message) };
+    }
+  }
+
+  /** A listener and a project with one POST entry `main.mds`, both ended by `t.after`. */
+  async function postFixture(t) {
+    const server = await listen();
+    t.after(() => server.close());
+    const dir = project({ 'main.mds': postEntry(`${server.origin}/a`) });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return { server, file: join(dir, 'main.mds') };
+  }
+
+  test('watch mode, a meta with no watch flag and a context with no meta refuse a POST; control: watchMode false sends one', async (t) => {
+    const { server, file } = await postFixture(t);
+    const options = { network: postNetwork(server.origin) };
+    const repeated = [
+      ['no meta', undefined],
+      ['watch mode', { rollupVersion: '4', watchMode: true }],
+      ['no watch flag', { rollupVersion: '4' }],
+    ];
+    for (const [label, meta] of repeated) {
+      const outcome = await buildOnce(mdsPlugin(options), file, meta);
+      assert.equal(outcome.code, undefined, `${label}: the transform fails`);
+      assert.ok(outcome.error.includes(REPEATED_REFUSAL), `${label}: ${outcome.error}`);
+    }
+    assert.equal(server.connections(), 0, 'a repeated build opens no connection');
+
+    // Control: watchMode false is a one-time build, and sends one POST.
+    const outcome = await buildOnce(mdsPlugin(options), file, { rollupVersion: '4', watchMode: false });
+    assert.ok(outcome.code?.includes(exportOf('1\n')), `control: ${outcome.error}`);
+    assert.equal(server.posts(), 1, 'control: a one-time build sends one POST');
+  });
+
+  test('a plugin keeps one network session over the rebuilds of a watch; control: a new plugin sends again', async (t) => {
+    const { server, file } = await postFixture(t);
+    const options = { network: postNetwork(server.origin, true) };
+    const meta = { rollupVersion: '4', watchMode: true };
+    const plugin = mdsPlugin(options);
+    // Rollup runs buildStart again for each rebuild of a watch.
+    for (let rebuild = 1; rebuild <= 3; rebuild += 1) {
+      const outcome = await buildOnce(plugin, file, meta);
+      assert.ok(outcome.code?.includes(exportOf('1\n')), `rebuild ${rebuild}: ${outcome.error}`);
+    }
+    assert.equal(server.posts(), 1, 'three rebuilds of one plugin send one POST');
+
+    // Control: a new plugin has its own session, so it sends once more.
+    assert.ok((await buildOnce(mdsPlugin(options), file, meta)).code?.includes(exportOf('1\n')));
+    assert.equal(server.posts(), 2, 'control: a new plugin sends again');
+  });
+
+  test('a one-time build and then a watch of one plugin: the watch build refuses a POST', async (t) => {
+    const { server, file } = await postFixture(t);
+    const plugin = mdsPlugin({ network: postNetwork(server.origin) });
+    const once = await buildOnce(plugin, file, { rollupVersion: '4', watchMode: false });
+    assert.ok(once.code?.includes(exportOf('1\n')), `the one-time build compiles: ${once.error}`);
+    assert.equal(server.posts(), 1, 'the one-time build sends one POST');
+
+    const watch = await buildOnce(plugin, file, { rollupVersion: '4', watchMode: true });
+    assert.equal(watch.code, undefined, 'the watch build fails');
+    assert.ok(watch.error.includes(REPEATED_REFUSAL), watch.error);
+    assert.equal(server.connections(), 1, 'the watch build opens no connection');
   });
 });

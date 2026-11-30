@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { resolve as resolvePath, sep } from 'node:path';
-import type { MdsPluginOptions } from '@mdscript/bundler-utils';
+import type { BuildMode, MdsPluginOptions } from '@mdscript/bundler-utils';
 import { createMdsTransformer, formatMdsError, cleanId, isMdsExtension } from '@mdscript/bundler-utils';
 
 // Structural subset of Vite's PluginContext. We intentionally keep a narrow
@@ -17,9 +17,16 @@ interface PluginTransformContext {
   addWatchFile(id: string): void;
 }
 
+/** The fields of Vite's ResolvedConfig that give the build mode. */
+interface ViteModeConfig {
+  readonly command?: string | undefined;
+  readonly build?: { readonly watch?: unknown } | null | undefined;
+}
+
 interface VitePlugin {
   name: string;
   enforce?: 'pre' | 'post';
+  configResolved?: (config: ViteModeConfig) => void;
   buildStart?: (this: PluginTransformContext) => void | Promise<void>;
   transform?: (
     this: PluginTransformContext,
@@ -34,6 +41,15 @@ interface VitePlugin {
 }
 
 type Transformer = ReturnType<typeof createMdsTransformer>;
+
+/**
+ * The build mode of a resolved Vite config. Only `vite build` with no `build.watch` is
+ * a one-time build; this is the rule by which Vite sets its own watch mode. A dev server,
+ * a preview, a build watch and a config with no command are repeated builds.
+ */
+function viteMode(config: ViteModeConfig): BuildMode {
+  return config.command === 'build' && !config.build?.watch ? 'once' : 'repeated';
+}
 
 /**
  * Module-level memo for canon() realpath results. Keyed on the post-cleanId
@@ -126,9 +142,18 @@ export function _setTransformerForTesting(t: Transformer | null): void {
  *   - .md files with `type: mds` frontmatter (AC-F6 / T-vite-md)
  *   - transitive @import dependency edits
  *   - the macOS /tmp → /private/tmp symlink trap (edge E-norm)
+ *
+ * Build mode: `configResolved` keeps the mode of the config (see `viteMode`). When
+ * `configResolved` did not run, the mode is `'repeated'`. The plugin keeps one
+ * transformer for each mode, so the rebuilds of one plugin share one network session.
  */
 export default function mdsPlugin(options?: MdsPluginOptions): VitePlugin {
   let transformer: Transformer | null = null;
+  // Fail closed: a build is one-time only when a resolved config says so.
+  let mode: BuildMode = 'repeated';
+  // The transformer of each build mode. A build watch runs buildStart for each
+  // rebuild, and the transformer (with its network session) stays.
+  const transformers = new Map<BuildMode, Transformer>();
 
   // Closure-level Set of canonicalized paths for all files the plugin has
   // transformed AND their declared @import dependencies. The Set is bounded by
@@ -141,13 +166,23 @@ export default function mdsPlugin(options?: MdsPluginOptions): VitePlugin {
     name: 'mds',
     enforce: 'pre',
 
+    configResolved(config) {
+      mode = viteMode(config);
+    },
+
     async buildStart() {
       if (_testTransformer !== null) {
         transformer = _testTransformer;
         return;
       }
       const mds = await import('@mdscript/mds');
-      transformer = createMdsTransformer(mds, options);
+      // No await between the read and the write, so concurrent buildStart calls share one transformer.
+      let kept = transformers.get(mode);
+      if (kept === undefined) {
+        kept = createMdsTransformer(mds, options, mode);
+        transformers.set(mode, kept);
+      }
+      transformer = kept;
     },
 
     async transform(_, id) {

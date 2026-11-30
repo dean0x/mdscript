@@ -1,5 +1,5 @@
 import { dirname } from 'node:path';
-import type { MdsApi, MdsPluginOptions, TransformResult } from './types.js';
+import type { BuildMode, MdsApi, MdsPluginOptions, TransformResult } from './types.js';
 import { shouldTransform as checkTransform } from './frontmatter.js';
 import { LazyInit } from './lazy-init.js';
 import { findProjectRoot, toAbsoluteDependency, toRootRelativePosix } from './project-root.js';
@@ -56,18 +56,34 @@ type CompileFileOptions = NonNullable<Parameters<MdsApi['compileFile']>[1]>;
 
 /**
  * The options of each {@link MdsApi.compileFile} call: `vars` and `network`, each only
- * when the plugin options set it. A `network` value other than `undefined` goes to
- * `compileFile` as given, because `compileFile` checks it. With neither key, the call
- * gets no options.
+ * when the plugin options set it, and `session` when the transformer has one. A `network`
+ * value other than `undefined` goes to `compileFile` as given, because `compileFile`
+ * checks it. With neither key, the call gets no options.
  */
-function compileFileOptions(options: MdsPluginOptions | undefined): CompileFileOptions | undefined {
+function compileFileOptions(
+  options: MdsPluginOptions | undefined,
+  session: unknown,
+): CompileFileOptions | undefined {
   if (options == null) return undefined;
   const { vars, network } = options;
   if (vars === undefined && network === undefined) return undefined;
   return {
     ...(vars !== undefined ? { vars } : {}),
     ...(network !== undefined ? { network } : {}),
+    ...(session !== undefined ? { session } : {}),
   };
+}
+
+/**
+ * A new network session of `mds`. A session value that is absent fails: with no session,
+ * a compile is not marked as a repeated build.
+ */
+function newSession(mds: MdsApi): unknown {
+  const session = mds.createNetSession();
+  if (session == null) {
+    throw new Error('@mdscript/mds gave no network session: check that the installed version is compatible');
+  }
+  return session;
 }
 
 /**
@@ -79,28 +95,43 @@ function compileFileOptions(options: MdsPluginOptions | undefined): CompileFileO
  *
  * @param mds - The MDS compiler API (satisfies {@link MdsApi}).  Pass the result
  *   of `import('@mdscript/mds')` or a compatible test double.
- * @param options - Optional plugin options.  `options.vars` (the runtime template
- *   variables) and `options.network` (the network grant) go to every
+ * @param options - The plugin options, or `undefined`.  `options.vars` (the runtime
+ *   template variables) and `options.network` (the network grant) go to every
  *   {@link MdsApi.compileFile} call.
+ * @param mode - The {@link BuildMode} of the bundler build. Only `'once'` is a one-time
+ *   build: each other value counts as `'repeated'`. In a repeated build with a `network`
+ *   option, the transformer makes one network session at its first transform and gives
+ *   it to each compile, so the compiles are marked as a repeated build and share one
+ *   record of their effect requests. The `network` value is not read or changed.
  * @returns An object with two methods:
  *   - `shouldTransform(id)` — returns `true` when `id` refers to an `.mds` file.
  *   - `transform(id)` — compiles the file and returns the generated JS module source.
  */
-export function createMdsTransformer(mds: MdsApi, options?: MdsPluginOptions): {
+export function createMdsTransformer(
+  mds: MdsApi,
+  options: MdsPluginOptions | undefined,
+  mode: BuildMode,
+): {
   shouldTransform(id: string): boolean | Promise<boolean>;
   transform(id: string): Promise<TransformResult>;
 } {
   const initLazy = new LazyInit<void>(async () => { await mds.init(); });
+  // Fail closed: only a proven one-time build has no session.
+  const repeated = mode !== 'once';
+  // The one network session of the transformer: made at the first transform with a
+  // network option, and given to each compile after it.
+  let session: unknown;
 
   return {
     shouldTransform: checkTransform,
 
     async transform(id: string): Promise<TransformResult> {
       await initLazy.get();
+      if (repeated && options?.network !== undefined) session ??= newSession(mds);
       // id is trusted — sourced from the bundler's module resolution pipeline.
       // Callers (vite-plugin, rollup-plugin, webpack-loader) are responsible for
       // stripping query/hash before calling transform().
-      const result = await mds.compileFile(id, compileFileOptions(options));
+      const result = await mds.compileFile(id, compileFileOptions(options, session));
 
       // Branch on the intrinsic kind to emit the correct default export.
       // kind='markdown' → export default "<escaped string>"

@@ -5,14 +5,18 @@
  *  T-C3: factory shape, per-instance isolation, real-import() CJS path
  *  T-C5: vars forwarding, options-changed warning, identical-options no-warning
  *  T-P3: init() called once across N transforms (warm reuse)
+ *  #405: the build mode of a loader context (the watch flag of the compiler)
  *
- * All tests are cross-OS (no watcher, no filesystem events).
+ * All tests are cross-OS (no watcher, no filesystem events). The build mode tests bind
+ * a listener on 127.0.0.1:0 in this process.
  */
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve, dirname } from 'node:path';
+import { rmSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createMdsLoader } from '../dist/index.js';
+import { REPEATED_REFUSAL, exportOf, listen, postEntry, postNetwork, project } from './net-harness.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SIMPLE_MDS = resolve(__dirname, '../../mds/__test__/fixtures/simple.mds');
@@ -291,5 +295,98 @@ describe('createMdsLoader — T-P3: init warm reuse', () => {
     }
 
     assert.equal(initCallCount(), 1, `init() must be called exactly once across ${N} transforms`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #405: the build mode — only a compile of a root compiler with no watch is a one-time build
+// ---------------------------------------------------------------------------
+describe('createMdsLoader — the build mode', () => {
+  /**
+   * A compiler double with the watch flag `watchMode`. Its root compiler is `root`, or
+   * itself when `root` is absent, as webpack and rspack set it.
+   */
+  function compilerOf(watchMode, root) {
+    const compiler = { watchMode };
+    compiler.root = root ?? compiler;
+    return compiler;
+  }
+
+  /**
+   * Run `loader` on `file` with the plugin options `options` and the compiler `compiler`
+   * (no `_compiler` field when `undefined`). Return the module code, or the error message.
+   */
+  async function runLoader(loader, file, options, compiler) {
+    const ctx = createLoaderContext(file, {
+      getOptions() { return options; },
+      ...(compiler === undefined ? {} : { _compiler: compiler }),
+    });
+    await loader.call(ctx);
+    const { err, content } = ctx.callbackResult;
+    return err ? { error: err.message } : { code: content };
+  }
+
+  /** A listener and a project with one POST entry `main.mds`, both ended by `t.after`. */
+  async function postFixture(t) {
+    const server = await listen();
+    t.after(() => server.close());
+    const dir = project({ 'main.mds': postEntry(`${server.origin}/a`) });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return { server, file: join(dir, 'main.mds') };
+  }
+
+  test('a watch, a child compiler of a watch, a compiler with no root and no compiler refuse a POST; control: a root compiler with no watch sends one', async (t) => {
+    const { server, file } = await postFixture(t);
+    const options = { network: postNetwork(server.origin) };
+    const repeated = [
+      ['no compiler', undefined],
+      ['a watch', compilerOf(true)],
+      ['a child compiler of a watch', compilerOf(false, compilerOf(true))],
+      ['a compiler with no root', { watchMode: false }],
+      ['a compiler with no watch flag', compilerOf(undefined)],
+    ];
+    for (const [label, compiler] of repeated) {
+      const { loader } = createMdsLoader();
+      const outcome = await runLoader(loader, file, options, compiler);
+      assert.equal(outcome.code, undefined, `${label}: the loader fails`);
+      assert.ok(outcome.error.includes(REPEATED_REFUSAL), `${label}: ${outcome.error}`);
+    }
+    assert.equal(server.connections(), 0, 'a repeated build opens no connection');
+
+    // Control: a root compiler with no watch is a one-time build, and sends one POST.
+    const { loader } = createMdsLoader();
+    const outcome = await runLoader(loader, file, options, compilerOf(false));
+    assert.ok(outcome.code?.includes(exportOf('1\n')), `control: ${outcome.error}`);
+    assert.equal(server.posts(), 1, 'control: a one-time build sends one POST');
+  });
+
+  test('a loader keeps one network session over the calls of a watch; control: a new loader sends again', async (t) => {
+    const { server, file } = await postFixture(t);
+    const options = { network: postNetwork(server.origin, true) };
+    const { loader } = createMdsLoader();
+    for (let call = 1; call <= 3; call += 1) {
+      const outcome = await runLoader(loader, file, options, compilerOf(true));
+      assert.ok(outcome.code?.includes(exportOf('1\n')), `call ${call}: ${outcome.error}`);
+    }
+    assert.equal(server.posts(), 1, 'three calls of one watch send one POST');
+
+    // Control: a new loader has its own session, so it sends once more.
+    const other = createMdsLoader();
+    assert.ok((await runLoader(other.loader, file, options, compilerOf(true))).code?.includes(exportOf('1\n')));
+    assert.equal(server.posts(), 2, 'control: a new loader sends again');
+  });
+
+  test('a one-time call and then a watch call of one loader: the watch call refuses a POST', async (t) => {
+    const { server, file } = await postFixture(t);
+    const options = { network: postNetwork(server.origin) };
+    const { loader } = createMdsLoader();
+    const once = await runLoader(loader, file, options, compilerOf(false));
+    assert.ok(once.code?.includes(exportOf('1\n')), `the one-time call compiles: ${once.error}`);
+    assert.equal(server.posts(), 1, 'the one-time call sends one POST');
+
+    const watch = await runLoader(loader, file, options, compilerOf(true));
+    assert.equal(watch.code, undefined, 'the watch call fails');
+    assert.ok(watch.error.includes(REPEATED_REFUSAL), watch.error);
+    assert.equal(server.connections(), 1, 'the watch call opens no connection');
   });
 });
