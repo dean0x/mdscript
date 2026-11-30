@@ -70,7 +70,8 @@ pub use data::policy::{
     METHOD_GRANT_GRAMMAR,
 };
 pub use data::request::{
-    HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey, USER_AGENT,
+    CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey,
+    USER_AGENT,
 };
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};

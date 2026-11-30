@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::IndexMap;
 
@@ -19,7 +20,7 @@ use crate::limits::{
     MAX_RESPONSE_BODY_BYTES_PER_COMPILE, MAX_RESPONSE_BYTES,
 };
 use crate::resolver::ModuleCache;
-use crate::{CompiledOutput, MdsError, Value, VirtualFs};
+use crate::{CacheRule, CompiledOutput, MdsError, Value, VirtualFs};
 
 const PLANTED: &str = "planted-secret-value";
 
@@ -473,6 +474,57 @@ fn one_request_of_two_modules_is_needed_once() {
     assert_eq!(remote, [input("main.mds", "a"), input("lib.mds", "b")]);
 }
 
+#[test]
+fn one_request_uses_the_strictest_rule_in_either_order() {
+    let net = policy(&["a.example"]);
+    let ttl = CacheRule::Ttl(Duration::from_secs(60));
+    for (left, right, expected) in [
+        ("off", "1h", CacheRule::Off),
+        ("1m", "1h", ttl),
+        ("1m", "forever", ttl),
+        ("1m", "1m", ttl),
+        ("forever", "forever", CacheRule::Forever),
+    ] {
+        for (a, b) in [(left, right), (right, left)] {
+            let main = format!(
+                "---\ndata:\n  a: {{url: 'https://a.example/shared', cache: {a}}}\n  b: {{url: 'https://a.example/shared', cache: {b}}}\n---\n{{{{a}}}} {{{{b}}}}\n"
+            );
+            let requests = need(run_step(
+                &[("main.mds", &main)],
+                &Runtime::new(),
+                &net,
+                &Responses::new(),
+            ));
+            assert_eq!(urls(&requests), ["https://a.example/shared"]);
+            assert_eq!(requests[0].cache(), expected, "{a} and {b}");
+        }
+    }
+}
+
+#[test]
+fn a_request_answered_in_an_earlier_round_binds_to_a_later_entry() {
+    let main = "---\ndata:\n  a: {url: 'https://a.example/shared', cache: forever}\n  seed: https://a.example/seed\n  later: {url: 'https://a.example/{{seed.next}}', cache: off}\n---\n{{a.n}} {{later.n}}\n";
+    let files = [("main.mds", main)];
+    let net = policy(&["a.example"]);
+    let first = need(run_step(&files, &Runtime::new(), &net, &Responses::new()));
+    assert_eq!(
+        urls(&first),
+        ["https://a.example/shared", "https://a.example/seed"]
+    );
+    assert_eq!(first[0].cache(), CacheRule::Forever);
+    let mut responses = Responses::new();
+    answer(
+        &first,
+        &mut responses,
+        &[
+            ("https://a.example/seed", ok(r#"{"next":"shared"}"#)),
+            ("https://a.example/shared", ok(r#"{"n":5}"#)),
+        ],
+    );
+    let text = done(run_step(&files, &Runtime::new(), &net, &responses));
+    assert!(text.ends_with("5 5\n"), "{text:?}");
+}
+
 /// TP-80: a request that fails a policy check never enters the needed list.
 #[test]
 fn a_request_that_fails_a_check_never_enters_the_needed_list() {
@@ -668,6 +720,58 @@ fn each_redirect_hop_passes_the_hop_checks() {
             .ends_with("too many redirects (max 5 per entry)"),
         "{err}"
     );
+}
+
+#[test]
+fn a_redirect_hop_sets_the_rule_to_off_even_with_a_direct_request() {
+    let net = policy(&["a.example"]);
+    let from = "  start: {url: 'https://a.example/start', cache: 1h}";
+    let to = "  direct: {url: 'https://a.example/target', cache: forever}";
+    for (start, (a, b)) in [(from, to), (to, from)].into_iter().enumerate() {
+        let main = format!("---\ndata:\n{a}\n{b}\n---\n{{{{start.n}}}} {{{{direct.n}}}}\n");
+        let files = [("main.mds", main.as_str())];
+        let first = need(run_step(&files, &Runtime::new(), &net, &Responses::new()));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[start].url().path(), "/start");
+        for (response, expected) in [
+            (ok(r#"{"n":1}"#), CacheRule::Forever),
+            (moved("/target"), CacheRule::Off),
+        ] {
+            let responses = Responses::from([(first[start].id(), response)]);
+            let next = need(run_step(&files, &Runtime::new(), &net, &responses));
+            assert_eq!(urls(&next), ["https://a.example/target"]);
+            assert_eq!(next[0].cache(), expected, "start position {start}");
+        }
+    }
+}
+
+#[test]
+fn a_secret_header_sets_the_rule_to_off() {
+    let net = with_secret(policy(&["a.example"]), "TOKEN", PLANTED, "a.example");
+    for (header, expected) in [
+        ("", CacheRule::Forever),
+        (
+            ", headers: {Authorization: {secret: TOKEN, prefix: 'Bearer '}}",
+            CacheRule::Off,
+        ),
+    ] {
+        let main = format!(
+            "---\ndata:\n  a: {{url: 'https://a.example/item', cache: forever{header}}}\n---\n{{{{a.n}}}}\n"
+        );
+        let requests = need(run_step(
+            &[("main.mds", &main)],
+            &Runtime::new(),
+            &net,
+            &Responses::new(),
+        ));
+        assert_eq!(urls(&requests), ["https://a.example/item"]);
+        let secret = requests[0]
+            .headers()
+            .iter()
+            .any(|field| matches!(field.value(), HeaderValue::Secret { .. }));
+        assert_eq!(secret, !header.is_empty());
+        assert_eq!(requests[0].cache(), expected);
+    }
 }
 
 /// A hop to another origin drops the secret header. Control: a hop on the same origin
@@ -1290,6 +1394,24 @@ fn the_fetch_state_counts_every_body_against_one_total() {
     );
 }
 
+#[test]
+fn fetch_state_returns_only_the_response_for_the_requested_id() {
+    let id = |n: usize| RequestId::parse_hex(&format!("{n:064x}")).unwrap();
+    let state = FetchState::new()
+        .with_response(id(1), ok("1"))
+        .unwrap()
+        .with_response(id(2), Response::failed(TransportFailure::Timeout))
+        .unwrap();
+    assert!(
+        matches!(state.response(id(1)), Some(Response::Http { status: 200, body, .. }) if body == b"1")
+    );
+    assert!(matches!(
+        state.response(id(2)),
+        Some(Response::Failed(TransportFailure::Timeout))
+    ));
+    assert!(state.response(id(3)).is_none());
+}
+
 /// The core checks the body of an answer that the host gives again: a body of exactly
 /// 10 MiB binds, and one byte more fails with `mds::network`. A redirect answer is
 /// checked too: at the cap its hop goes on, and one byte more fails.
@@ -1479,6 +1601,7 @@ fn an_effect_request_waits_for_every_other_request() {
     let second = need(run_step(&files, &Runtime::new(), &net, &responses));
     assert_eq!(urls(&second), ["https://a.example/write"]);
     assert_eq!(second[0].method(), Method::Post);
+    assert_eq!(second[0].cache(), CacheRule::Off);
     answer(
         &second,
         &mut responses,

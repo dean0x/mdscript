@@ -65,6 +65,16 @@ pub enum CacheRule {
     Forever,
 }
 
+impl CacheRule {
+    pub(crate) fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Off, _) | (_, Self::Off) => Self::Off,
+            (Self::Ttl(a), Self::Ttl(b)) => Self::Ttl(a.min(b)),
+            (Self::Forever, rule) | (rule, Self::Forever) => rule,
+        }
+    }
+}
+
 /// The method of a request. GET and HEAD read. Each other method is an effect method
 /// ([`Method::is_effect`]): the server can act on it, so it needs the method grant of the
 /// host ([`NetworkPolicy::check_method`]).
@@ -272,6 +282,7 @@ pub struct Request {
     accept: Accept,
     headers: Vec<RequestHeader>,
     body: Option<Vec<u8>>,
+    cache: CacheRule,
 }
 
 impl fmt::Debug for Request {
@@ -296,6 +307,13 @@ impl Request {
     #[must_use]
     pub fn method(&self) -> Method {
         self.method
+    }
+
+    /// The strictest cache rule of the entries that need this request in the round.
+    /// Effect requests, requests with a secret header, and redirect hops have rule off.
+    #[must_use]
+    pub fn cache(&self) -> CacheRule {
+        self.cache
     }
 
     /// The URL as declared, with its `{{…}}` text. A message about the request shows
@@ -372,7 +390,18 @@ impl Request {
             accept,
             headers,
             body,
+            cache: CacheRule::Off,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn with_cache(mut self, cache: CacheRule) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub(crate) fn merge_cache(&mut self, cache: CacheRule) {
+        self.cache = self.cache.stricter(cache);
     }
 }
 
