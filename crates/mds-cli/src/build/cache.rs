@@ -309,7 +309,11 @@ fn decode(key: &hmac::Key, id: RequestId, entry: &[u8]) -> Option<(u64, Response
     input.extend_from_slice(ENTRY_DOMAIN);
     input.extend_from_slice(data);
     hmac::verify(key, &input, tag).ok()?;
-    let mut rest = input.get(ENTRY_DOMAIN.len()..)?.strip_prefix(PREFIX)?;
+    decode_fields(id, input.get(ENTRY_DOMAIN.len()..)?)
+}
+
+fn decode_fields(id: RequestId, data: &[u8]) -> Option<(u64, Response)> {
+    let mut rest = data.strip_prefix(PREFIX)?;
     if take_field(&mut rest)? != id.as_hex().as_bytes() {
         return None;
     }
@@ -866,6 +870,40 @@ mod tests {
         }
         assert!(decode(&key, request_id('b'), &bytes).is_none());
         assert!(decode(&key, id, &bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn the_verified_payload_must_have_complete_and_valid_fields() {
+        let id = request_id('a');
+        let payload = |status: u16, count: u32, header: &[u8]| {
+            let mut data = PREFIX.to_vec();
+            for bytes in [
+                id.as_hex().as_bytes(),
+                &42u64.to_be_bytes(),
+                &status.to_be_bytes(),
+                &count.to_be_bytes(),
+                header,
+                b"value",
+                b"body",
+            ] {
+                field(&mut data, bytes).unwrap();
+            }
+            data
+        };
+        let good = payload(200, 1, b"x-label");
+        assert!(decode_fields(id, &good).is_some());
+        for end in 0..good.len() {
+            assert!(decode_fields(id, &good[..end]).is_none());
+        }
+        for other in [
+            payload(304, 1, b"x-label"),
+            payload(200, u32::MAX, b"x-label"),
+            payload(200, 1, b"Set-Cookie"),
+            payload(200, 1, &[255]),
+            [good.as_slice(), &[0]].concat(),
+        ] {
+            assert!(decode_fields(id, &other).is_none());
+        }
     }
 
     #[test]
