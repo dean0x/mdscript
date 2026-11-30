@@ -1537,7 +1537,9 @@ lowercase hex HMAC of the request ID. The private write rules are in §7.2.
 
 **Store limit.** At the first eligible store, the run measures the folder once. The
 budget is 4,096 entries and 1 GiB of entry bytes. The scan counts regular files with
-64 lowercase hex digits as names. A scan that reaches 4,160 names counts as full.
+64 lowercase hex digits as names and adds their sizes. The budget is not a total disk
+limit. It does not count temporary file bytes. A scan that reaches 4,160 names counts
+as full.
 A compile holds entries only up to the unused part of this budget. If the next entry
 would exceed either limit, the compile stops its store attempts. The run charges each
 successful write against the budget, even a replacement. If the refused entry would
@@ -1545,7 +1547,8 @@ still exceed either limit after the writes, the run stops all further stores. A 
 cache gives one notice. A store failure gives one warning per run and does not fail the
 build.
 `--quiet` suppresses both. The cache does not evict entries. Stale entries stay on disk
-until removed. Use `mds cache clear` (§7.11) to remove recognized entries.
+until removal. Use `mds cache clear` (§7.11) to remove recognized entries and recover
+space from temporary files that have the cache format prefix.
 
 **Known limit.** Each run sets its budget from the folder totals at its first eligible store.
 If *N* runs share one folder at the same time, they can exceed each cap by at most *N*
@@ -3620,9 +3623,15 @@ folder under the rules in §4.12 "Response cache". The command does not require
 `--allow-net` or `--cache`. It does not read or create a key. If the folder is absent,
 the command does not create it.
 
-The command removes only regular files with a name of 64 lowercase hex digits and the
-cache format tag and version. It skips symbolic links and does not check the entry MAC.
-It keeps the key and other files. The walk checks at most 8,192 names.
+The command removes only regular files that start with the cache format tag and version.
+It checks names with 64 lowercase hex digits and the platform's temporary file names:
+
+- Unix: `.mds-tmp-<16 lowercase hex digits>.tmp`
+- Windows: `.mds-tmp-<6 ASCII letters or digits>.tmp`
+
+It skips symbolic links and does not check the entry MAC. It keeps the key and other
+files. It keeps temporary files without the full prefix. If the command detects a change
+when it checks a file, it counts that file as kept. The walk checks at most 8,192 names.
 
 On success, stderr gives `removed N cache entries; kept M files`. The counts cover only
 the names that the walk checks. An absent folder gives zero counts. At the walk limit,

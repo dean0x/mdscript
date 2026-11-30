@@ -268,9 +268,10 @@ Use `--refresh` instead of `--offline` to skip entries from earlier runs. Only `
 uses the response cache. `mds watch`, `mds check`, `mds lint` and `mds fmt` do not accept
 cache flags.
 
-`mds cache clear` removes recognized entries from the per-user folder. If the build uses
-`--cache-dir <DIR>`, pass that same flag to `mds cache clear`. The command reports counts
-on stderr and keeps other files. See the [response cache rules](spec.md#response-cache).
+`mds cache clear` removes recognized entries and temporary cache files from the per-user
+folder. If the build uses `--cache-dir <DIR>`, pass that same flag to `mds cache clear`.
+The command reports counts on stderr and keeps other files. See the
+[response cache rules](spec.md#response-cache).
 
 ### Live preview with `mds watch`
 

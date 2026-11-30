@@ -17,6 +17,7 @@ use ring::{
     hmac,
     rand::{SecureRandom as _, SystemRandom},
 };
+use subtle::ConstantTimeEq as _;
 
 use crate::input::resolve_directory_argument;
 use crate::output::{
@@ -24,8 +25,8 @@ use crate::output::{
     safe_path, WriteTarget,
 };
 use crate::write::{
-    create_new_private, private_folder, read_capped, remove_proven, write_private, CappedRead,
-    DirIdentity, NotRemoved, PrivateIo, Removal,
+    create_new_private, is_temporary_name, private_folder, read_capped, remove_proven,
+    write_private, CappedRead, DirIdentity, NotRemoved, PrivateIo, Removal,
 };
 
 const ENTRY_CAP: usize = MAX_RESPONSE_BYTES as usize + 2 * MAX_RESPONSE_HEADER_BYTES + 1024;
@@ -288,11 +289,15 @@ fn encode(key: &hmac::Key, id: RequestId, fetched: u64, answer: &Response) -> Op
         field(&mut out, value)?;
     }
     field(&mut out, body)?;
+    out.extend_from_slice(entry_tag(key, &out).as_ref());
+    Some(out)
+}
+
+fn entry_tag(key: &hmac::Key, data: &[u8]) -> hmac::Tag {
     let mut mac = hmac::Context::with_key(key);
     mac.update(ENTRY_DOMAIN);
-    mac.update(&out);
-    out.extend_from_slice(mac.sign().as_ref());
-    Some(out)
+    mac.update(data);
+    mac.sign()
 }
 
 fn take_field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -305,11 +310,10 @@ fn take_field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 fn decode(key: &hmac::Key, id: RequestId, entry: &[u8]) -> Option<(u64, Response)> {
     let tag_start = entry.len().checked_sub(TAG_BYTES)?;
     let (data, tag) = entry.split_at(tag_start);
-    let mut input = Vec::with_capacity(ENTRY_DOMAIN.len() + data.len());
-    input.extend_from_slice(ENTRY_DOMAIN);
-    input.extend_from_slice(data);
-    hmac::verify(key, &input, tag).ok()?;
-    decode_fields(id, input.get(ENTRY_DOMAIN.len()..)?)
+    if !bool::from(entry_tag(key, data).as_ref().ct_eq(tag)) {
+        return None;
+    }
+    decode_fields(id, data)
 }
 
 fn decode_fields(id: RequestId, data: &[u8]) -> Option<(u64, Response)> {
@@ -391,8 +395,14 @@ struct Usage {
 
 impl Usage {
     fn measure(folder: &CacheFolder) -> Result<Option<Self>, PrivateIo> {
+        Self::measure_entries(folder.read_dir()?, fs::DirEntry::metadata)
+    }
+
+    fn measure_entries(
+        mut entries: ReadDir,
+        mut metadata: impl FnMut(&fs::DirEntry) -> io::Result<fs::Metadata>,
+    ) -> Result<Option<Self>, PrivateIo> {
         let mut usage = Self::default();
-        let mut entries = folder.read_dir()?;
         for _ in 0..STORE_NAMES {
             let Some(entry) = entries.next() else {
                 return Ok(Some(usage));
@@ -401,7 +411,11 @@ impl Usage {
             if !digest_name(&entry.file_name()) {
                 continue;
             }
-            let meta = entry.metadata().map_err(PrivateIo::Io)?;
+            let meta = match metadata(&entry) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(PrivateIo::Io(e)),
+            };
             if meta.is_file() {
                 usage.entries += 1;
                 usage.bytes = usage.bytes.saturating_add(meta.len());
@@ -668,6 +682,18 @@ struct ClearCounts {
 }
 
 fn clear(folder: &CacheFolder) -> Result<ClearCounts, MdsError> {
+    clear_with(folder, |target| remove_proven(target, has_entry_prefix))
+}
+
+fn has_entry_prefix(file: &mut fs::File) -> io::Result<bool> {
+    let size = PREFIX.len() as u64;
+    Ok(mds::read_at_most(file, size, size)? == PREFIX)
+}
+
+fn clear_with(
+    folder: &CacheFolder,
+    mut remove: impl FnMut(&WriteTarget) -> Result<Removal, NotRemoved>,
+) -> Result<ClearCounts, MdsError> {
     let mut counts = ClearCounts::default();
     let walk_failed = |failure| {
         refusal(format!(
@@ -682,16 +708,16 @@ fn clear(folder: &CacheFolder) -> Result<ClearCounts, MdsError> {
             .map_err(PrivateIo::Io)
             .map_err(walk_failed)?
             .file_name();
-        if !digest_name(&name) {
+        if !digest_name(&name) && !is_temporary_name(&name) {
             counts.kept += 1;
             continue;
         }
-        match remove_proven(&folder.target(&name), |file| {
-            let size = PREFIX.len() as u64;
-            Ok(mds::read_at_most(file, size, size)? == PREFIX)
-        }) {
+        match remove(&folder.target(&name)) {
             Ok(Removal::Removed) => counts.removed += 1,
-            Ok(Removal::Kept) | Err(NotRemoved::Link | NotRemoved::NotAFile) => counts.kept += 1,
+            Ok(Removal::Kept)
+            | Err(NotRemoved::Changed | NotRemoved::Link | NotRemoved::NotAFile) => {
+                counts.kept += 1;
+            }
             Ok(Removal::Missing) => (),
             Err(_) => {
                 return Err(refusal(
@@ -730,8 +756,38 @@ pub(super) fn run_clear(directory: Option<&Path>, quiet: bool) -> Result<(), Mds
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use std::fs;
     use std::time::Duration;
+
+    thread_local! {
+        // Track only allocations on the test thread and only during decode.
+        static LARGEST_ALLOC: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct MeasureAlloc;
+
+    // SAFETY: Only System allocates and frees pointers. The counter observes layout sizes.
+    unsafe impl GlobalAlloc for MeasureAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = LARGEST_ALLOC.try_with(|largest| {
+                if let Some(size) = largest.get() {
+                    largest.set(Some(size.max(layout.size())));
+                }
+            });
+            // SAFETY: The caller upholds System's allocation contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: System allocated this pointer with this layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: MeasureAlloc = MeasureAlloc;
 
     fn key(byte: u8) -> hmac::Key {
         hmac::Key::new(hmac::HMAC_SHA256, &[byte; 32])
@@ -881,6 +937,9 @@ mod tests {
         let id = request_id('a');
         let key = key(7);
         let bytes = encode(&key, id, 42, &answer()).unwrap();
+        let (data, tag) = bytes.split_at(bytes.len() - TAG_BYTES);
+        let legacy_input = [b"mds-cache-entry-1".as_slice(), data].concat();
+        assert!(hmac::verify(&key, &legacy_input, tag).is_ok());
         let (
             fetched,
             Response::Http {
@@ -914,6 +973,38 @@ mod tests {
         }
         assert!(decode(&key, request_id('b'), &bytes).is_none());
         assert!(decode(&key, id, &bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn entry_verification_does_not_copy_the_payload() {
+        const BODY_BYTES: usize = 1024 * 1024;
+        let id = request_id('a');
+        let key = key(7);
+        let answer = Response::http(200, Vec::new(), vec![b'x'; BODY_BYTES]);
+        let mut entry = encode(&key, id, 42, &answer).unwrap();
+
+        let decode_measured = |entry: &[u8]| {
+            LARGEST_ALLOC.set(Some(0));
+            let response = decode(&key, id, entry);
+            (response, LARGEST_ALLOC.replace(None).unwrap())
+        };
+        let (response, largest) = decode_measured(&entry);
+        assert!(
+            matches!(response, Some((42, Response::Http { body, .. })) if body.len() == BODY_BYTES)
+        );
+        assert!(
+            largest <= BODY_BYTES,
+            "decode allocated {largest} bytes in one block"
+        );
+
+        let last = entry.last_mut().unwrap();
+        *last ^= 1;
+        let (response, largest) = decode_measured(&entry);
+        assert!(response.is_none());
+        assert!(
+            largest < BODY_BYTES,
+            "an invalid tag allowed a payload allocation"
+        );
     }
 
     #[test]
@@ -1092,6 +1183,37 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_write_uses_the_last_slot_for_the_run() {
+        assert_only_first_compile_stores(STORE_ENTRIES - 1, 0);
+    }
+
+    #[test]
+    fn an_entry_write_uses_the_last_bytes_for_the_run() {
+        let bytes = encode(&key(1), request_id('a'), 0, &answer())
+            .unwrap()
+            .len() as u64;
+        assert_only_first_compile_stores(0, STORE_BYTES - bytes);
+    }
+
+    fn assert_only_first_compile_stores(entries: usize, bytes: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(dir.path());
+        cache.set_usage(entries, bytes);
+        let rule = CacheRule::Forever;
+        let first = request_id('a');
+        let next = request_id('b');
+
+        cache.hold_entry(first, rule, &answer());
+        cache.finish_compile(true);
+        assert!(cache.lookup_entry(first, rule).unwrap().is_some());
+        assert!(!cache.full());
+        cache.hold_entry(next, rule, &answer());
+        cache.finish_compile(true);
+        assert!(cache.lookup_entry(next, rule).unwrap().is_none());
+        assert!(cache.full());
+    }
+
+    #[test]
     fn a_store_failure_records_a_warning_and_a_later_store_can_succeed() {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache(dir.path());
@@ -1117,22 +1239,123 @@ mod tests {
     }
 
     #[test]
-    fn clear_removes_only_a_regular_digest_file_with_the_format_prefix() {
+    fn a_missing_entry_does_not_stop_the_budget_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let vanished = request_id('a').as_hex();
+        fs::write(dir.path().join(&vanished), PREFIX).unwrap();
+        fs::write(dir.path().join(request_id('b').as_hex()), PREFIX).unwrap();
+        let folder = folder(dir.path());
+
+        let usage = Usage::measure_entries(folder.read_dir().unwrap(), |entry| {
+            if entry.file_name() == vanished.as_str() {
+                fs::remove_file(entry.path())?;
+                // Windows can return metadata from the listing without another stat.
+                return fs::symlink_metadata(entry.path());
+            }
+            entry.metadata()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((usage.entries, usage.bytes), (1, PREFIX.len() as u64));
+    }
+
+    #[test]
+    fn a_metadata_error_other_than_not_found_stops_the_budget_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(request_id('a').as_hex()), PREFIX).unwrap();
+        let listed = folder(dir.path()).read_dir().unwrap();
+
+        let result =
+            Usage::measure_entries(listed, |_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(
+            matches!(result, Err(PrivateIo::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn clear_keeps_a_changed_entry_and_removes_an_unchanged_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed = dir.path().join(request_id('a').as_hex());
+        let unchanged = dir.path().join(request_id('b').as_hex());
+        fs::write(&changed, PREFIX).unwrap();
+        fs::write(&unchanged, PREFIX).unwrap();
+        let folder = folder(dir.path());
+
+        let counts = clear_with(&folder, |target| {
+            remove_proven(target, |file| {
+                let proven = has_entry_prefix(file)?;
+                if target.path == changed {
+                    fs::write(&changed, b"changed entry bytes")?;
+                }
+                Ok(proven)
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            counts,
+            ClearCounts {
+                removed: 1,
+                kept: 1,
+                capped: false
+            }
+        );
+        assert_eq!(fs::read(changed).unwrap(), b"changed entry bytes");
+        assert!(!unchanged.exists());
+    }
+
+    #[test]
+    fn clear_reports_a_removal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(request_id('a').as_hex());
+        fs::write(&path, PREFIX).unwrap();
+
+        let result = clear_with(&folder(dir.path()), |target| {
+            remove_proven(target, |_| Err(io::ErrorKind::PermissionDenied.into()))
+        });
+        assert!(matches!(result, Err(MdsError::Io { .. })));
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn clear_removes_only_regular_cache_files_with_the_format_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join(request_id('a').as_hex());
         let bad_tag = dir.path().join(request_id('b').as_hex());
         let directory = dir.path().join(request_id('c').as_hex());
         let wrong_version = dir.path().join(request_id('d').as_hex());
         let key_path = dir.path().join("key");
-        let temp = dir.path().join(".mds-tmp-test");
+        let unrelated = dir.path().join(".mds-tmp-test.tmp");
+        #[cfg(unix)]
+        let [temp, incomplete, bad_alphabet, temp_dir] = [
+            "0123456789abcdef",
+            "0123456789abcdee",
+            "0123456789abcdg0",
+            "0123456789abcded",
+        ];
+        #[cfg(windows)]
+        let [temp, incomplete, bad_alphabet, temp_dir] = ["aZ09Xy", "aZ09Xz", "aZ09_X", "aZ09Xd"];
+        let [temp, incomplete, bad_alphabet, temp_dir] = [temp, incomplete, bad_alphabet, temp_dir]
+            .map(|part| dir.path().join(format!(".mds-tmp-{part}.tmp")));
         let upper = dir.path().join("E".repeat(64));
-        for path in [&good, &key_path, &temp, &upper] {
+        for path in [&good, &key_path, &temp, &unrelated, &bad_alphabet, &upper] {
             fs::write(path, PREFIX).unwrap();
         }
+        fs::write(&incomplete, &PREFIX[..9]).unwrap();
         fs::write(&bad_tag, &PREFIX[..9]).unwrap();
         fs::write(&wrong_version, b"MDSCACHE\x00\x02").unwrap();
         fs::create_dir(&directory).unwrap();
-        let kept = vec![bad_tag, directory, key_path, wrong_version, temp, upper];
+        fs::create_dir(&temp_dir).unwrap();
+        let kept = vec![
+            bad_tag,
+            directory,
+            key_path,
+            wrong_version,
+            incomplete,
+            unrelated,
+            bad_alphabet,
+            temp_dir,
+            upper,
+        ];
         #[cfg(unix)]
         let kept = {
             let mut kept = kept;
@@ -1144,12 +1367,13 @@ mod tests {
         assert_eq!(
             clear(&folder(dir.path())).unwrap(),
             ClearCounts {
-                removed: 1,
+                removed: 2,
                 kept: kept.len(),
                 capped: false
             }
         );
         assert!(!good.exists());
+        assert!(!temp.exists());
         for path in kept {
             assert!(fs::symlink_metadata(path).is_ok());
         }

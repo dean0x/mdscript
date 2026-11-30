@@ -1020,9 +1020,9 @@ pub(crate) enum NotRemoved {
     Link,
     /// It could not be looked at or read, so nothing is known of it: the cause, escaped.
     Unreadable(String),
-    /// Refused — a symlink below the anchor, an anchor that is not the directory checked,
-    /// another file at its name by the time it was to go — or the removal failed: the
-    /// cause, escaped.
+    /// An edit or replacement changed the file after its proof.
+    Changed,
+    /// A refusal below the anchor, a change of anchor, or a removal error: the cause, escaped.
     Failed(String),
 }
 
@@ -1040,6 +1040,7 @@ impl NotRemoved {
         match self {
             Self::NotAFile => NOT_A_REGULAR_FILE,
             Self::Link => SYMLINK_REMOVAL_REFUSAL,
+            Self::Changed => CHANGED_WHILE_CHECKED,
             Self::Unreadable(cause) | Self::Failed(cause) => cause,
         }
     }
@@ -1052,7 +1053,7 @@ fn not_removed(target: &WriteTarget, failure: Failure) -> NotRemoved {
         Failure::NotARegularFile => NotRemoved::NotAFile,
         Failure::Unreadable(e) => NotRemoved::Unreadable(cause(&e)),
         Failure::AnchorMoved => NotRemoved::out_dir_moved(),
-        Failure::Changed => NotRemoved::Failed(CHANGED_WHILE_CHECKED.to_owned()),
+        Failure::Changed => NotRemoved::Changed,
         Failure::LinkBelowAnchor { depth } => NotRemoved::Failed(format!(
             "{FOLLOW_REFUSAL} at {}",
             safe_path(&shown_directory(target, depth))
@@ -1419,6 +1420,27 @@ const TEMP_PREFIX: &str = ".mds-tmp-";
 const TEMP_SUFFIX: &str = ".tmp";
 
 #[cfg(unix)]
+const TEMP_RANDOM_LEN: usize = 16;
+#[cfg(windows)]
+const TEMP_RANDOM_LEN: usize = 6;
+
+/// Whether the name has the exact shape this platform uses for a temporary file.
+pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+    let Some(random) = name
+        .as_encoded_bytes()
+        .strip_prefix(TEMP_PREFIX.as_bytes())
+        .and_then(|name| name.strip_suffix(TEMP_SUFFIX.as_bytes()))
+    else {
+        return false;
+    };
+    #[cfg(unix)]
+    let allowed = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    #[cfg(windows)]
+    let allowed = u8::is_ascii_alphanumeric;
+    random.len() == TEMP_RANDOM_LEN && random.iter().all(allowed)
+}
+
+#[cfg(unix)]
 use unix as imp;
 #[cfg(windows)]
 use windows as imp;
@@ -1436,7 +1458,8 @@ mod unix {
 
     use super::{
         read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity, Durability,
-        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_SUFFIX,
+        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_RANDOM_LEN,
+        TEMP_SUFFIX,
     };
 
     /// How the walk opens a directory: for search alone (`O_PATH`) on Linux and Android, so
@@ -2385,7 +2408,7 @@ mod unix {
             let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
             hasher.write_usize(attempt);
             OsString::from(format!(
-                "{TEMP_PREFIX}{:016x}{TEMP_SUFFIX}",
+                "{TEMP_PREFIX}{:0TEMP_RANDOM_LEN$x}{TEMP_SUFFIX}",
                 hasher.finish()
             ))
         })
@@ -2450,7 +2473,8 @@ mod windows {
 
     use super::{
         read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity, Durability,
-        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_SUFFIX,
+        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_RANDOM_LEN,
+        TEMP_SUFFIX,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2753,6 +2777,7 @@ mod windows {
         let mut temp = tempfile::Builder::new()
             .prefix(TEMP_PREFIX)
             .suffix(TEMP_SUFFIX)
+            .rand(TEMP_RANDOM_LEN)
             .make_in(dir, |path| {
                 std::fs::OpenOptions::new()
                     .write(true)
@@ -5729,10 +5754,7 @@ mod tests {
             std::fs::rename(&other, &file).expect("put another file at the name");
             Ok(true)
         });
-        assert_eq!(
-            swapped,
-            Err(NotRemoved::Failed(CHANGED_WHILE_CHECKED.to_owned()))
-        );
+        assert_eq!(swapped, Err(NotRemoved::Changed));
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "put there",
@@ -5770,10 +5792,7 @@ mod tests {
             Some("the user's edit, longer"),
             "the edit is left"
         );
-        assert_eq!(
-            edited,
-            Err(NotRemoved::Failed(CHANGED_WHILE_CHECKED.to_owned()))
-        );
+        assert_eq!(edited, Err(NotRemoved::Changed));
 
         std::fs::write(&path, "mds bytes").unwrap();
         assert_eq!(

@@ -92,6 +92,8 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 # through rustls, so this adds a dependency edge and no package. Apache-2.0 AND ISC;
 # rust-version 1.66, within the workspace MSRV.
 ring = { version = "=0.17.14", default-features = false }
+# The CLI compares cache tags with the version already locked through rustls.
+subtle = { version = "=2.6.1", default-features = false }
 # webpki-root-certs 1.0.11: the Mozilla root list as DER certificates, so host roots can
 # join it. CDLA-Permissive-2.0, a permissive data license with no copyleft (one-crate
 # exception in deny.toml). Published 2026-10-23 (33 d).
