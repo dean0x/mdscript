@@ -110,6 +110,7 @@ updated: 2026-11-30
 - **KB-INV-15** With the strict origin option (`with_strict_origins`; `false` never clears it), a step compile refuses at `reference-origin` a secret or effect request whose direct reference root is a runtime value (a replayed entry too) or a URL entry of another literal origin. The lint rule `cross-origin-reference` reports the same references in the tooling roles. Details: URL Data Entries.
 - **KB-INV-16** `NetworkPolicy::secret_name_in` owns the exact secret match. `envelope_keeps_header` owns the header name rule for the envelope and disk entries. Do not copy either rule into a host.
 - **KB-INV-17** In `Driver`, check sender admission before a store lookup. Apply the offline refusal before either send path. Store only eligible sends from the current compile at its successful `Step::Done`.
+- **KB-INV-18** The response store never reads or writes an effect-method request (`Method::is_effect`), even with an active cache rule. `cacheable` in `mds-fetch` checks this after the core; the core still owns the secret rules.
 
 ## Overview
 
@@ -503,6 +504,7 @@ No export sends a request: the host sends the requests of a step and gives the r
 - After core derives the round, `Driver::pending` calls `Fetcher::admit` before each applicable lookup. The same helper checks origin and method in `try_send`. A refusal enters `FetchState` as a failed response, not a miss. A hit enters through `FetchState::with_response` and counts against the compile body total. A hit takes no run-cap slot and does not repeat connection-time checks.
 - `Driver::with_offline` takes a host error. In this mode admission also runs for requests with no active cache rule. Any admitted miss returns the host error before the run cap or either send path. A store read error remains distinct.
 - One `drive` call tracks only its own eligible sends. At `Step::Done`, `store_answer` accepts only a 2xx answer without `Cache-Control: no-store`. It passes only headers that `envelope_keeps_header` permits. A hit or a response from a failed compile never reaches `store`.
+- Store eligibility (`cacheable` in `store.rs`) also refuses an effect method (`Method::is_effect`) for cache reads and writes, even with an active cache rule. This is a second check after the core; the core still owns the secret rules (KB-INV-18).
 - `NetworkPolicy::secret_name_in` owns the exact match. The core calls it on decoded values and redirect locations. `NetworkPolicy::holds_secret_value` uses the same match on raw bytes and gives only a bool. `store_answer` checks the body and each retained header name and value, even if the template does not use the headers.
 
 ### The CLI driver (`crates/mds-cli/src/build/net.rs`)
