@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-11-30
+
 ### Added
 
 - Optional disk cache for eligible HTTP responses in native `mds build` (#405). Use
@@ -66,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `mds check` and all other parse surfaces now reject a `cache:` field on `POST`, `PUT`,
+- **BREAKING:** `mds check` and all other parse surfaces now reject a `cache:` field on `POST`, `PUT`,
   `PATCH`, `DELETE` and `OPTIONS` with `mds::data` at field `cache` (#405). In v0.8.0, a
   valid `cache:` value on such a request passed `mds check`. Remove the field, even if it
   is `cache: off`.
@@ -2473,7 +2475,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/dean0x/mdscript/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/dean0x/mdscript/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dean0x/mdscript/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dean0x/mdscript/compare/v0.5.1...v0.6.0
