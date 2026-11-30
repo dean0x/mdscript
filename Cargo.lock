@@ -687,7 +687,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "mds-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "mds-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "indexmap",
  "miette",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "mds-fetch"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mds-core",
  "rcgen",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "mds-napi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mds-core",
  "mds-fetch",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "mds-python"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mds-core",
  "mds-fetch",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "mds-wasm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "js-sys",
  "mds-core",
