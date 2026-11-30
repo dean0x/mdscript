@@ -90,6 +90,21 @@ const TWO = '---\ndata:\n  a: https://a.example/a\n  b: https://b.example/b\n---
 /** The `network` option of a step function: the allow list and the run key. */
 const stepNetwork = (allow) => ({ allow, runKey: RUN_KEY });
 
+/** The known keys of the `network` option of a step function, in the order of the core. */
+const STEP_KEYS = 'allow, allowImports, secrets, runKey, allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins';
+
+/** The known keys of a sender option (`send`, `checkNetwork`): the step keys with no `runKey`. */
+const SENDER_KEYS = 'allow, allowImports, secrets, allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins';
+
+/**
+ * The planted body marker of the body tests. It comes from `vars`, never from the source,
+ * so a source text in a message can not show it.
+ */
+const BODY_MARKER = 'planted-napi-body-marker';
+
+/** One POST entry `a` at `url` whose JSON body holds the runtime variable `v`, rendered as `{{a.n}}`. */
+const postEntry = (url) => `---\ndata:\n  a:\n    url: "${url}"\n    method: POST\n    body: {v: '{{v}}'}\n---\n{{a.n}}\n`;
+
 /** The error that `fn` throws. */
 function thrown(fn) {
   try {
@@ -190,9 +205,11 @@ test('AC-33: the URL and the headers of a request are not enumerable, and JS can
   for (const key in request) enumerated.push(key);
   assert.equal(enumerated.includes('url'), false);
   assert.equal(enumerated.includes('headers'), false);
-  // Control: the getters give the sender fields.
+  assert.equal(enumerated.includes('body'), false);
+  // Control: the getters give the sender fields. A GET request has no body.
   assert.equal(request.url, 'https://a.example/a');
   assert.deepEqual(request.headers, []);
+  assert.equal(request.body, null);
   assert.throws(() => new NetRequest());
 });
 
@@ -226,6 +243,25 @@ test('TP-75 (napi row): each shared vector gives its request bytes or its code, 
         assert.equal(request.url, expected.url, label);
       }
     }
+  }
+});
+
+test('TP-75 (napi body row): each shared vector with a body row gives its body bytes, as the Rust row does', () => {
+  const { variable, vectors, sources, allow, methods } = VECTORS;
+  const rows = vectors.filter((vector) => vector.body !== undefined);
+  // Control: the rows hold the vector abc, and a vector with no body row is not compiled.
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].name, 'abc');
+  const network = { ...stepNetwork(allow), allowMethods: methods };
+  for (const vector of rows) {
+    const value = String.fromCodePoint(...vector.codepoints.map((point) => parseInt(point.slice(2), 16)));
+    const step = compileStep(sources.body, { vars: { [variable]: value }, network }, START);
+    assert.equal(step.kind, 'need', vector.name);
+    assert.equal(step.requests.length, 1, vector.name);
+    const [request] = step.requests;
+    assert.equal(request.method, 'POST', vector.name);
+    assert.ok(Buffer.isBuffer(request.body), `${vector.name}: the body is a Buffer`);
+    assert.deepEqual(request.body, Buffer.from(vector.body.text, 'utf8'), vector.name);
   }
 });
 
@@ -266,7 +302,7 @@ test('TP-90 (napi part): a state with an options field, an unknown response fiel
     ],
     [
       withResponse({ failed: 'refused' }),
-      'invalid options: a fetch state response failure must be one of: timeout, connect, tls, address-refused, origin-refused, body-too-large, headers-too-large, protocol',
+      'invalid options: a fetch state response failure must be one of: timeout, connect, tls, address-refused, origin-refused, method-refused, body-too-large, headers-too-large, protocol',
     ],
   ];
   for (const [bad, message] of cases) assertOptionsError(() => compileStep(TWO, options, bad), message);
@@ -279,7 +315,7 @@ test('AC-38: each failure kind of a planted state gives the code, the message an
   assert.equal(need.requests.length, 1);
   const { id } = need.requests[0];
   const kinds = Object.keys(CORE.outputs.refusals);
-  assert.equal(kinds.length, 8);
+  assert.equal(kinds.length, 9);
   for (const kind of kinds) {
     const err = thrown(() => compileStep(source, options, { responses: { [id]: { failed: kind } } }));
     assert.deepEqual(errorForm(err), CORE.outputs.refusals[kind], kind);
@@ -325,7 +361,7 @@ test('TP-122 (napi part): the known-key lists hold network and its keys in one o
   );
   assertOptionsError(
     () => compileStep(source, { network: { ...granted.network, extra: 1 } }, START),
-    'invalid options: network: unknown option key "extra"; recognised keys are: allow, allowImports, secrets, runKey',
+    `invalid options: network: unknown option key "extra"; recognised keys are: ${STEP_KEYS}`,
   );
   // `compile` and the other sync exports refuse the network key (their lists do not change).
   assertOptionsError(
@@ -415,13 +451,46 @@ test('checkNetwork accepts a sender option and refuses a run key or a bad option
   assert.equal(checkNetwork({ allow: ['a.example'], allowImports: true }), null);
   assertOptionsError(
     () => checkNetwork({ allow: ['a.example'], runKey: RUN_KEY }),
-    'invalid options: network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets',
+    `invalid options: network: unknown option key "runKey"; recognised keys are: ${SENDER_KEYS}`,
   );
   assertOptionsError(() => checkNetwork(undefined), 'invalid options: network must be an object, got null');
   assertOptionsError(
     () => checkNetwork({ allow: ['a.example'], allowImports: 'yes' }),
     'invalid options: network.allowImports must be a boolean, got string',
   );
+});
+
+test('TP-131 (napi part): a method grant of six items, with GET, with a repeated name or an unknown name fails on each export', () => {
+  const source = postEntry('https://a.example/a');
+  const vars = { v: 'abc' };
+  const network = (allowMethods) => ({ ...stepNetwork(['a.example']), allowMethods });
+  // Control: POST alone parses on each export. No call of this test sends a request.
+  const need = compileStep(source, { vars, network: network(['POST']) }, START);
+  assert.deepEqual(need.requests.map((request) => request.method), ['POST']);
+  assert.equal(checkNetwork({ allow: ['a.example'], allowMethods: ['POST'] }), null);
+  const grammar = 'expected POST, PUT, PATCH, DELETE or OPTIONS';
+  const cases = [
+    [['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'POST'], 'network.allowMethods: a method grant has at most 5 methods'],
+    [['POST', 'GET'], 'network.allowMethods: GET and HEAD need no method grant'],
+    [['PUT', 'PUT'], 'network.allowMethods: a method grant names a method twice'],
+    [['POST', 'TRACE'], `network.allowMethods[1]: ${grammar}`],
+    [['post'], `network.allowMethods[0]: ${grammar}`],
+    ['POST', 'network.allowMethods must be an array, got string'],
+  ];
+  for (const [allowMethods, text] of cases) {
+    const message = `invalid options: ${text}`;
+    assertOptionsError(() => compileStep(source, { vars, network: network(allowMethods) }, START), message);
+    assertOptionsError(() => checkNetwork({ allow: ['a.example'], allowMethods }), message);
+    assertOptionsError(() => send(need.requests, { allow: ['a.example'], allowMethods }, START, DEADLINE_MS), message);
+  }
+  // The repeated-build mark of a step option refuses an effect method without its separate
+  // grant; control: with the separate grant, the step needs the request.
+  const repeated = { ...network(['POST']), repeatedBuild: true };
+  const err = thrown(() => compileStep(source, { vars, network: repeated }, START));
+  assert.equal(err.code, 'mds::network_denied');
+  assert.ok(err.message.endsWith('repeated-build: an effect method in a repeated build needs its separate grant'));
+  const opened = compileStep(source, { vars, network: { ...repeated, allowRepeatedMethods: true } }, START);
+  assert.equal(opened.requests.length, 1);
 });
 
 test('netLimits gives the network limits of the core', () => {
@@ -432,6 +501,9 @@ test('netLimits gives the network limits of the core', () => {
     'maxParallelSends',
     'maxRequestsPerCompile',
     'maxResponseBytes',
+    'maxRequestBodyBytes',
+    'maxEffectSendsPerSession',
+    'maxEffectRecordBytes',
   ]);
 });
 
@@ -491,6 +563,27 @@ async function listenNotTls() {
     });
   });
   return start(server, { received: () => Buffer.concat(received) });
+}
+
+/**
+ * An HTTP listener on 127.0.0.1:0 that reads the body of each request, keeps its method,
+ * its content type and its body as UTF-8 text, and then answers HTTP 200 with `{"n": 1}`.
+ */
+async function listenBodies() {
+  const requests = [];
+  const decoder = new TextDecoder('utf-8');
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const contentType = req.headers['content-type'] ?? null;
+      requests.push({ method: req.method, contentType, body: decoder.decode(Buffer.concat(chunks)) });
+      answer(res);
+    });
+  });
+  return start(server, { requests });
 }
 
 async function start(server, extra) {
@@ -556,7 +649,7 @@ test('send refuses each argument that is not from a step, and sends nothing', as
     }
     assertOptionsError(
       () => send([request], { ...sender, runKey: RUN_KEY }, START, DEADLINE_MS),
-      'invalid options: network: unknown option key "runKey"; recognised keys are: allow, allowImports, secrets',
+      `invalid options: network: unknown option key "runKey"; recognised keys are: ${SENDER_KEYS}`,
     );
     assertOptionsError(
       () => send([request], sender, { responses: { a: ok('{}') } }, DEADLINE_MS),
@@ -581,11 +674,15 @@ test('a send past its deadline opens no connection, and a state rule of the core
     for (const deadline of [0, -0]) {
       const state = await send([request], sender, START, deadline);
       assert.deepEqual(state, { responses: { [request.id]: { failed: 'timeout' } } });
+      assert.deepEqual(state.mayHaveSent, [false]);
+      assert.equal(Object.hasOwn(state, 'mayHaveSent'), true);
+      assert.equal(Object.prototype.propertyIsEnumerable.call(state, 'mayHaveSent'), false);
     }
     assert.equal(server.connections(), 0, 'a round past its deadline opens no connection');
     // Control: with time left, the round connects.
     const answered = await send([request], sender, START, DEADLINE_MS);
     assert.equal(server.connections(), 1);
+    assert.deepEqual(answered.mayHaveSent, [true]);
     const err = await send([request], sender, answered, 0).then(
       () => assert.fail('the Promise rejects'),
       (error) => error,
@@ -593,6 +690,8 @@ test('a send past its deadline opens no connection, and a state rule of the core
     assert.ok(err instanceof Error);
     assert.equal(err.code, 'mds::invalid_options');
     assert.equal(err.message, 'invalid options: the fetch state already holds a response for this request');
+    assert.deepEqual(err.mayHaveSent, [false]);
+    assert.equal(Object.prototype.propertyIsEnumerable.call(err, 'mayHaveSent'), false);
     assert.equal(server.connections(), 1);
   } finally {
     await server.close();
@@ -736,12 +835,22 @@ test('TP-110 (napi part): a sender narrower than the step opens no connection, a
     assert.equal(a.connections(), 0, 'the refused origin gets no connection');
     assert.equal(b.connections(), 1);
     assert.deepEqual(state.responses[need.requests[0].id], { failed: 'origin-refused' });
+    assert.deepEqual(state.mayHaveSent, [false, true]);
     const err = thrown(() => compileStep(source, options, state));
     assert.deepEqual(errorForm(err), refusal('origin-refused', a));
+    // The duplicate answer rejects the round. Only the request to B can leave.
+    const partial = await send(need.requests, { allow: [b.origin] }, state, DEADLINE_MS).then(
+      () => assert.fail('the Promise rejects'),
+      (error) => error,
+    );
+    assert.equal(partial.code, 'mds::invalid_options');
+    assert.deepEqual(partial.mayHaveSent, [false, true]);
+    assert.equal(a.connections(), 0);
+    assert.equal(b.connections(), 2);
     // Control: equal networks send each request once.
     const equal = await send(need.requests, { allow: [a.origin, b.origin] }, START, DEADLINE_MS);
     assert.equal(a.connections(), 1);
-    assert.equal(b.connections(), 2);
+    assert.equal(b.connections(), 3);
     assert.equal(compileStep(source, options, equal).result.output, '11\n');
   } finally {
     await a.close();
@@ -776,15 +885,15 @@ test('TP-99 (napi part): a narrower allow list refuses, and an unknown network k
     const need = compileStep(source, { network: stepNetwork([server.origin]) }, START);
     assertOptionsError(
       () => compileStep(source, { network: { ...stepNetwork([server.origin]), allowImport: true } }, START),
-      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets, runKey',
+      `invalid options: network: unknown option key "allowImport"; recognised keys are: ${STEP_KEYS}`,
     );
     assertOptionsError(
       () => send(need.requests, { allow: [server.origin], allowImport: true }, START, DEADLINE_MS),
-      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets',
+      `invalid options: network: unknown option key "allowImport"; recognised keys are: ${SENDER_KEYS}`,
     );
     assertOptionsError(
       () => checkNetwork({ allow: [server.origin], allowImport: true }),
-      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets',
+      `invalid options: network: unknown option key "allowImport"; recognised keys are: ${SENDER_KEYS}`,
     );
     assert.equal(server.connections(), 0);
     // Control: the wider grant sends once.
@@ -981,6 +1090,99 @@ test('TP-116 (napi part): start and resume give equal request IDs and request li
     // The planted start and resume path gives the result of the sent run, field for field.
     assert.deepEqual(done.result, sent.result);
     assert.equal(server.connections(), 2);
+  } finally {
+    await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Effect methods and request bodies
+// ---------------------------------------------------------------------------
+
+/** The step option of a POST entry at `server`, with the method grant when `granted`. */
+const postOptions = (server, vars, granted = true) => ({
+  vars,
+  network: granted ? { ...stepNetwork([server.origin]), allowMethods: ['POST'] } : stepNetwork([server.origin]),
+});
+
+test('TP-101 (napi part): a POST entry needs allowMethods, and with it one POST sends the body bytes', async () => {
+  const server = await listenBodies();
+  try {
+    const source = postEntry(`${server.origin}/a`);
+    const vars = { v: 'abc' };
+    const err = thrown(() => compileStep(source, postOptions(server, vars, false), START));
+    assert.equal(err.code, 'mds::network_denied');
+    assert.ok(err.message.endsWith('method: the method is not in the method grant of the host'));
+    assert.equal(server.connections(), 0, 'a refused method opens no connection');
+    // Control: with the method grant, the compile sends one POST with the body bytes.
+    const sender = { allow: [server.origin], allowMethods: ['POST'] };
+    const done = await runSteps(source, postOptions(server, vars), sender);
+    assert.equal(done.result.output, '1\n');
+    assert.equal(server.connections(), 1);
+    assert.deepEqual(server.requests, [{ method: 'POST', contentType: 'application/json', body: '{"v":"abc"}' }]);
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-133 (napi part): a sender with no POST grant gets method-refused with zero connections, and the step fails at method', async () => {
+  const server = await listenBodies();
+  try {
+    const source = postEntry(`${server.origin}/a`);
+    const options = postOptions(server, { v: 'abc' });
+    const need = compileStep(source, options, START);
+    assert.deepEqual(need.requests.map((request) => request.method), ['POST']);
+    const state = await send(need.requests, { allow: [server.origin] }, START, DEADLINE_MS);
+    assert.equal(server.connections(), 0, 'a sender with a narrower method grant opens no connection');
+    assert.deepEqual(state, { responses: { [need.requests[0].id]: { failed: 'method-refused' } } });
+    const err = thrown(() => compileStep(source, options, state));
+    assert.deepEqual(errorForm(err), refusal('method-refused', server));
+    // Control: a sender with the POST grant sends once.
+    const sent = await send(need.requests, { allow: [server.origin], allowMethods: ['POST'] }, START, DEADLINE_MS);
+    assert.equal(server.connections(), 1);
+    assert.equal(compileStep(source, options, sent).result.output, '1\n');
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-142 (napi part): the body marker is absent from the JSON, inspect and error texts, and the body getter holds it', async () => {
+  const server = await listenBodies();
+  try {
+    const source = postEntry(`${server.origin}/a`);
+    const vars = { v: BODY_MARKER };
+    const need = compileStep(source, postOptions(server, vars), START);
+    const [request] = need.requests;
+    const ungranted = thrown(() => compileStep(source, postOptions(server, vars, false), START));
+    const state = await send(need.requests, { allow: [server.origin] }, START, DEADLINE_MS);
+    const senderRefused = thrown(() => compileStep(source, postOptions(server, vars), state));
+    const texts = [
+      JSON.stringify(need),
+      util.inspect(need, { depth: null }),
+      JSON.stringify(request),
+      util.inspect(request, { depth: null }),
+      JSON.stringify(request.headers),
+      JSON.stringify(state),
+      ...[ungranted, senderRefused].map((err) => `${err.message} ${err.help ?? ''} ${err.stack ?? ''}`),
+    ];
+    // The body marker is absent, checked first, with a fixed message.
+    for (const text of texts) assert.equal(text.includes(BODY_MARKER), false, 'a sink holds no body marker');
+    // The body is a sender field: it is not enumerable and not in the template form.
+    const enumerated = [];
+    for (const key in request) enumerated.push(key);
+    assert.equal(enumerated.includes('body'), false, 'the body is not enumerable');
+    assert.deepEqual(Object.keys(request.toJSON()).sort(), ['id', 'method', 'origin', 'template']);
+    assert.equal(ungranted.code, 'mds::network_denied');
+    assert.equal(senderRefused.code, 'mds::network_denied');
+    // Controls: the body getter and the listener hold the marker.
+    assert.ok(Buffer.isBuffer(request.body), 'the body is a Buffer');
+    const inGetter = Buffer.from(`{"v":"${BODY_MARKER}"}`, 'utf8').equals(request.body);
+    assert.equal(inGetter, true, 'control: the body getter holds the marker');
+    assert.equal(server.connections(), 0, 'the refused sender opens no connection');
+    await send(need.requests, { allow: [server.origin], allowMethods: ['POST'] }, START, DEADLINE_MS);
+    assert.equal(server.requests.length, 1);
+    const inListener = server.requests[0].body.includes(BODY_MARKER);
+    assert.equal(inListener, true, 'control: the listener gets the marker');
   } finally {
     await server.close();
   }

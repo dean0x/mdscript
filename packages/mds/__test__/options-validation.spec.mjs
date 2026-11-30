@@ -1,7 +1,7 @@
 /**
  * Options-validation tests — assertKnownKeys wrapper-level enforcement, plus
  * basePath forwarding and rejection across both backends.
- * Tests: U-OV-1 through U-OV-37.
+ * Tests: U-OV-1 through U-OV-38.
  *
  * Verifies that the universal @mdscript/mds wrapper rejects unknown option keys
  * with code === 'mds::invalid_options' before dispatching to any backend.
@@ -37,8 +37,10 @@ import {
   isMdsError,
   init,
   getBackend,
+  createNetSession,
 } from '../dist/node.js';
-import { assertKnownKeys, METHOD_KEYS, forwardOpts } from '../dist/util/options.js';
+import { assertKnownKeys, METHOD_KEYS, NETWORK_KEYS, STEP_NETWORK_KEYS, forwardOpts } from '../dist/util/options.js';
+import { createWasmBackend, initWasmNode } from '../dist/backend/wasm.js';
 import { FORBIDDEN_PATH_CODEPOINTS, escapeText } from './helpers.mjs';
 import * as os from 'node:os';
 import * as fs from 'node:fs';
@@ -66,6 +68,11 @@ describe('options-validation', () => {
   const VIRTUAL_ENTRY = 'a.mds';
   /** The start fetch state of a napi step call. */
   const START_STATE = { responses: {} };
+  /**
+   * The key list end of compileAsync and compileFile: `session` is a key of the host
+   * only, so the wrapper list is the napi list and this suffix.
+   */
+  const SESSION_SUFFIX = ', session';
 
   /**
    * Call fn(), awaiting if it returns a Promise. Returns the thrown error
@@ -318,12 +325,14 @@ describe('options-validation', () => {
         name: 'compileFile',
         wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),
         addonFn:   () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE),
+        hostKeys:  SESSION_SUFFIX,
       },
       {
         // The loop driver and the step function take the step list of napi.
         name: 'compileAsync',
         wrapperFn: () => compileAsync('', BAD_OPT),
         addonFn:   () => addon.compileStep('', BAD_OPT, START_STATE),
+        hostKeys:  SESSION_SUFFIX,
       },
       {
         name: 'compileStep',
@@ -357,7 +366,7 @@ describe('options-validation', () => {
       [{ sourceMaps: true }, 'sourceMaps'],
       [{ [HOSTILE_KEY]: true }, HOSTILE_SHOWN],
     ]) {
-      for (const { name, wrapperFn, addonFn } of casesFor(BAD_OPT)) {
+      for (const { name, wrapperFn, addonFn, hostKeys = '' } of casesFor(BAD_OPT)) {
         const wrapperMsg = await captureMsg(wrapperFn);
         const addonMsg   = await captureMsg(addonFn);
 
@@ -365,7 +374,7 @@ describe('options-validation', () => {
         assert.ok(addonMsg.length > 0,   `napi backend should have thrown for ${name}`);
         assert.strictEqual(
           wrapperMsg,
-          addonMsg,
+          `${addonMsg}${hostKeys}`,
           `byte-identical messages required for ${name} — wrapper: "${wrapperMsg}" | napi: "${addonMsg}"`,
         );
         assert.ok(
@@ -552,7 +561,10 @@ describe('options-validation', () => {
       compileFileStep: (_p, opts)   => { lastOpts = opts; return { kind: 'done', result: compileResult }; },
       send:         () => Promise.resolve({ responses: {} }),
       checkNetwork: () => null,
-      netLimits:    () => ({ requestTimeoutMs: 1, compileDeadlineMs: 1, maxParallelSends: 1, maxRequestsPerCompile: 1, maxResponseBytes: 1 }),
+      netLimits:    () => ({
+        requestTimeoutMs: 1, compileDeadlineMs: 1, maxParallelSends: 1, maxRequestsPerCompile: 1, maxResponseBytes: 1,
+        maxRequestBodyBytes: 1, maxEffectSendsPerSession: 1, maxEffectRecordBytes: 1,
+      }),
       NetRequest:   class NetRequest {},
     };
 
@@ -572,6 +584,7 @@ describe('options-validation', () => {
       sourcesContent: true,
       rules: { 'unused-variable': 'warn' },
       network: { allow: ['api.example'] },
+      session: createNetSession(),
     };
 
     // Build an options object with ALL keys that METHOD_KEYS[method] accepts,
@@ -668,9 +681,13 @@ describe('options-validation', () => {
       await call();
       let want = expected;
       if (runKey) {
-        // The driver adds its own run key to the network option of each step.
+        // The driver adds its own run key to the network option of each step. The
+        // session is a key of the host: it is not forwarded, and it adds the
+        // repeated-build mark to the network option.
         assert.match(lastOpts?.network?.runKey ?? '', /^[0-9a-f]{64}$/, `${name}: the driver gives a run key`);
-        want = { ...expected, network: { ...expected.network, runKey: lastOpts.network.runKey } };
+        assert.ok(Object.hasOwn(expected, 'session'), `${name}: the session is in the key list`);
+        const { session: _session, ...forwarded } = expected;
+        want = { ...forwarded, network: { ...expected.network, repeatedBuild: true, runKey: lastOpts.network.runKey } };
       }
       assert.deepStrictEqual(
         lastOpts,
@@ -936,8 +953,8 @@ describe('options-validation', () => {
     const casesFor = (BAD_OPT) => [
       { name: 'compile',     wrapperFn: () => compile('', BAD_OPT),                               addonFn: () => addon.compile('', BAD_OPT) },
       { name: 'check',       wrapperFn: () => check('', BAD_OPT),                                 addonFn: () => addon.check('', BAD_OPT) },
-      { name: 'compileFile', wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),            addonFn: () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE) },
-      { name: 'compileAsync', wrapperFn: () => compileAsync('', BAD_OPT),                         addonFn: () => addon.compileStep('', BAD_OPT, START_STATE) },
+      { name: 'compileFile', wrapperFn: () => compileFile('/nonexistent.mds', BAD_OPT),            addonFn: () => addon.compileFileStep('/nonexistent.mds', BAD_OPT, START_STATE), hostKeys: SESSION_SUFFIX },
+      { name: 'compileAsync', wrapperFn: () => compileAsync('', BAD_OPT),                         addonFn: () => addon.compileStep('', BAD_OPT, START_STATE), hostKeys: SESSION_SUFFIX },
       { name: 'compileStep', wrapperFn: () => compileStep('', BAD_OPT),                           addonFn: () => addon.compileStep('', BAD_OPT, START_STATE) },
       { name: 'checkFile',   wrapperFn: () => checkFile('/nonexistent.mds', BAD_OPT),              addonFn: () => addon.checkFile('/nonexistent.mds', BAD_OPT) },
       { name: 'lint',        wrapperFn: () => lint('', BAD_OPT),                                   addonFn: () => addon.lint('', BAD_OPT) },
@@ -949,14 +966,14 @@ describe('options-validation', () => {
       [{ sourceMaps: true, varsJson: '{}' }, '"sourceMaps", "varsJson"'],
       [{ sourceMaps: true, [HOSTILE_KEY]: true }, `"sourceMaps", "${HOSTILE_SHOWN}"`],
     ]) {
-      for (const { name, wrapperFn, addonFn } of casesFor(BAD_OPT)) {
+      for (const { name, wrapperFn, addonFn, hostKeys = '' } of casesFor(BAD_OPT)) {
         const wrapperMsg = await captureMsg(wrapperFn);
         const addonMsg   = await captureMsg(addonFn);
         assert.ok(wrapperMsg.length > 0, `wrapper must throw for ${name} (positive control)`);
         assert.ok(addonMsg.length > 0,   `napi must throw for ${name} (positive control)`);
         assert.strictEqual(
           wrapperMsg,
-          addonMsg,
+          `${addonMsg}${hostKeys}`,
           `plural form must be byte-identical for ${name} — wrapper: "${wrapperMsg}" | napi: "${addonMsg}"`,
         );
         assert.ok(
@@ -1042,6 +1059,52 @@ describe('options-validation', () => {
     assert.equal(thrownMessage(() => compileFile('/nonexistent.mds', { network: withKey })), napiKey);
     assert.equal(thrownMessage(() => compileAsync('', { network: withKey })), napiKey);
     assert.ok(!napiKey.includes(RUN_KEY), 'the message shows no run key');
+  });
+
+  // ── the method grant (TP-131) ──────────────────────────────────────────────
+
+  test('U-OV-38: the network manifests hold the effect keys in core order, and a bad method grant throws at once on both backends (TP-131)', async () => {
+    const effectKeys = ['allowMethods', 'repeatedBuild', 'allowRepeatedMethods', 'strictOrigins'];
+    assert.deepEqual([...NETWORK_KEYS], ['allow', 'allowImports', 'secrets', ...effectKeys]);
+    assert.deepEqual([...STEP_NETWORK_KEYS], ['allow', 'allowImports', 'secrets', 'runKey', ...effectKeys]);
+
+    const wasm = createWasmBackend(await initWasmNode());
+    const RUN_KEY = 'cd'.repeat(32);
+    const network = (allowMethods) => ({ allow: ['api.example'], allowMethods });
+    const surfaces = (allowMethods) => [
+      ['node compileFile', () => compileFile('/nonexistent.mds', { network: network(allowMethods) })],
+      ['node compileAsync', () => compileAsync('', { network: network(allowMethods) })],
+      ['node compileStep', () => compileStep('', { network: { ...network(allowMethods), runKey: RUN_KEY } })],
+      ['wasm compileAsync', () => wasm.compileAsync('', { network: network(allowMethods) })],
+      ['wasm compileStep', () => wasm.compileStep('', { network: { ...network(allowMethods), runKey: RUN_KEY } })],
+    ];
+    const grammar = 'expected POST, PUT, PATCH, DELETE or OPTIONS';
+    const cases = [
+      [['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'POST'], 'network.allowMethods: a method grant has at most 5 methods'],
+      [['POST', 'GET'], 'network.allowMethods: GET and HEAD need no method grant'],
+      [['PUT', 'PUT'], 'network.allowMethods: a method grant names a method twice'],
+      [['POST', 'TRACE'], `network.allowMethods[1]: ${grammar}`],
+      [['post'], `network.allowMethods[0]: ${grammar}`],
+      ['POST', 'network.allowMethods must be an array, got string'],
+    ];
+    for (const [allowMethods, text] of cases) {
+      for (const [name, fn] of surfaces(allowMethods)) {
+        // assert.throws: the error comes before any Promise exists.
+        assert.throws(
+          fn,
+          (err) => err.code === 'mds::invalid_options' && err.message === `invalid options: ${text}`,
+          `${name}: ${text}`,
+        );
+      }
+    }
+    // Control: POST alone passes the option check on each surface. A source with no
+    // entry sends nothing; the file compile gets to the read, which finds no file.
+    const [file, ...sources] = surfaces(['POST']);
+    await assert.rejects(file[1](), { code: 'mds::file_not_found' }, file[0]);
+    for (const [name, fn] of sources) {
+      const result = await fn();
+      assert.ok(result.kind === 'markdown' || result.kind === 'done', name);
+    }
   });
 
   // ── prototype-chain safety (issue #18 regression prevention) ─────────────

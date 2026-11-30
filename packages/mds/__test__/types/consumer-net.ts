@@ -12,10 +12,12 @@ import type {
   CompileFileOptions,
   CompileOptions,
   CompileStepOptions,
+  EffectMethod,
   FetchStateJson,
   LintOptions,
   NetRequest,
   NetRequestTemplate,
+  NetSession,
   NetworkOptions,
   RemoteInput,
   StepNetworkOptions,
@@ -56,9 +58,26 @@ const _checkNetwork: CheckOptions = { network: _network };
 // @ts-expect-error — lint takes no network option
 const _lintNetwork: LintOptions = { network: _network };
 
+// The method grant, the repeated-build keys and the strict origin option.
+const _effectMethod: EffectMethod = 'OPTIONS';
+const _effectNetwork: NetworkOptions = {
+  allow: [],
+  allowMethods: ['POST', 'PUT', 'PATCH', 'DELETE', _effectMethod],
+  repeatedBuild: true,
+  allowRepeatedMethods: true,
+  strictOrigins: true,
+};
+// @ts-expect-error — GET needs no method grant
+const _getGrant: NetworkOptions = { allow: [], allowMethods: ['GET'] };
+// @ts-expect-error — a method name is in upper case
+const _lowerGrant: NetworkOptions = { allow: [], allowMethods: ['post'] };
+void _effectMethod; void _effectNetwork; void _getGrant; void _lowerGrant;
+
 // ── The fetch state ───────────────────────────────────────────────────────────
 
 const _failure: TransportFailureKind = 'address-refused';
+const _methodRefused: TransportFailureKind = 'method-refused';
+void _methodRefused;
 const _state: FetchStateJson = {
   responses: {
     ['a'.repeat(64)]: { status: 200, headers: [['content-type', 'application/json']], body: 'e30=' },
@@ -90,7 +109,12 @@ if (_step.kind === 'need') {
     }
     // @ts-expect-error — a request is read only
     first.url = 'https://other.example/';
-    void template; void url;
+    // The body is the bytes to send, or null for a request with no body.
+    const body: Uint8Array | null = first.body;
+    const method: 'GET' | 'HEAD' | EffectMethod = first.method;
+    // @ts-expect-error — the body is not text
+    const bodyText: string = first.body;
+    void template; void url; void body; void method; void bodyText;
   }
   void left;
   // @ts-expect-error — a need step has no result
@@ -131,3 +155,19 @@ void browserApi.compile('', { network: _network });
 
 void _nodeAsync; void _nodeAsyncPlain; void _nodeFile; void _nodeStart; void _nodeResume;
 void _browserAsync; void _browserStepResult;
+
+// ── The network session ───────────────────────────────────────────────────────
+
+const _session: NetSession = nodeApi.createNetSession();
+const _browserSession: browser.NetSession = browserApi.createNetSession();
+const _fileSession: CompileFileOptions = { network: _network, session: _session };
+const _asyncSession: CompileAsyncOptions = { network: _network, session: _browserSession };
+// @ts-expect-error — a session is a value of createNetSession()
+const _fakeSession: CompileAsyncOptions = { network: _network, session: {} };
+// @ts-expect-error — a step takes no session
+const _stepSession: CompileStepOptions = { network: _stepNetwork, session: _session };
+// @ts-expect-error — compile takes no session
+const _compileSession: CompileOptions = { session: _session };
+
+void _session; void _browserSession; void _fileSession; void _asyncSession;
+void _fakeSession; void _stepSession; void _compileSession;

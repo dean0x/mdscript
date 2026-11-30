@@ -4389,12 +4389,12 @@ fn unknown_rule_plural_sorted_warning() {
 #[test]
 fn unknown_rule_cli_exact_golden() {
     // We cannot import mds:: directly from an integration test; hard-code the
-    // current thirteen names in alphabetical order (the same value KNOWN_LINT_RULES
+    // current fourteen names in alphabetical order (the same value KNOWN_LINT_RULES
     // holds, verified by AC-224-7).  If the registry grows this golden must be
     // updated alongside the registry — the test will fail loudly.
     #[rustfmt::skip]
     let recognised = concat!(
-        "duplicate-export, duplicate-import, empty-block, insecure-data-origin, ",
+        "cross-origin-reference, duplicate-export, duplicate-import, empty-block, insecure-data-origin, ",
         "legacy-interpolation, literal-credential-header, literal-directive, ",
         "redundant-else, shadow-variable, unreachable-branch, ",
         "unused-function, unused-import, unused-variable"
@@ -4487,7 +4487,7 @@ fn unknown_rule_cli_exact_golden() {
 fn unknown_rule_cli_exact_golden_single_file() {
     #[rustfmt::skip]
     let recognised = concat!(
-        "duplicate-export, duplicate-import, empty-block, insecure-data-origin, ",
+        "cross-origin-reference, duplicate-export, duplicate-import, empty-block, insecure-data-origin, ",
         "legacy-interpolation, literal-credential-header, literal-directive, ",
         "redundant-else, shadow-variable, unreachable-branch, ",
         "unused-function, unused-import, unused-variable"
@@ -9320,4 +9320,133 @@ fn data_rules_report_a_literal_credential_header_and_an_http_url() {
         .filter_map(|d| d["rule"].as_str())
         .collect();
     assert!(rules.is_empty(), "control: {rules:?}");
+}
+
+/// TP-142 (lint part): the rule `cross-origin-reference` reports an effect request that
+/// uses a URL entry of another origin and a runtime value, through the CLI JSON output.
+/// The messages name the entries and the variable, never a value: the literal header
+/// value and the runtime value are absent, checked first with fixed messages. Lint sends
+/// no request. Control: the same-origin form with a frontmatter value gives no finding.
+#[test]
+fn the_cross_origin_reference_rule_names_no_value_in_the_json_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("main.mds");
+    let source = "---\ndata:\n  a: https://127.0.0.1:9/a\n  b:\n    url: 'https://127.0.0.2:9/items/{{a.id}}/{{x}}'\n    method: DELETE\n    headers:\n      X-Trace: planted-value\n---\n{{b}}\n";
+    fs::write(&file, source).unwrap();
+    let out = lint_path(&file, &["--format", "json", "--set", "x=planted-run"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for marker in ["planted-value", "planted-run"] {
+        assert!(
+            !stdout.contains(marker),
+            "the lint output must not show a value"
+        );
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("lint --format json must emit valid JSON");
+    for marker in ["planted-value", "planted-run"] {
+        assert!(
+            !json.to_string().contains(marker),
+            "the decoded lint output must not show a value"
+        );
+    }
+    let found: Vec<(String, String, String)> = json_diagnostics(&json, "cross-origin")
+        .iter()
+        .filter(|d| d["rule"] == "cross-origin-reference")
+        .map(|d| {
+            (
+                d["severity"].as_str().unwrap().to_owned(),
+                d["message"].as_str().unwrap().to_owned(),
+                d["help"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let help = "Take the value from the same origin, or check it in the host.";
+    assert_eq!(
+        found,
+        [
+            (
+                "warn".to_owned(),
+                "Data entry 'b' sends a secret or an effect method and uses 'a', a value from another origin.".to_owned(),
+                help.to_owned()
+            ),
+            (
+                "warn".to_owned(),
+                "Data entry 'b' sends a secret or an effect method and uses 'x', a runtime value.".to_owned(),
+                help.to_owned()
+            ),
+        ],
+        "lint must report the two edges"
+    );
+
+    let safe = source
+        .replace("127.0.0.1:9/a", "127.0.0.2:9/a")
+        .replace("---\ndata:", "---\nx: v1\ndata:");
+    fs::write(&file, safe).unwrap();
+    let (json, _) = lint_json(&file, "control");
+    let files = json["files"].as_array().unwrap();
+    let rules: Vec<&str> = files
+        .iter()
+        .flat_map(|f| f["diagnostics"].as_array().into_iter().flatten())
+        .filter_map(|d| d["rule"].as_str())
+        .collect();
+    assert!(
+        !rules.contains(&"cross-origin-reference"),
+        "control: {rules:?}"
+    );
+}
+
+/// TP-142 (lint part): lint reports the body reference but does not show body values.
+#[test]
+fn lint_json_omits_post_body_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("main.mds");
+    let source = r#"---
+note: planted-frontmatter-text
+data:
+  a: https://a.example/item
+  b:
+    url: https://b.example/write
+    method: POST
+    body: {literal: planted-body-text, note: '{{note}}', id: '{{a.id}}'}
+---
+{{b}}
+"#;
+    fs::write(&file, source).unwrap();
+
+    let markers = ["planted-body-text", "planted-frontmatter-text"];
+    let out = lint_path(&file, &["--format", "json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for marker in markers {
+        assert!(
+            !stdout.contains(marker),
+            "stdout must not show a body value"
+        );
+        assert!(
+            !stderr.contains(marker),
+            "stderr must not show a body value"
+        );
+    }
+
+    assert!(!stdout.is_empty(), "lint must write JSON to stdout");
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("lint must write valid JSON"));
+    let decoded = json.to_string();
+    for marker in markers {
+        assert!(
+            !decoded.contains(marker),
+            "decoded JSON must not show a body value"
+        );
+        assert!(
+            source.contains(marker),
+            "the source must hold the test value"
+        );
+    }
+    assert_eq!(out.status.code(), Some(1), "lint must report a warning");
+    assert!(
+        json["files"][0]["diagnostics"]
+            .as_array()
+            .is_some_and(|items| { items.iter().any(|d| d["rule"] == "cross-origin-reference") }),
+        "lint JSON must report the cross-origin-reference rule"
+    );
 }

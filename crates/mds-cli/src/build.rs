@@ -286,7 +286,8 @@ pub(crate) struct BuildArgs {
     pub(crate) inline: bool,
     /// `--embed-sources` CLI flag: include source text in sourcesContent[].
     pub(crate) embed_sources: bool,
-    /// `--allow-net`, `--allow-net-imports`, `--secret` and `--tls-root`.
+    /// `--allow-net`, `--allow-net-imports`, `--secret`, `--tls-root`, `--allow-methods`,
+    /// `--allow-repeated-methods` and `--strict-origins`.
     pub(crate) net: NetFlags,
 }
 

@@ -31,8 +31,11 @@ import {
   NODE_METHODS,
 } from './contract.js';
 import type { NetLimits } from './contract.js';
-import { drive, makeRunKey, roundState, START_STATE, stepResult } from '../net/driver.js';
+import { drive, recordRound, roundState, START_STATE, stepResult } from '../net/driver.js';
+import type { RoundFunction } from '../net/driver.js';
 import { addInspectHook } from '../net/request.js';
+import { networkRun, sessionOf } from '../net/session.js';
+import type { SessionState } from '../net/session.js';
 import { now } from '../net/transport.js';
 
 /** Options forwarded to the napi addon for source-string compile (accepts basePath). */
@@ -96,13 +99,34 @@ interface NapiAddon {
   NetRequest: abstract new (...args: never[]) => object;
 }
 
+/** Read the addon's own delivery flags. Without valid flags, delivery is unknown. */
+function noteNativeUnsent(
+  raw: unknown,
+  requests: readonly NetRequest[],
+  noteUnsent: ((request: NetRequest) => void) | undefined,
+): void {
+  if (noteUnsent === undefined || typeof raw !== 'object' || raw === null) return;
+  const flags: unknown = Object.getOwnPropertyDescriptor(raw, 'mayHaveSent')?.value;
+  if (!Array.isArray(flags) || flags.length !== requests.length) return;
+  const delivery = requests.map((_request, index): unknown => Object.getOwnPropertyDescriptor(flags, index)?.value);
+  if (!delivery.every((flag) => typeof flag === 'boolean')) return;
+  for (const [index, request] of requests.entries()) {
+    if (delivery[index] === false) noteUnsent(request);
+  }
+}
+
 /**
  * The step API of a native backend: the step compiles, the option check, and the round
- * driver with the sender pool of the addon.
+ * driver with the sender pool of the addon. With a session, the effect rounds go
+ * through the record of the session.
  */
 function nativeNet(addon: NapiAddon): {
   step(raw: unknown): StepResult;
-  drive(network: NetworkOptions, step: (stepNetwork: StepNetworkOptions, state: FetchStateJson) => unknown): Promise<CompileResult>;
+  drive(
+    network: NetworkOptions,
+    session: SessionState | undefined,
+    step: (stepNetwork: StepNetworkOptions, state: FetchStateJson) => unknown,
+  ): Promise<CompileResult>;
 } {
   let limits: NetLimits | undefined;
   const nativeRequest = (raw: unknown): NetRequest => {
@@ -116,13 +140,23 @@ function nativeNet(addon: NapiAddon): {
   };
   return {
     step,
-    async drive(network, compileStep) {
+    async drive(network, session, compileStep) {
       limits ??= readNetLimits(addon.netLimits(), DRIVER_LIMIT_KEYS);
-      const stepNetwork: StepNetworkOptions = { ...network, runKey: makeRunKey() };
+      const run = networkRun(network, session);
+      const send: RoundFunction = async (requests, state, _bodyBytesLeft, deadline, noteUnsent) => {
+        let raw: unknown;
+        try {
+          raw = await addon.send(requests, run.network, state, Math.max(0, Math.floor(deadline - now())));
+        } catch (error) {
+          noteNativeUnsent(error, requests, noteUnsent);
+          throw error;
+        }
+        noteNativeUnsent(raw, requests, noteUnsent);
+        return roundState(raw);
+      };
       return drive(
-        (state) => step(compileStep(stepNetwork, state)),
-        async (requests, state, _bodyBytesLeft, deadline) =>
-          roundState(await addon.send(requests, network, state, Math.max(0, Math.floor(deadline - now())))),
+        (state) => step(compileStep(run.stepNetwork, state)),
+        run.record === undefined ? send : recordRound(send, run.record, limits),
         limits,
       );
     },
@@ -162,12 +196,13 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
     compile,
 
     compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
+      // A bad session or network option throws here, before the Promise exists.
+      const session = sessionOf(options?.session, options?.network);
       const network = options?.network;
       if (network == null) return (async () => compile(source, options))();
-      // A bad network option throws here, before the Promise exists.
       addon.checkNetwork(network);
       const forwarded = forwardOpts(options, 'compileAsync');
-      return net.drive(network, (stepNetwork, state) =>
+      return net.drive(network, session, (stepNetwork, state) =>
         addon.compileStep(source, { ...forwarded, network: stepNetwork }, state),
       );
     },
@@ -197,10 +232,11 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
         const bpErr = getBasePathError(options, 'compileFile');
         if (bpErr != null) throw bpErr;
       }
+      const session = sessionOf(options?.session, options?.network);
       const forwarded = forwardOpts(options, 'compileFile');
       const network = options?.network;
       if (network != null) {
-        return net.drive(network, (stepNetwork, state) =>
+        return net.drive(network, session, (stepNetwork, state) =>
           addon.compileFileStep(path, { ...forwarded, network: stepNetwork }, state),
         );
       }

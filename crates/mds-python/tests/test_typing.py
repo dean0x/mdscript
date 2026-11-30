@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import subprocess
 import sys
@@ -26,6 +27,45 @@ _KNOWN_STUBTEST_DIFFS = (
     "markdown_script.MdsError.help",
     "markdown_script.MdsError.span",
 )
+
+
+def _stub_method_names() -> list[str]:
+    """The names in the ``Literal`` of ``Request.method`` in the extension stub."""
+    import markdown_script
+
+    stub = Path(markdown_script.__file__).parent / "_markdown_script.pyi"
+    tree = ast.parse(stub.read_bytes().decode("utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "Request":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "method":
+                    returns = item.returns
+                    assert isinstance(returns, ast.Subscript), "Request.method returns a Literal"
+                    names = returns.slice
+                    elements = names.elts if isinstance(names, ast.Tuple) else [names]
+                    return [element.value for element in elements if isinstance(element, ast.Constant)]
+    raise AssertionError("the stub has no Request.method")
+
+
+def test_the_stub_method_names_are_the_methods_of_the_binding() -> None:
+    import markdown_script as m
+
+    run_key = "ab" * 32
+    runtime = []
+    for name in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+        # A HEAD request has no body to bind, so it needs the envelope.
+        envelope = "    envelope: true\n" if name == "HEAD" else ""
+        source = (
+            f'---\ndata:\n  a:\n    url: "https://a.example/a"\n    method: {name}\n'
+            f"{envelope}---\n{{{{a.status}}}}\n"
+        )
+        effect = [] if name in ("GET", "HEAD") else [name]
+        network = {"allow": ["a.example"], "allow_methods": effect, "run_key": run_key}
+        step = m.compile_step(source, network=network)
+        runtime.append(step.requests[0].method)
+    # Control: each method of a request of the binding is its declared name.
+    assert runtime == ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    assert sorted(_stub_method_names()) == sorted(runtime)
 
 
 def test_c6_py_typed_and_stubs_installed() -> None:

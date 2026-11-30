@@ -1,12 +1,14 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use super::decl::{BodyNode, BodyTemplate};
 use super::encode::{
-    check_header_value, encode_path_segment, encode_query, expand, scalar_text, EncodeRefusal,
-    FieldLabel, Placement, Target,
+    check_header_value, encode_path_segment, encode_query, expand, request_body, scalar_text,
+    EncodeRefusal, FieldLabel, Placement, Target,
 };
 use crate::error::MdsError;
-use crate::limits::{MAX_HEADER_VALUE_BYTES, MAX_URL_BYTES};
+use crate::evaluator::budget::MemBudget;
+use crate::limits::{MAX_HEADER_VALUE_BYTES, MAX_REQUEST_BODY_BYTES, MAX_URL_BYTES};
 use crate::value::Value;
 
 const LABEL: FieldLabel<'static> = FieldLabel {
@@ -349,4 +351,210 @@ fn the_header_value_cap_admits_exactly_the_cap() {
         matches!(refused, Err(MdsError::ResourceLimit { .. })),
         "{refused:?}"
     );
+}
+
+const BODY: FieldLabel<'static> = FieldLabel {
+    field: "body",
+    ..LABEL
+};
+
+/// The length of the JSON text `{"v":""}` around one string value.
+const FRAME: usize = 8;
+
+fn leaf(text: &str) -> BodyNode {
+    BodyNode::Text(text.into())
+}
+
+fn map(entries: Vec<(&str, BodyNode)>) -> BodyTemplate {
+    BodyTemplate::Json(BodyNode::Map(
+        entries
+            .into_iter()
+            .map(|(key, node)| (key.to_owned(), node))
+            .collect(),
+    ))
+}
+
+fn body_bytes(body: &BodyTemplate, values: &HashMap<String, Value>) -> Result<Vec<u8>, MdsError> {
+    request_body(body, BODY, &mut MemBudget::default(), &mut |path| {
+        values
+            .get(path)
+            .ok_or_else(|| MdsError::undefined_var(path))
+    })
+}
+
+fn body_text(body: &BodyTemplate, values: &HashMap<String, Value>) -> String {
+    String::from_utf8(body_bytes(body, values).unwrap()).unwrap()
+}
+
+fn one_value(name: &str, value: Value) -> HashMap<String, Value> {
+    HashMap::from([(name.to_owned(), value)])
+}
+
+/// TP-139: a body leaf that is exactly one reference takes the value with its type. An
+/// exact integer is a JSON integer, another finite number a JSON number in decimal
+/// notation, and a boolean and null keep their type. The map keeps its declaration
+/// order. Control: a string value stays one JSON string.
+#[test]
+fn a_whole_leaf_reference_keeps_the_type_of_its_value() {
+    let values = HashMap::from([
+        ("s".to_owned(), Value::String("a b".into())),
+        ("i".to_owned(), Value::Number(-EXACT)),
+        ("f".to_owned(), Value::Number(1.5)),
+        ("g".to_owned(), Value::Number(1e21)),
+        ("t".to_owned(), Value::Boolean(true)),
+        ("n".to_owned(), Value::Null),
+    ]);
+    let body = map(vec![
+        ("s", leaf("{{s}}")),
+        ("i", leaf("{{ i }}")),
+        ("f", leaf("{{f}}")),
+        ("g", leaf("{{g}}")),
+        ("t", leaf("{{t}}")),
+        ("n", leaf("{{n}}")),
+    ]);
+    assert_eq!(
+        body_text(&body, &values),
+        r#"{"s":"a b","i":-9007199254740992,"f":1.5,"g":1000000000000000000000,"t":true,"n":null}"#
+    );
+}
+
+/// TP-139 and TP-104: a leaf with other text becomes one JSON string through the scalar
+/// text rule, with no percent-encoding. The serializer escapes each character, so a
+/// value with a double quote and a brace stays inside its string. `\{{` writes `{{`.
+#[test]
+fn a_leaf_with_other_text_becomes_one_json_string() {
+    let values = HashMap::from([
+        ("v".to_owned(), Value::String(r#"a"}{"b"#.into())),
+        ("i".to_owned(), Value::Number(3.0)),
+        ("t".to_owned(), Value::Boolean(false)),
+        ("p".to_owned(), Value::String("a/b?c\r\n".into())),
+    ]);
+    let body = map(vec![
+        ("k", leaf("id: {{v}}")),
+        ("m", leaf("{{i}}/{{t}}")),
+        ("e", leaf(r"\{{v}} {{i}}")),
+        ("p", leaf("{{p}}!")),
+        ("l", leaf("plain")),
+    ]);
+    assert_eq!(
+        body_text(&body, &values),
+        r#"{"k":"id: a\"}{\"b","m":"3/false","e":"{{v}} 3","p":"a/b?c\r\n!","l":"plain"}"#
+    );
+}
+
+/// TP-104: an array or an object at a body leaf fails with the type error code and names
+/// the module, the entry and the field `body`. So does a number that is not finite, and
+/// a value that the text rule refuses in a leaf with other text. Control: a string
+/// passes in both leaf forms.
+#[test]
+fn an_array_or_object_at_a_body_leaf_fails_with_the_type_error() {
+    for (template, value) in [
+        ("{{v}}", Value::Array(vec![Value::Null])),
+        ("{{v}}", Value::Object(HashMap::new())),
+        ("{{v}}", Value::Number(f64::INFINITY)),
+        ("{{v}}", Value::Number(f64::NAN)),
+        ("x {{v}}", Value::Null),
+        ("x {{v}}", Value::Number(1.5)),
+        ("x {{v}}", Value::Array(Vec::new())),
+    ] {
+        let body = map(vec![("k", BodyNode::List(vec![leaf(template)]))]);
+        let err = body_bytes(&body, &one_value("v", value)).unwrap_err();
+        assert_eq!(err.serialize().code, "mds::type_error", "{template}");
+        let message = err.to_string();
+        assert!(
+            message.starts_with(r#"type error in "entry.mds", entry "users", field "body": "#),
+            "{message}"
+        );
+    }
+    for template in ["{{v}}", "x {{v}}"] {
+        let body = map(vec![("k", leaf(template))]);
+        assert!(body_bytes(&body, &one("v", "s")).is_ok(), "{template}");
+    }
+}
+
+/// Literal nodes serialize as written and need no lookup. A literal string body gives
+/// its text, with `\{{` as `{{`.
+#[test]
+fn literal_body_nodes_serialize_as_written() {
+    let body = map(vec![
+        (
+            "l",
+            BodyNode::List(vec![
+                BodyNode::Number(1.0),
+                BodyNode::Number(-2.5),
+                BodyNode::Bool(false),
+                BodyNode::Null,
+                leaf("t"),
+                BodyNode::Map(Vec::new()),
+                BodyNode::List(Vec::new()),
+            ]),
+        ),
+        ("z", BodyNode::Number(0.0)),
+    ]);
+    // With no values, a lookup fails the encode.
+    let none = HashMap::new();
+    assert_eq!(
+        body_text(&body, &none),
+        r#"{"l":[1,-2.5,false,null,"t",{},[]],"z":0}"#
+    );
+    let text = BodyTemplate::Text(r"a \{{b}} c".into());
+    assert_eq!(body_text(&text, &none), "a {{b}} c");
+}
+
+/// TP-138: a request body holds at most 1 MiB. The cap counts the bytes that the
+/// serializer writes, escapes too, admits exactly the cap and refuses one more byte. A
+/// leaf with other text and a literal string body have the same cap.
+#[test]
+fn the_body_cap_admits_exactly_the_cap_and_refuses_one_more_byte() {
+    let whole = map(vec![("v", leaf("{{v}}"))]);
+    let mixed = map(vec![("v", leaf("x{{v}}"))]);
+    let room = MAX_REQUEST_BODY_BYTES - FRAME;
+    for (body, value, fits) in [
+        (&whole, "a".repeat(room), true),
+        (&whole, "a".repeat(room + 1), false),
+        (&whole, "\"".repeat(room / 2), true),
+        (&whole, "\"".repeat(room / 2 + 1), false),
+        (&mixed, "a".repeat(room - 1), true),
+        (&mixed, "a".repeat(room), false),
+    ] {
+        let result = body_bytes(body, &one("v", &value));
+        assert_body_cap(result, fits);
+    }
+    for (bytes, fits) in [
+        (MAX_REQUEST_BODY_BYTES, true),
+        (MAX_REQUEST_BODY_BYTES + 1, false),
+    ] {
+        let text = BodyTemplate::Text("a".repeat(bytes));
+        assert_body_cap(body_bytes(&text, &HashMap::new()), fits);
+    }
+}
+
+fn assert_body_cap(result: Result<Vec<u8>, MdsError>, fits: bool) {
+    match (result, fits) {
+        (Ok(bytes), true) => assert_eq!(bytes.len(), MAX_REQUEST_BODY_BYTES),
+        (Ok(_), false) => panic!("a body past the cap must fail"),
+        (Err(err), true) => panic!("a body at the cap must pass: {}", err.serialize().code),
+        (Err(err), false) => {
+            assert_eq!(err.serialize().code, "mds::resource_limit");
+            assert_eq!(
+                err.to_string(),
+                "resource limit exceeded: \"entry.mds\", entry \"users\", field \"body\": \
+                 request body exceeds the maximum length of 1048576 bytes"
+            );
+        }
+    }
+}
+
+/// The encoder charges the cap of its output before the write, so a compile with less
+/// memory left fails with the compile memory limit before a byte is written. Control:
+/// the same body passes with the default budget.
+#[test]
+fn the_body_charges_its_cap_before_the_write() {
+    let body = map(vec![("v", leaf("{{v}}"))]);
+    let values = one("v", "s");
+    let mut short = MemBudget::default();
+    short.headroom = MAX_REQUEST_BODY_BYTES;
+    let refused = request_body(&body, BODY, &mut short, &mut |path| Ok(&values[path]));
+    assert_eq!(refused.unwrap_err().serialize().code, "mds::resource_limit");
+    assert_eq!(body_text(&body, &values), r#"{"v":"s"}"#);
 }

@@ -94,7 +94,8 @@ const vResult = lintVirtual({ 'main.mds': source }, 'main.mds', { rules: {} });
 ### Raw `compileStep` requests
 
 The raw `compileStep` export returns the plain need form when a compile needs a request.
-Each request has enumerable fields for the expanded URL and the headers.
+Each request has enumerable fields for the expanded URL and the headers, and a request with a
+body has an enumerable `body` field: the body bytes as base64 text.
 A text header can contain a runtime value.
 A secret header has only a descriptor with its secret name and prefix, not the secret value.
 Give the need form to the sender only. Do not log or stringify it.

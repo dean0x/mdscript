@@ -44,7 +44,7 @@ enum Commands {
     /// All other templates compile to Markdown (.md).
     /// The output extension is derived automatically from the compiled kind.
     #[command(
-        after_help = "Examples:\n  mds build                                  Auto-detect the .mds file in current dir\n  mds build template.mds                     Compile to template.md (next to source)\n  mds build chat.mds                         Compile @message template to chat.json\n  mds build template.mds -o -               Compile to stdout\n  mds build template.mds -o output.md       Compile to specific file\n  mds build template.mds --out-dir dist     Compile to dist/template.md or dist/template.json\n  mds build template.mds --vars vars.json   With variable overrides\n  mds build template.mds --set name=Alice   Set a single variable\n  mds build template.mds --allow-net api.example  Fetch URL data entries from api.example\n  echo \"Hello {{name}}!\" | mds build -       Compile from stdin (writes to stdout)"
+        after_help = "Examples:\n  mds build                                  Auto-detect the .mds file in current dir\n  mds build template.mds                     Compile to template.md (next to source)\n  mds build chat.mds                         Compile @message template to chat.json\n  mds build template.mds -o -               Compile to stdout\n  mds build template.mds -o output.md       Compile to specific file\n  mds build template.mds --out-dir dist     Compile to dist/template.md or dist/template.json\n  mds build template.mds --vars vars.json   With variable overrides\n  mds build template.mds --set name=Alice   Set a single variable\n  mds build template.mds --allow-net api.example  Fetch URL data entries from api.example\n  mds build template.mds --allow-net api.example --allow-methods POST  Also send POST requests to api.example\n  echo \"Hello {{name}}!\" | mds build -       Compile from stdin (writes to stdout)"
     )]
     Build {
         /// Input .mds file (use "-" for stdin; omit to auto-detect in current directory)
@@ -107,6 +107,27 @@ enum Commands {
         /// A PEM file of extra trust roots for HTTPS (repeatable). Requires --allow-net
         #[arg(long = "tls-root", value_name = "FILE", requires = "allow_net")]
         tls_root: Vec<PathBuf>,
+        /// Let URL data entries of the entry module send these effect methods
+        /// (comma-separated or repeatable): POST, PUT, PATCH, DELETE or OPTIONS. GET and
+        /// HEAD need no grant. An effect request follows no redirect and is sent once.
+        /// Requires --allow-net
+        #[arg(
+            long = "allow-methods",
+            value_name = "METHODS",
+            value_delimiter = ',',
+            requires = "allow_net"
+        )]
+        allow_methods: Vec<String>,
+        /// Let a directory build send the methods of --allow-methods. A directory build
+        /// compiles more than one template, so an effect method needs this second grant
+        /// there, and the run sends an unchanged effect request once. It has no effect on
+        /// a single-file build. Requires --allow-methods
+        #[arg(long = "allow-repeated-methods", requires = "allow_methods")]
+        allow_repeated_methods: bool,
+        /// Refuse a request with a secret header or an effect method that references a
+        /// runtime value or a URL entry of another origin. Requires --allow-net
+        #[arg(long = "strict-origins", requires = "allow_net")]
+        strict_origins: bool,
     },
     /// Validate an MDS file without rendering
     #[command(
@@ -582,6 +603,9 @@ fn run(cli: Cli) -> Result<()> {
             allow_net_imports,
             secret,
             tls_root,
+            allow_methods,
+            allow_repeated_methods,
+            strict_origins,
         } => run_build(BuildArgs {
             input,
             output,
@@ -599,6 +623,9 @@ fn run(cli: Cli) -> Result<()> {
                 allow_imports: allow_net_imports,
                 secrets: secret,
                 tls_roots: tls_root,
+                methods: allow_methods,
+                repeated_methods: allow_repeated_methods,
+                strict_origins,
             },
         }),
         Commands::Check {

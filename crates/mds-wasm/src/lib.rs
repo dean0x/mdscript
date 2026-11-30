@@ -715,12 +715,25 @@ const ORIGIN_REFUSED: &str = "origin-refused";
 /// The failure kind of the state form for an address in a refused range.
 const ADDRESS_REFUSED: &str = "address-refused";
 
+/// The failure kind of the state form for a method that the method check refuses.
+const METHOD_REFUSED: &str = "method-refused";
+
 /// Whether `url` is URL text that the strict parser of the core accepts, with an origin
 /// in the allow list of `policy`. Each other value is refused.
 fn origin_allowed(policy: &mds::NetworkPolicy, url: &JsValue) -> bool {
     url.as_string()
         .and_then(|text| mds::CheckedUrl::parse(&text).ok())
         .is_some_and(|url| policy.check_allow_list(&url.origin()).is_ok())
+}
+
+/// Whether `method` is an exact upper-case method name ([`mds::Method::parse`]) that the
+/// method check of `policy` passes ([`mds::NetworkPolicy::check_method`]). Each other
+/// value is refused.
+fn method_allowed(policy: &mds::NetworkPolicy, method: &JsValue) -> bool {
+    method
+        .as_string()
+        .and_then(|text| mds::Method::parse(&text))
+        .is_some_and(|method| policy.check_method(method).is_ok())
 }
 
 /// Whether `address` is `{ip, port}` that the address check of `policy` passes: IP
@@ -1065,9 +1078,11 @@ pub fn compile(source: &str, options: JsValue) -> Result<JsValue, JsValue> {
 ///
 /// - `source`: MDS template source text.
 /// - `options`: the [`compile`] options and `network`, which is required:
-///   `{ allow, allowImports?, secrets?, runKey }` ([`mds::NetworkOptions::from_json`],
-///   JS spelling). `runKey` is 64 lower-case hex digits: the caller makes one random
-///   key for each compile and keeps it for every step of that compile. Never log it.
+///   `{ allow, allowImports?, secrets?, runKey, allowMethods?, repeatedBuild?,
+///   allowRepeatedMethods?, strictOrigins? }` ([`mds::NetworkOptions::from_json`], JS
+///   spelling). `runKey` is 64 lower-case hex digits: the caller makes one random key
+///   for each compile and keeps it for every step of that compile. Never log it. A host
+///   that compiles again on a change (a watch or a dev server) sets `repeatedBuild`.
 /// - `state`: the fetch state, `{ responses: {} }` at the start
 ///   ([`mds::FetchState::from_json`]).
 ///
@@ -1078,7 +1093,8 @@ pub fn compile(source: &str, options: JsValue) -> Result<JsValue, JsValue> {
 /// where `result` has the shape of a [`compile`] result.
 ///
 /// The raw `compileStep` export returns the plain need form when a compile needs a request.
-/// Each request has enumerable fields for the expanded URL and the headers.
+/// Each request has enumerable fields for the expanded URL and the headers, and a request
+/// with a body has the body bytes as base64 text.
 /// A text header can contain a runtime value.
 /// A secret header has only a descriptor with its secret name and prefix, not the secret value.
 /// Give the need form to the sender only. Do not log or stringify it.
@@ -1124,31 +1140,43 @@ pub fn compile_step(source: &str, options: JsValue, state: JsValue) -> Result<Js
 ///
 /// `network` is a network option with no `runKey` ([`mds::RunKeyRule::Refused`]). With
 /// `url`, the check runs the strict URL parser of the core and the allow-list check
-/// ([`mds::NetworkPolicy::check_allow_list`]). With `address` (`{ ip, port }`, an
-/// address of a name lookup), it runs the address check
-/// ([`mds::NetworkPolicy::check_address`]). The URL is checked first.
+/// ([`mds::NetworkPolicy::check_allow_list`]). With `method` (a method name), it runs
+/// the method check ([`mds::NetworkPolicy::check_method`]): GET and HEAD need no grant,
+/// and each other method needs the method grant (`allowMethods`), and in a repeated
+/// build (`repeatedBuild`) its separate grant (`allowRepeatedMethods`) too. With
+/// `address` (`{ ip, port }`, an address of a name lookup), it runs the address check
+/// ([`mds::NetworkPolicy::check_address`]). The checks run in the order of a sender:
+/// the URL, then the method, then the address.
 ///
 /// ## Returns
 ///
 /// `null` when each given check passes. Otherwise the failure kind of the state form:
-/// `"origin-refused"` for the URL, or `"address-refused"` for the address. A `url` that
-/// is not URL text that the parser accepts, and an `address` that is not
-/// `{ ip, port }` with IP address text and an integer port, are refused. The host
-/// answers the request with `{ failed: <kind> }` and opens no connection. With no
-/// `url` and no `address`, the call checks the option only.
+/// `"origin-refused"` for the URL, `"method-refused"` for the method, or
+/// `"address-refused"` for the address. A `url` that is not URL text that the parser
+/// accepts, a `method` that is not an exact upper-case method name, and an `address`
+/// that is not `{ ip, port }` with IP address text and an integer port, are refused.
+/// The host answers the request with `{ failed: <kind> }` and opens no connection. With
+/// no `url`, no `method` and no `address`, the call checks the option only.
 ///
 /// On a bad option, throws `mds::invalid_options`, as [`compile_step`] does.
 ///
 /// ## Example (JavaScript)
 ///
 /// ```js
-/// const network = { allow: ['api.example'] };
+/// const network = { allow: ['api.example'], allowMethods: ['POST'] };
 /// checkNetwork(network, 'https://api.example/user'); // null
 /// checkNetwork(network, 'https://other.example/'); // "origin-refused"
+/// checkNetwork(network, undefined, undefined, 'POST'); // null
+/// checkNetwork(network, undefined, undefined, 'DELETE'); // "method-refused"
 /// checkNetwork(network, undefined, { ip: '10.0.0.1', port: 443 }); // "address-refused"
 /// ```
 #[wasm_bindgen(js_name = "checkNetwork")]
-pub fn check_network(network: JsValue, url: JsValue, address: JsValue) -> Result<JsValue, JsValue> {
+pub fn check_network(
+    network: JsValue,
+    url: JsValue,
+    address: JsValue,
+    method: JsValue,
+) -> Result<JsValue, JsValue> {
     catch_panic(AssertUnwindSafe(move || {
         let network = mds::NetworkOptions::from_json(
             &step_json(&network, "network")?,
@@ -1159,6 +1187,9 @@ pub fn check_network(network: JsValue, url: JsValue, address: JsValue) -> Result
         let given = |value: &JsValue| !value.is_null() && !value.is_undefined();
         if given(&url) && !origin_allowed(network.policy(), &url) {
             return Ok(JsValue::from_str(ORIGIN_REFUSED));
+        }
+        if given(&method) && !method_allowed(network.policy(), &method) {
+            return Ok(JsValue::from_str(METHOD_REFUSED));
         }
         if given(&address) && !address_allowed(network.policy(), &address) {
             return Ok(JsValue::from_str(ADDRESS_REFUSED));
@@ -1171,11 +1202,14 @@ pub fn check_network(network: JsValue, url: JsValue, address: JsValue) -> Result
 /// of [`compile_step`] and its sender, so that the host keeps no copy of them:
 /// `{ requestTimeoutMs, compileDeadlineMs, maxParallelSends, maxRequestsPerCompile,
 /// maxResponseBytes, maxResponseHeaderBytes, maxResolvedAddrs,
-/// maxResponseBodyBytesPerCompile, userAgent }` ([`mds::REQUEST_TIMEOUT`],
+/// maxResponseBodyBytesPerCompile, maxRequestBodyBytes, maxEffectSendsPerSession,
+/// maxEffectRecordBytes, userAgent }` ([`mds::REQUEST_TIMEOUT`],
 /// [`mds::COMPILE_DEADLINE`], [`mds::MAX_PARALLEL_SENDS`],
 /// [`mds::MAX_REQUESTS_PER_COMPILE`], [`mds::MAX_RESPONSE_BYTES`],
 /// [`mds::MAX_RESPONSE_HEADER_BYTES`], [`mds::MAX_RESOLVED_ADDRS`], the body total of an
-/// empty state, [`mds::FetchState::body_bytes_left`], and the text [`mds::USER_AGENT`]).
+/// empty state, [`mds::FetchState::body_bytes_left`], [`mds::MAX_REQUEST_BODY_BYTES`],
+/// [`mds::MAX_EFFECT_SENDS_PER_SESSION`], [`mds::MAX_EFFECT_RECORD_BYTES`], and the text
+/// [`mds::USER_AGENT`]).
 #[wasm_bindgen(js_name = "netLimits")]
 pub fn net_limits() -> JsValue {
     let limits = js_sys::Object::new();
@@ -1200,6 +1234,12 @@ pub fn net_limits() -> JsValue {
         "maxResponseBodyBytesPerCompile",
         mds::FetchState::new().body_bytes_left() as f64,
     );
+    number("maxRequestBodyBytes", mds::MAX_REQUEST_BODY_BYTES as f64);
+    number(
+        "maxEffectSendsPerSession",
+        mds::MAX_EFFECT_SENDS_PER_SESSION as f64,
+    );
+    number("maxEffectRecordBytes", mds::MAX_EFFECT_RECORD_BYTES as f64);
     set_prop(&limits, "userAgent", &JsValue::from_str(mds::USER_AGENT));
     limits.into()
 }

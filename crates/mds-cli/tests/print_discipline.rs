@@ -943,10 +943,11 @@ const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
         "net.rs",
         "reason",
-        8,
+        9,
         "A `PolicyError`, a `NarrowError` or an `mds_fetch::SetupError`: fixed text of \
-         mds-core and mds-fetch that holds no input and names no path, for a network flag, \
-         a `network` key of `mds.json` or a `--tls-root` file (#405).",
+         mds-core and mds-fetch that holds no input and names no path, for a network flag \
+         (the method grant of `--allow-methods` too), a `network` key of `mds.json` or a \
+         `--tls-root` file (#405).",
     ),
     (
         "lint.rs",

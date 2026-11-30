@@ -211,6 +211,11 @@ export interface CompileFileOptions {
    */
   network?: NetworkOptions | undefined;
   /**
+   * The network session of a repeated build ({@link NetSession}), as in
+   * {@link CompileAsyncOptions.session}.
+   */
+  session?: NetSession | undefined;
+  /**
    * Not accepted on file operations: the base directory is derived from the file
    * path. The wrapper treats `undefined` as absent.
    * For other values, including `null`, it throws `mds::invalid_options`.
@@ -253,6 +258,13 @@ export interface NetworkSecret {
 }
 
 /**
+ * An effect method: each request method other than GET and HEAD. A request of an
+ * effect method can change data on the server, so it needs the method grant
+ * (`allowMethods`), and it is sent once, with no retry and no redirect.
+ */
+export type EffectMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
+
+/**
  * The network option of a compile: the grant. With no option, nothing is sent. The
  * core checks the option, each request and each response; an option can only narrow
  * what a compile can send.
@@ -264,6 +276,32 @@ export interface NetworkOptions {
   allowImports?: boolean | undefined;
   /** At most 16 host secrets, by the name that a template header names. */
   secrets?: Readonly<Record<string, NetworkSecret>> | undefined;
+  /**
+   * The method grant: 0 to 5 effect methods, each named once. GET and HEAD need no
+   * grant, so the list can not name them. With no grant, a request of an effect method
+   * fails with `mds::network_denied`. An effect method is allowed only in the entry
+   * module, and an effect request is sent once, after the other requests of its level.
+   */
+  allowMethods?: readonly EffectMethod[] | undefined;
+  /**
+   * The mark of a repeated build: a host that compiles the same template again and
+   * again (a watch or a dev server) sets it. In a repeated build, an effect method also
+   * needs `allowRepeatedMethods`. A compile with a network session (`session`) always
+   * has the mark.
+   */
+  repeatedBuild?: boolean | undefined;
+  /**
+   * The separate grant of the effect methods in a repeated build. With a network
+   * session, an unchanged effect request gets its recorded answer and is not sent again.
+   */
+  allowRepeatedMethods?: boolean | undefined;
+  /**
+   * The strict origin option: a request with a secret header or an effect method fails
+   * with `mds::network_denied` when it references a runtime value or a URL entry of
+   * another origin. `false` when absent; the lint rule `cross-origin-reference` reports
+   * the same references.
+   */
+  strictOrigins?: boolean | undefined;
 }
 
 /**
@@ -277,6 +315,24 @@ export interface StepNetworkOptions extends NetworkOptions {
   runKey: string;
 }
 
+/** The brand of a {@link NetSession}: no value of another type has it. */
+declare const netSessionBrand: unique symbol;
+
+/**
+ * A network session: the record of the effect requests of a repeated build. Make one
+ * with `createNetSession()` and give it as the `session` option of each compile of the
+ * repeated build. The compiles of one session share one run key, and an unchanged
+ * effect request gets its recorded answer from memory, with no send. A changed method,
+ * URL, header or body is a new request, which is sent once.
+ *
+ * A session records at most 64 effect requests and 10 MiB of their answer bodies; past
+ * a bound, a new effect request fails with `mds::resource_limit` and is not sent. The
+ * record keeps a failed answer too. A session has no field: its JSON is `{}`.
+ */
+export interface NetSession {
+  readonly [netSessionBrand]: true;
+}
+
 /**
  * Options of `compileAsync`: the {@link CompileOptions} and the network grant.
  * With `network`, `compileAsync` sends the requests of the URL data entries and compiles
@@ -284,6 +340,13 @@ export interface StepNetworkOptions extends NetworkOptions {
  */
 export interface CompileAsyncOptions extends CompileOptions {
   network?: NetworkOptions | undefined;
+  /**
+   * The network session of a repeated build ({@link NetSession}). With it, the network
+   * option has the repeated-build mark (`repeatedBuild: true`), whatever its own value.
+   * A session with no `network` (`undefined` or `null`) fails with
+   * `mds::invalid_options` at once.
+   */
+  session?: NetSession | undefined;
 }
 
 /** Options of `compileStep`: the {@link CompileOptions} and the network option, with its run key. */
@@ -291,13 +354,18 @@ export interface CompileStepOptions extends CompileOptions {
   network: StepNetworkOptions;
 }
 
-/** The failure kind of a request that got no HTTP answer, in the fetch state. */
+/**
+ * The failure kind of a request that got no HTTP answer, in the fetch state.
+ * `method-refused` is the answer of a sender whose own method grant does not allow the
+ * method of the request: the sender opens no connection.
+ */
 export type TransportFailureKind =
   | 'timeout'
   | 'connect'
   | 'tls'
   | 'address-refused'
   | 'origin-refused'
+  | 'method-refused'
   | 'body-too-large'
   | 'headers-too-large'
   | 'protocol';
@@ -339,7 +407,7 @@ export type NetRequestHeader =
 export interface NetRequestTemplate {
   /** The request ID: 64 lower-case hex digits. */
   id: string;
-  method: 'GET' | 'HEAD';
+  method: 'GET' | 'HEAD' | EffectMethod;
   /** The URL as declared, with its `{{…}}` text. */
   template: string;
   origin: string;
@@ -347,18 +415,24 @@ export interface NetRequestTemplate {
 
 /**
  * One request of a `need` step. `JSON.stringify` and `util.inspect` give the template
- * form only. `url` (the expanded URL) and `headers` are for the host that sends the
- * request, and are not enumerable: show them to no other sink.
+ * form only. `url` (the expanded URL), `headers` and `body` are for the host that sends
+ * the request, and are not enumerable: show them to no other sink.
  */
 export interface NetRequest {
   readonly id: string;
-  readonly method: 'GET' | 'HEAD';
+  /** The method. Each method other than GET and HEAD is an {@link EffectMethod}. */
+  readonly method: 'GET' | 'HEAD' | EffectMethod;
   readonly template: string;
   readonly origin: string;
   /** The expanded URL to send. */
   readonly url: string;
   /** The headers to send, in declaration order. */
   readonly headers: readonly NetRequestHeader[];
+  /**
+   * The body bytes to send, or `null` for a request with no body. Only a request of an
+   * effect method can have a body. The native backend gives a `Buffer`.
+   */
+  readonly body: Uint8Array | null;
   toJSON(): NetRequestTemplate;
 }
 
@@ -431,6 +505,7 @@ export type RuleSeverity = 'error' | 'warn' | 'info' | 'off';
  * would break configs that name a rule added in a newer binary.
  */
 export type LintRuleName =
+  | 'cross-origin-reference'
   | 'duplicate-export'
   | 'duplicate-import'
   | 'empty-block'
@@ -457,6 +532,7 @@ export type LintRuleName =
  * and lint continues — unknown names are ignored by the engine after the warning.
  */
 export const LINT_RULE_NAMES: readonly LintRuleName[] = [
+  'cross-origin-reference',
   'duplicate-export',
   'duplicate-import',
   'empty-block',

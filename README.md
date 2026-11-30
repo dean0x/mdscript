@@ -84,7 +84,12 @@ variable with the same name (`--set team=...`, `--vars`) replaces the entry, and
 no file. `mds check`, `mds lint` and `mds fmt` read no data file. A URL entry sends a `GET` or
 `HEAD` request only with a network grant, to the listed origins only: `mds build --allow-net
 <origins>`, or the `network` option of a library or a bundler plugin ([URL data entries in the
-libraries](#url-data-entries-in-the-libraries)). Elsewhere, give it a runtime value. See
+libraries](#url-data-entries-in-the-libraries)). Elsewhere, give it a runtime value. A request
+map can also use `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, with a JSON or text `body`. Each
+of these effect methods also needs the method grant (`--allow-methods`, `allowMethods`). An
+effect request waits for the other requests of the compile, follows no redirect and is sent
+once. It is allowed in the entry module only. A build that compiles again (a directory build, a
+bundler dev or watch build) also needs `--allow-repeated-methods` or `allowRepeatedMethods`. See
 [spec §4.12](spec.md#412-data-sources-data) for the forms, the conversion rules, the network
 rules and the limits.
 
@@ -110,7 +115,7 @@ mds build [FILE|DIR] [OPTIONS]  Compile an MDS template or directory to Markdown
 mds watch [FILE|DIR] [OPTIONS]  Watch and auto-recompile on save
 mds check [FILE|DIR] [OPTIONS]  Validate without rendering
 mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
-mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (11 rules; --fix, --format json)
+mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (14 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
 
 Global options:
@@ -138,6 +143,20 @@ Build/Watch options:
   --embed-sources             Include original source text in the map's sourcesContent field.
                               Requires --source-map. ⚠ Embeds full template text — avoid if
                               templates contain secrets or PII.
+
+Build-only options (URL data entries; mds watch keeps the network off):
+  --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
+  --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
+  --secret NAME=env:VAR@ORIGIN  A host secret for a header, sent to ORIGIN only (repeatable).
+                              Requires --allow-net
+  --tls-root <FILE>           Extra PEM trust roots (repeatable). Requires --allow-net
+  --allow-methods <METHODS>   Let the entry module send these effect methods: POST, PUT, PATCH,
+                              DELETE, OPTIONS (comma-separated). Requires --allow-net
+  --allow-repeated-methods    Let a directory build send the methods of --allow-methods. The run
+                              sends an unchanged effect request once. Requires --allow-methods
+  --strict-origins            Refuse a request with a secret header or an effect method that
+                              uses a runtime value or a value of another origin.
+                              Requires --allow-net
 
 Watch-only options:
   --clear                     Clear terminal before the first line each rebuild prints
@@ -365,7 +384,7 @@ any formatting behavior yet; frontmatter key sorting is deferred to a future ver
 
 ### Static analysis with `mds lint`
 
-Check templates for common errors and style problems with 11 rules:
+Check templates for common errors and style problems with 14 rules:
 
 ```bash
 mds lint template.mds           # lint a single file
@@ -404,6 +423,7 @@ Rules (configure via `mds.json` `lint.rules`; severities differ per rule):
 | `literal-directive` | warn | Conditional lines that stay literal: indented lines without the file opt-in, or lines in an unmarked fence with `@if …:` before `@end` (report-only). The `mds` label suppresses the fence warning. |
 | `insecure-data-origin` | warn | A request map of a URL data entry names an `http://` URL (report-only) |
 | `literal-credential-header` | warn | A URL data entry sets a credential header such as `X-Auth-Token` to literal text; use the secret form (report-only) |
+| `cross-origin-reference` | warn | A URL data entry with a secret header or an effect method uses a URL entry of another origin or a runtime value; the strict origin option refuses the same use (report-only) |
 | `redundant-else` | warn | `@else` body is structurally identical to the `@if`/`@elseif` then-body |
 | `unreachable-branch` | **error** | Branch condition is always-true or always-false (auto-fixable) |
 | `duplicate-import` | **error** | Same file imported more than once (auto-fixable) |
@@ -452,7 +472,7 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/webpack-loader`](packages/webpack-loader/README.md) | Webpack | ^5 |
 | [`@mdscript/rspack-loader`](packages/rspack-loader/README.md) | Rspack | ^1 |
 
-All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). See each package README for configuration details.
+All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
 
 TypeScript module declarations (`.mds` → `string | MdsMessage[]`) are provided by `@mdscript/bundler-utils/mds`. The kind is intrinsic to the template content: Markdown templates produce a `string`; templates with `@message` blocks produce an `MdsMessage[]`.
 
@@ -521,17 +541,21 @@ lists).
 | `allowImports` | `allow_imports` | The opt-in for a URL entry of an imported module or an `@extends` base. `false` when absent |
 | `secrets` | `secrets` | At most 16 host secrets: `{ NAME: { value, origin } }`. A value goes only into a secret header of a request to its one `https` origin (the tests that spec §4.12 "Network access", "Secrets", lists) |
 | `runKey` | `run_key` | The step functions only: 64 lower-case hex digits |
+| `allowMethods` | `allow_methods` | The method grant: 0 to 5 effect methods (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`), each named once. `GET` and `HEAD` need no grant (the tests that spec §4.12 "Network access", "Methods", lists) |
+| `repeatedBuild` | none | The mark of a repeated build, `false` when absent. A compile with a `session` always has it |
+| `allowRepeatedMethods` | none | The separate grant of the effect methods in a repeated build, `false` when absent |
+| `strictOrigins` | `strict_origins` | The strict origin option, `false` when absent (the tests that spec §4.12 "Network access", "Strict origins", lists) |
 
 | Surface | The library sends the requests | Your code sends the requests |
 |---------|--------------------------------|------------------------------|
-| `@mdscript/mds` | `compileAsync(source, { network })`; on Node also `compileFile(path, { network })` | `compileStep(source, { network: { …, runKey } }, state)` |
+| `@mdscript/mds` | `compileAsync(source, { network, session? })`; on Node also `compileFile(path, { network, session? })` | `compileStep(source, { network: { …, runKey } }, state)` |
 | `@mdscript/mds-napi` | none | `compileStep`, `compileFileStep`, `send` |
 | `@mdscript/mds-wasm` | none | `compileStep` |
 | Python `markdown-script` | `compile`, `compile_file`, `compile_virtual` with `network=` | `compile_step(source, network=…, state=…)` |
 | Bundler plugins | the `network` plugin option | none |
 
 ```ts
-import { init, compileAsync, compileStep } from '@mdscript/mds';
+import { init, compileAsync, compileStep, createNetSession } from '@mdscript/mds';
 
 await init();
 
@@ -548,6 +572,13 @@ const runKey = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
 let step = compileStep(source, { network: { allow: ['api.example'], runKey } });
 // step.kind === 'need': send step.requests, add each response under its request ID to
 // the state, and call compileStep again with the same options and the new state.
+
+// A host that compiles again and again (a watch or a dev server) keeps one network session.
+// An effect method then needs allowRepeatedMethods, and an unchanged effect request is sent
+// once in the session: the later compiles get its recorded answer.
+const session = createNetSession();
+const network = { allow: ['api.example'], allowMethods: ['POST'], allowRepeatedMethods: true };
+await compileAsync(source, { network, session });
 ```
 
 ```python
@@ -560,7 +591,8 @@ r = markdown_script.compile(source, network={"allow": ["api.example"]})
 The Python call releases the GIL for the whole request loop
 (`test_tp94_python_part_another_python_thread_runs_while_the_compile_waits` in
 `crates/mds-python/tests/test_net.py`). In a browser, `compileAsync` sends
-through `fetch`: the server must allow CORS, a redirect fails, and a secret in the compile is
+through `fetch`: the server must allow CORS and answer the preflight request of a JSON body or
+of `PUT`, `PATCH`, `DELETE` and `OPTIONS`, a redirect fails, and a secret in the compile is
 visible to the user of the page. The libraries have no TLS root option; a private certificate
 authority needs `mds build --tls-root`. See spec §4.12 "Binding hosts" for the fetch state
 form, the run key rules and the other limits.

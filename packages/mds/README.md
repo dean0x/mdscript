@@ -122,6 +122,7 @@ try {
 | `compile(source, options?)` | Compile MDS source string to Markdown or messages |
 | `compileAsync(source, options?)` | Compile MDS source string. With `options.network`, send the requests of the URL data entries and compile again until the result is done (Node.js and browser) |
 | `compileStep(source, options, state?)` | Run one step compile with the fetch state `state`: the result (`done`), or the requests that your code sends (`need`) (Node.js and browser) |
+| `createNetSession()` | Make a network session for a host that compiles again and again. Give it as the `session` option of `compileAsync` and `compileFile` (Node.js and browser) |
 | `check(source, options?)` | Validate MDS source without rendering |
 | `compileFile(path, options?)` | Compile an MDS file, resolving imports. With `options.network`, fill the URL data entries as `compileAsync` does |
 | `checkFile(path, options?)` | Validate an MDS file, resolving imports |
@@ -148,7 +149,8 @@ file-path methods derive the base directory from the file argument.
 | `lint`         | `LintOptions`         | `LintFileOptions`    |
 
 `network` is a key of `CompileAsyncOptions`, `CompileStepOptions` and `CompileFileOptions` only.
-Each other method refuses it as an unknown key.
+`session` is a key of `CompileAsyncOptions` and `CompileFileOptions` only.
+Each other method refuses them as unknown keys.
 
 #### Option types
 
@@ -190,6 +192,8 @@ interface CompileFileOptions {
   sourcesContent?: boolean | undefined;
   // The network grant: with it, compileFile sends the requests of the URL data entries.
   network?: NetworkOptions | undefined;
+  // The network session of a repeated build, from createNetSession().
+  session?: NetSession | undefined;
   basePath?: never; // not accepted; present to produce a compile-time error when a string-surface variable is passed
 }
 
@@ -199,11 +203,19 @@ interface NetworkOptions {
   allow: readonly string[];          // 1 to 64 allow items, such as 'api.example'
   allowImports?: boolean | undefined; // opt-in for URL entries of imported modules
   secrets?: Readonly<Record<string, { value: string; origin: string }>> | undefined; // at most 16
+  // The method grant: 0 to 5 effect methods, each named once. GET and HEAD need no grant.
+  allowMethods?: readonly ('POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS')[] | undefined;
+  repeatedBuild?: boolean | undefined;        // the mark of a repeated build
+  allowRepeatedMethods?: boolean | undefined; // the separate grant of a repeated build
+  strictOrigins?: boolean | undefined;        // the strict origin option
 }
 
 // CompileAsyncOptions — accepted by compileAsync()
 interface CompileAsyncOptions extends CompileOptions {
   network?: NetworkOptions | undefined;
+  // The network session of a repeated build. With it, the compile always has the
+  // repeated-build mark, whatever network.repeatedBuild holds.
+  session?: NetSession | undefined;
 }
 
 // CompileStepOptions — accepted by compileStep()
@@ -267,9 +279,18 @@ also throws synchronously, before any read or send.
 addon on Node.js, and through a JS sender on the WASM backend (`node:https` on Node.js, `fetch`
 in a browser). In a browser, the server must allow CORS, a redirect fails, and a secret in the
 compile is visible to the user of the page. A request object of `compileStep` shows its template
-form only (`id`, `method`, `template`, `origin`) in `JSON.stringify` and `util.inspect`. The
-fetch state form, the run key rules and the other limits are in
-[spec §4.12](../../spec.md#412-data-sources-data) "Binding hosts".
+form only (`id`, `method`, `template`, `origin`) in `JSON.stringify` and `util.inspect`. Its
+`url`, `headers` and `body` are not enumerable.
+
+**Effect methods:** a request map with `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS` sends only
+with `network.allowMethods`. Such a request waits for the other requests of the compile, follows
+no redirect, is sent once and is allowed in the entry module only. A compile with a `session`
+is a repeated build, so an effect method there also needs `allowRepeatedMethods`. The compiles
+of one session share one run key and one record: an unchanged effect request is sent once, and
+the later compiles get its recorded answer from memory. A session records at most 64 effect
+requests and 10 MiB of answer bodies; past a bound, the compile fails with
+`mds::resource_limit`. The fetch state form, the run key rules and the other limits are in
+[spec §4.12](../../spec.md#412-data-sources-data) "Network access" and "Binding hosts".
 
 **Source maps:** for string-source compiles (`compile`) the source string is named
 `"input.mds"` in the generated map's `sources` (`"<stdin>"` for stdin builds via the

@@ -67,6 +67,7 @@ pub(crate) mod verbatim;
 
 pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
+    METHOD_GRANT_GRAMMAR,
 };
 pub use data::request::{
     HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey, USER_AGENT,
@@ -461,6 +462,18 @@ pub const MAX_REQUESTS_PER_COMPILE: usize = limits::MAX_REQUESTS_PER_COMPILE;
 /// Maximum requests that one CLI run sends, over all of its compiles: 512.
 pub const MAX_REQUESTS_PER_RUN: usize = limits::MAX_REQUESTS_PER_RUN;
 
+/// Maximum effect requests ([`Method::is_effect`]) that one session of a host driver
+/// records: 64.
+///
+/// A driver gives an unchanged effect request its recorded answer. Past this many
+/// recorded requests, a new effect request fails with `mds::resource_limit` before any
+/// send.
+pub const MAX_EFFECT_SENDS_PER_SESSION: usize = limits::MAX_EFFECT_SENDS_PER_SESSION;
+
+/// Maximum raw body bytes of the answers that one session of a host driver records:
+/// 10 MiB.
+pub const MAX_EFFECT_RECORD_BYTES: u64 = limits::MAX_EFFECT_RECORD_BYTES;
+
 /// Maximum body bytes of one response that a fetcher reads: 10 MiB.
 pub const MAX_RESPONSE_BYTES: u64 = limits::MAX_RESPONSE_BYTES;
 
@@ -478,6 +491,12 @@ pub const MAX_PARALLEL_SENDS: usize = limits::MAX_PARALLEL_SENDS;
 
 /// Maximum addresses that a fetcher takes from one name lookup: 64.
 pub const MAX_RESOLVED_ADDRS: usize = limits::MAX_RESOLVED_ADDRS;
+
+/// Maximum bytes of one request body: 1 MiB.
+///
+/// The core serializes a body and refuses the byte past this cap with
+/// `mds::resource_limit`, before the request exists.
+pub const MAX_REQUEST_BODY_BYTES: usize = limits::MAX_REQUEST_BODY_BYTES;
 
 /// Whether `path` names a local data file: it ends with `.json`, `.yaml` or `.yml`,
 /// compared byte for byte, so `a.JSON` is not a data path.

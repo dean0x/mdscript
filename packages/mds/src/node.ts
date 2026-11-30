@@ -15,6 +15,7 @@ import type {
   LintResult,
   MdsBaseBackend,
   MdsNodeBackend,
+  NetSession,
   StepResult,
 } from './types.js';
 import { assertResultShape } from './backend/contract.js';
@@ -22,6 +23,7 @@ import { initWasmNode, createWasmBackend, driveWasm, fileOpts, wasmStep } from '
 import type { WasmModule, WasmTransport } from './backend/wasm.js';
 import { buildModulesMap, restoreDataRefusal } from './util/module-scanner.js';
 import { assertKnownKeys, forwardOpts, getBasePathError } from './util/options.js';
+import { makeNetSession, sessionOf } from './net/session.js';
 
 // Read MDS_BACKEND at module scope — sync, deterministic, no I/O.
 const rawBackend = process.env['MDS_BACKEND'];
@@ -114,11 +116,12 @@ function wrapWithFileOps(
         const bpErr = getBasePathError(options, 'compileFile');
         if (bpErr != null) throw bpErr;
       }
+      const session = sessionOf(options?.session, options?.network);
       const { source, opts, dataRefusals } = await prepareFileArgs(path, options, true);
       const network = options?.network;
       if (network != null) {
         // One scan: each round compiles the same module map again (known limit).
-        return driveWasm(wasmModule, transport, network, (stepNetwork, state) => {
+        return driveWasm(wasmModule, transport, network, session, (stepNetwork, state) => {
           try {
             return wasmStep(wasmModule, source, { ...opts, network: stepNetwork }, state);
           } catch (err) {
@@ -327,6 +330,16 @@ export function compileAsync(source: string, options?: CompileAsyncOptions): Pro
 }
 
 /**
+ * Make a network session for the compiles of one repeated build, such as a watch or a
+ * dev server: give it as the `session` option of each `compileAsync` or `compileFile`
+ * call of the build. An unchanged effect request then gets its recorded answer, with
+ * no send. A session of this entry also serves the browser entry. Needs no init().
+ */
+export function createNetSession(): NetSession {
+  return makeNetSession();
+}
+
+/**
  * Run one step compile of an MDS source string: the start (`state` absent) or the
  * resume of a compile with URL data entries. Returns the compile result (`done`), or
  * the requests to send (`need`): add a response for each request to the state, under
@@ -350,8 +363,8 @@ export function check(source: string, options?: CheckOptions): CheckResult {
  * Returns a discriminated-union CompileResult. Requires init() to have been called and awaited first.
  * With `options.network`, the URL data entries are filled as `compileAsync` fills them.
  *
- * Non-async: all option-validation errors — unknown keys, basePath and a bad network
- * option — throw synchronously before any I/O. Callers using
+ * Non-async: all option-validation errors — unknown keys, basePath, a bad network
+ * option and a bad session — throw synchronously before any I/O. Callers using
  * `try { compileFile(f, opts) } catch` capture each of these error classes. `.catch()`
  * on the returned promise does NOT receive option-validation errors.
  */
@@ -365,8 +378,9 @@ export function compileFile(path: string, options?: CompileFileOptions): Promise
     if (bpErr != null) throw bpErr;
   }
   const ready = assertReady();
-  // A bad network option throws here too, before any read or send.
+  // A bad network option or session throws here too, before any read or send.
   if (options?.network != null) ready.checkNetwork(options.network);
+  sessionOf(options?.session, options?.network);
   return ready.compileFile(path, options);
 }
 

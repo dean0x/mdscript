@@ -1176,3 +1176,46 @@ pub fn assert_no_control_chars(s: &str, label: &str) {
         );
     }
 }
+
+// ── The requests of a test listener (#405) ───────────────────────────────────
+
+/// Read a request head: the bytes up to the first blank line, at most 64 KiB.
+#[allow(dead_code)]
+pub fn read_head(stream: &mut impl Read) -> std::io::Result<String> {
+    const MAX_HEAD: usize = 64 * 1024;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < MAX_HEAD && !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte)? == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// Read a request: the head, then the `Content-Length` bytes of its body, at most
+/// 64 KiB. A listener of a request with a body must read the body, or its close resets
+/// the connection before the client reads the answer.
+#[allow(dead_code)]
+pub fn read_request(stream: &mut impl Read) -> std::io::Result<String> {
+    const MAX_BODY: usize = 64 * 1024;
+    let mut request = read_head(stream)?;
+    let length = header_value(&request, "content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_BODY);
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body)?;
+    request.push_str(&String::from_utf8_lossy(&body));
+    Ok(request)
+}
+
+/// The value of the header `name` in a request head, any letter case.
+#[allow(dead_code)]
+pub fn header_value<'h>(head: &'h str, name: &str) -> Option<&'h str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}

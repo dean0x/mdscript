@@ -328,6 +328,24 @@ pub(crate) const MAX_REQUESTS_PER_COMPILE: usize = 64;
 /// files can reach this cap.
 pub(crate) const MAX_REQUESTS_PER_RUN: usize = 512;
 
+/// Maximum effect requests that one session of a host driver records: 64.
+/// The unit is one effect request identity that the session sent. A session is one run
+/// of the Rust driver or one network session of the JS driver. The driver counts the
+/// record before it sends a new effect request, so a request past the cap is never sent.
+/// An unchanged effect request gets its recorded answer and is not counted again. With
+/// `MAX_EFFECT_RECORD_BYTES`, this count binds first for answers smaller than 160 KiB
+/// on average, and the byte total binds first for larger answers. `MAX_REQUESTS_PER_RUN`
+/// counts sends only: a recorded answer is not a send.
+pub(crate) const MAX_EFFECT_SENDS_PER_SESSION: usize = 64;
+
+/// Maximum raw body bytes of the answers that one session of a host driver records: the
+/// body cap of one response, 10 MiB.
+/// The unit is one body byte of a recorded answer, for every status. The Rust driver
+/// caps each effect response read at its share of the record bytes left. The JS driver
+/// checks the answer size after the read and before it records the answer. For answers
+/// smaller than 160 KiB on average, `MAX_EFFECT_SENDS_PER_SESSION` binds first.
+pub(crate) const MAX_EFFECT_RECORD_BYTES: u64 = MAX_RESPONSE_BYTES;
+
 /// Maximum body bytes of one response: the data file cap, 10 MiB.
 /// The unit is one body byte as received. The fetcher stops its read at one byte past
 /// the cap, and the core checks the length again for every status, before it follows a
@@ -386,6 +404,12 @@ pub(crate) const MAX_SECRETS: usize = 16;
 /// before it matches a request against it, so the match work of each request is bounded.
 pub(crate) const MAX_ALLOW_ITEMS: usize = 64;
 
+/// Maximum effect methods in the method grant of one policy: 5, the count of effect
+/// methods (`POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`).
+/// The unit is one method name. The core counts the list before it reads a name, so this
+/// bound binds before the GET and HEAD check and before the repeat check.
+pub(crate) const MAX_ALLOW_METHODS: usize = 5;
+
 /// Maximum bytes of one URL: 8 KiB.
 /// The unit is one URL byte. It applies to the expanded URL of an entry and to each
 /// redirect `location`. Expansion checks it before each append, and the strict URL
@@ -398,8 +422,20 @@ pub(crate) const MAX_URL_BYTES: usize = 8 * 1024;
 /// keeps any header, so this cap binds before the value cap and before the reference
 /// cap of the entry. The value is a choice of this release: it is above the header count
 /// of usual API requests, and with `MAX_HEADER_VALUE_BYTES` it bounds the header text of
-/// one request to 256 KiB.
+/// one request to 256 KiB. For a request with a body and no declared `content-type`, the
+/// core adds that one header after this count.
 pub(crate) const MAX_REQUEST_HEADERS: usize = 32;
+
+/// Maximum bytes of one request body: 1 MiB.
+/// The unit is one body byte that the request sends: the serialized JSON text of a
+/// mapping body, or the text of a literal string body. The encoder checks it before each
+/// write, so no body buffer grows past it. The body depth (`MAX_VALUE_DEPTH`) and the
+/// reference cap of an entry (`MAX_DATA_REFS_PER_ENTRY`) bind first, at declaration. For
+/// a body with no reference, the frontmatter byte cap (`MAX_FRONTMATTER_SIZE`) binds
+/// before this cap, unless escapes make the JSON text longer than the YAML text. For a
+/// body with references this cap binds, because one data value can hold up to the data
+/// file cap. The compile memory budget binds last.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum bytes of one request header value: 8 KiB.
 /// The unit is one byte that the request sends as the value: the expanded text, or the

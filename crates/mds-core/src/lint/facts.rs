@@ -119,6 +119,15 @@ pub struct DataRequestFact {
     pub plain_http: bool,
     /// The names of the headers whose value is literal text, in declaration order.
     pub literal_headers: Vec<String>,
+    /// The origin of the literal URL, as text. `None` when the literal URL does not parse.
+    pub origin: Option<String>,
+    /// A header takes its value from a host secret.
+    pub sends_secret: bool,
+    /// The method is an effect method (any method but GET and HEAD).
+    pub effect_method: bool,
+    /// The root names of the references of the declaration, each once, in the order of
+    /// their first use.
+    pub ref_roots: Vec<String>,
     /// Approximate byte offset of the entry name in the source, as for [`FmVarFact`].
     pub approx_offset: Option<usize>,
 }
@@ -380,11 +389,15 @@ fn collect_data_entries(
             find_data_entry_in_source(text, &entry.name).map(|offset| start + offset)
         });
         if let crate::data::decl::Source::Url(template) = &entry.source {
-            ctx.used_vars.extend(template.refs.iter().map(|path| {
-                path.split_once('.')
-                    .map_or(path.as_str(), |(root, _)| root)
-                    .to_owned()
-            }));
+            // The declaration parser keeps at most `MAX_DATA_REFS_PER_ENTRY` references.
+            let mut ref_roots: Vec<String> = Vec::new();
+            for path in &template.refs {
+                let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+                if !ref_roots.iter().any(|known| known == root) {
+                    ref_roots.push(root.to_owned());
+                }
+            }
+            ctx.used_vars.extend(ref_roots.iter().cloned());
             ctx.data_requests.push(DataRequestFact {
                 name: entry.name.clone(),
                 plain_http: template.url.starts_with("http://"),
@@ -394,6 +407,12 @@ fn collect_data_entries(
                     .filter(|header| header.value.is_literal_text())
                     .map(|header| header.name.clone())
                     .collect(),
+                origin: crate::data::step::literal_origin(&template.url, &mut mem)
+                    .ok()
+                    .map(|origin| origin.to_string()),
+                sends_secret: template.sends_secret(),
+                effect_method: template.method.is_effect(),
+                ref_roots,
                 approx_offset,
             });
         }

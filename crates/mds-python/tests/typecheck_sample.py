@@ -165,7 +165,12 @@ def lint_virtual_graph() -> bool:
 
 def compile_with_network(source: str, path: pathlib.Path) -> list[CompileResult]:
     """Compile with the network keyword on each compile function."""
-    network: dict[str, Any] = {"allow": ["a.example"], "allow_imports": True}
+    network: dict[str, Any] = {
+        "allow": ["a.example"],
+        "allow_imports": True,
+        "allow_methods": ["POST"],
+        "strict_origins": True,
+    }
     return [
         markdown_script.compile(source, network=network),
         markdown_script.compile_file(path, network=network),
@@ -193,7 +198,11 @@ def step_urls(source: str, run_key: str) -> list[str]:
             prefix: str | None = header.prefix
             _ = (header.name, value, secret, prefix)
         method: str = request.method
-        _ = (request.id, method, request.template, request.origin)
+        # The method type names each effect method: a strict equality check of a name
+        # that the type does not hold is a type error.
+        effect: bool = request.method == "POST" or request.method == "OPTIONS"
+        body: bytes | None = request.body
+        _ = (request.id, method, effect, body, request.template, request.origin)
         urls.append(request.url)
     return urls
 

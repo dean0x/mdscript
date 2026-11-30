@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds::{FetchContext, FetchState, MdsError, Response, TransportFailure, Value};
-use mds_fetch::Fetcher;
+use mds::{FetchContext, FetchState, MdsError, Value};
+use mds_fetch::{Delivery, Fetcher};
 use napi::bindgen_prelude::*;
-use napi::{sys, Env};
+use napi::{sys, Env, Property, PropertyAttributes};
 use napi_derive::napi;
 use serde_json::{Map, Value as Json};
 
@@ -53,7 +53,7 @@ const TEMPLATE_FORM: [&str; 4] = ["id", "method", "template", "origin"];
 ///
 /// The getters `id`, `method`, `template` (the URL as declared) and `origin` give the
 /// template form, and `toJSON()` gives it as `{ id, method, template, origin }`. The
-/// getters `url` (the expanded URL) and `headers` are for a host that sends the
+/// getters `url` (the expanded URL), `headers` and `body` are for a host that sends the
 /// request itself, and are not enumerable. A header is `{ name, value }`, or
 /// `{ name, secret, prefix }` for a secret header: the request holds no secret value.
 /// Each getter is on the prototype, so the object has no own property, and a default
@@ -75,7 +75,9 @@ impl NetRequest {
         self.text("id")
     }
 
-    /// `GET` or `HEAD`.
+    /// `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`. Each method other than
+    /// `GET` and `HEAD` is an effect method: the step sends it only with the method grant
+    /// `allowMethods`.
     #[napi(getter)]
     pub fn method(&self) -> String {
         self.text("method")
@@ -108,6 +110,13 @@ impl NetRequest {
     )]
     pub fn headers(&self) -> Json {
         self.json.get("headers").cloned().unwrap_or(Json::Null)
+    }
+
+    /// The body bytes to send, or `null` for a request with no body. Only a request of an
+    /// effect method can have a body. For the sender only: show it to no other sink.
+    #[napi(getter, enumerable = false, ts_return_type = "Buffer | null")]
+    pub fn body(&self) -> Option<Buffer> {
+        self.request.body().map(Buffer::from)
     }
 
     /// The template form, for `JSON.stringify`: `{ id, method, template, origin }`.
@@ -292,10 +301,14 @@ fn parse_step_opts(env: &Env, obj: &Object) -> napi::Result<StepOpts> {
 ///
 /// - `source`: MDS template source text.
 /// - `opts`: the `compile` options (`basePath`, `vars`, `sourceMap`, `sourcesContent`)
-///   and `network`, which is required: `{ allow, allowImports?, secrets?, runKey }`
+///   and `network`, which is required: `{ allow, allowImports?, secrets?, runKey,
+///   allowMethods?, repeatedBuild?, allowRepeatedMethods?, strictOrigins? }`
 ///   ([`mds::NetworkOptions::from_json`], JS spelling). `runKey` is 64 lower-case hex
 ///   digits: make one random key for each compile and keep it for every step of that
-///   compile. Never log it.
+///   compile. Never log it. `allowMethods` is the method grant: the effect methods
+///   (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) that the step can send. A host that
+///   compiles again and again sets `repeatedBuild`; then an effect method also needs
+///   `allowRepeatedMethods`, and the host keeps its own record of the sent requests.
 /// - `state`: the fetch state, `{ responses: {} }` at the start
 ///   ([`mds::FetchState::from_json`]).
 ///
@@ -451,48 +464,46 @@ fn send_deadline(env: &Env, deadline_ms: f64) -> napi::Result<Instant> {
     )
 }
 
-/// One round of `send` on a pool thread. A round that starts past its deadline answers
-/// each request with a timeout and opens no connection.
-fn round(
-    fetcher: &Fetcher,
-    requests: &[mds::Request],
-    deadline: Instant,
-    state: FetchState,
-    expired: bool,
-) -> CoreResult<FetchState> {
-    if expired {
-        let timeouts = requests
-            .iter()
-            .map(|_| Ok(Response::failed(TransportFailure::Timeout)))
-            .collect();
-        return mds_fetch::add_group(state, requests, timeouts, mds::MAX_RESPONSE_BYTES);
-    }
-    mds_fetch::send_round(fetcher, requests, deadline, state)
-}
-
 /// The resolve of the Promise of `send`, on the JS thread.
-type Resolve = Box<dyn FnOnce(Env) -> napi::Result<Json>>;
+type Resolve = Box<dyn FnOnce(Env) -> napi::Result<sys::napi_value>>;
 
-/// The value of the Promise of `send`: the JSON form of the new state, or the error of
-/// the round with its code, message and help.
-fn settle(env: &Env, result: CoreResult<FetchState>) -> napi::Result<Json> {
-    match result {
-        Ok(state) => Ok(state.to_json()),
-        Err(error) => Err(rejection(env, &error)),
-    }
+/// Attach host data to an object without a change to its JSON form.
+fn attach_delivery(env: &Env, raw: sys::napi_value, delivery: &[Delivery]) -> napi::Result<()> {
+    let flags: Vec<_> = delivery.iter().map(Delivery::may_have_sent).collect();
+    let property = Property::new()
+        .with_name(env, "mayHaveSent")?
+        .with_property_attributes(PropertyAttributes::Default)
+        .with_napi_value(env, flags)?;
+    // SAFETY: The caller gives a state or Error object in this JS thread's scope.
+    let mut object = unsafe { Object::from_napi_value(env.raw(), raw) }?;
+    object.define_properties(&[property])
 }
 
-/// The rejection of a round: the JS Error of `error`, as a thrown core error has it.
-fn rejection(env: &Env, error: &MdsError) -> napi::Error {
-    let serialized = error.serialize();
-    let raw = create_mds_error(env, &serialized);
-    if raw.is_null() {
-        return napi::Error::new(Status::GenericFailure, serialized.message);
-    }
-    // SAFETY: `raw` is an Error object of this scope on the JS thread.
-    match unsafe { Unknown::from_napi_value(env.raw(), raw) } {
-        Ok(value) => napi::Error::from(value),
-        Err(error) => error,
+/// Give the canonical state or the normal error. Both carry the delivery state of
+/// each request of this call, in request order.
+fn settle(
+    env: &Env,
+    result: CoreResult<FetchState>,
+    delivery: &[Delivery],
+) -> napi::Result<sys::napi_value> {
+    match result {
+        Ok(state) => {
+            // SAFETY: `env` belongs to this scope on the JS thread.
+            let raw = unsafe { Json::to_napi_value(env.raw(), state.to_json()) }?;
+            attach_delivery(env, raw, delivery)?;
+            Ok(raw)
+        }
+        Err(error) => {
+            let serialized = error.serialize();
+            let raw = create_mds_error(env, &serialized);
+            if raw.is_null() {
+                return Err(napi::Error::new(Status::GenericFailure, serialized.message));
+            }
+            attach_delivery(env, raw, delivery)?;
+            // SAFETY: `raw` is an Error object of this scope on the JS thread.
+            let value = unsafe { Unknown::from_napi_value(env.raw(), raw) }?;
+            Err(napi::Error::from(value))
+        }
     }
 }
 
@@ -500,11 +511,13 @@ fn rejection(env: &Env, error: &MdsError) -> napi::Error {
 ///
 /// The sender is built from `network`, the sender option: the `network` option of the
 /// step with no `runKey` ([`mds::RunKeyRule::Refused`]), with the values of the secrets
-/// of the step. It checks its own allow list before the name lookup and the connection
-/// of each request, so a request whose origin `network` does not allow opens no
-/// connection and gets the failure `origin-refused`. Each request is sent once, with no
-/// redirect, no proxy, the address check before each connection and the body share of
-/// [`mds_fetch::send_round`]. Each answer is added to `state` under its request ID.
+/// of the step. It checks its own allow list and its own method grant before the name
+/// lookup and the connection of each request, so a request whose origin `network` does
+/// not allow opens no connection and gets the failure `origin-refused`, and a request
+/// whose method `network` does not allow gets `method-refused`. Each request is sent
+/// once, with its body, no redirect, no proxy, the address check before each connection
+/// and the response body share of [`mds_fetch::send_round`]. Each answer is added to
+/// `state` under its request ID.
 ///
 /// ## Arguments
 ///
@@ -517,7 +530,11 @@ fn rejection(env: &Env, error: &MdsError) -> napi::Error {
 ///
 /// ## Returns
 ///
-/// A Promise of the new fetch state. The addon uses its own pool, not the libuv pool.
+/// A Promise of the new fetch state. The state and any round rejection have a
+/// non-enumerable `mayHaveSent` array of booleans in request order. A true value means
+/// the request may have reached the server. The fetch state JSON stays the same.
+///
+/// The addon uses its own pool, not the libuv pool.
 /// The pool runs up to 8 rounds at once per process, with up to 8 requests in flight
 /// per round. This gives up to 8 pool workers, 64 send threads and 64 connections.
 /// Up to 256 more rounds can wait. These limits do not cap all process threads or
@@ -550,11 +567,16 @@ pub fn send(
             Fetcher::new(Arc::new(policy), &[]).map_err(|_| MdsError::Internal)
         }),
     )?;
-    let (deferred, promise) = env.create_deferred::<Json, Resolve>()?;
+    let (deferred, promise) = env.create_deferred::<sys::napi_value, Resolve>()?;
     let job = Job::new(
         deadline,
-        Box::new(move |expired| round(&fetcher, &requests, deadline, state, expired)),
-        Box::new(move |result| deferred.resolve(Box::new(move |env| settle(&env, result)))),
+        requests.len(),
+        Box::new(move |deadline, delivery| {
+            mds_fetch::send_round_tracked(&fetcher, &requests, deadline, state, delivery)
+        }),
+        Box::new(move |result, delivery| {
+            deferred.resolve(Box::new(move |env| settle(&env, result, &delivery)))
+        }),
     );
     run_catching(
         &env,
@@ -568,7 +590,9 @@ pub fn send(
 
 /// The network limits of the core, for a host driver, so that the host keeps no copy of
 /// them ([`mds::REQUEST_TIMEOUT`], [`mds::COMPILE_DEADLINE`], [`mds::MAX_PARALLEL_SENDS`],
-/// [`mds::MAX_REQUESTS_PER_COMPILE`], [`mds::MAX_RESPONSE_BYTES`]).
+/// [`mds::MAX_REQUESTS_PER_COMPILE`], [`mds::MAX_RESPONSE_BYTES`],
+/// [`mds::MAX_REQUEST_BODY_BYTES`], [`mds::MAX_EFFECT_SENDS_PER_SESSION`],
+/// [`mds::MAX_EFFECT_RECORD_BYTES`]).
 #[napi(object, object_from_js = false)]
 pub struct NetLimits {
     pub request_timeout_ms: f64,
@@ -576,11 +600,17 @@ pub struct NetLimits {
     pub max_parallel_sends: f64,
     pub max_requests_per_compile: f64,
     pub max_response_bytes: f64,
+    pub max_request_body_bytes: f64,
+    pub max_effect_sends_per_session: f64,
+    pub max_effect_record_bytes: f64,
 }
 
 /// The network limits of the core: `{ requestTimeoutMs, compileDeadlineMs,
-/// maxParallelSends, maxRequestsPerCompile, maxResponseBytes }`, the driver limits of the
-/// WASM `netLimits`. The WASM object also gives the caps of the sender of the JS host.
+/// maxParallelSends, maxRequestsPerCompile, maxResponseBytes, maxRequestBodyBytes,
+/// maxEffectSendsPerSession, maxEffectRecordBytes }`, the driver limits of the WASM
+/// `netLimits`. The last two bound the record of effect requests that a host driver
+/// keeps for a repeated build. The WASM object also gives the caps of the sender of the
+/// JS host.
 #[napi(js_name = "netLimits")]
 pub fn net_limits() -> NetLimits {
     NetLimits {
@@ -589,6 +619,9 @@ pub fn net_limits() -> NetLimits {
         max_parallel_sends: mds::MAX_PARALLEL_SENDS as f64,
         max_requests_per_compile: mds::MAX_REQUESTS_PER_COMPILE as f64,
         max_response_bytes: mds::MAX_RESPONSE_BYTES as f64,
+        max_request_body_bytes: mds::MAX_REQUEST_BODY_BYTES as f64,
+        max_effect_sends_per_session: mds::MAX_EFFECT_SENDS_PER_SESSION as f64,
+        max_effect_record_bytes: mds::MAX_EFFECT_RECORD_BYTES as f64,
     }
 }
 
@@ -611,12 +644,13 @@ mod tests {
     const FIXTURE: &str = include_str!("../__test__/fixtures/step-core.json");
 
     /// The failure kinds of the state form, each a `{failed}` answer of the fixture.
-    const FAILURES: [(&str, mds::TransportFailure); 8] = [
+    const FAILURES: [(&str, mds::TransportFailure); 9] = [
         ("timeout", mds::TransportFailure::Timeout),
         ("connect", mds::TransportFailure::Connect),
         ("tls", mds::TransportFailure::Tls),
         ("address-refused", mds::TransportFailure::AddressRefused),
         ("origin-refused", mds::TransportFailure::OriginRefused),
+        ("method-refused", mds::TransportFailure::MethodRefused),
         ("body-too-large", mds::TransportFailure::BodyTooLarge),
         ("headers-too-large", mds::TransportFailure::HeadersTooLarge),
         ("protocol", mds::TransportFailure::Protocol),
@@ -704,6 +738,9 @@ mod tests {
                 "maxParallelSends": mds::MAX_PARALLEL_SENDS,
                 "maxRequestsPerCompile": mds::MAX_REQUESTS_PER_COMPILE,
                 "maxResponseBytes": mds::MAX_RESPONSE_BYTES,
+                "maxRequestBodyBytes": mds::MAX_REQUEST_BODY_BYTES,
+                "maxEffectSendsPerSession": mds::MAX_EFFECT_SENDS_PER_SESSION,
+                "maxEffectRecordBytes": mds::MAX_EFFECT_RECORD_BYTES,
             },
         })
     }

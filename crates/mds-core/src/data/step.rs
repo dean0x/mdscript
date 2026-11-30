@@ -10,22 +10,25 @@
 //!
 //! # Sinks of request text
 //!
-//! The expanded URL, a header value, a secret value and response text reach no sink but
-//! the needed [`Request`] list, which is for the sender only. Its JSON form, the need
-//! form of [`Step::to_canonical_json`], is the same list. Each other sink has one
-//! builder:
+//! The expanded URL, a header value, a secret value, a request body and response text
+//! reach no sink but the needed [`Request`] list, which is for the sender only. Its JSON
+//! form, the need form of [`Step::to_canonical_json`], is the same list. Each other sink
+//! has one builder:
 //!
 //! - Error messages: [`request_label`] builds every message about a request
 //!   (`mds::network`, `mds::network_denied`, the redirect limit) from the module, the
-//!   entry, the URL as declared and the origin, through `request_location`. The help of
+//!   entry, the URL as declared and the origin, through `request_location`. The strict
+//!   origin refusal of [`check_reference_origins`] uses it too, and names no reference
+//!   and no value. The help of
 //!   a refusal is the fixed help of its check. A value error of a response names the
 //!   entry and never a key path (`DataLabel::error`), and an envelope error names the
-//!   field `headers` only.
+//!   field `headers` only. The body encoder (`encode::request_body`) names the module,
+//!   the entry and the field `body`, and the type of a refused value, never a value.
 //! - Warnings: a step compile adds none. The pending warning of the tooling roles names
 //!   the module and the entry only.
 //! - `Debug`: `Request` and `CheckedUrl` show the URL as declared and the origin, a text
-//!   header value shows no text, [`Response`] and [`FetchState`] show sizes only, and a
-//!   secret value and the run key show no value.
+//!   header value shows no text, a request body shows its length only, [`Response`] and
+//!   [`FetchState`] show sizes only, and a secret value and the run key show no value.
 //! - Result fields: [`RemoteInput`] holds the template form, and `dependencies` holds
 //!   files only.
 //! - Lint JSON: the data rules read the declarations, never a response, and name the
@@ -33,8 +36,10 @@
 //! - JSON form messages: `wire.rs` builds every message of the state, need and network
 //!   option forms. A message names a field, with a key that the host wrote wire-escaped,
 //!   and shows no value, no request ID and no run key.
-//! - The round driver of mds-fetch: its run cap message names the limit only, and each
-//!   other error that it gives comes from the core.
+//! - The round driver of mds-fetch: its run cap message and the two messages of its
+//!   session record (the effect request count and the answer bytes) name the limit
+//!   only, and each other error that it gives comes from the core. The record keeps a
+//!   recorded response for the next compile of the session only.
 //! - The napi request class `NetRequest`: `toJSON` gives the template form, and the
 //!   `url` and `headers` getters are for the sender and are not enumerable. A secret
 //!   header holds its descriptor only.
@@ -62,18 +67,23 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use super::decl::{is_sender_header, HeaderSource, RequestTemplate};
+use super::decl::{is_sender_header, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::encode::{self, FieldLabel, Target};
-use super::graph::Node;
-use super::policy::{HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, SENDER_REFUSED};
+use super::graph::{Graph, Node};
+use super::policy::{
+    HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, EFFECT_OUTSIDE_ENTRY_MODULE,
+    REFERENCE_ORIGIN_REFUSED, SENDER_METHOD_REFUSED, SENDER_REFUSED,
+};
 use super::request::RunKey;
-use super::request::{identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId};
-use super::url::{self, CheckedUrl, Host, Origin};
+use super::request::{
+    identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId, RequestParts,
+};
+use super::url::{self, Host, Origin};
 use super::{convert, envelope, Accept, DataInput, DataLabel};
 use crate::error::request_location;
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::limits::{
-    MAX_HEADER_VALUE_BYTES, MAX_REDIRECTS, MAX_REQUESTS_PER_COMPILE,
+    MAX_DATA_REFS_PER_ENTRY, MAX_HEADER_VALUE_BYTES, MAX_REDIRECTS, MAX_REQUESTS_PER_COMPILE,
     MAX_RESPONSE_BODY_BYTES_PER_COMPILE, MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES,
     MAX_URL_BYTES,
 };
@@ -153,6 +163,9 @@ pub enum TransportFailure {
     /// The sender refused the origin before any lookup: the origin is not in the allow
     /// list of the sender ([`NetworkPolicy::check_allow_list`]).
     OriginRefused,
+    /// The sender refused the method before any lookup: the method grant of the sender
+    /// does not allow it ([`NetworkPolicy::check_method`]).
+    MethodRefused,
     /// The body is longer than 10 MiB.
     BodyTooLarge,
     /// The status line and the headers are longer than 16 KiB.
@@ -177,6 +190,7 @@ impl TransportFailure {
             TransportFailure::HeadersTooLarge => "the response headers exceed 16384 bytes",
             TransportFailure::AddressRefused => ADDRESS_REFUSED.reason(),
             TransportFailure::OriginRefused => SENDER_REFUSED.reason(),
+            TransportFailure::MethodRefused => SENDER_METHOD_REFUSED.reason(),
         }
     }
 }
@@ -382,9 +396,22 @@ impl StepCtx {
         }
     }
 
+    /// The network policy of the compile, for the checks that read the declarations only.
+    pub(crate) fn policy(&self) -> &NetworkPolicy {
+        &self.policy
+    }
+
     /// The outcome of a compile that ended with `pending` data. A response that the
     /// compile did not use fails, so a host cannot give a value for a request that the
     /// core did not derive.
+    ///
+    /// The effect requests (the methods of [`Method::is_effect`]) are a sub-level: when
+    /// the compile needs any other request, the outcome holds those only, in derive order,
+    /// and the effect requests stay pending. Else it holds the effect requests in derive
+    /// order. So the host sends an effect request only in a round with no other request,
+    /// and a failed answer of an earlier round fails the compile before the effect request
+    /// goes out. Each round still needs at least one new request, so the round bound of a
+    /// compile stays `MAX_REQUESTS_PER_COMPILE` plus one.
     pub(crate) fn finish(self, pending: bool) -> Result<Outcome, MdsError> {
         if self.responses.keys().any(|id| !self.consumed.contains(id)) {
             return Err(MdsError::invalid_options(
@@ -393,7 +420,17 @@ impl StepCtx {
         }
         match (pending, self.needed.is_empty()) {
             (false, true) => Ok(Outcome::Done(self.remote)),
-            (true, false) => Ok(Outcome::Need(self.needed.into_values().collect())),
+            (true, false) => {
+                let (effects, others): (Vec<Request>, Vec<Request>) = self
+                    .needed
+                    .into_values()
+                    .partition(|request| request.method().is_effect());
+                Ok(Outcome::Need(if others.is_empty() {
+                    effects
+                } else {
+                    others
+                }))
+            }
             // Pending data with no request, or a request with no pending entry.
             _ => Err(MdsError::internal()),
         }
@@ -546,19 +583,21 @@ fn bind_with_engine(
     bound
 }
 
-/// Refuse a URL entry of `node` that has a secret header when the entry is not in the
-/// module that the compile starts from. Every compile runs this on every URL entry,
-/// replayed or not, so replay cannot lift the rule.
-pub(crate) fn check_secret_module(
+/// The rules of a URL entry of `node` when the entry is not in the module that the
+/// compile starts from. Every compile runs this on every URL entry, replayed or not, so
+/// replay cannot lift a rule. A secret header fails with `mds::data` first. Then an
+/// effect method fails with `mds::network_denied` at the method check: only the entry
+/// module can send a request that a server can act on.
+pub(crate) fn check_entry_module_rules(
     node: Node<'_>,
     template: &RequestTemplate,
     entry_module: bool,
+    mem: &mut MemBudget,
 ) -> Result<(), MdsError> {
-    let has_secret = template
-        .headers
-        .iter()
-        .any(|header| matches!(header.value, HeaderSource::Secret { .. }));
-    if has_secret && !entry_module {
+    if entry_module {
+        return Ok(());
+    }
+    if template.sends_secret() {
         return Err(MdsError::data(
             node.module,
             Some(&node.entry.name),
@@ -566,6 +605,72 @@ pub(crate) fn check_secret_module(
             "a secret header is allowed in the entry module only",
             None,
         ));
+    }
+    if template.method.is_effect() {
+        let literal = literal_origin(&template.url, mem)?;
+        mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
+        return Err(
+            request_label(node, template, &literal).refused(EFFECT_OUTSIDE_ENTRY_MODULE, None)
+        );
+    }
+    Ok(())
+}
+
+/// The strict origin rule of the URL entry of `node` in `graph`. With the strict origin
+/// option of `policy`, a request with a secret header or an effect method fails with
+/// `mds::network_denied` at the reference origin check when a reference root is a value
+/// of the runtime layer (a replayed entry too) or a URL entry whose literal origin is
+/// not the literal origin of this entry. A frontmatter value and local data pass. Only
+/// direct references count. The rule reads the declarations and the runtime layer only,
+/// so a step compile runs it on every URL entry, replayed or not, before any read or
+/// send.
+pub(crate) fn check_reference_origins(
+    node: Node<'_>,
+    template: &RequestTemplate,
+    graph: &Graph<'_>,
+    runtime: &VarLayer,
+    policy: &NetworkPolicy,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if !policy.strict_origins() || !(template.sends_secret() || template.method.is_effect()) {
+        return Ok(());
+    }
+    // The declaration parser keeps at most this many references.
+    if template.refs.len() > MAX_DATA_REFS_PER_ENTRY {
+        return Err(MdsError::internal());
+    }
+    let mark = mem.mark();
+    let checked = reference_origins(node, template, graph, runtime, mem);
+    mem.release_to(mark);
+    checked
+}
+
+/// The body of [`check_reference_origins`], with its temporary bytes released by the
+/// caller.
+fn reference_origins(
+    node: Node<'_>,
+    template: &RequestTemplate,
+    graph: &Graph<'_>,
+    runtime: &VarLayer,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    let literal = literal_origin(&template.url, mem)?;
+    for path in &template.refs {
+        let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+        let refused = runtime.value(root).is_some()
+            || match graph.nodes().find(|other| other.entry.name == root) {
+                Some(other) => match &other.entry.source {
+                    Source::Url(other) => literal_origin(&other.url, mem)? != literal,
+                    Source::File(_) => false,
+                },
+                None => false,
+            };
+        if refused {
+            mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
+            return Err(
+                request_label(node, template, &literal).refused(REFERENCE_ORIGIN_REFUSED, None)
+            );
+        }
     }
     Ok(())
 }
@@ -580,7 +685,7 @@ fn derive(
 ) -> Result<Bound, MdsError> {
     let module = node.module;
     let entry = node.entry.name.as_str();
-    check_secret_module(node, template, scope.entry_module)?;
+    check_entry_module_rules(node, template, scope.entry_module, mem)?;
     if let Some(header) = template
         .headers
         .iter()
@@ -597,9 +702,9 @@ fn derive(
     let literal = literal_origin(&template.url, mem)?;
     mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
     let label = request_label(node, template, &literal);
-    let method = ctx
-        .policy
-        .check_method(template.method)
+    let method = template.method;
+    ctx.policy
+        .check_method(method)
         .map_err(|refusal| label.refused(refusal, None))?;
     let blocked = template.refs.iter().any(|path| {
         let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
@@ -631,8 +736,29 @@ fn derive(
     ctx.policy
         .check_origin(&literal, scope.entry_module)
         .map_err(|refusal| label.refused(refusal, None))?;
-    let headers = request_headers(template, scope, &label, &ctx.policy, mem)?;
-    let first = new_request(method, url, template.accept, headers, ctx, mem, &label)?;
+    let mut headers = request_headers(template, scope, &label, &ctx.policy, mem)?;
+    let body = match &template.body {
+        Some(body) => {
+            let field = FieldLabel {
+                module,
+                entry,
+                field: "body",
+            };
+            let bytes =
+                encode::request_body(body, field, mem, &mut |path| reference(scope, field, path))?;
+            add_content_type(&mut headers, body, mem)?;
+            Some(bytes)
+        }
+        None => None,
+    };
+    let parts = RequestParts {
+        method,
+        url,
+        accept: template.accept,
+        headers,
+        body,
+    };
+    let first = new_request(parts, ctx, mem, &label)?;
     let shape = Shape {
         accept: template.accept,
         envelope: template.envelope,
@@ -691,6 +817,30 @@ fn request_headers(
     Ok(headers)
 }
 
+/// Add the `content-type` of `body` when the declaration names none: JSON for a mapping
+/// body and UTF-8 text for a string body. The header is a text header of the identity,
+/// so every sender sends the same header and none adds its own.
+fn add_content_type(
+    headers: &mut Vec<RequestHeader>,
+    body: &BodyTemplate,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if headers
+        .iter()
+        .any(|header| header.name().eq_ignore_ascii_case("content-type"))
+    {
+        return Ok(());
+    }
+    let value = match body {
+        BodyTemplate::Json(_) => "application/json",
+        BodyTemplate::Text(_) => "text/plain; charset=utf-8",
+    };
+    let header = RequestHeader::new("content-type".to_owned(), HeaderValue::Text(value.into()));
+    mem.charge(Part::Temp, header_bytes(&header))?;
+    headers.push(header);
+    Ok(())
+}
+
 /// The value form of a URL entry: the body format and the envelope flag.
 #[derive(Clone, Copy)]
 struct Shape {
@@ -723,6 +873,10 @@ fn reference<'s>(
 /// `MAX_REDIRECTS` hops. Each hop is a new request with its own ID and checks. With the
 /// envelope, the final answer binds as `{status, headers, body}` for any status from
 /// 200 to 599; without it, a status that is not 2xx fails.
+///
+/// An effect request follows no redirect: the server already acted on it, so the core
+/// never starts a second request for it. Its redirect answer binds as the envelope, or
+/// fails as a status that is not 2xx.
 fn follow(
     mut request: Request,
     shape: Shape,
@@ -762,6 +916,9 @@ fn follow(
             Response::Failed(TransportFailure::OriginRefused) => {
                 return Err(label.refused(SENDER_REFUSED, None));
             }
+            Response::Failed(TransportFailure::MethodRefused) => {
+                return Err(label.refused(SENDER_METHOD_REFUSED, None));
+            }
             Response::Failed(failure) => return Err(label.network(failure.kind())),
             Response::Http {
                 status,
@@ -780,7 +937,7 @@ fn follow(
             return Err(label.network(TransportFailure::BodyTooLarge.kind()));
         }
         let bound = match status {
-            301 | 302 | 303 | 307 | 308 => {
+            301 | 302 | 303 | 307 | 308 if !request.method().is_effect() => {
                 let next = redirect(&request, shape.accept, headers, hop, &label, ctx, mem)?;
                 let origin = next.url().origin();
                 mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;
@@ -894,31 +1051,28 @@ fn redirect(
             kept.push(header.clone());
         }
     }
-    new_request(request.method(), next, accept, kept, ctx, mem, label)
+    // Only a GET or HEAD request follows a redirect, and neither has a body.
+    let parts = RequestParts {
+        method: request.method(),
+        url: next,
+        accept,
+        headers: kept,
+        body: None,
+    };
+    new_request(parts, ctx, mem, label)
 }
 
 /// Build a request after a charge of the bound of its identity text.
 fn new_request(
-    method: Method,
-    url: CheckedUrl,
-    accept: Accept,
-    headers: Vec<RequestHeader>,
+    parts: RequestParts,
     ctx: &StepCtx,
     mem: &mut MemBudget,
     label: &RequestLabel<'_>,
 ) -> Result<Request, MdsError> {
-    mem.charge(Part::Temp, identity_bytes(&url, &headers))?;
+    mem.charge(Part::Temp, identity_bytes(&parts.url, &parts.headers))?;
     mem.charge(Part::Temp, Some(label.template.len()))?;
-    Request::new(
-        method,
-        label.template,
-        url,
-        accept,
-        headers,
-        &ctx.key,
-        &ctx.policy,
-    )
-    .map_err(|refusal| label.refused(refusal, None))
+    Request::new(parts, label.template, &ctx.key, &ctx.policy)
+        .map_err(|refusal| label.refused(refusal, None))
 }
 
 /// Bind `value` for the entry of `node`: keep it for each request ID of the chain and
@@ -1017,8 +1171,9 @@ fn response_check() -> Refusal {
 }
 
 /// The origin of the literal URL of a template: the declaration parser keeps the
-/// authority literal, so a failure here is an internal error.
-fn literal_origin(template: &str, mem: &mut MemBudget) -> Result<Origin, MdsError> {
+/// authority literal, so a failure here is an internal error. The lint facts read the
+/// origin of each URL entry with it too.
+pub(crate) fn literal_origin(template: &str, mem: &mut MemBudget) -> Result<Origin, MdsError> {
     let scheme = if template.starts_with("https://") {
         "https://".len()
     } else if template.starts_with("http://") {
@@ -1068,6 +1223,7 @@ fn retained_bytes(request: &Request) -> Option<usize> {
         .checked_add(url.path().len())?
         .checked_add(request.template().len())?
         .checked_add(url.query().map_or(0, str::len))?
+        .checked_add(request.body().map_or(0, <[u8]>::len))?
         .checked_add(2 * size_of::<(RequestId, Request, usize)>())?;
     for header in request.headers() {
         bytes = bytes.checked_add(header_bytes(header)?)?;

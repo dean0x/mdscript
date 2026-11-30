@@ -4,8 +4,9 @@ use std::mem::size_of;
 
 use serde_yaml_ng::{Mapping, Value};
 
-use super::encode::{check_header_value, EncodeRefusal};
+use super::encode::{check_header_value, EncodeRefusal, MAX_EXACT_INTEGER, MAX_EXACT_INTEGER_U64};
 use super::refs::{pieces, references, Piece};
+use super::request::Method;
 use super::url::{self, UrlError};
 use super::{Accept, DataLabel};
 use crate::error::data_location;
@@ -43,19 +44,56 @@ pub(crate) enum Source {
 pub(crate) struct RequestTemplate {
     /// The URL as declared, with its `{{…}}` text.
     pub(crate) url: String,
-    pub(crate) method: DeclaredMethod,
+    /// GET when the map does not name a method.
+    pub(crate) method: Method,
     /// `json` when the declaration does not name a format.
     pub(crate) accept: Accept,
     /// Bind the status, the headers and the body of the response, not the body only.
     pub(crate) envelope: bool,
     /// In declaration order.
     pub(crate) headers: Vec<HeaderTemplate>,
-    /// The body is parsed for its references only. The body encoder comes later.
-    pub(crate) has_body: bool,
+    /// Only an effect method can have a body.
+    pub(crate) body: Option<BodyTemplate>,
     /// The paths that the declaration references, in URL, header, then body order:
     /// at most `MAX_DATA_REFS_PER_ENTRY`.
     pub(crate) refs: Vec<String>,
 }
+
+impl RequestTemplate {
+    /// A header of the request takes its value from a host secret.
+    pub(crate) fn sends_secret(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|header| matches!(header.value, HeaderSource::Secret { .. }))
+    }
+}
+
+/// The body of a request as declared. The encoder (`encode::request_body`) makes its
+/// bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BodyTemplate {
+    /// A string body: literal text, with no reference.
+    Text(String),
+    /// A mapping body, sent as one JSON value.
+    Json(BodyNode),
+}
+
+/// One value of a mapping body.
+#[derive(Debug, PartialEq)]
+pub(crate) enum BodyNode {
+    /// The entries in declaration order. A key is literal text, never a reference.
+    Map(Vec<(String, BodyNode)>),
+    List(Vec<BodyNode>),
+    /// Text with `{{…}}` references.
+    Text(String),
+    Bool(bool),
+    /// A finite number. An integer has an absolute value of at most 2^53.
+    Number(f64),
+    Null,
+}
+
+// The parser keeps finite numbers only, so the number compare is an equivalence.
+impl Eq for BodyNode {}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HeaderTemplate {
@@ -79,33 +117,6 @@ impl HeaderSource {
             Self::Text(text) => references(text).next().is_none(),
             Self::Secret { .. } => false,
         }
-    }
-}
-
-/// The method of a request map. GET when the map does not name one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeclaredMethod {
-    Get,
-    Head,
-    Post,
-    Put,
-    Patch,
-    Delete,
-    Options,
-}
-
-impl DeclaredMethod {
-    fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "GET" => Self::Get,
-            "HEAD" => Self::Head,
-            "POST" => Self::Post,
-            "PUT" => Self::Put,
-            "PATCH" => Self::Patch,
-            "DELETE" => Self::Delete,
-            "OPTIONS" => Self::Options,
-            _ => return None,
-        })
     }
 }
 
@@ -302,11 +313,11 @@ impl DataLabel<'_> {
                 self.parse_url(url, UrlForm::Text, &mut refs, mem)?;
                 RequestTemplate {
                     url: owned(url, mem)?,
-                    method: DeclaredMethod::Get,
+                    method: Method::Get,
                     accept: Accept::Json,
                     envelope: false,
                     headers: Vec::new(),
-                    has_body: false,
+                    body: None,
                     refs,
                 }
             }
@@ -341,7 +352,7 @@ impl DataLabel<'_> {
         };
         let mut refs = Vec::new();
         self.parse_url(url, UrlForm::Map, &mut refs, mem)?;
-        let mut method = DeclaredMethod::Get;
+        let mut method = Method::Get;
         let mut accept = Accept::Json;
         let mut envelope = false;
         for (key, value) in fields {
@@ -350,7 +361,7 @@ impl DataLabel<'_> {
             };
             let reason = match (field.as_str(), value) {
                 ("url" | "headers" | "body", _) => continue,
-                ("method", Value::String(text)) => match DeclaredMethod::parse(text) {
+                ("method", Value::String(text)) => match Method::parse(text) {
                     Some(parsed) => {
                         method = parsed;
                         continue;
@@ -381,12 +392,16 @@ impl DataLabel<'_> {
             Some(headers) => self.parse_headers(headers, &mut refs, mem)?,
             None => Vec::new(),
         };
-        let has_body = match fields.get("body") {
+        let body = match fields.get("body") {
             Some(body) => {
                 self.check_quote(body, Some("body"))?;
-                match body {
-                    Value::Mapping(_) => self.parse_body_tree(body, 0, &mut refs, mem)?,
-                    Value::String(s) if references(s).next().is_none() => (),
+                Some(match body {
+                    Value::Mapping(_) => {
+                        BodyTemplate::Json(self.parse_body_tree(body, 0, &mut refs, mem)?)
+                    }
+                    Value::String(s) if references(s).next().is_none() => {
+                        BodyTemplate::Text(owned(s, mem)?)
+                    }
                     Value::String(_) => {
                         return Err(
                             self.error(Some("body"), "a string body cannot contain references")
@@ -397,15 +412,14 @@ impl DataLabel<'_> {
                             self.error(Some("body"), "expected a mapping or a literal string")
                         )
                     }
-                }
-                true
+                })
             }
-            None => false,
+            None => None,
         };
-        if has_body && matches!(method, DeclaredMethod::Get | DeclaredMethod::Head) {
+        if body.is_some() && !method.is_effect() {
             return Err(self.error(Some("body"), "a GET or HEAD request cannot have a body"));
         }
-        if method == DeclaredMethod::Head && !envelope {
+        if method == Method::Head && !envelope {
             // A HEAD response has no body, so its data is in the envelope only.
             return Err(self.error(Some("envelope"), "a HEAD request requires `envelope: true`"));
         }
@@ -415,7 +429,7 @@ impl DataLabel<'_> {
             accept,
             envelope,
             headers,
-            has_body,
+            body,
             refs,
         })
     }
@@ -564,37 +578,77 @@ impl DataLabel<'_> {
         Ok(kept)
     }
 
+    /// The tree of a mapping body. Each node is charged before it is kept, and the walk
+    /// is bounded by `MAX_VALUE_DEPTH`.
     fn parse_body_tree(
         self,
         value: &Value,
         depth: usize,
         refs: &mut Vec<String>,
         mem: &mut MemBudget,
-    ) -> Result<(), MdsError> {
+    ) -> Result<BodyNode, MdsError> {
         let field = Some("body");
         if depth > MAX_VALUE_DEPTH {
             return Err(self.error(field, "body exceeds the maximum value depth"));
         }
         self.check_quote(value, field)?;
-        match value {
+        Ok(match value {
             Value::Mapping(map) => {
+                mem.charge(
+                    Part::Temp,
+                    map.len().checked_mul(size_of::<(String, BodyNode)>()),
+                )?;
+                let mut entries = Vec::with_capacity(map.len());
                 for (key, value) in map {
-                    if !matches!(key, Value::String(_)) {
+                    let Value::String(key) = key else {
                         return Err(self.error(field, "body map keys must be strings"));
+                    };
+                    if key.contains("{{") {
+                        return Err(self.error(field, "a body key cannot contain `{{`"));
                     }
-                    self.parse_body_tree(value, depth + 1, refs, mem)?;
+                    let node = self.parse_body_tree(value, depth + 1, refs, mem)?;
+                    entries.push((owned(key, mem)?, node));
                 }
+                BodyNode::Map(entries)
             }
             Value::Sequence(items) => {
+                mem.charge(Part::Temp, items.len().checked_mul(size_of::<BodyNode>()))?;
+                let mut nodes = Vec::with_capacity(items.len());
                 for item in items {
-                    self.parse_body_tree(item, depth + 1, refs, mem)?;
+                    nodes.push(self.parse_body_tree(item, depth + 1, refs, mem)?);
                 }
+                BodyNode::List(nodes)
             }
-            Value::String(s) => self.add_refs(s, "body", refs, mem)?,
+            Value::String(s) => {
+                self.add_refs(s, "body", refs, mem)?;
+                BodyNode::Text(owned(s, mem)?)
+            }
+            Value::Number(number) => BodyNode::Number(self.body_number(number)?),
+            Value::Bool(flag) => BodyNode::Bool(*flag),
+            Value::Null => BodyNode::Null,
             Value::Tagged(_) => return Err(self.error(field, "body cannot contain YAML tags")),
-            Value::Null | Value::Bool(_) | Value::Number(_) => (),
-        }
-        Ok(())
+        })
+    }
+
+    /// A body number as an `f64` with no loss: a finite number, and an integer with an
+    /// absolute value of at most 2^53. Every `f64` past 2^53 is an integer, so a float
+    /// literal past 2^53 fails with the integer rule too.
+    fn body_number(self, number: &serde_yaml_ng::Number) -> Result<f64, MdsError> {
+        const INTEGER: &str = "an integer in a body can have an absolute value of at most 2^53";
+        let exact = if let Some(integer) = number.as_i64() {
+            (integer.unsigned_abs() <= MAX_EXACT_INTEGER_U64).then_some(integer as f64)
+        } else if let Some(integer) = number.as_u64() {
+            (integer <= MAX_EXACT_INTEGER_U64).then_some(integer as f64)
+        } else {
+            match number.as_f64() {
+                Some(float) if !float.is_finite() => {
+                    return Err(self.error(Some("body"), "a number in a body must be finite"))
+                }
+                Some(float) => (float.abs() <= MAX_EXACT_INTEGER).then_some(float),
+                None => None,
+            }
+        };
+        exact.ok_or_else(|| self.error(Some("body"), INTEGER))
     }
 
     fn add_refs(

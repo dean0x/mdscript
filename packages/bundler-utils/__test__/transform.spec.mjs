@@ -160,7 +160,7 @@ describe('createMdsTransformer', () => {
   test('network forwarded to compileFile with vars', async () => {
     const mds = createMockMds();
     const network = { allow: ['http://127.0.0.1:9'], allowImports: true };
-    const transformer = createMdsTransformer(mds, { vars: { name: 'Alice' }, network });
+    const transformer = createMdsTransformer(mds, { vars: { name: 'Alice' }, network }, 'once');
 
     await transformer.transform('/file.mds');
 
@@ -171,7 +171,7 @@ describe('createMdsTransformer', () => {
   test('network forwarded to compileFile with no vars', async () => {
     const mds = createMockMds();
     const network = { allow: ['http://127.0.0.1:9'] };
-    const transformer = createMdsTransformer(mds, { network });
+    const transformer = createMdsTransformer(mds, { network }, 'once');
 
     await transformer.transform('/file.mds');
 
@@ -180,7 +180,7 @@ describe('createMdsTransformer', () => {
 
   test('a network value other than undefined goes to compileFile, which checks it', async () => {
     const mds = createMockMds();
-    const transformer = createMdsTransformer(mds, { network: null });
+    const transformer = createMdsTransformer(mds, { network: null }, 'once');
 
     await transformer.transform('/file.mds');
 
@@ -335,6 +335,147 @@ describe('createMdsTransformer', () => {
     // Second call — must retry init, not re-use the rejected promise
     await transformer.transform('/file.mds');
     assert.equal(callCount, 2, 'init should have been called twice (once for each attempt)');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The build mode (#405): one network session for each repeated-build transformer
+// ---------------------------------------------------------------------------
+describe('createMdsTransformer — the build mode', () => {
+  /**
+   * A mock MdsApi with a createNetSession that counts its calls. Each call gives a new
+   * session object, or `null` when `absent`.
+   */
+  function sessionMds({ absent = false } = {}) {
+    let sessions = 0;
+    const mds = createMockMds({
+      createNetSession() {
+        sessions += 1;
+        return absent ? null : { session: sessions };
+      },
+    });
+    return { mds, sessions: () => sessions };
+  }
+
+  test('a repeated build gives one network session to each compile, and the network option as given', async () => {
+    const { mds, sessions } = sessionMds();
+    const network = { allow: ['http://127.0.0.1:9'], allowMethods: ['POST'] };
+    const transformer = createMdsTransformer(mds, { vars: { v: 1 }, network }, 'repeated');
+
+    await transformer.transform('/a.mds');
+    await Promise.all([transformer.transform('/b.mds'), transformer.transform('/c.mds')]);
+
+    assert.equal(sessions(), 1, 'one session for the transformer');
+    const [first, ...rest] = mds.compileFileCalls.map((call) => call.options);
+    assert.deepEqual(first, { vars: { v: 1 }, network, session: { session: 1 } });
+    for (const options of rest) assert.equal(options.session, first.session, 'each compile gets the same session');
+    for (const options of [first, ...rest]) assert.equal(options.network, network, 'the grant goes to compileFile as given');
+  });
+
+  test('a one-time build gives no session; control: the same options in a repeated build give one', async () => {
+    const network = { allow: ['http://127.0.0.1:9'], allowMethods: ['POST'] };
+    const once = sessionMds();
+    await createMdsTransformer(once.mds, { network }, 'once').transform('/a.mds');
+    assert.equal(once.sessions(), 0, 'a one-time build makes no session');
+    assert.deepEqual(once.mds.compileFileCalls[0].options, { network });
+
+    const repeated = sessionMds();
+    await createMdsTransformer(repeated.mds, { network }, 'repeated').transform('/a.mds');
+    assert.equal(repeated.sessions(), 1, 'control: a repeated build makes one');
+  });
+
+  test('a repeated build with no network option makes no session; control: with one it makes one', async () => {
+    for (const options of [undefined, {}, { vars: { v: 1 } }]) {
+      const label = JSON.stringify(options) ?? 'no options';
+      const { mds, sessions } = sessionMds();
+      await createMdsTransformer(mds, options, 'repeated').transform('/a.mds');
+      assert.equal(sessions(), 0, label);
+      assert.equal(mds.compileFileCalls[0].options?.session, undefined, label);
+    }
+    const { mds, sessions } = sessionMds();
+    await createMdsTransformer(mds, { vars: { v: 1 }, network: { allow: ['http://127.0.0.1:9'] } }, 'repeated').transform('/a.mds');
+    assert.equal(sessions(), 1, 'control: a network option makes one session');
+  });
+
+  test('a repeated build with a null network option makes no session; control: a network option makes one', async () => {
+    const { mds, sessions } = sessionMds();
+    await createMdsTransformer(mds, { network: null }, 'repeated').transform('/a.mds');
+    assert.equal(sessions(), 0, 'a null network option makes no session');
+    assert.deepEqual(mds.compileFileCalls[0].options, { network: null }, 'the null network option goes to compileFile as given');
+
+    const control = sessionMds();
+    await createMdsTransformer(control.mds, { network: { allow: ['http://127.0.0.1:9'] } }, 'repeated').transform('/a.mds');
+    assert.equal(control.sessions(), 1, 'control: a network option makes one session');
+  });
+
+  test('a repeated build with a null network option compiles on real @mdscript/mds; control: a network option makes one session', async () => {
+    const real = await import('../../mds/dist/node.js');
+    let made = 0;
+    const counted = { ...real, createNetSession() { made += 1; return real.createNetSession(); } };
+    const dir = mkdtempSync(join(tmpdir(), 'mds-null-network-'));
+    try {
+      const file = join(dir, 'a.mds');
+      writeFileSync(file, 'Hello null network\n');
+
+      const result = await createMdsTransformer(counted, { network: null }, 'repeated').transform(file);
+      assert.equal(made, 0, 'a null network option makes no session');
+      assert.ok(result.code.includes('Hello null network'), 'the compile has the template text');
+
+      const control = await createMdsTransformer(counted, { network: { allow: ['http://127.0.0.1:9'] } }, 'repeated').transform(file);
+      assert.equal(made, 1, 'control: a network option makes one session');
+      assert.ok(control.code.includes('Hello null network'), 'control: the compile has the template text');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a mode other than once counts as a repeated build', async () => {
+    const network = { allow: ['http://127.0.0.1:9'] };
+    for (const mode of [undefined, null, 'watch', 'ONCE']) {
+      const { mds, sessions } = sessionMds();
+      await createMdsTransformer(mds, { network }, mode).transform('/a.mds');
+      assert.equal(sessions(), 1, `mode ${String(mode)}`);
+      assert.deepEqual(mds.compileFileCalls[0].options.session, { session: 1 }, `mode ${String(mode)}`);
+    }
+  });
+
+  test('a repeated build with no session value fails with no compile; control: a session value compiles', async () => {
+    const network = { allow: ['http://127.0.0.1:9'] };
+    const { mds } = sessionMds({ absent: true });
+    await assert.rejects(
+      createMdsTransformer(mds, { network }, 'repeated').transform('/a.mds'),
+      { message: '@mdscript/mds gave no network session: check that the installed version is compatible' },
+    );
+    assert.equal(mds.compileFileCalls.length, 0, 'no compile without a session');
+
+    const { mds: withSession } = sessionMds();
+    await createMdsTransformer(withSession, { network }, 'repeated').transform('/a.mds');
+    assert.equal(withSession.compileFileCalls.length, 1, 'control: a session value compiles');
+  });
+
+  test('with no createNetSession, a repeated build with a network option fails with no compile', async () => {
+    const network = { allow: ['http://127.0.0.1:9'] };
+    // The mock of an older @mdscript/mds: it has no createNetSession.
+    const old = createMockMds();
+    assert.equal('createNetSession' in old, false, 'the mock has no createNetSession');
+    for (const mode of ['repeated', undefined]) {
+      await assert.rejects(
+        createMdsTransformer(old, { network }, mode).transform('/a.mds'),
+        { message: '@mdscript/mds gave no network session: check that the installed version is compatible' },
+        `mode ${String(mode)}`,
+      );
+    }
+    assert.equal(old.compileFileCalls.length, 0, 'no compile without a session');
+
+    // Control: a one-time build and a repeated build with no network option compile.
+    await createMdsTransformer(old, { network }, 'once').transform('/a.mds');
+    await createMdsTransformer(old, { vars: { v: 1 } }, 'repeated').transform('/b.mds');
+    await createMdsTransformer(old).transform('/c.mds');
+    assert.deepEqual(
+      old.compileFileCalls.map((call) => call.options),
+      [{ network }, { vars: { v: 1 } }, undefined],
+      'control: the other builds compile with no session',
+    );
   });
 });
 

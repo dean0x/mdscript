@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mds::{
-    AllowItem, CompileOptions, FetchContext, FetchState, MdsError, NetworkPolicy, Request,
+    AllowItem, CompileOptions, FetchContext, FetchState, MdsError, Method, NetworkPolicy, Request,
     Response, RunKey, Step, TransportFailure, VirtualFs,
 };
 use mds_fetch::Lookup;
@@ -30,6 +30,12 @@ pub fn policy(items: &[&str]) -> Arc<NetworkPolicy> {
         .map(|item| AllowItem::parse(item).unwrap())
         .collect();
     Arc::new(NetworkPolicy::new(items).unwrap())
+}
+
+/// A policy that allows `items` and the effect methods `methods`.
+pub fn effect_policy(items: &[&str], methods: &[Method]) -> Arc<NetworkPolicy> {
+    let policy = Arc::unwrap_or_clone(policy(items));
+    Arc::new(policy.with_methods(methods.to_vec()).unwrap())
 }
 
 /// The source of one entry `item` with the request map `fields`.
@@ -144,6 +150,16 @@ impl Server {
         Self::start_with(move |stream, stop| serve_plain(stream, &reply, stop))
     }
 
+    /// A plain HTTP listener that also reads the body of each request. It keeps the head
+    /// and then the body as text.
+    pub fn start_with_bodies(reply: Reply) -> Self {
+        Self::start_with(move |mut stream, stop| {
+            let (head, body) = read_request(&mut stream).ok()?;
+            reply_on(&mut stream, &reply, stop);
+            Some(format!("{head}{}", String::from_utf8_lossy(&body)))
+        })
+    }
+
     /// A listener that runs `serve` on each connection and keeps the head it gives.
     pub fn start_with<F>(serve: F) -> Self
     where
@@ -211,6 +227,21 @@ pub fn read_head(stream: &mut impl Read) -> io::Result<String> {
         head.push(byte[0]);
     }
     Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// Read a request head and then its body: the `Content-Length` bytes, at most
+/// [`MAX_HEAD`]. A request with no length has no body.
+pub fn read_request(stream: &mut impl Read) -> io::Result<(String, Vec<u8>)> {
+    let head = read_head(stream)?;
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length.min(MAX_HEAD)];
+    stream.read_exact(&mut body)?;
+    Ok((head, body))
 }
 
 /// Give `reply` on `stream` after its head. A stalled or silent reply holds the

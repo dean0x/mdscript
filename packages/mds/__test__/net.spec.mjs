@@ -1,8 +1,8 @@
 /**
  * The network option of `@mdscript/mds`: `compileAsync`, `compileStep`, `compileFile`
  * with `network`, and the request objects, on both entries and both backends.
- * Tests: TP-84, TP-89, TP-93, TP-94, TP-96, TP-99, TP-116, TP-118, TP-119, TP-121 and
- * TP-130 (JS parts).
+ * Tests: TP-84, TP-89, TP-93, TP-94, TP-96, TP-99, TP-101, TP-102, TP-104 (the strict
+ * part), TP-116, TP-118, TP-119, TP-121, TP-130 and TP-142 (JS parts).
  *
  * The Node entry runs the native backend in this process. The WASM backend runs in
  * this process through `createWasmBackend` (the Node sender) and the browser entry
@@ -467,18 +467,18 @@ test('TP-99 (JS part): a narrower allow list refuses with no connection, and an 
       assert.ok(err.message.endsWith('allow-list: the origin is not in the allow list'), name);
     }
     const typo = { allow: [server.origin], allowImport: true };
-    const message =
-      'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets';
+    const unknown = 'invalid options: network: unknown option key "allowImport"; recognised keys are:';
+    const effectKeys = 'allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins';
     for (const fn of [
       () => node.compileAsync(source, { network: typo }),
       () => browser.compileAsync(source, { network: typo }),
       () => node.compileFile('/nonexistent.mds', { network: typo }),
     ]) {
-      assert.equal(thrown(fn).message, message);
+      assert.equal(thrown(fn).message, `${unknown} allow, allowImports, secrets, ${effectKeys}`);
     }
     for (const [name, compileStep] of STEP_SURFACES) {
       const err = thrown(() => compileStep(source, { network: { ...typo, runKey: RUN_KEY } }));
-      assert.equal(err.message, `${message}, runKey`, name);
+      assert.equal(err.message, `${unknown} allow, allowImports, secrets, runKey, ${effectKeys}`, name);
     }
     assert.equal(server.connections(), 0);
     // Control: the wider grant sends once on each surface.
@@ -691,7 +691,7 @@ test('TP-119 (JS part): denied and timeout errors match the core on both backend
     const options = { network: { ...network, runKey: RUN_KEY } };
     const need = browser.compileStep(source, options);
     assert.equal(need.kind, 'need');
-    const core = { checkNetwork: (n, u, a) => wasm.checkNetwork(n, u, a), limits: readWasmNetLimits(wasm.netLimits()) };
+    const core = { checkNetwork: (n, u, a, m) => wasm.checkNetwork(n, u, a, m), limits: readWasmNetLimits(wasm.netLimits()) };
     for (const kind of ['node', 'fetch']) {
       const answer = await sendRequest(need.requests[0], network, now() + 300, 1000, { core, kind });
       assert.deepEqual(answer, { failed: 'timeout' }, kind);
@@ -769,5 +769,151 @@ test('TP-130: compileFile, compileAsync and compileStep throw a bad network opti
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// TP-101, TP-102, TP-104 and TP-142: effect methods on both backends
+// ---------------------------------------------------------------------------
+
+/** One POST entry `a` at `url` with a JSON body that holds the runtime value `v`. */
+const postEntry = (url) => `---\ndata:\n  a:\n    url: "${url}"\n    method: POST\n    body: {v: '{{v}}'}\n---\n{{a.n}}\n`;
+
+/** A body marker that a test plants through `vars`. */
+const BODY_MARKER = 'planted-js-body-marker';
+
+/**
+ * An HTTP listener on 127.0.0.1:0 that reads the body of each request and keeps its
+ * method, path, content type and body as UTF-8 text. `handle(req, res)` answers.
+ */
+async function listenBodies(handle = (_req, res) => reply(res)) {
+  const requests = [];
+  const decoder = new TextDecoder('utf-8');
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const contentType = req.headers['content-type'] ?? null;
+      requests.push({ method: req.method, url: req.url, contentType, body: decoder.decode(Buffer.concat(chunks)) });
+      handle(req, res);
+    });
+  });
+  return start(server, { requests });
+}
+
+test('TP-101 (JS part): a POST entry needs allowMethods; with it each surface sends one POST with its body, and a reset is not sent again', async () => {
+  const server = await listenBodies((req, res) => (req.url === '/reset' ? req.socket.destroy() : reply(res)));
+  try {
+    const vars = { v: 'abc' };
+    const source = postEntry(`${server.origin}/a`);
+    for (const [name, compileAsync] of ASYNC_SURFACES) {
+      const err = await rejection(compileAsync(source, { vars, network: { allow: [server.origin] } }));
+      assert.equal(err.code, 'mds::network_denied', name);
+      assert.ok(err.message.endsWith('method: the method is not in the method grant of the host'), name);
+    }
+    assert.equal(server.connections(), 0, 'a refused method opens no connection');
+
+    // Control: with the method grant, each surface sends one POST with the body bytes.
+    const network = { allow: [server.origin], allowMethods: ['POST'] };
+    for (const [name, compileAsync] of ASYNC_SURFACES) {
+      assert.equal((await compileAsync(source, { vars, network })).output, '1\n', name);
+    }
+    const sent = { method: 'POST', url: '/a', contentType: 'application/json', body: '{"v":"abc"}' };
+    assert.deepEqual(server.requests, Array(ASYNC_SURFACES.length).fill(sent));
+    assert.equal(server.connections(), ASYNC_SURFACES.length);
+
+    // A POST whose connection resets fails the compile and is not sent again.
+    for (const [name, compileAsync] of ASYNC_SURFACES) {
+      const before = server.connections();
+      const err = await rejection(compileAsync(postEntry(`${server.origin}/reset`), { vars, network }));
+      assert.equal(err.code, 'mds::network', name);
+      assert.equal(server.connections(), before + 1, `${name}: one connection, no retry`);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-102 (JS part): a level with a POST and a failing GET sends no POST; control: after a good GET the POST goes last', async () => {
+  const server = await listenBodies((req, res) => (req.url === '/missing' ? reply(res, '', 404) : reply(res)));
+  try {
+    const level = (getPath) =>
+      `---\ndata:\n  g:\n    url: "${server.origin}${getPath}"\n  p:\n    url: "${server.origin}/p"\n` +
+      "    method: POST\n    body: {v: '{{v}}'}\n---\n{{g.n}} {{p.n}}\n";
+    const options = { vars: { v: 'abc' }, network: { allow: [server.origin], allowMethods: ['POST'] } };
+    const seen = () => server.requests.splice(0).map(({ method, url }) => `${method} ${url}`);
+    for (const [name, compileAsync] of ASYNC_SURFACES) {
+      assert.equal((await rejection(compileAsync(level('/missing'), options))).code, 'mds::network', name);
+      assert.deepEqual(seen(), ['GET /missing'], `${name}: no POST after the failed GET`);
+      // Control: with a good GET, the POST is sent once, after the GET.
+      assert.equal((await compileAsync(level('/ok'), options)).output, '1 1\n', name);
+      assert.deepEqual(seen(), ['GET /ok', 'POST /p'], `${name}: the POST goes after the GET`);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test('TP-104 (JS part, strict): a DELETE that uses a value of another origin fails before any send; control: the same origin sends once', async () => {
+  const one = await listenBodies();
+  const two = await listenBodies();
+  try {
+    const source = (first) =>
+      `---\ndata:\n  a:\n    url: "${first.origin}/a"\n  d:\n    url: "${two.origin}/items/{{a.n}}"\n` +
+      '    method: DELETE\n---\n{{d.n}}\n';
+    const network = { allow: [one.origin, two.origin], allowMethods: ['DELETE'] };
+    const strict = { ...network, strictOrigins: true };
+    for (const [name, compileAsync] of ASYNC_SURFACES) {
+      const err = await rejection(compileAsync(source(one), { network: strict }));
+      assert.equal(err.code, 'mds::network_denied', name);
+      assert.ok(
+        err.message.endsWith('reference-origin: a secret or effect request references a value of another origin or a runtime value'),
+        name,
+      );
+    }
+    assert.equal(one.connections() + two.connections(), 0, 'the strict refusal sends nothing');
+    for (const [name, compileAsync] of ASYNC_SURFACES) {
+      // Control: without the strict option the same DELETE is sent once.
+      assert.equal((await compileAsync(source(one), { network })).output, '1\n', name);
+      // Control: with the strict option, a value of the same origin sends once.
+      assert.equal((await compileAsync(source(two), { network: strict })).output, '1\n', name);
+    }
+    const deletes = two.requests.filter((request) => request.method === 'DELETE').map((request) => request.url);
+    assert.deepEqual(deletes, Array(ASYNC_SURFACES.length * 2).fill('/items/1'));
+    assert.equal(one.connections(), ASYNC_SURFACES.length);
+  } finally {
+    await one.close();
+    await two.close();
+  }
+});
+
+test('TP-142 (JS part): a body marker is absent from the JSON, inspect and error texts of both backends; control: the body getter holds it', async () => {
+  const source = postEntry('https://a.example/a');
+  const vars = { v: BODY_MARKER };
+  const stepNetwork = { allow: ['a.example'], runKey: RUN_KEY };
+  const expected = new TextEncoder().encode(`{"v":"${BODY_MARKER}"}`);
+  for (const [name, compileStep] of STEP_SURFACES) {
+    const need = compileStep(source, { vars, network: { ...stepNetwork, allowMethods: ['POST'] } });
+    const [request] = need.requests;
+    const refused = thrown(() => compileStep(source, { vars, network: stepNetwork }));
+    const texts = [
+      JSON.stringify(need),
+      JSON.stringify(request),
+      JSON.stringify({ ...request }),
+      JSON.stringify(Object.keys(request)),
+      util.inspect(need, { depth: null }),
+      util.inspect(need, { depth: null, showHidden: true, getters: true }),
+      util.inspect(request, { showHidden: true }),
+      `${refused.message} ${refused.help ?? ''} ${refused.stack ?? ''}`,
+    ];
+    // The marker is absent, checked first, with a fixed message.
+    for (const text of texts) assert.equal(text.includes(BODY_MARKER), false, 'a sink holds no body marker');
+    const enumerated = [];
+    for (const key in request) enumerated.push(key);
+    assert.equal(enumerated.includes('body'), false, `${name}: the body is not enumerable`);
+    assert.equal(refused.code, 'mds::network_denied', name);
+    // Control: the body getter holds the marker.
+    const holds = Buffer.from(expected).equals(Buffer.from(request.body));
+    assert.equal(holds, true, `${name}: control: the body getter holds the marker`);
   }
 });

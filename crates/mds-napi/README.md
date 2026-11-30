@@ -73,6 +73,18 @@ Unknown rule names in `rules` emit a warning and lint continues — the unknown 
 
 **`files[].file` key:** `lint()` sets this to `"input.mds"` (string-source); `lintFile()` sets it to the file's path; `lintVirtual()` sets it to the caller-supplied entry key. The CLI additionally relabels stdin input as `"<stdin>"` — this asymmetry does not apply to the napi binding.
 
+### URL data entries
+
+`compileStep`, `compileFileStep`, `send`, `checkNetwork` and `netLimits` run the step API of
+URL data entries: your code sends each request. The `network` option has the keys `allow`,
+`allowImports`, `secrets`, `runKey` (the step functions only), `allowMethods` (the method grant
+of `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`), `repeatedBuild`, `allowRepeatedMethods` and
+`strictOrigins`. A host that compiles the same templates again sets `repeatedBuild` itself and
+keeps its own record of the effect requests that it sent. A `NetRequest` has a `body` getter
+that is not enumerable: the body bytes as a `Buffer`, or `null`. `send` answers a request whose
+method its own grant does not hold with the failure `method-refused`, and opens no connection.
+See [spec §4.12](../../spec.md#412-data-sources-data) "Binding hosts" for the forms and rules.
+
 See `index.d.ts` for the full typed surface.
 
 ## License

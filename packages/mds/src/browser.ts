@@ -12,9 +12,11 @@ import type {
   LintOptions,
   LintResult,
   MdsBaseBackend,
+  NetSession,
   StepResult,
 } from './types.js';
 import { initWasmBrowser, createWasmBackend } from './backend/wasm.js';
+import { makeNetSession } from './net/session.js';
 import { assertKnownKeys, getBasePathError } from './util/options.js';
 
 export * from './public-types.js';
@@ -100,6 +102,15 @@ export function compile(source: string, options?: CompileOptions): CompileResult
 export function compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
   if (options != null) assertKnownKeys(options, 'compileAsync');
   return assertReady().compileAsync(source, options);
+}
+
+/**
+ * Make a network session for the compiles of one repeated build: give it as the
+ * `session` option of each `compileAsync` call of the build. An unchanged effect
+ * request then gets its recorded answer, with no send. Needs no init().
+ */
+export function createNetSession(): NetSession {
+  return makeNetSession();
 }
 
 /**

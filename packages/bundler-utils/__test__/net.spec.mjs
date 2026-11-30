@@ -1,23 +1,25 @@
 /**
  * The bundler adapters give the `network` option of the plugin to `compileFile` (#405).
- * Tests: TP-84, TP-96 and TP-99 (bundler parts) and TP-120.
+ * Tests: TP-84, TP-96 and TP-99 (bundler parts), TP-120, and the build mode of each
+ * adapter: TP-103 (vite part), TP-136 (plugin part) and TP-137.
  *
- * Each leg runs the vite and rollup plugins and the webpack and rspack loaders on real
- * @mdscript/mds under one backend, in its own child process: the backend is chosen once
- * per process (the harness of data-deps.spec.mjs). Each listener binds 127.0.0.1:0 in
- * this process, so the child runs asynchronously: a sync spawn stops the event loop of
- * this process, and then no listener can answer. Every listener, temp directory and
- * child process ends in a `finally` block.
+ * Each leg of TP-84 to TP-120 runs the vite and rollup plugins and the webpack and rspack
+ * loaders on real @mdscript/mds under one backend, in its own child process: the backend
+ * is chosen once per process (the harness of data-deps.spec.mjs). Each listener binds
+ * 127.0.0.1:0 in this process, so the child runs asynchronously: a sync spawn stops the
+ * event loop of this process, and then no listener can answer. The build mode tests run
+ * real Vite, Rollup, webpack and rspack builds in this process, with the default backend.
+ * Every listener, temp directory, child process and dev server ends in a `finally` block.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
-import { tmpdir } from 'node:os';
+import { rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createMdsTransformer, formatMdsError } from '../dist/index.js';
+import { REPEATED_REFUSAL, exportOf, listen, postEntry, postNetwork, project, reply } from './net-harness.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../../..');
@@ -38,7 +40,8 @@ const DENIED = 'network access denied for data entries:';
 const NOT_LISTED = 'allow-list: the origin is not in the allow list';
 const NOT_OPTED_IN = 'import-opt-in: a network entry of an imported module needs the import opt-in';
 const UNKNOWN_KEY =
-  'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets';
+  'invalid options: network: unknown option key "allowImport"; recognised keys are: allow, allowImports, secrets, ' +
+  'allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins';
 
 /**
  * The child script. For each call `{ entry, options }`, it runs the four adapters on
@@ -118,53 +121,6 @@ async function runAdapters(backend, calls) {
   } finally {
     child?.kill('SIGKILL');
   }
-}
-
-/** Answer with HTTP `status` and the body `text`. */
-function reply(res, text = '{"n": 1}', status = 200) {
-  res.writeHead(status, { 'content-length': Buffer.byteLength(text), connection: 'close' });
-  res.end(text);
-}
-
-/** An HTTP listener on 127.0.0.1:0 that counts connections and keeps the request paths. */
-async function listen(handle = (_req, res) => reply(res)) {
-  const paths = [];
-  const server = http.createServer((req, res) => {
-    paths.push(req.url);
-    handle(req, res);
-  });
-  let connections = 0;
-  const sockets = new Set();
-  server.on('connection', (socket) => {
-    connections += 1;
-    sockets.add(socket);
-    socket.on('error', () => {});
-    socket.on('close', () => sockets.delete(socket));
-  });
-  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
-  const { port } = server.address();
-  return {
-    port,
-    paths,
-    origin: `http://127.0.0.1:${port}`,
-    connections: () => connections,
-    async close() {
-      for (const socket of sockets) socket.destroy();
-      await new Promise((resolveClose) => server.close(resolveClose));
-    },
-  };
-}
-
-/** A project root (`.mdsroot`) with `files` (relative path to text), removed by the caller. */
-function project(files) {
-  // The OS form of the path, as both backends give it (see data-deps.spec.mjs).
-  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'mds-bundler-net-')));
-  writeFileSync(join(dir, '.mdsroot'), '');
-  for (const [name, text] of Object.entries(files)) {
-    mkdirSync(dirname(join(dir, name)), { recursive: true });
-    writeFileSync(join(dir, name), text);
-  }
-  return dir;
 }
 
 /** One URL entry `a` at `url`, rendered as `{{a.n}}`. */
@@ -412,3 +368,227 @@ for (const backend of BACKENDS) {
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// TP-103 (vite part), TP-136 (plugin part) and TP-137: the build mode of each adapter
+// ---------------------------------------------------------------------------
+
+/** The `require` of the adapter package `name`: it resolves the bundlers of its own dev dependencies. */
+const requireOf = (name) => createRequire(join(REPO_ROOT, 'packages', name, 'package.json'));
+/** Import `specifier` as the adapter package `name` resolves it. */
+const importOf = (name, specifier) => import(pathToFileURL(requireOf(name).resolve(specifier)).href);
+/** The CommonJS build of the loader package `name`: webpack and rspack load a loader by its path. */
+const loaderPath = (name) => join(REPO_ROOT, 'packages', name, 'dist-cjs', 'index.js');
+
+/** The outcome of `run`: the module code that it gives, or its error message. */
+async function outcomeOf(run) {
+  try {
+    return { code: await run() };
+  } catch (err) {
+    return { error: String(err?.message) };
+  }
+}
+
+/**
+ * A Vite dev server on `dir` with the plugin options `options`. It opens no port, no
+ * socket server and no file watcher: a test changes a file and asks for the module again.
+ */
+async function viteDevServer(vite, dir, options) {
+  const { default: mdsPlugin } = await import(URLS.vite);
+  return vite.createServer({
+    root: dir,
+    configFile: false,
+    cacheDir: join(dir, '.vite'),
+    logLevel: 'silent',
+    appType: 'custom',
+    plugins: [mdsPlugin(options)],
+    optimizeDeps: { noDiscovery: true, include: [] },
+    server: { middlewareMode: true, ws: false, watch: null },
+  });
+}
+
+/** Write `text` to `file`, and ask the dev server `dev` for `/main.mds` again. */
+function devTransform(dev, file, text) {
+  writeFileSync(file, text);
+  dev.moduleGraph.invalidateAll();
+  return outcomeOf(async () => {
+    const result = await dev.transformRequest('/main.mds');
+    if (result == null) throw new Error('the dev server gave no module');
+    return result.code;
+  });
+}
+
+/** A one-time Vite build of `main` with the plugin options `options`. It writes no file. */
+async function viteBuild(vite, dir, main, options) {
+  const { default: mdsPlugin } = await import(URLS.vite);
+  await vite.build({
+    root: dir,
+    configFile: false,
+    cacheDir: join(dir, '.vite'),
+    logLevel: 'silent',
+    plugins: [mdsPlugin(options)],
+    build: { write: false, rolldownOptions: { input: main } },
+  });
+}
+
+/** A one-time Rollup build of `main` with the plugin options `options`. It writes no file. */
+async function rollupBuild(main, options) {
+  const { rollup } = requireOf('rollup-plugin')('rollup');
+  const { default: mdsPlugin } = await import(URLS.rollup);
+  const bundle = await rollup({ input: main, plugins: [mdsPlugin(options)], onwarn() {} });
+  try {
+    await bundle.generate({ format: 'es' });
+  } finally {
+    await bundle.close();
+  }
+}
+
+/** The config of a one-time webpack or rspack build of `main` with the loader package `name`. */
+function loaderConfig(dir, main, name, options) {
+  return {
+    context: dir,
+    entry: main,
+    mode: 'none',
+    devtool: false,
+    target: 'node',
+    output: { path: join(dir, `out-${name}`) },
+    module: { rules: [{ test: /\.mds$/, use: [{ loader: loaderPath(name), options }] }] },
+  };
+}
+
+/** Run the webpack or rspack `compiler` once, then close it. Reject when the build has errors. */
+async function runOnce(compiler) {
+  try {
+    const stats = await new Promise((done, fail) => compiler.run((err, result) => (err ? fail(err) : done(result))));
+    if (stats.hasErrors()) throw new Error(stats.toString({ all: false, errors: true }));
+  } finally {
+    await new Promise((done) => compiler.close(() => done()));
+  }
+}
+
+/**
+ * Run the loader module `loader` once on `entry` with the loader options `options` and
+ * the compiler `compiler` (no `_compiler` field when `undefined`): the module code, or
+ * the error message. The loader state is reset first.
+ */
+async function loaderOutcome(loader, entry, options, compiler) {
+  loader._resetForTesting();
+  let outcome = { error: 'the loader gave no result' };
+  await loader.default.call({
+    resourcePath: entry,
+    getOptions() { return options; },
+    addDependency() {},
+    emitWarning() {},
+    async() { return (err, code) => { outcome = err ? { error: err.message } : { code }; }; },
+    ...(compiler === undefined ? {} : { _compiler: compiler }),
+  });
+  return outcome;
+}
+
+test('TP-103 (vite part): a Vite dev server refuses a POST on each of three changes and opens no connection; control: a one-time Vite build sends one POST', async () => {
+  const vite = await importOf('vite-plugin', 'vite');
+  const server = await listen();
+  const url = `${server.origin}/a`;
+  const dir = project({ 'main.mds': postEntry(url) });
+  const main = join(dir, 'main.mds');
+  const options = { network: postNetwork(server.origin) };
+  let dev;
+  try {
+    dev = await viteDevServer(vite, dir, options);
+    for (let change = 1; change <= 3; change += 1) {
+      const outcome = await devTransform(dev, main, postEntry(url, ` change ${change}`));
+      assert.equal(outcome.code, undefined, `change ${change}: the transform fails`);
+      assert.ok(outcome.error.includes(REPEATED_REFUSAL), `change ${change}: ${outcome.error}`);
+    }
+    assert.equal(server.connections(), 0, 'a dev server with no separate grant opens no connection');
+
+    // Control: the same plugin options in a one-time build send one POST.
+    await viteBuild(vite, dir, main, options);
+    assert.equal(server.posts(), 1, 'control: a one-time build sends one POST');
+  } finally {
+    await dev?.close();
+    rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});
+
+test('TP-136 (plugin part): with the separate grant, a Vite dev server sends one POST over three changes; control: a new dev server sends again', async () => {
+  const vite = await importOf('vite-plugin', 'vite');
+  const server = await listen();
+  const url = `${server.origin}/a`;
+  const dir = project({ 'main.mds': postEntry(url) });
+  const main = join(dir, 'main.mds');
+  const options = { network: postNetwork(server.origin, true) };
+  let dev;
+  try {
+    dev = await viteDevServer(vite, dir, options);
+    for (let change = 1; change <= 3; change += 1) {
+      const outcome = await devTransform(dev, main, postEntry(url, ` change ${change}`));
+      assert.ok(outcome.code?.includes(exportOf(`1 change ${change}\n`)), `change ${change}: ${outcome.error}`);
+    }
+    assert.equal(server.posts(), 1, 'three changes of one dev server send one POST');
+    await dev.close();
+    dev = undefined;
+
+    // Control: a new dev server has a new plugin and its own session, so it sends once more.
+    dev = await viteDevServer(vite, dir, options);
+    const outcome = await devTransform(dev, main, postEntry(url, ' change 4'));
+    assert.ok(outcome.code?.includes(exportOf('1 change 4\n')), `control: ${outcome.error}`);
+    assert.equal(server.posts(), 2, 'control: a new dev server sends again');
+  } finally {
+    await dev?.close();
+    rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});
+
+test('TP-137: Rollup in watch mode and each loader in a watch or with no compiler refuse a POST and open no connection; control: a one-time build of each sends one POST', async () => {
+  const server = await listen();
+  const dir = project({ 'main.mds': postEntry(`${server.origin}/a`) });
+  const main = join(dir, 'main.mds');
+  const options = { network: postNetwork(server.origin) };
+  try {
+    const refusals = [];
+    const { default: rollupPlugin } = await import(URLS.rollup);
+    const plugin = rollupPlugin(options);
+    const ctx = {
+      meta: { rollupVersion: '4', watchMode: true },
+      warn() {},
+      addWatchFile() {},
+      error(message) { throw new Error(message); },
+    };
+    await plugin.buildStart.call(ctx);
+    refusals.push(['rollup in watch mode', await outcomeOf(async () => (await plugin.transform.call(ctx, '', main)).code)]);
+    // A root compiler is its own root (webpack and rspack set it so).
+    const watching = { watchMode: true };
+    watching.root = watching;
+    for (const name of ['webpack', 'rspack']) {
+      const loader = await import(URLS[name]);
+      try {
+        refusals.push([`${name} in a watch`, await loaderOutcome(loader, main, options, watching)]);
+        refusals.push([`${name} with no compiler`, await loaderOutcome(loader, main, options, undefined)]);
+      } finally {
+        loader._resetForTesting();
+      }
+    }
+    for (const [label, outcome] of refusals) {
+      assert.equal(outcome.code, undefined, `${label}: the build fails`);
+      assert.ok(outcome.error.includes(REPEATED_REFUSAL), `${label}: ${outcome.error}`);
+    }
+    assert.equal(refusals.length, 5, 'five refused builds');
+    assert.equal(server.connections(), 0, 'a refused repeated build opens no connection');
+
+    // Control: a real one-time build of each bundler sends one POST.
+    await rollupBuild(main, options);
+    assert.equal(server.posts(), 1, 'control: a one-time Rollup build sends one POST');
+    const webpack = requireOf('webpack-loader')('webpack');
+    await runOnce(webpack(loaderConfig(dir, main, 'webpack-loader', options)));
+    assert.equal(server.posts(), 2, 'control: a one-time webpack build sends one POST');
+    const { rspack } = await importOf('rspack-loader', '@rspack/core');
+    await runOnce(rspack(loaderConfig(dir, main, 'rspack-loader', options)));
+    assert.equal(server.posts(), 3, 'control: a one-time rspack build sends one POST');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});

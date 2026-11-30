@@ -12,7 +12,7 @@
 //! | B    | unused-import, unused-function                               | Fixable only when structural-standalone |
 //! | C    | literal-directive, unused-variable, redundant-else,          | Never fixed |
 //! |      | shadow-variable, insecure-data-origin,                      |           |
-//! |      | literal-credential-header                                   |           |
+//! |      | literal-credential-header, cross-origin-reference           |           |
 //!
 //! This table restates `rule_tier`, which is the authoritative source; `legacy-interpolation`
 //! is the one Tier A rule whose fix is not output-neutral (see `is_output_neutral`).
@@ -121,7 +121,7 @@ mod tests {
 
         /// Canonical expected-tier table: (rule_name, expected_FixTier).
         /// Must be updated whenever a rule is added, removed, or re-tiered.
-        /// Pin: len must equal ALL_RULE_NAMES.len() (13 as of this release).
+        /// Pin: len must equal ALL_RULE_NAMES.len() (14 as of this release).
         const EXPECTED: &[(&str, FixTier)] = &[
             // Tier A — auto-fixable with reverify gate
             ("duplicate-export", FixTier::A),
@@ -133,6 +133,7 @@ mod tests {
             ("unused-function", FixTier::B),
             ("unused-import", FixTier::B),
             // Tier C — report-only, never fixed
+            ("cross-origin-reference", FixTier::C),
             ("insecure-data-origin", FixTier::C),
             ("literal-credential-header", FixTier::C),
             ("literal-directive", FixTier::C),
@@ -144,18 +145,18 @@ mod tests {
         // Length pin: update this when a new rule ships.
         assert_eq!(
             EXPECTED.len(),
-            13,
-            "EXPECTED table length must equal the number of registered rules (13)"
+            14,
+            "EXPECTED table length must equal the number of registered rules (14)"
         );
         assert_eq!(
             ALL_RULE_NAMES.len(),
-            13,
-            "ALL_RULE_NAMES length must equal the number of registered rules (13)"
+            14,
+            "ALL_RULE_NAMES length must equal the number of registered rules (14)"
         );
         assert_eq!(
             KNOWN_LINT_RULES.len(),
-            13,
-            "KNOWN_LINT_RULES length must equal the number of registered rules (13)"
+            14,
+            "KNOWN_LINT_RULES length must equal the number of registered rules (14)"
         );
 
         // Direction 1: every registry entry has a correct entry in EXPECTED.
@@ -209,6 +210,7 @@ mod tests {
             "shadow-variable",
             "insecure-data-origin",
             "literal-credential-header",
+            "cross-origin-reference",
         ] {
             assert!(is_output_neutral(rule), "{rule} should be output-neutral");
         }
@@ -240,7 +242,7 @@ mod tests {
     /// token that names a registered rule together with the tier of its row
     /// (a continuation row with a blank tier column inherits the tier of the row
     /// above), and asserts the extracted map agrees with `rule_tier` in both
-    /// directions for all 13 rules.
+    /// directions for all 14 rules.
     #[test]
     fn module_doc_tier_table_matches_rule_tier() {
         use super::super::rules::ALL_RULE_NAMES;

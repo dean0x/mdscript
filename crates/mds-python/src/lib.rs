@@ -1449,11 +1449,13 @@ fn reject_unknown_kwargs(fn_name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> P
 /// text in the map (requires `source_map=True`). All are keyword-only.
 ///
 /// `network` opens the network for the URL data entries: `{"allow": [...],
-/// "allow_imports": bool, "secrets": {...}}` ([`mds::NetworkOptions::from_json`], Python
-/// spelling, with no `run_key`). With it, the compile runs the request loop of
-/// mds-fetch with a new run key, and the GIL is released for the whole loop. Without it
-/// (`None` or absent), nothing is sent, and an entry that needs a request fails with
-/// `mds::network_denied`. A bad option is raised before the compile starts.
+/// "allow_imports": bool, "secrets": {...}, "allow_methods": [...], "strict_origins":
+/// bool}` ([`mds::NetworkOptions::from_json`], Python spelling, with no `run_key`).
+/// `allow_methods` is the method grant: the effect methods (`POST`, `PUT`, `PATCH`,
+/// `DELETE`, `OPTIONS`) that the compile can send. With `network`, the compile runs the
+/// request loop of mds-fetch with a new run key, and the GIL is released for the whole
+/// loop. Without it (`None` or absent), nothing is sent, and an entry that needs a request
+/// fails with `mds::network_denied`. A bad option is raised before the compile starts.
 #[pyfunction]
 #[pyo3(signature = (source, *, vars=None, base_path=None, network=None, source_map=false, sources_content=false, **kwargs))]
 #[allow(clippy::too_many_arguments)] // one parameter for each keyword argument

@@ -13,14 +13,38 @@
  * would couple bundler-utils to the full @mdscript/mds API surface unnecessarily.
  */
 export interface MdsApi {
-  /** Compile a file at the given absolute path and return the compiled output. */
+  /**
+   * Compile a file at the given absolute path and return the compiled output. `session`
+   * is a value of {@link MdsApi.createNetSession}: the compiles of one session are one
+   * repeated build.
+   */
   compileFile(
     path: string,
-    options?: { vars?: Record<string, unknown> | undefined; network?: NetworkOptions | undefined },
+    options?: {
+      vars?: Record<string, unknown> | undefined;
+      network?: NetworkOptions | undefined;
+      session?: unknown;
+    },
   ): Promise<CompileResult>;
+  /**
+   * Make a network session: the record of the effect requests of a repeated build. This
+   * is the `createNetSession` of `@mdscript/mds`; its value has no field that a plugin
+   * reads. An older `@mdscript/mds` has none: a repeated build with a `network` option
+   * then fails before its compile, and each other build compiles as before.
+   */
+  createNetSession?(): unknown;
   /** Initialize the compiler backend. Must be awaited before calling compileFile. */
   init(): Promise<void>;
 }
+
+/**
+ * The build mode of a transformer. `'once'` is a one-time build: a bundler build with no
+ * watch. `'repeated'` is each other build: a dev server, a watch, HMR, and a build whose
+ * bundler gives no mode signal. In a repeated build, the compiles of the transformer
+ * share one network session, so an effect method also needs the separate grant
+ * `allowRepeatedMethods`.
+ */
+export type BuildMode = 'once' | 'repeated';
 
 /** A single structured message from a messages-mode compile result. */
 export interface Message {
@@ -91,7 +115,9 @@ export interface MdsPluginOptions {
    * The network grant of each compile. With it, the URL data entries of a template are
    * sent to the origins that it allows. With no option, nothing is sent, and a URL data
    * entry with no runtime value fails with `mds::network_denied`. The `metadata` export
-   * and the watched files never show a URL or a secret name.
+   * and the watched files never show a URL or a secret name. In a dev server, a watch or
+   * a build with no mode signal, the compiles of one plugin share one network session,
+   * so an effect method also needs `allowRepeatedMethods`.
    */
   network?: NetworkOptions | undefined;
 }
@@ -125,6 +151,12 @@ export interface NetworkSecret {
 }
 
 /**
+ * An effect method: each request method other than GET and HEAD. This is the
+ * `EffectMethod` of `@mdscript/mds`.
+ */
+export type EffectMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
+
+/**
  * The network grant that a plugin gives to `compileFile`. This is the `NetworkOptions`
  * shape of `@mdscript/mds`. bundler-utils does not check the value: `compileFile`
  * checks it, and refuses an unknown key or a bad value.
@@ -136,4 +168,27 @@ export interface NetworkOptions {
   allowImports?: boolean | undefined;
   /** At most 16 host secrets, by the name that a template header names. */
   secrets?: Readonly<Record<string, NetworkSecret>> | undefined;
+  /**
+   * The method grant: 0 to 5 effect methods, each named once. GET and HEAD need no
+   * grant. An effect method is allowed only in the entry module, and an effect request
+   * is sent once, after the other requests of its level.
+   */
+  allowMethods?: readonly EffectMethod[] | undefined;
+  /**
+   * The mark of a repeated build. In a repeated build ({@link BuildMode}), the network
+   * session of the plugin sets the mark, whatever this value is. In a one-time build,
+   * the value goes to `compileFile` as given.
+   */
+  repeatedBuild?: boolean | undefined;
+  /**
+   * The separate grant of the effect methods in a repeated build. With it, an unchanged
+   * effect request of one plugin gets its recorded answer and is not sent again.
+   */
+  allowRepeatedMethods?: boolean | undefined;
+  /**
+   * The strict origin option: a request with a secret header or an effect method fails
+   * with `mds::network_denied` when it references a runtime value or a URL entry of
+   * another origin. `false` when absent.
+   */
+  strictOrigins?: boolean | undefined;
 }

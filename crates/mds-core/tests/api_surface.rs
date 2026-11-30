@@ -661,12 +661,15 @@ fn constants_have_expected_values() {
     assert_eq!(mds::MAX_DATA_REFS_PER_ENTRY, 256);
     assert_eq!(mds::MAX_REQUESTS_PER_COMPILE, 64);
     assert_eq!(mds::MAX_REQUESTS_PER_RUN, 512);
+    assert_eq!(mds::MAX_EFFECT_SENDS_PER_SESSION, 64);
+    assert_eq!(mds::MAX_EFFECT_RECORD_BYTES, 10 * 1024 * 1024);
     assert_eq!(mds::MAX_RESPONSE_BYTES, MAX_FILE_SIZE);
     assert_eq!(mds::MAX_RESPONSE_HEADER_BYTES, 16 * 1024);
     assert_eq!(mds::REQUEST_TIMEOUT, std::time::Duration::from_secs(10));
     assert_eq!(mds::COMPILE_DEADLINE, std::time::Duration::from_secs(30));
     assert_eq!(mds::MAX_PARALLEL_SENDS, 8);
     assert_eq!(mds::MAX_RESOLVED_ADDRS, 64);
+    assert_eq!(mds::MAX_REQUEST_BODY_BYTES, 1024 * 1024);
     const _: () = assert!(MAX_TRAVERSAL_DEPTH > 0);
     const _: () = assert!(MAX_TRAVERSAL_DEPTH <= 1000);
 }
@@ -2340,7 +2343,7 @@ fn lint_types_exist() {
 /// AC-224-7 / AC-224-8: KNOWN_LINT_RULES and UnknownRuleNames honour ADR-010.
 ///
 /// - `KNOWN_LINT_RULES` is publicly reachable from an external crate.
-/// - It contains exactly the thirteen registered rule names.
+/// - It contains exactly the fourteen registered rule names.
 /// - Every entry in the registry is accepted by `LintConfig::from_rules_checked` without
 ///   unknowns.
 /// - `find_unknown_rule_names` returns `None` for all-known maps and `Some` for
@@ -2351,15 +2354,16 @@ fn lint_types_exist() {
 fn known_lint_rules_and_unknown_detection() {
     use mds::{find_unknown_rule_names, KNOWN_LINT_RULES};
 
-    // AC-224-7: exactly 13 rules.
+    // AC-224-7: exactly 14 rules.
     assert_eq!(
         KNOWN_LINT_RULES.len(),
-        13,
-        "KNOWN_LINT_RULES must have exactly 13 entries"
+        14,
+        "KNOWN_LINT_RULES must have exactly 14 entries"
     );
 
     // AC-224-7: exact sorted contents.
     let expected = [
+        "cross-origin-reference",
         "duplicate-export",
         "duplicate-import",
         "empty-block",
@@ -3024,6 +3028,7 @@ fn request_identity_api_exists() {
     fn accessors(request: &mds::Request) -> (mds::RequestId, mds::Method, String) {
         let url: &mds::CheckedUrl = request.url();
         let _: &str = request.template();
+        let _: Option<&[u8]> = request.body();
         let _: (mds::Origin, &str, Option<&str>) = (url.origin(), url.path(), url.query());
         for header in request.headers() {
             let _: &str = header.name();
@@ -3284,4 +3289,124 @@ fn wire_form_api_exists() {
         mds::RunKeyRule::Required => panic!("unexpected rule"),
         other => assert_eq!(other, mds::RunKeyRule::Refused),
     }
+}
+
+/// #405: the effect method API is reachable from the crate root: the seven methods and
+/// their names, the method grant and its errors, the repeated-build mark with its
+/// separate grant, the narrower method grant, the strict origin option and the name of
+/// its check, the method check
+/// of a sender and its failure kind, and the method keys of the network option on each
+/// surface. A match on `Method` needs a wildcard arm, as a new method may be added.
+#[test]
+fn effect_method_api_exists() {
+    for name in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        let method: mds::Method = mds::Method::parse(name).unwrap();
+        assert_eq!(method.as_str(), name);
+        assert_eq!(method.is_effect(), !matches!(name, "GET" | "HEAD"));
+    }
+    assert_eq!(mds::Method::parse("post"), None);
+    // The method grant text names each effect method once, in the order of the method
+    // grammar, and one grant takes all of them.
+    let named = mds::METHOD_GRANT_GRAMMAR
+        .strip_prefix("expected ")
+        .unwrap()
+        .split([',', ' '])
+        .filter(|word| !word.is_empty() && *word != "or")
+        .map(|name| mds::Method::parse(name).unwrap())
+        .collect::<Vec<_>>();
+    let effects =
+        ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"].map(|name| mds::Method::parse(name).unwrap());
+    assert_eq!(named, effects);
+    assert!(
+        mds::NetworkPolicy::new(vec![mds::AllowItem::parse("a.example").unwrap()])
+            .unwrap()
+            .with_methods(named)
+            .is_ok()
+    );
+    match mds::Method::Options {
+        mds::Method::Get | mds::Method::Head => panic!("unexpected method"),
+        mds::Method::Post | mds::Method::Put | mds::Method::Patch | mds::Method::Delete => {
+            panic!("unexpected method")
+        }
+        other => assert_eq!(other.as_str(), "OPTIONS"),
+    }
+
+    type Policy = mds::NetworkPolicy;
+    let grant: fn(Policy, Vec<mds::Method>) -> Result<Policy, mds::PolicyError> =
+        Policy::with_methods;
+    let mark: fn(Policy, bool) -> Policy = Policy::for_repeated_build;
+    let strict: fn(Policy, bool) -> Policy = Policy::with_strict_origins;
+    let narrow: fn(&Policy, Vec<mds::Method>) -> Result<Policy, mds::NarrowError> =
+        Policy::narrow_methods;
+    let check: fn(&Policy, mds::Method) -> Result<(), mds::Refusal> = Policy::check_method;
+    let repeated: fn(&Policy) -> bool = Policy::is_repeated_build;
+
+    let base = || Policy::new(vec![mds::AllowItem::parse("a.example").unwrap()]).unwrap();
+    let six = vec![
+        mds::Method::Post,
+        mds::Method::Put,
+        mds::Method::Patch,
+        mds::Method::Delete,
+        mds::Method::Options,
+        mds::Method::Get,
+    ];
+    for (methods, error) in [
+        (six, mds::PolicyError::TooManyMethods),
+        (
+            vec![mds::Method::Head],
+            mds::PolicyError::MethodNeedsNoGrant,
+        ),
+        (
+            vec![mds::Method::Post, mds::Method::Post],
+            mds::PolicyError::DuplicateMethod,
+        ),
+    ] {
+        assert_eq!(grant(base(), methods).unwrap_err(), error);
+    }
+    let policy = strict(grant(base(), vec![mds::Method::Post]).unwrap(), true);
+    assert!(check(&policy, mds::Method::Post).is_ok());
+    assert!(check(&policy, mds::Method::Get).is_ok());
+    let refusal = check(&policy, mds::Method::Put).unwrap_err();
+    assert_eq!(refusal.layer(), mds::Layer::Method);
+    let refusal = check(&mark(policy.clone(), false), mds::Method::Post).unwrap_err();
+    assert_eq!(refusal.layer(), mds::Layer::RepeatedBuild);
+    assert_eq!(refusal.layer().name(), "repeated-build");
+    assert!(check(&mark(policy.clone(), true), mds::Method::Post).is_ok());
+    assert!(!repeated(&policy));
+    for allow_methods in [false, true] {
+        assert!(repeated(&mark(policy.clone(), allow_methods)));
+    }
+    assert_eq!(mds::Layer::ReferenceOrigin.name(), "reference-origin");
+    assert_eq!(
+        narrow(&policy, vec![mds::Method::Put]).unwrap_err(),
+        mds::NarrowError::MethodNotAllowed { index: 0 }
+    );
+    assert!(narrow(&policy, Vec::new()).is_ok());
+
+    match mds::TransportFailure::MethodRefused {
+        mds::TransportFailure::MethodRefused => {}
+        _ => panic!("unexpected failure kind"),
+    }
+
+    let parse = |option: serde_json::Value, keys| {
+        mds::NetworkOptions::from_json(&option, keys, mds::RunKeyRule::Refused)
+    };
+    let js = parse(
+        serde_json::json!({"allow": ["a.example"], "allowMethods": ["POST"], "repeatedBuild": true, "allowRepeatedMethods": true, "strictOrigins": true}),
+        mds::NetworkKeys::JS,
+    )
+    .unwrap();
+    assert!(js.policy().check_method(mds::Method::Post).is_ok());
+    let python = parse(
+        serde_json::json!({"allow": ["a.example"], "allow_methods": ["POST"], "strict_origins": true}),
+        mds::NetworkKeys::PYTHON,
+    )
+    .unwrap();
+    assert!(python.policy().check_method(mds::Method::Post).is_ok());
+    let err = parse(
+        serde_json::json!({"allow": ["a.example"], "repeated_build": true}),
+        mds::NetworkKeys::PYTHON,
+    )
+    .unwrap_err();
+    assert_eq!(err.serialize().code, "mds::invalid_options");
 }

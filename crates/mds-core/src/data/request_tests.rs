@@ -34,18 +34,30 @@ fn secret(name: &str, secret: &str) -> RequestHeader {
     RequestHeader::new(name.into(), value)
 }
 
-fn request(url: &str, headers: Vec<RequestHeader>, key: &RunKey) -> Request {
-    let url = parse_absolute(url).unwrap();
-    Request::new(
-        Method::Get,
-        TEMPLATE,
-        url,
-        Accept::Json,
+fn parts(
+    method: Method,
+    url: &str,
+    accept: Accept,
+    headers: Vec<RequestHeader>,
+    body: Option<&[u8]>,
+) -> RequestParts {
+    RequestParts {
+        method,
+        url: parse_absolute(url).unwrap(),
+        accept,
         headers,
-        key,
-        &policy(),
-    )
-    .unwrap()
+        body: body.map(<[u8]>::to_vec),
+    }
+}
+
+fn request(url: &str, headers: Vec<RequestHeader>, key: &RunKey) -> Request {
+    let parts = parts(Method::Get, url, Accept::Json, headers, None);
+    Request::new(parts, TEMPLATE, key, &policy()).unwrap()
+}
+
+fn post(body: Option<&[u8]>) -> Request {
+    let parts = parts(Method::Post, URL, Accept::Json, Vec::new(), body);
+    Request::new(parts, TEMPLATE, &key(1), &policy()).unwrap()
 }
 
 fn id(url: &str, headers: Vec<RequestHeader>) -> RequestId {
@@ -68,20 +80,11 @@ fn equal_requests_have_one_id() {
 #[test]
 fn each_request_part_changes_the_id() {
     let base = id(URL, vec![text("X-A", "1")]);
-    let url = parse_absolute(URL).unwrap();
-    let headers = vec![text("X-A", "1")];
     let other = |method, accept| {
-        Request::new(
-            method,
-            TEMPLATE,
-            url.clone(),
-            accept,
-            headers.clone(),
-            &key(1),
-            &policy(),
-        )
-        .unwrap()
-        .id()
+        let parts = parts(method, URL, accept, vec![text("X-A", "1")], None);
+        Request::new(parts, TEMPLATE, &key(1), &policy())
+            .unwrap()
+            .id()
     };
     for changed in [
         id("https://api.example/items?q=2", vec![text("X-A", "1")]),
@@ -138,17 +141,9 @@ fn secret_headers_bind_to_the_secret_origin() {
         ("https://api.example/x", "missing"),
         ("https://api.example:8443/x", "token"),
     ] {
-        let url = parse_absolute(url).unwrap();
-        let refused = Request::new(
-            Method::Get,
-            TEMPLATE,
-            url,
-            Accept::Json,
-            vec![secret("Authorization", name)],
-            &key(1),
-            &policy(),
-        )
-        .unwrap_err();
+        let headers = vec![secret("Authorization", name)];
+        let parts = parts(Method::Get, url, Accept::Json, headers, None);
+        let refused = Request::new(parts, TEMPLATE, &key(1), &policy()).unwrap_err();
         assert_eq!(refused.layer(), Layer::SecretBinding, "{name}");
     }
     let bound = request(
@@ -232,6 +227,62 @@ fn the_id_is_the_digest_of_the_canonical_text() {
         vec![text("X-A", "1"), secret("Authorization", "token")],
     );
     assert_eq!(actual.as_hex(), hex(&expected));
+
+    let mut canonical = Vec::new();
+    for part in ["mds-request-1", "POST", URL, "json"] {
+        field(&mut canonical, part.as_bytes());
+    }
+    field(&mut canonical, &0u64.to_be_bytes());
+    field(&mut canonical, br#"{"n":1}"#);
+    let with_body = post(Some(br#"{"n":1}"#)).id();
+    assert_eq!(with_body.as_hex(), hex(&sha256(&[&canonical])));
+}
+
+/// A request with no body keeps the ID that it had before the body joined the identity:
+/// the body field of the text is empty for it, so the IDs that a host already holds stay
+/// valid. The vector is a GET with a text header and a secret header under run key 1.
+#[test]
+fn a_request_with_no_body_keeps_its_fixed_id() {
+    let get = id(
+        URL,
+        vec![text("X-A", "1"), secret("Authorization", "token")],
+    );
+    assert_eq!(
+        get.as_hex(),
+        "178f776d3cd4d59d8ec3a6901574a7835d98ce8dd2f89013ed0db149adc7dd5e"
+    );
+}
+
+/// TP-143: two POST requests that differ only in the body have two IDs, and an equal
+/// body gives one ID. Control: a POST with no body and the GET of the same URL have
+/// other IDs.
+#[test]
+fn the_body_bytes_are_part_of_the_id() {
+    let one = post(Some(br#"{"n":1}"#)).id();
+    assert_eq!(one, post(Some(br#"{"n":1}"#)).id());
+    assert_ne!(one, post(Some(br#"{"n":2}"#)).id());
+    assert_ne!(one, post(None).id());
+    assert_ne!(post(None).id(), id(URL, Vec::new()));
+}
+
+/// TP-143: the `Debug` of a request with a body shows the body length, never a body
+/// byte, checked first. Control: the body getter gives the bytes to the sender, and a
+/// GET has no body.
+#[test]
+fn debug_output_of_a_request_shows_the_body_length_only() {
+    let marker = b"marker-body";
+    let planted = post(Some(marker));
+    let debug = format!("{planted:?}");
+    assert!(
+        !debug.contains("marker-body"),
+        "Debug must not show a body byte"
+    );
+    assert!(
+        debug.contains("body_bytes: Some(11)"),
+        "Debug must show the body length"
+    );
+    assert_eq!(planted.body(), Some(&marker[..]));
+    assert_eq!(request(URL, Vec::new(), &key(1)).body(), None);
 }
 
 /// The charge bound of the identity covers twice the canonical text, for a request with
