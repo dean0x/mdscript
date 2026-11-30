@@ -234,16 +234,20 @@ pub fn command(dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-pub fn run(dir: &Path, args: &[&str]) -> Output {
-    command(dir, args).output().unwrap()
-}
-
-/// `mds build main.mds -o - --allow-net <items>` in `dir`, with `extra` args.
-pub fn build(dir: &Path, items: &[&str], extra: &[&str]) -> Output {
-    let allow = items.join(",");
-    let mut args = vec!["build", "main.mds", "-o", "-", "--allow-net", &allow];
-    args.extend_from_slice(extra);
-    run(dir, &args)
+pub fn run_with_stdin(cmd: &mut Command, source: &str) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
 
 pub fn stderr_of(out: &Output) -> String {

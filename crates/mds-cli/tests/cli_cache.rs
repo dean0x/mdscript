@@ -6,9 +6,9 @@ mod net_listener;
 
 use common::{count_occurrences, header_value, spawn_watch_ready, ChildGuard};
 use net_listener::{
-    answer, assert_fails, assert_no_secret, assert_rendered, build, cache_command, cached_module,
+    answer, assert_fails, assert_no_secret, assert_rendered, cache_command, cached_module,
     code_and_stdout, count_method, effect_module, entry_module, http_item, http_url, pki, project,
-    squash, stderr_of, Server, BODY, POLL, RENDERED, SECRET, SECRET_VAR,
+    run_with_stdin, squash, stderr_of, Server, BODY, POLL, RENDERED, SECRET, SECRET_VAR,
 };
 use std::fs::{self, File};
 use std::io::Read;
@@ -68,6 +68,10 @@ impl Project {
 
     fn fetch(&self, flags: &[&str]) -> Output {
         self.cache("main.mds", flags).output().unwrap()
+    }
+
+    fn build_without_cache(&self) -> Output {
+        self.run(&["build", "main.mds", "-o", "-", "--allow-net", &self.allow])
     }
 
     fn set(&self, text: &str) {
@@ -184,25 +188,23 @@ fn cache_build_outputs_keep_the_key_and_the_entry() {
     let p = Project::new(&server);
     let flags = ["--cache-dir", "entries"];
     assert_rendered(&p.fetch(&flags), "seed");
-    let output = |target: &Path| {
-        p.cmd(&[
+    let build_to = |input, target: &Path| {
+        let mut cmd = p.cmd(&[
             "build",
-            "main.mds",
+            input,
             "--allow-net",
             &p.allow,
             "--cache",
             "--offline",
-        ])
-        .args(flags)
-        .arg("-o")
-        .arg(target)
-        .output()
-        .unwrap()
+        ]);
+        cmd.args(flags).arg("-o").arg(target);
+        cmd
     };
-    for target in [p.user().join("key"), one_entry(&p.path("entries"))] {
-        let before = fs::read(&target).unwrap();
+    let key = p.user().join("key");
+    for target in [&key, &one_entry(&p.path("entries"))] {
+        let before = fs::read(target).unwrap();
         assert_fails(
-            &output(&target),
+            &build_to("main.mds", target).output().unwrap(),
             "mds::io",
             "refusing to replace a file this run reads",
         );
@@ -211,8 +213,28 @@ fn cache_build_outputs_keep_the_key_and_the_entry() {
             "cache file must stay unchanged"
         );
     }
+
+    let before = fs::read(&key).unwrap();
+    let out = run_with_stdin(&mut build_to("-", &key), &cached_module(&server));
+    assert_fails(
+        &out,
+        "mds::io",
+        &format!(
+            "cannot write {}{MAIN_SEPARATOR_STR}key: refusing to replace a file this run reads",
+            p.user().display()
+        ),
+    );
+    assert!(fs::read(&key).unwrap() == before, "key must stay unchanged");
+
     let rendered = p.path("rendered.md");
-    assert!(output(&rendered).status.success());
+    assert_eq!(
+        build_to("main.mds", &rendered)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
     assert_eq!(fs::read_to_string(rendered).unwrap(), RENDERED);
     assert_eq!(server.stop().connections, 1);
 }
@@ -312,15 +334,20 @@ fn only_enabled_builds_read_the_cache() {
     fs::remove_file(&entry).unwrap();
     fs::create_dir(&entry).unwrap();
     assert_fails(&p.fetch(&[]), "mds::io", CACHE_READ);
-    for args in [
-        &["check", "main.mds"][..],
-        &["lint", "main.mds"],
-        &["fmt", "--check", "main.mds"],
+    assert_rendered(
+        &p.build_without_cache(),
+        "the plain network build ignores the defect",
+    );
+    for (args, code) in [
+        (&["check", "main.mds"][..], 0),
+        (&["lint", "main.mds"][..], 1),
+        (&["fmt", "--check", "main.mds"][..], 0),
     ] {
         let out = p.run(args);
-        assert!(
-            matches!(out.status.code(), Some(0 | 1)),
-            "{}",
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}: {}",
             stderr_of(&out)
         );
         assert!(!stderr_of(&out).contains(CACHE_READ));
@@ -329,7 +356,7 @@ fn only_enabled_builds_read_the_cache() {
     let mut child = ChildGuard(child);
     assert!(!tap.finish_text(&mut child).contains(CACHE_READ));
     assert!(entry.is_dir());
-    assert_eq!(server.stop().connections, 1);
+    assert_eq!(server.stop().connections, 2);
 }
 
 #[test]
@@ -476,7 +503,7 @@ fn the_cache_needs_both_a_flag_and_a_positive_rule() {
     let server = Server::ok();
     let p = Project::new(&server);
     for _ in 0..2 {
-        assert_rendered(&build(p.dir.path(), &[&p.allow], &[]), "cache field alone");
+        assert_rendered(&p.build_without_cache(), "cache field alone");
     }
     assert!(!p.user().exists());
     let url = http_url(&server, "/u");
@@ -649,7 +676,7 @@ fn response_body_and_header_secrets_block_storage() {
 }
 
 #[test]
-fn a_later_success_does_not_store_a_failed_files_response() {
+fn a_data_step_failure_leaves_no_entry_for_the_failed_file() {
     let server = Server::plain(|head| {
         Some(if head.starts_with("GET /bad ") {
             answer("404 Not Found", "", BODY)
@@ -1257,6 +1284,7 @@ fn clear_reports_when_the_walk_stops_at_its_limit() {
 #[test]
 fn the_selected_cache_folder_must_allow_reads_before_the_build() {
     if rustix::process::geteuid().is_root() {
+        eprintln!("skip: the effective user is root and can read the folder");
         return;
     }
     let server = Server::ok();
@@ -1278,31 +1306,41 @@ fn the_selected_cache_folder_must_allow_reads_before_the_build() {
 
 #[cfg(unix)]
 #[test]
-fn a_read_only_cache_warns_once_and_keeps_the_render() {
-    // SAFETY: `geteuid` takes no arguments and has no memory preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+fn a_read_only_cache_warns_once_and_keeps_both_renders() {
+    if rustix::process::geteuid().is_root() {
         eprintln!("skip: the effective user is root and can write to the folder");
         return;
     }
     const WARNING: &str = "warning: a response could not be stored in the response cache";
     let server = Server::ok();
     let p = Project::new(&server);
+    fs::write(
+        p.path("second.mds"),
+        module(&http_url(&server, "/second"), ", cache: forever", "u.n"),
+    )
+    .unwrap();
     let folder = p.path("entries");
     fs::create_dir(&folder).unwrap();
-    mode(&folder, 0o500);
     let flags = ["--cache-dir", "entries"];
-    let out = p.fetch(&flags);
+    mode(&folder, 0o500);
+    let out = p.cache(".", &flags).output().unwrap();
     mode(&folder, 0o700);
-    assert_rendered(&out, "the store error does not block the build");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    for name in ["main.md", "second.md"] {
+        assert_eq!(fs::read_to_string(p.path(name)).unwrap(), RENDERED);
+    }
     assert_eq!(count_occurrences(&stderr_of(&out), WARNING), 1);
     assert!(entries(&folder).is_empty());
-    let out = p.fetch(&flags);
-    assert_rendered(&out, "writable folder stores");
+    assert_eq!(server.connections(), 2);
+
+    let out = p.cache(".", &flags).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert_eq!(count_occurrences(&stderr_of(&out), WARNING), 0);
-    one_entry(&folder);
-    assert_rendered(
-        &p.fetch(&["--cache-dir", "entries", "--offline"]),
-        "stored response hits",
-    );
-    assert_eq!(server.stop().connections, 2);
+    assert_eq!(entries(&folder).len(), 2);
+    let out = p
+        .cache(".", &["--cache-dir", "entries", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(server.stop().connections, 4);
 }

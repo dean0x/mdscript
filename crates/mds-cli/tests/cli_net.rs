@@ -11,9 +11,10 @@ mod common;
 mod net_listener;
 use common::{count_occurrences, header_value, read_head, ChildGuard};
 use net_listener::{
-    answer, assert_fails, assert_no_secret, assert_rendered, build, cache_command, cached_module,
+    answer, assert_fails, assert_no_secret, assert_rendered, cache_command, cached_module,
     code_and_stdout, command, count_method, effect_module, entry_module, http_item, http_url, pki,
-    project, run, squash, stderr_of, Server, POLL, PROXY_VARS, RENDERED, SECRET, SECRET_VAR,
+    project, run_with_stdin, squash, stderr_of, Server, POLL, PROXY_VARS, RENDERED, SECRET,
+    SECRET_VAR,
 };
 
 use std::fs;
@@ -23,6 +24,18 @@ use std::path::{Path, MAIN_SEPARATOR_STR};
 use std::process::{Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    command(dir, args).output().unwrap()
+}
+
+/// `mds build main.mds -o - --allow-net <items>` in `dir`, with `extra` args.
+fn build(dir: &Path, items: &[&str], extra: &[&str]) -> Output {
+    let allow = items.join(",");
+    let mut args = vec!["build", "main.mds", "-o", "-", "--allow-net", &allow];
+    args.extend_from_slice(extra);
+    run(dir, &args)
+}
 
 /// The longest wait for a command that must stop at its argument parse.
 const PARSE_WAIT: Duration = Duration::from_secs(10);
@@ -1047,25 +1060,15 @@ fn a_cached_response_serves_file_and_stdin_builds_until_clear() {
             ],
         )
     };
-    assert_rendered(&build("main.mds").output().unwrap(), "seed the cache");
+    assert_rendered(&run_with_stdin(&mut build("-"), &source), "stdin seed");
     assert_rendered(
         &build("main.mds").arg("--offline").output().unwrap(),
-        "file hit",
+        "file hit after stdin seed",
     );
-    let mut stdin = build("-")
-        .arg("--offline")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    stdin
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(source.as_bytes())
-        .unwrap();
-    assert_rendered(&stdin.wait_with_output().unwrap(), "stdin hit");
+    assert_rendered(
+        &run_with_stdin(build("-").arg("--offline"), &source),
+        "stdin hit",
+    );
 
     let cleared = run(dir.path(), &["cache", "clear", "--cache-dir", "entries"]);
     assert_eq!(code_and_stdout(&cleared), (Some(0), String::new()));
