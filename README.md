@@ -117,6 +117,7 @@ mds check [FILE|DIR] [OPTIONS]  Validate without rendering
 mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
 mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (14 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
+mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
 
 Global options:
   -q, --quiet                 Suppress status and diagnostic output; errors always print; exit codes unaffected
@@ -157,6 +158,10 @@ Build-only options (URL data entries; mds watch keeps the network off):
   --strict-origins            Refuse a request with a secret header or an effect method that
                               uses a runtime value or a value of another origin.
                               Requires --allow-net
+  --cache                     Use the disk response cache. Off by default. Requires --allow-net
+  --refresh                   Skip entries from earlier runs. Requires --cache. Conflicts with --offline
+  --offline                   Use fresh entries and send no requests. Requires --cache. Conflicts with --refresh
+  --cache-dir <DIR>           Use this folder for entries. Requires --cache
 
 Watch-only options:
   --clear                     Clear terminal before the first line each rebuild prints
@@ -243,6 +248,28 @@ A source compiled before the generator reads the module as it was.
 **Directory mode** (`mds build <dir>` / `mds check <dir>`): every non-partial `.mds` file under the directory is compiled, with two automatic exclusions: directories whose name starts with `.` (e.g. `.git`, `.github`, `.claude`, `.cursor`) and `node_modules` are skipped during traversal. `_`-prefixed files are partials — tracked as dependencies but never emitted to their own output. Output mirrors the source subtree (e.g. `src/a/b/foo.mds` → `dist/a/b/foo.md`). Symlinks are rejected. Errors are per-file and do not abort the run; a summary (`N built, N failed`; `N passed, N failed` for `check`) is printed on a successful run or when any file fails; the exit code is non-zero if any file fails. Under `--quiet`, the summary is suppressed on a fully-successful run but is always emitted when any file fails, so the non-zero exit is never unexplained. If **every** `.mds` file is under a default-excluded directory, the command exits non-zero and prints a diagnostic carrying the skip count — even under `--quiet` — because this is the silent CI green-pass failure mode for prompt-template libraries stored under `.github/prompts/`, `.claude/`, or `.cursor/rules/`. A genuinely empty directory (no `.mds` files anywhere) also exits non-zero (`1`) with `no .mds files found in <dir>; nothing was built` (`…checked` for `check`), likewise even under `--quiet` — an empty tree is treated as a misconfiguration, not a success. (Changed in v0.4.3; previously exited 0.) A directory whose `.mds` files are all `_`-prefixed partials is treated the same way — `build`/`check` exit `1` with `<n> .mds file(s) found in <dir> but all are _-prefixed partials; nothing was built` (`…checked`), even under `--quiet`, while `mds fmt` and `mds lint` are unaffected since they format and lint partials. (Changed in v0.4.3; previously `0 built, 0 failed`, exit 0.) `mds watch <dir>` is the exception: it starts on an empty tree and compiles files created later. When a file's kind changes, `mds build <dir>` with `--out-dir` (or `build.output_dir`) removes the old `.json` only while it holds exactly the messages output mds writes, and never removes the old `.md`; anything else at that name is kept, with a warning. `mds watch <dir>` removes the output of a deleted source, and the old output of a file whose kind changed, only when that session wrote the file and it is unchanged; any other file is kept, with a notice. The output extension is intrinsic: `.md` for Markdown templates, `.json` for templates with `@message` blocks.
 
 `mds fmt <dir>` follows the same directory-mode conventions (recursive, symlinks rejected, continue-on-error, non-zero exit summary) with one deliberate difference: it formats `_`-prefixed **partials too** — formatting rewrites source, not compiled output, and a partial's source is just as much a candidate for reformatting as any other file.
+
+### Cache HTTP responses with `mds build`
+
+Set `cache: 1h` on an eligible `GET` or `HEAD` request map to use a response for up to
+one hour. There is no default lifetime. Use `forever` for no age limit, or `off` to
+skip the cache. Omit the field on effect methods such as `POST`.
+
+```bash
+mds build page.mds --allow-net api.example --cache
+mds build page.mds --allow-net api.example --cache --offline
+mds cache clear
+```
+
+The first build can store a response. The offline build sends nothing and exits 2 if a
+required request has no fresh entry. The same origin grants apply in both builds.
+Use `--refresh` instead of `--offline` to skip entries from earlier runs. Only `mds build`
+uses the response cache. `mds watch`, `mds check`, `mds lint` and `mds fmt` do not accept
+cache flags.
+
+`mds cache clear` removes recognized entries from the per-user folder. If the build uses
+`--cache-dir <DIR>`, pass that same flag to `mds cache clear`. The command reports counts
+on stderr and keeps other files. See the [response cache rules](spec.md#response-cache).
 
 ### Live preview with `mds watch`
 

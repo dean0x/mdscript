@@ -133,9 +133,23 @@ input. The compiler enforces several defense-in-depth controls:
     response that holds the exact value fails the request. **Residual:** this check finds
     exact bytes only, so a server that returns the value in a changed form (for example
     base64 or percent encoding) is not detected.
+  - The disk response cache is off by default. With `mds build --cache`, eligible response
+    bodies and headers go to disk. The store omits cookie headers that the envelope excludes
+    and skips responses whose retained bytes contain an exact host secret value. Treat the
+    folder as response data. If you commit a project cache folder, every reader of the
+    repository can read its contents.
+  - The 32-byte cache key stays in the per-user cache folder. `--cache-dir` selects only
+    the folder for response entries. On Unix, the cache folders and key must belong to the
+    effective user and give no access to other users. Windows files take the folder ACL.
+    If you save the per-user folder in a CI cache, the key goes with it. Restore that folder
+    only from a cache you trust.
+  - Each hit must pass the core policy and the sender's origin and method checks. The reader
+    checks the entry MAC and the request ID before it uses the response. A hit opens no
+    connection, so it does not repeat address or TLS checks. `--offline` does not bypass
+    the policy. See spec §4.12 "Response cache".
   - Messages show the URL as declared and the origin, never the expanded URL, a header
-    value, a request body or response text. The request, redirect, size and time limits are in
-    spec §4.1 "Network limits".
+    value, a request body or response text. Cache messages omit the per-user path and
+    entry names. The request, redirect, size and time limits are in spec §4.1 "Network limits".
   - Each sender checks the origin of each request against its own allow list before the name
     lookup. A sender with a narrower allow list than the step opens no connection for a
     refused origin, and the step fails with `mds::network_denied` at `allow-list`. This

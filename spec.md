@@ -16,7 +16,10 @@ MDS (Markdown Script) is a domain-specific language for composing, reusing, and 
 1. Looks like Markdown, not code
 2. Minimal new syntax: leverage existing conventions (YAML frontmatter, `@` directives)
 3. Composable: imports, functions, modules
-4. Deterministic: same input always produces same output. The input includes the sources, the runtime variables and the local data files that `data:` entries name (§4.12). With `mds build --allow-net` (§7.2) the input also includes the responses of URL entries, so the same responses give the same output.
+4. Deterministic: the same input produces the same output. The input includes the sources, the
+   runtime variables and the local data files that `data:` entries name (§4.12). With
+   `mds build --allow-net` (§7.2), the responses of URL entries are also inputs. This includes
+   responses from the disk cache.
 5. Fail fast: clear errors with file:line:col, no partial output
 
 ---
@@ -1217,8 +1220,11 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
   `http://host:port` allow item names its origin ("Network access" below). `method` is
   `GET` (the default), `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`. `accept` is `json`
   (the default), `yaml` or `text`. `cache` is a count with the unit `s`, `m`, `h` or `d`, or
-  `forever`, or `off`. This release checks `cache` and keeps no response cache, so each compile
-  sends the request again. `envelope` is `true` or `false` (the default).
+  `forever`, or `off`. It sets the lifetime of a response in the optional disk cache for
+  `mds build` ("Response cache" below). The parser refuses a `cache` field on `POST`, `PUT`,
+  `PATCH`, `DELETE` and `OPTIONS` on every surface, even with `cache: off`.
+  The error is `mds::data` at field `cache`: `an effect request cannot be cached`.
+  `envelope` is `true` or `false` (the default).
   A header name is a literal token. A header value is a string, or a map of `secret` (an
   identifier) and `prefix` (literal header text: visible ASCII characters and spaces). A `body`
   is a mapping or a literal string, with no YAML tags ("Requests", "Request bodies" below).
@@ -1231,7 +1237,8 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
   is not a mapping fails with the same help (`expected a mapping of data entries`).
 
 Tests: `unknown_forms_have_rename_help`, `both_url_forms_require_a_literal_https_origin`,
-`exact_method_accept_and_cache_grammars`, `header_grammar_keeps_names_and_secret_parts_literal`,
+`exact_method_accept_and_cache_grammars`, `effect_methods_refuse_any_cache_field_in_either_order`,
+`header_grammar_keeps_names_and_secret_parts_literal`,
 `http_is_accepted_in_the_request_map_form_only`, `get_and_head_requests_cannot_have_a_body`,
 `head_requires_the_envelope`, `credential_headers_take_the_secret_form_only`,
 `literal_url_goes_through_the_strict_parser` and
@@ -1454,6 +1461,109 @@ list`). Tests: `the_allow_list_check_refuses_another_host_port_or_scheme` in `po
 `crates/mds-fetch/tests/plain.rs`, 'TP-110 (napi part): a sender narrower than the step opens no
 connection, and the step fails at the allow list' in `crates/mds-napi/__test__/net.spec.mjs`, and
 'TP-110 (fetch)' and 'TP-110 (node)' in `packages/mds/__test__/net-transport.spec.mjs`.
+
+##### Response cache
+
+**Scope.** The disk cache is off by default. Only native `mds build --cache` uses it to
+read or store responses. Use `--allow-net` with `--cache`. `mds.json` has no cache key.
+`mds watch`, `mds check`, `mds lint` and `mds fmt` do not read the cache or accept cache
+flags. Python, napi, WASM and `@mdscript/mds` do not use this cache. The `cache` field has
+no effect on response reuse on those surfaces or on a build without `--cache`.
+
+**Rules.** An absent `cache` field, `off` or any zero duration such as `0s` disables reuse
+and storage for the request. There is no default lifetime. A positive duration limits the
+age of a hit. `forever` has no age limit. A request with a secret header and each redirect
+hop have the rule `off`. In one round, entries with the same request ID use one request
+and one response. The strictest rule applies: `off` wins, then the shortest positive
+duration, then `forever`.
+
+**Folders.** The per-user folder depends on the platform:
+
+| Platform | Per-user folder |
+|----------|-----------------|
+| Linux and other Unix systems except macOS | `$XDG_CACHE_HOME/mds` if `XDG_CACHE_HOME` is set and not empty, or `$HOME/.cache/mds` otherwise |
+| macOS | `$HOME/Library/Caches/mds` |
+| Windows | `%LOCALAPPDATA%\mds` |
+
+The selected environment variable must contain an absolute path with no forbidden path
+character (§4.6). An unset, empty or invalid selected value gives `mds::io`, exit 2.
+The cache does not use the current folder as a fallback. On Unix, if MDS creates the base,
+it uses the default directory mode. Below that base, MDS creates only the `mds` folder
+with mode `0700`, subject to the umask. A cache folder must belong to the effective user
+and give no access to the group or other users. If you own the folder, set its mode to
+`0700`. If another user owns it, ask that user to remove it. Keep any files you need before
+you remove the folder.
+
+Use `--cache-dir <DIR>` to select a different entry folder. The path must be valid UTF-8
+and have no forbidden path character (§4.6). Its last component must name a folder, not
+`.` or `..`. The shared directory resolver checks its parent. The parent must exist and
+must not be a symlink or the filesystem root. It anchors folder access.
+The entry folder itself must not be a symlink. A cache build creates it if necessary.
+The same Unix owner and mode rules apply. The key always stays at `<per-user>/key`.
+It must be a regular file of 32 bytes, not a symbolic link.
+If the folder or key does not pass its checks, the build exits 2 (`mds::io`) before any
+connection. Windows has no Unix mode checks. The files take the folder ACL, and the
+file operations use paths on Windows (see §7.2 "Output writing").
+
+**Hits.** The core checks the request policy first. The sender then checks its own origin
+and method grants before a cache lookup. The reader uses the checked folder as its anchor
+and checks the entry MAC before it decodes the entry. The stored request ID must match
+the current ID. If the entry is absent, invalid, too large or stale, the lookup gives a
+silent miss. A fetch time in the future is stale. A symbolic link or a non-regular file
+at the entry name gives a read refusal (`mds::io`, exit 2), not a miss.
+
+A hit counts toward the compile's response body total. It does not take a send slot from
+the run limit or open a connection. It does not repeat the address or TLS checks of a send.
+With `--offline`, these same policy and read checks apply. An admitted request with no
+hit fails the round, even if its rule is `off` or it is an effect request. The build opens
+no connection. The error is `mds::io`, exit 2:
+`--offline: a request has no fresh cache entry, and the run sends nothing`.
+`--refresh` skips entries from before this build run. The run can store new responses
+and use them in later compiles of the same run.
+
+**Stores.** The driver can store a response only after the compile that sent its request
+succeeds. A later successful compile does not store a failed compile's responses. A hit
+is not stored again. The response must be a `2xx` answer for a request with an active
+cache rule. The driver does not store it if any `Cache-Control` header has a `no-store`
+directive, in any letter case or among other directives. It also does not store a body or
+a retained header that contains the exact value of a host secret.
+
+The file stores the format tag and version, request ID, fetch time, status, response
+headers that the envelope permits, body and MAC. It omits `Set-Cookie` and `Set-Cookie2`.
+It has no field for the request URL or request header text. The entry name is the
+lowercase hex HMAC of the request ID. The private write rules are in §7.2.
+
+**Store limit.** At the first eligible store, the run measures the folder once. The
+budget is 4,096 entries and 1 GiB of entry bytes. The scan counts regular files with
+64 lowercase hex digits as names. A scan that reaches 4,160 names counts as full.
+The run charges each successful store against this budget, even a replacement. If a
+store would exceed either limit, the run stops all further stores. A full cache gives
+one notice. A store failure gives one warning per run and does not fail the build.
+`--quiet` suppresses both. The cache does not evict entries. Stale entries stay on disk
+until removed. Use `mds cache clear` (§7.11) to remove recognized entries.
+
+Tests in `crates/mds-cli/tests/cli_cache.rs`: `default_cache_ignores_the_project_entry`,
+`the_cache_needs_both_a_flag_and_a_positive_rule`,
+`the_strictest_shared_rule_can_turn_a_hit_into_one_send`, `only_enabled_builds_read_the_cache`,
+`offline_still_requires_the_cached_origin`, `offline_refuses_a_link_or_pipe_at_the_entry_name`,
+`offline_misses_when_missing_or_stale_and_hits_when_fresh`,
+`offline_refuses_uncached_get_and_single_file_post`,
+`offline_refuses_a_directory_post_with_both_grants`,
+`refresh_sends_once_and_both_files_get_the_new_response`,
+`changed_entry_bytes_are_misses_at_the_real_entry_name`,
+`a_later_success_does_not_store_a_failed_files_response`,
+`only_eligible_successes_leave_cache_entries`,
+`a_secret_header_request_does_not_store_but_a_plain_request_does`,
+`response_body_and_header_secrets_block_storage`, `the_stored_file_contains_only_permitted_response_data`,
+`no_store_in_a_list_of_directives_prevents_a_store`,
+`the_active_user_base_refuses_absent_or_unsuitable_values`,
+`cache_setup_refuses_unsuitable_keys_and_user_folders`,
+`an_existing_project_folder_must_be_private`, `a_project_cache_uses_the_per_user_key_on_every_platform`,
+`entry_and_byte_limits_each_prevent_the_next_store`, `more_names_than_the_store_walk_limit_count_as_full`
+and `a_read_only_cache_warns_once_and_keeps_the_render`.
+The driver checks are in `crates/mds-fetch/tests/cache_hook.rs`, which includes
+`the_sender_refuses_a_cached_origin_before_lookup` and
+`no_store_as_one_directive_in_any_case_prevents_a_store`.
 
 #### Requests
 
@@ -2746,6 +2856,7 @@ by the bindings and do not exist in `mds-core`.
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
 | `mds init [FILENAME]` | Create a starter `.mds` file |
+| `mds cache clear [--cache-dir <DIR>]` | Remove recognized response cache entries |
 
 ### 7.2 `mds build`
 
@@ -2803,6 +2914,16 @@ mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dis
 | `--allow-methods <METHODS>` | The method grant (§4.12 "Network access", "Methods"): let the URL entries of the entry module send these effect methods. A comma-separated or repeated list of 1 to 5 of `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, each named once, in upper case. `GET` and `HEAD` need no grant. Requires `--allow-net`. A refused list fails with `mds::invalid_options` (exit 2) before the compile starts, and the message names the flag and at most one item: for example `--allow-methods item "TRACE": expected POST, PUT, PATCH, DELETE or OPTIONS` or `--allow-methods: GET and HEAD need no method grant`. |
 | `--allow-repeated-methods` | The separate grant of a repeated build: let a directory build send the methods of `--allow-methods`. It has no effect on a single-file build or a stdin build. Requires `--allow-methods`. |
 | `--strict-origins` | The strict origin option (§4.12 "Network access", "Strict origins"): refuse a request with a secret header or an effect method that references a runtime value or a URL entry of another origin. Requires `--allow-net`. |
+| `--cache` | Use the disk response cache for eligible URL entries with a cache rule (§4.12). Off by default. Requires `--allow-net`. |
+| `--refresh` | Skip cache entries from before this run. Requires `--cache`. Conflicts with `--offline`. |
+| `--offline` | Use fresh cache entries and send no requests. Requires `--cache`. Conflicts with `--refresh`. |
+| `--cache-dir <DIR>` | Use this folder for entries instead of the per-user folder. Requires `--cache`. |
+
+An invalid combination of these flags is a usage error (exit 2).
+See `build_help_lists_the_cache_flags_and_an_example` and
+`cache_flags_require_their_grants_and_offline_conflicts_with_refresh` in
+`crates/mds-cli/tests/cli_net.rs`, and `tooling_refuses_each_cache_flag_after_a_valid_build`
+in `crates/mds-cli/tests/cli_cache.rs`.
 
 **Network access** (`--allow-net`):
 
@@ -2862,6 +2983,14 @@ Whichever route resolves it, an output that is the entry file itself is refused 
 **An output never replaces an MDS module or a file the run reads (#425).** `mds build` and `mds watch` never write a compiled output, or a `.map` sidecar, over an MDS module — a `.mds` file, or a `.md` file whose frontmatter declares `type: mds` (§10.2), either of which a template can import — nor over a file the run reads: the entry, the modules its compile imported, the data files its compile read (§4.12), the `--vars` file and the `mds.json` in force — and, in directory mode, also the `mds.json` nearest each source, the one `mds build <source>` would hold in force, which a directory run never reads but never writes over either (so `mds build .` refuses `sub/mds.mds`'s messages output `sub/mds.json` as `mds build sub/mds.mds` does). In directory mode, this input rule applies per source: its own compile's entry, imported modules and data files. The `--vars` file and the `mds.json` files named above count too. So `mds build chat.mds --vars chat.json`, whose messages output is `chat.json`, a messages template `chat.mds` whose data entry reads `./chat.json`, and `mds.mds` beside `mds.json` are refused (for data files: `build_never_writes_over_a_data_file_it_reads` in `crates/mds-cli/tests/cli_data.rs`, with the default output and with `-o`; `directory_build_never_writes_over_a_data_file_its_source_reads` in the same file, for a directory build; `watch_never_writes_over_a_data_file_its_entry_reads` in `crates/mds-cli/tests/cli_watch.rs`), as is `-o` naming a module the template imports and `-o` naming any `.mds` file, imported or not (only `-o` can name one: no other route ends in `.mds`). An output whose own frontmatter declares `type: mds` — a template that generates a module — is a module itself and may replace one: it rewrites its own output in `mds build` and `mds watch` alike, and replaces a module written by hand at its output path the same way. It is judged by its text, as the file at the output path is, and is still never written over a file the run reads. A generator may replace a module that another source of the same directory run imports. A source compiled before the generator reads the module as it was. Just before the rename (below), the file at the output path is looked at in the directory the write is in, without following a symlink. A regular `.mds` file there is a module by its name alone — mds-core imports any `.mds` file — and is never read. A regular `.md` file there (each extension taken in any case: on a case-insensitive volume `-o LIB.MD` names the file `lib.md`, and `-o LIB.MDS` the file `lib.mds`) is read as opened in that directory — on Unix from the descriptor the write walked to, never by path; on Windows by path — past its first line only when that line is a frontmatter fence, and then no further than the end of its frontmatter (the first `---` after it that begins a line — all the module check looks at), nor than 10 MiB: a fence that does not close by then is no module; one that cannot be read is refused (`cannot write <path>: cannot tell whether it is an MDS module: <cause>`, the read's cause last), since nothing tells it is no module. Any regular file there is compared with each file the run reads, looked up by its path at that moment, so a file an editor has replaced since it was read is the one compared: on Unix by device and inode, so a hard link to one of them is that file; on Windows, whose standard library gives no file index, by canonical path, so a hard link to one is another file there and is written over by the rename (the other name keeps its content); a target whose canonical path cannot be had, but that is not gone, is refused there with the cause, as a look that fails is on Unix. On Windows the file at the output path is judged by the name of the file it opens: Windows drops the dots and spaces a path's last component ends in, so `-o "lib.md."` and `-o "lib.md "` write `lib.md` and are judged as `lib.md`; an output whose file name holds a `:` — NTFS stream syntax, so `-o "lib.mds::$DATA"` names the file `lib.mds` itself and `-o "lib.md:x"` a stream of `lib.md` — is refused there before anything is written (`cannot write <path>: invalid filename`), as is any write, rewrite or removal of such a name (on Unix a `:` is an ordinary character). A module is refused `cannot write <path>: refusing to replace an MDS module (an output that declares type: mds is a generated module, and is rebuilt from its source)` — the way out, which an `mds::io` error has no help line of its own to carry, ends the cause — a file the run reads `cannot write <path>: refusing to replace a file this run reads` — `mds::io`, the path as its `Compiled to` line would name it — and the file is left as it is, with no temporary file left behind. The refusal comes at the write, after the directories the write needs have been made, and removes none: `-o nd/../lib.md`, with `nd` not there yet and `lib.md` a module or a file the run reads, is refused and leaves an empty `nd`, except on Windows, which resolves `..` in a path by its text, so that `nd` is never made (the entry's refusal, above, comes before any directory is made). `mds build` given a file exits 2; given a directory it goes on with the other sources and exits 2; `mds watch` reports the refusal at startup or on the rebuild, in file and directory mode, and keeps watching — a refused write is retried by the next rebuild of that source, and does not change how the session ends (§5 "Streams and I/O failures"). The refusal comes at the write, after the `-o` extension-mismatch warning, which is printed as before. A `.md` file that declares no `type: mds` — no frontmatter, another `type`, a `type: mds` below another key — is written over as before, as is any other file the run does not read. The check errs toward keeping a file: a `.md` file whose frontmatter declares `type: mds` is refused even when no import could load it — its frontmatter is not valid YAML, its closing line is `----`, it is larger than the 10 MiB a module may be, or it is not valid UTF-8 (judged with each invalid byte replaced) — since it declares itself a module, and replacing it would lose it. A module or a file the run reads put at the output path in the instant between that look and the rename is replaced.
 
 **Output writing.** Compiled outputs and `.map` sidecars written by `mds build` and `mds watch`, `.mds` sources rewritten by `mds fmt` and `mds lint --fix`, and the starter file written by `mds init`, are written to a temporary file in the target's directory and then renamed over the target: on a local filesystem a crash or kill of the run, or a full disk, never leaves a truncated file behind (excepted, on a filesystem without hard links: `mds init` without `--force`, §7.6, and `mds watch`'s write of a source's output after a change of kind, below — each is written in place into a file created exclusively, which a crash or kill while it is written can leave partly written; a write that fails, a full disk included, removes that file again while its name is still the file it created). A network or FUSE filesystem can report a full disk only when the file is closed, which the write does not check: there a compiled output, a sidecar or the starter file — which are not synced (below) — can be renamed into place truncated. Every write is made below an **anchor** — the parent of a file argument or of `-o`, `--out-dir`, a directory argument's root, or, for `build.output_dir`, the directory that contains `mds.json` — which is resolved by path, so a symlinked anchor the user named is followed (a symlinked directory argument is refused before anything is written). The parent of a file argument or of `-o`, and a single file's `--out-dir`, are resolved as typed; a directory-mode `--out-dir`, and the entry's directory or the directory argument of `mds watch`, are resolved once, when the run starts, so a symlink among them is followed to where it pointed then. `mds watch` holds its out-dir — `--out-dir`, or `build.output_dir` below the directory that contains `mds.json` — to the directory it resolved at startup: before each write below it, the path as typed (for `build.output_dir`, the directory `mds.json` was reached by) is resolved again as the write would create it, and when it now leads to a different directory — a symlink on it retargeted, or the out-dir replaced by a link — the write is refused (`cannot write <path>: the output directory now resolves to a different directory; restart mds watch to follow it`), nothing is written, and watching continues (#160). The check goes by path, and so does the write's open of its anchor, so the check also finds the directory the write is anchored at — the out-dir, the nearest directory above it once it has been deleted (the out-dir is then created below that one without following a symlink), or, for `build.output_dir`, the directory that contains `mds.json`, below which `build.output_dir`'s own directories lie, where a link, one put in place of the out-dir included, is refused as below — and the write refuses an anchor it opens that is another directory, and one gone by then, which it does not make again, in the same words: on Unix it compares the directory it opened, so a link swapped onto the path between the check and the write is refused, not followed. A deleted out-dir is created again by the next write below it, and another directory made in its place is written into; neither holds the outputs the session wrote, so a rebuild writes its output there even when it has not changed (a directory made where the old one was can be taken for it: on Windows, which tells the two apart by their creation time alone, one made under the same name moments after the old one moved away, and on a Unix filesystem that keeps no birth time, one given the deleted directory's inode number). `build.output_dir` is the repository's, not a path the user typed: its own directories lie below the anchor. Nothing below the anchor is followed (#160): a directory between the anchor and the target that is a symlink — planted before the run, swapped in while it runs, or committed as `build.output_dir` — is refused, naming the file as the user knows it and, after the cause, that directory (`cannot write out/sub/x.md: refusing to follow a symlink at out/sub`), and so is a symlink at the target, live or dangling (`cannot write <path>: refusing to replace a symlink`); nothing is written through either, and the link is left in place. A symlink that appears at the target while the write runs is replaced by the rename, never written through. `mds build` and `mds watch` create a missing anchor, by path — one that is a symlink leading nowhere is reported as a missing directory, and nothing is created — and the directories below it; `mds fmt`, `mds lint --fix` and `mds init` create no directory. On Unix the walk below the anchor goes from one open directory to the next without following a symlink, and the temporary file is created, given a replaced file's permission bits (below) and renamed in the last one. On Linux each directory on the way, the anchor included, is opened for search alone, so a directory the user may write to and search but not list (mode `-wx`, a drop box) takes a write, as it did before #160; other Unix systems, which offer mds no such open, open each to read, so there such a directory refuses the write (`cannot write <path>: Permission denied (os error 13)`). **Windows residual:** Windows has no such walk in the standard library: each directory below the anchor is checked and refused when it is a symlink or a junction (another reparse point, such as a cloud-sync placeholder, is written to), and the write then goes by path, so a directory replaced by a link between that check and the write — by another process, during the write — is followed; the anchor `mds watch` checked is compared by path there, just before that walk, so a link swapped onto the out-dir's path after the comparison is followed too. Because the output is created as a sibling temporary file and renamed into place, the destination must be a regular-file path inside a writable directory: on Unix a device file such as `/dev/null`, a FIFO or a socket at the target is refused without being opened (`cannot write <path>: not a regular file`) and left in place — write to stdout instead — and a target that names a directory, an existing one or a path ending in a separator such as `-o dist/`, is refused, leaving nothing behind. Source rewrites (`fmt`, `lint --fix`) are additionally fsynced before the rename — on Apple platforms with a full flush of the drive's cache (`F_FULLFSYNC`), and with a plain `fsync` on a filesystem that refuses that, such as some network volumes — and on Unix their directory after it, where the filesystem can sync a directory (one that refuses it does not fail a rewrite that landed). A file argument's rewrite syncs its directory as it lands; a directory run — `mds fmt <dir>`, `mds lint --fix <dir>` — syncs each directory once, when it is past the last of its files there, and shows the `Formatted:` or `Fixed:` lines of the rewrites in it only after that sync, so a status line shown still means the rewrite is durable (§7.4, §7.5). A directory that cannot be synced otherwise — its sync fails, or it cannot be opened to read for it, as a directory the user may write to but not list cannot, so on Linux a rewrite there always comes to this — leaves the rewrite landed and said so: `<path> written, but its directory could not be synced: <cause>` is reported, `mds::io`, exit 2 — in place of the `Formatted:` or `Fixed:` line that names the file, for a file argument as in a directory run, once for each rewrite in that directory — and a directory run counts the file as what it now holds (#160). Compiled outputs, sidecars and the starter file rely on the rename alone — they are regenerable, and an unconditional fsync made directory-mode startup several times slower on macOS. Because the rename gives the target a new inode, a pre-existing target's hard links (other links keep the old content), ACLs, extended attributes, and owner/group are not preserved; permission bits are preserved on Unix — the read, write and execute bits alone, never a setuid, setgid or sticky bit, and only from a file the user running mds owns: a file another user owns, in a shared directory say, lends none, and the new file has the mode a new file is created with (`0666` narrowed by the umask) (#160). This is enforced for the CLI's write sites by `crates/mds-cli/tests/write_funnel.rs`. A write that fails is `mds::io`, exit 2 (#157), worded `cannot write <path>: <cause>` whichever step failed — an output directory that cannot be created included — with the path as the output's `Compiled to` line names it and the operating system's cause; so are the refusals above and a stale `.map` sidecar that cannot be read or removed. Output to stdout (`-o -`, or stdin input with no `-o`) is written and flushed at once: a reader that has gone away (a closed pipe) ends it without an error and the exit code stands; any other stdout failure is `mds::io`, exit 2.
+
+**Private cache writes.** A response entry uses the same write path as a compiled output
+and needs no sync. MDS syncs a new key and never replaces a key. On Unix, new
+cache folders use mode `0700` and new files use mode `0600`, subject to the umask. A new
+entry does not copy the permissions of the file it replaces. The `0600` mode also applies
+if the key write must create the file in place. On Unix, the key must belong to the
+effective user and have no group or other permissions. On Windows, the files take the
+folder ACL instead. The key location and checks are in §4.12 "Response cache".
 
 **Removals.** A stale output of the other kind (stale-flip cleanup above, and its `mds watch` twin), a stale `.map` sidecar (a build of a file argument without `--source-map`, or with `--inline`; a directory run, which writes sidecars, does not look for one) and, in `mds watch`, a deleted source's output are removed below their anchor as a write is made there, and only once the file is shown to be the one to remove (#160). A file whose name the file system cannot hold — longer than a name may be there — is not there: there is nothing to remove, and nothing to report. Nothing below the anchor is followed: a directory between the anchor and the file that is a symlink is refused, naming the file and the link as the user knows them (`could not remove stale output out/sub/x.json: refusing to follow a symlink at out/sub`), and nothing is removed through it. A symlink at the file itself, live or dangling, is never removed, nor followed: mds writes none. A stale output of `mds build` keeps it with the warning a hand-written one gets (stale-flip cleanup above); a stale `.map` and `mds watch` refuse it (`refusing to remove a symlink`). Anything else that is not a regular file — a directory, a FIFO, a socket or a device — is left without being opened: a stale output of `mds build` and a stale `.map` keep the warning a hand-written one gets, and `mds watch` reports it (`not a regular file`). The warning for a stale `.map` that `mds build` keeps is `warning: kept stale map <path>: not proven to be written by mds` for a regular file that is not a sidecar mds wrote, and `warning: kept stale map <path>: not a regular file` for a directory, a FIFO, a socket or a device, the path as the map's `Removed stale map` line would name it, and none under `--quiet`. `mds watch` checks its out-dir before a removal below it as before a write, and refuses one the out-dir as typed now leads elsewhere from, in the same words (`the output directory now resolves to a different directory; restart mds watch to follow it`). On Unix the file is opened in the directory the walk reached, without following a symlink and never waiting on a FIFO, read by the check that proves it — a stale sidecar's first bytes, a stale `.json` of `mds build` whole (no more than 10 MiB), or in `mds watch` the whole of what the session wrote there — and removed from that directory only while its name is still the file opened, unchanged — the same device and inode, size, and modification and status-change times — looked at again just before the removal: a file put in its place after it was opened, and the same file written over after it was read, are left (`changed while it was checked`); only one put there, or an edit made, in the instant between that last look and the removal would be removed instead, as would an edit that keeps the file's size and times on a filesystem whose clock is coarser than the time between the read and the edit (one-second timestamps, say). **Windows residual:** each directory below the anchor is checked as for a write, and the file is then removed by path, so a directory replaced by a link between that check and the removal is followed; the file is proven, closed, and looked at again by path — the same size, and modification and creation times, or it is left (`changed while it was checked`) — before it is removed by its name, so a file put at that name after that look, or one with the same size and times, is removed in its place. In `mds build`, a stale `.json` output shown to be mds's, or a stale sidecar, that is not removed — refused below its anchor, a symlink at the sidecar, or the removal failed — and one that cannot be looked at or read are `mds::io`, exit 2 (`could not remove stale output <path>: <cause>`, `cannot read stale output <path>: <cause>`, `could not remove stale map <path>: <cause>`, `cannot read stale map <path>: <cause>`); in `mds watch` each of these is a warning, and watching goes on.
 
@@ -3395,6 +3524,8 @@ A data file that does not parse is `mds::yaml` (exit 1, `tooling_reads_no_data_f
 `mds::network_denied` and `mds::network` have exit 2. A data limit or a network limit has exit 3 (`mds::resource_limit`).
 A network flag of `mds build`, or a `network` key of `mds.json`, that the policy refuses is `mds::invalid_options`, exit 2 (§7.2, §7.8).
 An output refused over a data file that the run reads is `mds::io`, exit 2 (§7.2, `build_never_writes_over_a_data_file_it_reads`).
+A cache setup error, a cache read refusal or an offline miss is `mds::io`, exit 2 (§4.12).
+For `mds cache clear`, see §7.11.
 
 A closed stdout or stderr pipe never changes any of these codes (§5 "Streams and I/O failures").
 
@@ -3466,6 +3597,37 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds watch` (Windows) | `Watching`, `Watching directory` and `Recompiled` | as typed, with no verbatim `\\?\` prefix | `watch_banner_and_recompiled_lines_carry_no_verbatim_prefix` |
 
 The `failed to watch` lines print only when the file watcher refuses a directory, which these tests have no way to make it do for a directory that exists, so their rule is pinned by a unit test of the function that names the directory — and `crates/mds-cli/tests/print_discipline.rs` checks that each of them names it through that function — and the cause after the colon by a unit test of the function that drops the paths the watcher lists. The `--vars` file's directory is pinned by a run as well, whole line and cause included, its bare-file-name arm on macOS only: its watcher refuses the empty path that stands for the working directory, where the Linux and Windows watchers watch the working directory instead. The case-variant row's test runs where the volume does not tell case apart (macOS by default), and each Windows row's tests on Windows only. `crates/mds-cli/tests/path_labels.rs` checks that every row cites at least one test, that each test the table cites is defined in exactly one file and not marked ignored, and that the table cites, row by row, the tests that file lists for it.
+
+### 7.11 `mds cache clear`
+
+```bash
+mds cache clear
+mds cache clear --cache-dir .mds-cache
+```
+
+The command clears the per-user entry folder by default. `--cache-dir <DIR>` selects a
+folder under the rules in §4.12 "Response cache". The command does not require
+`--allow-net` or `--cache`. It does not read or create a key. If the folder is absent,
+the command does not create it.
+
+The command removes only regular files with a name of 64 lowercase hex digits and the
+cache format tag and version. It skips symbolic links and does not check the entry MAC.
+It keeps the key and other files. The walk checks at most 8,192 names.
+
+On success, stderr gives `removed N cache entries; kept M files`. The counts cover only
+the names that the walk checks. An absent folder gives zero counts. At the walk limit,
+stderr also gives `notice: the response cache clear walk reached its limit (8192 names)`.
+`--quiet` suppresses the counts and notice. The command writes nothing to stdout.
+
+Success exits 0. The walk limit does not change this code. A folder, list or removal
+error exits 2 (`mds::io`). A closed stdout or stderr pipe does not change the exit code.
+
+Tests in `crates/mds-cli/tests/cli_cache.rs`: `clear_removes_entries_but_keeps_the_key_and_other_files`,
+`clear_keeps_a_link_with_an_entry_name`, `clear_reports_when_the_walk_stops_at_its_limit`,
+`cache_dir_refuses_a_link_for_build_and_clear` and `cache_dir_refuses_a_root_for_build_and_clear`.
+Tests in `crates/mds-cli/tests/broken_pipe.rs`:
+`cache_clear_with_stdout_closed_exits_0_and_removes_the_entry` and
+`cache_clear_with_stderr_closed_exits_0_and_removes_the_entry`.
 
 ---
 
