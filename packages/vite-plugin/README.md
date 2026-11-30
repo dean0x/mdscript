@@ -70,6 +70,15 @@ interface MdsPluginOptions {
 }
 ```
 
+**Effect methods and the build mode.** The plugin reads the build mode in `configResolved`.
+Only `vite build` with no `build.watch` is a one-time build. A dev server, a build watch and a
+plugin with no resolved config are repeated builds. In a repeated build with `network`, the
+plugin keeps one network session for its compiles: an effect method (`POST`, `PUT`, `PATCH`,
+`DELETE` or `OPTIONS`, with `network.allowMethods`) also needs `network.allowRepeatedMethods`,
+and the plugin sends an unchanged effect request once. A one-time build can send an effect
+request once for each compile of the template, for example in a client pass and in a server
+pass.
+
 ## HMR / dev server
 
 The plugin triggers a **full page reload** (not granular HMR) whenever an MDS-related

@@ -95,7 +95,9 @@ keyword-only; `scan_imports` takes its argument positionally.
 `secrets` holds at most 16 host secrets, `{"NAME": {"value": ..., "origin": ...}}`.
 `allow_methods` is the method grant: a list of 0 to 5 different effect methods, from `"POST"`,
 `"PUT"`, `"PATCH"`, `"DELETE"` and `"OPTIONS"`. GET and HEAD need no grant, so the list refuses
-them. An effect method is allowed in the entry module only.
+them. An effect method is allowed in the entry module only. An effect request waits for the
+other requests of the compile, follows no redirect and is sent once. A mapping `body` becomes
+JSON, and a string `body` stays literal text.
 `strict_origins` refuses a request with a secret header or an effect method that references a
 runtime value or a URL entry of another origin, `False` when absent.
 Python has no repeated build, so `network` has no key for one. Without `network`, nothing is

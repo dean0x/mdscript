@@ -23,9 +23,10 @@ need to use it directly if you are writing a plugin for another bundler.
 ```ts
 import { createMdsTransformer, formatMdsError, shouldTransform } from '@mdscript/bundler-utils';
 
-// Lazily initialize (call once per build, after loading @mdscript/mds)
+// Lazily initialize (call once per build, after loading @mdscript/mds).
+// The third argument is the build mode: 'once' for a proven one-time build, else 'repeated'.
 const mds = await import('@mdscript/mds');
-const transformer = createMdsTransformer(mds, { vars: { env: 'production' } });
+const transformer = createMdsTransformer(mds, { vars: { env: 'production' } }, 'once');
 
 // Transform a .mds file to a JavaScript module
 if (await transformer.shouldTransform('/path/to/file.mds')) {
@@ -59,6 +60,18 @@ and the module also exports `metadata: { warnings: string[]; dependencies: strin
 `metadata.dependencies` entries are project-root-relative POSIX paths — never
 absolute host paths, because the metadata literal is embedded in production bundles.
 
+## Build mode
+
+`createMdsTransformer(mds, options, mode)` takes the `BuildMode` of the bundler build:
+`'once'` or `'repeated'`. Give `'once'` only for a proven one-time build, such as a build with
+no watch. A dev server, a serve, a watch and a build with no mode signal are `'repeated'`, and
+each value other than `'once'` counts as `'repeated'`. In a repeated build with a `network`
+option, the transformer makes one network session (`createNetSession()` of `@mdscript/mds`) at
+its first transform and gives it to each compile. So an effect method then also needs
+`allowRepeatedMethods`, and the transformer sends an unchanged effect request once. The
+transformer gives `network` to `compileFile` as given. The package exports the types
+`BuildMode` and `EffectMethod`.
+
 ## LazyInit
 
 `LazyInit<T>` is a single-init lazy value holder with concurrent-call deduplication
@@ -71,7 +84,7 @@ import { LazyInit } from '@mdscript/bundler-utils';
 // Factory is invoked at most once per successful resolution.
 const lazy = new LazyInit(async () => {
   const mds = await import('@mdscript/mds');
-  return createMdsTransformer(mds, options);
+  return createMdsTransformer(mds, options, mode);
 });
 
 // Concurrent calls share the in-flight promise; factory runs once.
@@ -98,6 +111,8 @@ interface MdsPluginOptions {
   /**
    * The network grant (the `NetworkOptions` of @mdscript/mds). Without it, nothing is
    * sent, and a URL data entry with no runtime value fails with `mds::network_denied`.
+   * Its keys: `allow`, `allowImports`, `secrets`, `allowMethods`, `repeatedBuild`,
+   * `allowRepeatedMethods` and `strictOrigins`.
    */
   network?: NetworkOptions;
 }

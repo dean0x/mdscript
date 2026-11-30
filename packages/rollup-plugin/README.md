@@ -69,6 +69,15 @@ interface MdsPluginOptions {
 }
 ```
 
+**Effect methods and the build mode.** The plugin reads `this.meta.watchMode` at each
+`buildStart`. Only `watchMode: false` is a one-time build. `rollup --watch`, a context with no
+watch flag and a context with no `meta` are repeated builds, and so is the plugin inside a Vite
+dev server. In a repeated build with `network`, the plugin keeps one network session for its
+compiles: an effect method (`POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, with
+`network.allowMethods`) also needs `network.allowRepeatedMethods`, and the plugin sends an
+unchanged effect request once. A one-time build can send an effect request once for each
+compile of the template.
+
 ## HMR / dev server
 
 Rollup's plugin API does not expose an `handleHotUpdate` hook (that is Vite-specific).

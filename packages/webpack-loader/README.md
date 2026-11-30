@@ -76,6 +76,15 @@ interface MdsPluginOptions {
 }
 ```
 
+**Effect methods and the build mode.** The loader reads `watchMode` of its compiler and of the
+root compiler. Only a build where both are `false` is a one-time build. A watch, a dev server,
+a child compiler of a watch and a loader with no compiler are repeated builds. In a repeated
+build with `network`, the loader keeps one network session for its compiles: an effect method
+(`POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, with `network.allowMethods`) also needs
+`network.allowRepeatedMethods`, and the loader sends an unchanged effect request once. A
+one-time build can send an effect request once for each compile of the template, for example
+once in each worker process.
+
 ## HMR / dev server
 
 When running webpack-dev-server with `hot: true` (the default), changes to `.mds` files
