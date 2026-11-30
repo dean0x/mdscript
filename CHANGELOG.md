@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Effect methods in URL entries (#405). A request map can use `POST`, `PUT`, `PATCH`, `DELETE`
+  and `OPTIONS`. Each of these effect methods needs the method grant: `mds build
+  --allow-methods <methods>`, or `allowMethods` in the `network` option (Python
+  `allow_methods`). `GET` and `HEAD` need no grant. Without the grant, the request fails with
+  `mds::network_denied` at `method`. The core checks the method, and each sender checks it
+  again before the name lookup. An effect request waits for the other requests that the compile
+  derives before it, follows no redirect and is sent once, with no retry. It is allowed in the
+  entry module only. See spec §4.12 "Network access".
+- Request bodies (#405). A mapping `body` becomes JSON through the serializer, in declaration
+  order. A body leaf that is exactly one reference keeps the JSON type of its value. A leaf with
+  other text becomes one JSON string. An array or an object at a leaf fails with
+  `mds::type_error`, and a body key with `{{` fails with `mds::data`. A string `body` stays
+  literal text. The core adds the `content-type` of the body when the request map declares
+  none. A body holds at most 1 MiB (`mds::resource_limit`, exit 3). See spec §4.12 "Requests",
+  "Request bodies".
+- Repeated builds (#405). A build that compiles the same templates again refuses each effect
+  method unless the host also gives the separate grant: `mds build --allow-repeated-methods`,
+  or `allowRepeatedMethods` in the `network` option. A directory build of `mds build` is a
+  repeated build. A step host marks one with `repeatedBuild: true`. With the separate grant, a
+  session sends an unchanged effect request once and gives its recorded answer to the later
+  compiles. A session records at most 64 effect requests and 10 MiB of answer bodies; past a
+  bound, the compile fails with `mds::resource_limit` (exit 3). Python has no repeated-build
+  key. `mds watch` keeps the network off and refuses `--allow-methods` as a usage error.
+- The strict origin option (#405): `mds build --strict-origins`, `strictOrigins` in the
+  `network` option (Python `strict_origins`). With it, a request with a secret header or an
+  effect method that uses a runtime value or a URL entry of another origin fails with
+  `mds::network_denied` at `reference-origin`. The option is off by default.
+- Lint: `cross-origin-reference` reports a URL entry with a secret header or an effect method
+  that uses a URL entry of another origin or a runtime value. It warns by default and is never
+  fixed.
+- `@mdscript/mds`: `createNetSession()` and the `session` option of `compileAsync` and
+  `compileFile`. The compiles of one session share one run key and one record of their effect
+  requests, and each has the repeated-build mark. The types `EffectMethod` and `NetSession`, the
+  `NetRequest.body` field, the network keys `allowMethods`, `repeatedBuild`,
+  `allowRepeatedMethods` and `strictOrigins`, and the failure kind `method-refused`.
+- napi: the `NetRequest.body` getter (a `Buffer` or `null`, not enumerable), the failure kind
+  `method-refused`, and the `netLimits` fields `maxRequestBodyBytes`, `maxEffectSendsPerSession`
+  and `maxEffectRecordBytes`. WASM: the `method` argument of `checkNetwork` and the same three
+  `netLimits` fields. The need form of a request with a body has a `body` key.
+- Python: `Request.body` (`bytes` or `None`) and the network keys `allow_methods` and
+  `strict_origins`.
+- `@mdscript/bundler-utils`: the types `BuildMode` and `EffectMethod`.
+- Rust API: the `Method` variants `Post`, `Put`, `Patch`, `Delete` and `Options`, with
+  `Method::parse`, `Method::as_str` and `Method::is_effect`; `Request::body`;
+  `NetworkPolicy::with_methods`, `for_repeated_build`, `is_repeated_build`,
+  `with_strict_origins`, `narrow_methods` and `check_method`; `TransportFailure::MethodRefused`;
+  the `PolicyError` variants `TooManyMethods`, `MethodNeedsNoGrant` and `DuplicateMethod`;
+  `NarrowError::MethodNotAllowed`; and the constants `MAX_REQUEST_BODY_BYTES`,
+  `MAX_EFFECT_SENDS_PER_SESSION`, `MAX_EFFECT_RECORD_BYTES` and `METHOD_GRANT_GRAMMAR`.
+
+### Changed
+
+- A request map can use `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` with the method grant
+  (#405).
+- The bundler plugins treat a dev server, a serve, a watch and a build with no mode signal as a
+  repeated build. Only a proven one-time build is a one-time build (#405).
+- `@mdscript/bundler-utils`: `createMdsTransformer(mds, options, mode)` takes the build mode as
+  an optional third argument, `'once'` or `'repeated'`. Each other value, an absent one too,
+  counts as `'repeated'`. `MdsApi` has the optional member `createNetSession`. Without it, a
+  repeated build with a `network` option fails before its compile (#405).
+
 ## [0.8.0] — 2026-11-29
 
 ### **BREAKING** — Plain reserved frontmatter keys (#405)
@@ -161,55 +224,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FetchState::from_json` and `FetchState::to_json`, `Step::to_canonical_json`,
   `NetworkOptions`, `NetworkKeys`, `RunKeyRule`, `RunKey::parse_hex`, `CheckedUrl::parse` and
   `UrlError`.
-- Effect methods in URL entries (#405). A request map can use `POST`, `PUT`, `PATCH`, `DELETE`
-  and `OPTIONS`. Each of these effect methods needs the method grant: `mds build
-  --allow-methods <methods>`, or `allowMethods` in the `network` option (Python
-  `allow_methods`). `GET` and `HEAD` need no grant. Without the grant, the request fails with
-  `mds::network_denied` at `method`. The core checks the method, and each sender checks it
-  again before the name lookup. An effect request waits for the other requests that the compile
-  derives before it, follows no redirect and is sent once, with no retry. It is allowed in the
-  entry module only. See spec §4.12 "Network access".
-- Request bodies (#405). A mapping `body` becomes JSON through the serializer, in declaration
-  order. A body leaf that is exactly one reference keeps the JSON type of its value. A leaf with
-  other text becomes one JSON string. An array or an object at a leaf fails with
-  `mds::type_error`, and a body key with `{{` fails with `mds::data`. A string `body` stays
-  literal text. The core adds the `content-type` of the body when the request map declares
-  none. A body holds at most 1 MiB (`mds::resource_limit`, exit 3). See spec §4.12 "Requests",
-  "Request bodies".
-- Repeated builds (#405). A build that compiles the same templates again refuses each effect
-  method unless the host also gives the separate grant: `mds build --allow-repeated-methods`,
-  or `allowRepeatedMethods` in the `network` option. A directory build of `mds build` is a
-  repeated build. A step host marks one with `repeatedBuild: true`. With the separate grant, a
-  session sends an unchanged effect request once and gives its recorded answer to the later
-  compiles. A session records at most 64 effect requests and 10 MiB of answer bodies; past a
-  bound, the compile fails with `mds::resource_limit` (exit 3). Python has no repeated-build
-  key. `mds watch` keeps the network off and refuses `--allow-methods` as a usage error.
-- The strict origin option (#405): `mds build --strict-origins`, `strictOrigins` in the
-  `network` option (Python `strict_origins`). With it, a request with a secret header or an
-  effect method that uses a runtime value or a URL entry of another origin fails with
-  `mds::network_denied` at `reference-origin`. The option is off by default.
-- Lint: `cross-origin-reference` reports a URL entry with a secret header or an effect method
-  that uses a URL entry of another origin or a runtime value. It warns by default and is never
-  fixed.
-- `@mdscript/mds`: `createNetSession()` and the `session` option of `compileAsync` and
-  `compileFile`. The compiles of one session share one run key and one record of their effect
-  requests, and each has the repeated-build mark. The types `EffectMethod` and `NetSession`, the
-  `NetRequest.body` field, the network keys `allowMethods`, `repeatedBuild`,
-  `allowRepeatedMethods` and `strictOrigins`, and the failure kind `method-refused`.
-- napi: the `NetRequest.body` getter (a `Buffer` or `null`, not enumerable), the failure kind
-  `method-refused`, and the `netLimits` fields `maxRequestBodyBytes`, `maxEffectSendsPerSession`
-  and `maxEffectRecordBytes`. WASM: the `method` argument of `checkNetwork` and the same three
-  `netLimits` fields. The need form of a request with a body has a `body` key.
-- Python: `Request.body` (`bytes` or `None`) and the network keys `allow_methods` and
-  `strict_origins`.
-- `@mdscript/bundler-utils`: the types `BuildMode` and `EffectMethod`.
-- Rust API: the `Method` variants `Post`, `Put`, `Patch`, `Delete` and `Options`, with
-  `Method::parse`, `Method::as_str` and `Method::is_effect`; `Request::body`;
-  `NetworkPolicy::with_methods`, `for_repeated_build`, `is_repeated_build`,
-  `with_strict_origins`, `narrow_methods` and `check_method`; `TransportFailure::MethodRefused`;
-  the `PolicyError` variants `TooManyMethods`, `MethodNeedsNoGrant` and `DuplicateMethod`;
-  `NarrowError::MethodNotAllowed`; and the constants `MAX_REQUEST_BODY_BYTES`,
-  `MAX_EFFECT_SENDS_PER_SESSION`, `MAX_EFFECT_RECORD_BYTES` and `METHOD_GRANT_GRAMMAR`.
 
 ### Changed
 
@@ -231,14 +245,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `crates/mds-fetch/tests/plain.rs`). A sender with a narrower allow list than the step opens no
   connection for a refused origin, and the step fails with `mds::network_denied` at
   `allow-list` (#405; the tests that spec §4.12 "Network access", "Sender allow list", lists).
-- A request map can use `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` with the method grant
-  (#405).
-- The bundler plugins treat a dev server, a serve, a watch and a build with no mode signal as a
-  repeated build. Only a proven one-time build is a one-time build (#405).
-- `@mdscript/bundler-utils`: `createMdsTransformer(mds, options, mode)` takes the build mode as
-  an optional third argument, `'once'` or `'repeated'`. Each other value, an absent one too,
-  counts as `'repeated'`. `MdsApi` has the optional member `createNetSession`. Without it, a
-  repeated build with a `network` option fails before its compile (#405).
 
 ### Fixed
 
