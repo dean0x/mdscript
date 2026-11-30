@@ -63,7 +63,7 @@ pub(super) fn run_build_stdin(input: PathBuf, vars: RuntimeVars, run: &BuildRun)
     let compiled = compile_source_text(&source, vars.vars, opts, net.as_ref())
         .map_err(|e| crate::output::relabel_stdin_error(&e, &source))
         .and_then(|result| compiled_content(result, quiet));
-    NetRun::finish_cache_compile(net.as_ref(), compiled.is_ok());
+    NetRun::finish_cache_compile(net.as_ref(), Ok(&compiled));
     NetRun::print_cache_notes(net.as_ref(), quiet);
     let compiled = compiled?;
     let inputs = compile_inputs(
@@ -160,7 +160,7 @@ pub(super) fn run_build_file(input: PathBuf, vars: RuntimeVars, run: &BuildRun) 
 
     let net = NetRun::from_flags(net, config.as_ref(), false)?;
     let compiled = compile_to_content(&input, vars.vars, quiet, opts, net.as_ref());
-    NetRun::finish_cache_compile(net.as_ref(), compiled.is_ok());
+    NetRun::finish_cache_compile(net.as_ref(), Ok(&compiled));
     NetRun::print_cache_notes(net.as_ref(), quiet);
     let compiled = compiled?;
     let inputs = compile_inputs(

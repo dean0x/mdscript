@@ -32,7 +32,7 @@ use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
 use super::cache::{offline_refusal, DiskCache};
 use super::config::ProjectConfig;
-use crate::output::{io_cause, safe_inline, safe_path};
+use crate::output::{io_cause, safe_inline, safe_path, Panicked};
 
 /// The largest `--tls-root` file: 1 MiB, the cap of `mds.json`.
 const MAX_ROOT_FILE_BYTES: u64 = 1024 * 1024;
@@ -123,9 +123,12 @@ impl NetRun {
     }
 
     /// Write this compile's held entries only if the compile succeeds.
-    pub(super) fn finish_cache_compile(net: Option<&Self>, succeeded: bool) {
+    pub(super) fn finish_cache_compile<T>(
+        net: Option<&Self>,
+        compiled: Result<&miette::Result<T>, &Panicked>,
+    ) {
         if let Some(cache) = net.and_then(|net| net.cache.as_deref()) {
-            cache.finish_compile(succeeded);
+            cache.finish_compile(compiled);
         }
     }
 

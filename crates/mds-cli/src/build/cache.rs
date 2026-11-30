@@ -22,7 +22,7 @@ use subtle::ConstantTimeEq as _;
 use crate::input::resolve_directory_argument;
 use crate::output::{
     ewriteln, io_cause, reject_forbidden_output_path, reject_non_utf8_output_path, safe_inline,
-    safe_path, WriteTarget,
+    safe_path, Panicked, WriteTarget,
 };
 use crate::write::{
     create_new_private, is_temporary_name, private_folder, read_capped, remove_proven,
@@ -596,12 +596,12 @@ impl DiskCache {
     }
 
     /// Write or discard the entries of this compile, outside its panic boundary.
-    pub(super) fn finish_compile(&self, succeeded: bool) {
+    pub(super) fn finish_compile<T>(&self, compiled: Result<&miette::Result<T>, &Panicked>) {
         let Ok(mut state) = self.store.lock() else {
             return;
         };
         let held = std::mem::take(&mut state.held);
-        if !succeeded {
+        if !matches!(compiled, Ok(Ok(_))) {
             return;
         }
         for HeldEntry { id, bytes } in held.entries {
@@ -1057,7 +1057,7 @@ mod tests {
             vec![b'x'; MAX_RESPONSE_BYTES as usize],
         );
         cache.hold_entry(id, rule, &answer);
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         let Some(Response::Http { body, headers, .. }) = cache.lookup_entry(id, rule).unwrap()
         else {
             panic!("expected the full size entry to hit");
@@ -1097,7 +1097,7 @@ mod tests {
         let id = request_id('a');
         let rule = CacheRule::Forever;
         cache.hold_entry(id, rule, &answer());
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         assert!(cache.lookup_entry(id, rule).unwrap().is_some());
         let path = dir.path().join(entry_name(&key(1), id));
         fs::remove_file(&path).unwrap();
@@ -1121,18 +1121,18 @@ mod tests {
             Path::new("fixture.mds"),
             std::panic::AssertUnwindSafe(|| {
                 cache.hold_entry(request_id('a'), CacheRule::Forever, &answer());
-                Err::<(), _>(MdsError::Internal)
+                Err::<(), _>(MdsError::Internal.into())
             }),
         );
-        assert!(matches!(caught, Ok(Err(MdsError::Internal))));
-        assert_only_later_compile_writes(dir.path(), &cache, matches!(caught, Ok(Ok(()))));
+        assert!(matches!(caught, Ok(Err(_))));
+        assert_only_later_compile_writes(dir.path(), &cache, caught.as_ref());
     }
 
     #[test]
     fn a_panicked_compile_writes_no_cache_entry() {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache(dir.path());
-        let caught: Result<Result<(), MdsError>, _> = crate::output::catch_compile(
+        let caught: Result<miette::Result<()>, _> = crate::output::catch_compile(
             Path::new("fixture.mds"),
             std::panic::AssertUnwindSafe(|| {
                 cache.hold_entry(request_id('a'), CacheRule::Forever, &answer());
@@ -1140,16 +1140,20 @@ mod tests {
             }),
         );
         assert!(caught.is_err());
-        assert_only_later_compile_writes(dir.path(), &cache, matches!(caught, Ok(Ok(()))));
+        assert_only_later_compile_writes(dir.path(), &cache, caught.as_ref());
     }
 
-    fn assert_only_later_compile_writes(dir: &Path, cache: &DiskCache, succeeded: bool) {
-        cache.finish_compile(succeeded);
+    fn assert_only_later_compile_writes(
+        dir: &Path,
+        cache: &DiskCache,
+        compiled: Result<&miette::Result<()>, &Panicked>,
+    ) {
+        cache.finish_compile(compiled);
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
         let id = request_id('b');
         cache.hold_entry(id, CacheRule::Forever, &answer());
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         let paths: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -1175,7 +1179,7 @@ mod tests {
             cache.hold_entry(id, rule, &answer());
             cache.hold_entry(next, rule, &answer());
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-            cache.finish_compile(true);
+            cache.finish_compile(Ok(&Ok(())));
             assert_eq!(cache.lookup_entry(id, rule).unwrap().is_some(), fits);
             assert!(cache.lookup_entry(next, rule).unwrap().is_none());
             assert!(cache.full());
@@ -1204,11 +1208,11 @@ mod tests {
         let next = request_id('b');
 
         cache.hold_entry(first, rule, &answer());
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         assert!(cache.lookup_entry(first, rule).unwrap().is_some());
         assert!(!cache.full());
         cache.hold_entry(next, rule, &answer());
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         assert!(cache.lookup_entry(next, rule).unwrap().is_none());
         assert!(cache.full());
     }
@@ -1223,7 +1227,7 @@ mod tests {
         let id = request_id('b');
         cache.hold_entry(blocked, CacheRule::Forever, &answer());
         cache.hold_entry(id, CacheRule::Forever, &answer());
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         assert!(cache.write_failed());
         assert!(!cache.full());
         assert!(cache
@@ -1231,7 +1235,7 @@ mod tests {
             .unwrap()
             .is_none());
         cache.hold_entry(id, CacheRule::Forever, &answer());
-        cache.finish_compile(true);
+        cache.finish_compile(Ok(&Ok(())));
         assert!(cache
             .lookup_entry(id, CacheRule::Forever)
             .unwrap()
