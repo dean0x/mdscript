@@ -5,9 +5,9 @@
 mod common;
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
     answer, context, effect_policy, policy, read_head, read_request, reply_on, request, try_step,
@@ -380,6 +380,142 @@ fn a_failed_effect_send_is_recorded_and_not_sent_again() {
     }
 }
 
+fn assert_timeout(result: Result<CompileResult, MdsError>) {
+    let error = result.unwrap_err();
+    assert_eq!(code(&error), "mds::network");
+    assert!(error.to_string().ends_with("the request timed out"));
+}
+
+#[test]
+fn a_post_that_expires_at_the_record_can_send_in_the_next_compile() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    const WAIT: Duration = Duration::from_secs(5);
+    let (a_received, a_arrived) = mpsc::channel();
+    let (release_a, a_held) = mpsc::channel();
+    let (b_received, b_arrived) = mpsc::channel();
+    let server = Server::start_with(move |mut stream, stop| {
+        let (head, _) = read_request(&mut stream).ok()?;
+        let body = match head.split(' ').nth(1)? {
+            "/a" => {
+                a_received.send(()).unwrap();
+                a_held.recv_timeout(WAIT).unwrap();
+                OK
+            }
+            "/b" => {
+                b_received.send(()).unwrap();
+                OK
+            }
+            _ => br#"{"path":"b"}"#,
+        };
+        reply_on(&mut stream, &Reply::bytes(answer("200 OK", "", body)), stop);
+        Some(head)
+    });
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let run = post_driver(&item, true).with_deadline(DEADLINE);
+    let a = post(&item, "a", "a");
+    let b = post(&item, "b", "b");
+    let chain = b
+        .replace(
+            "data:\n",
+            &format!("data:\n  seed: {{url: '{item}/seed'}}\n"),
+        )
+        .replace("/b'", "/{{seed.path}}'");
+    let (seed_done, seed) = mpsc::channel();
+    let (release_b, b_held) = mpsc::channel();
+    let (b_ready, ready) = mpsc::channel();
+    let run = &run;
+    thread::scope(|scope| {
+        let first_b = scope.spawn(move || {
+            run.drive(|ctx, state| {
+                if state.len() == 1 {
+                    seed_done.send(Instant::now()).unwrap();
+                    b_held.recv_timeout(WAIT).unwrap();
+                    b_ready.send(()).unwrap();
+                }
+                try_step(&chain, ctx, state)
+            })
+        });
+        let release_at = seed.recv_timeout(WAIT).unwrap() + DEADLINE;
+        // Give A a later deadline than B before A takes the record.
+        thread::sleep(Duration::from_millis(500));
+        let first_a = scope.spawn(|| compile(run, &a));
+        a_arrived.recv_timeout(WAIT).unwrap();
+        release_b.send(()).unwrap();
+        ready.recv_timeout(WAIT).unwrap();
+        thread::sleep(release_at.saturating_duration_since(Instant::now()));
+        release_a.send(()).unwrap();
+        assert!(renders_one(first_a.join().unwrap()));
+        assert_timeout(first_b.join().unwrap());
+    });
+    assert!(matches!(
+        b_arrived.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    let retried = compile(run, &b);
+    let seen = server.stop();
+    assert!(renders_one(retried), "the next compile can send B");
+    assert_eq!(b_arrived.try_recv(), Ok(()));
+    assert_eq!(seen.connections, 3, "the seed, A and one B");
+    assert_eq!(seen.heads.last().unwrap().split(' ').nth(1), Some("/b"));
+}
+
+#[test]
+fn a_post_that_reaches_the_listener_before_timeout_is_not_sent_again() {
+    let (received, arrived) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let server = Server::start_with(move |mut stream, _| {
+        let (head, _) = read_request(&mut stream).ok()?;
+        received.send(()).unwrap();
+        held.recv_timeout(Duration::from_secs(5)).ok();
+        Some(head)
+    });
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let run = post_driver(&item, true).with_deadline(Duration::from_secs(1));
+    let b = post(&item, "b", "b");
+    thread::scope(|scope| {
+        let first_b = scope.spawn(|| compile(&run, &b));
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_timeout(first_b.join().unwrap());
+        release.send(()).unwrap();
+    });
+    assert_timeout(compile(&run, &b));
+    assert_eq!(server.stop().connections, 1, "the listener gets B once");
+}
+
+#[test]
+fn a_post_refused_by_the_resolver_can_send_in_the_next_compile() {
+    let server = ok_server();
+    let port = server.port();
+    let origin = format!("http://api.test:{port}");
+    let policy = post_policy(&[&origin, &format!("127.0.0.1:{port}")], true);
+    let (lookup, calls) = Scripted::new(&[&["10.0.0.1"], &["127.0.0.1"]]);
+    let fetcher = Fetcher::new(Arc::new(policy.clone()), &[])
+        .unwrap()
+        .with_lookup(lookup);
+    let run = Driver::new(context(&policy), fetcher);
+    let source = post(&origin, "a", "a");
+    let error = compile(&run, &source).unwrap_err();
+    assert_eq!(code(&error), "mds::network_denied");
+    let retried = compile(&run, &source);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(server.stop().connections, 1);
+    assert!(renders_one(retried));
+}
+
+#[test]
+fn a_post_refused_by_the_listener_is_not_sent_again() {
+    let server = Server::start_with_bodies(Reply::bytes(answer("403 Forbidden", "", b"")));
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let run = post_driver(&item, true);
+    let source = post(&item, "a", "a");
+    for _ in 0..2 {
+        let error = compile(&run, &source).unwrap_err();
+        assert_eq!(code(&error), "mds::network");
+        assert!(error.to_string().contains("403"));
+    }
+    assert_eq!(server.stop().connections, 1);
+}
+
 /// TP-136: in a repeated build with the separate grant, two compiles of one POST send it
 /// once, and the second compile gets the recorded answer. Control: a run that is not a
 /// repeated build sends on each compile.
@@ -446,27 +582,23 @@ fn a_recorded_answer_takes_no_slot_of_the_run_cap() {
     assert_eq!(server.stop().connections, 1);
 }
 
-/// A session records at most 64 effect requests. The first 63 sends get a lookup answer
-/// in a refused range, so they fail with no connection and are recorded. At the cap, the
-/// 64th request is sent and connects once. The 65th fails with `mds::resource_limit`
-/// before any lookup or connection. A recorded answer still binds at the cap.
+/// The first 64 effect requests reach the listener. The 65th hits the session cap
+/// before the run cap, lookup or connection. A recorded answer still binds at the cap.
 #[test]
 fn the_session_record_refuses_effect_request_65_before_any_send() {
     let server = ok_server();
     let port = server.port();
     let origin = format!("http://api.test:{port}");
     let policy = post_policy(&[&origin, &format!("127.0.0.1:{port}")], true);
-    let refused: &[&str] = &["10.0.0.1"];
-    let mut answers = vec![refused; MAX_EFFECT_SENDS_PER_SESSION - 1];
-    answers.push(&["127.0.0.1"]);
-    let (lookup, calls) = Scripted::new(&answers);
+    let allowed: &[&str] = &["127.0.0.1"];
+    let (lookup, calls) = Scripted::new(&vec![allowed; MAX_EFFECT_SENDS_PER_SESSION]);
     let fetcher = Fetcher::new(Arc::new(policy.clone()), &[])
         .unwrap()
         .with_lookup(lookup);
     let run = Driver::new(context(&policy), fetcher);
     for value in 1..MAX_EFFECT_SENDS_PER_SESSION {
         let result = compile(&run, &post(&origin, "x", &value.to_string()));
-        assert_eq!(code(&result.unwrap_err()), "mds::network_denied", "{value}");
+        assert!(renders_one(result), "request {value} is sent");
     }
     let last = post(&origin, "x", &MAX_EFFECT_SENDS_PER_SESSION.to_string());
     assert!(
@@ -474,6 +606,9 @@ fn the_session_record_refuses_effect_request_65_before_any_send() {
         "at the cap: request 64 is sent"
     );
 
+    assert!(run
+        .reserve(MAX_REQUESTS_PER_RUN - MAX_EFFECT_SENDS_PER_SESSION)
+        .is_ok());
     let error = compile(&run, &post(&origin, "x", "65")).unwrap_err();
     assert_eq!(code(&error), "mds::resource_limit");
     assert_eq!(
@@ -489,7 +624,7 @@ fn the_session_record_refuses_effect_request_65_before_any_send() {
         MAX_EFFECT_SENDS_PER_SESSION,
         "request 65 gets no lookup"
     );
-    assert_eq!(server.stop().connections, 1, "only request 64 connects");
+    assert_eq!(server.stop().connections, MAX_EFFECT_SENDS_PER_SESSION);
 }
 
 /// A session records at most 10 MiB of answer bodies: each new effect send reads at most

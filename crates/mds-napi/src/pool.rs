@@ -19,6 +19,7 @@ use std::thread;
 use std::time::Instant;
 
 use mds::{FetchState, MdsError};
+use mds_fetch::Delivery;
 
 /// The most rounds that wait in the queue of the process pool.
 pub const MAX_QUEUED_SENDS: usize = 256;
@@ -27,11 +28,11 @@ pub const MAX_QUEUED_SENDS: usize = 256;
 /// so the loop of each thread has a fixed bound.
 const ROUNDS_PER_WORKER: usize = MAX_QUEUED_SENDS;
 
-/// The round of a job. Its argument is `true` when the job starts past its deadline.
-pub type Round = Box<dyn FnOnce(bool) -> Result<FetchState, MdsError> + Send>;
+/// The round of a job, with its deadline and the delivery state of each request.
+pub type Round = Box<dyn FnOnce(Instant, &[Delivery]) -> Result<FetchState, MdsError> + Send>;
 
-/// The settle of a job: it gets the result of the round, or the refusal of the pool.
-pub type Settle = Box<dyn FnOnce(Result<FetchState, MdsError>) + Send>;
+/// The settle of a job: it gets the round result and the delivery state of each request.
+pub type Settle = Box<dyn FnOnce(Result<FetchState, MdsError>, Vec<Delivery>) + Send>;
 
 /// The start of a worker thread. The pool takes it in its constructor, so a test can
 /// give a start that fails.
@@ -40,15 +41,17 @@ pub type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 /// One round of requests and the settle of its caller.
 pub struct Job {
     deadline: Instant,
+    delivery: Vec<Delivery>,
     round: Round,
     settle: Settle,
 }
 
 impl Job {
     #[must_use]
-    pub fn new(deadline: Instant, round: Round, settle: Settle) -> Self {
+    pub fn new(deadline: Instant, request_count: usize, round: Round, settle: Settle) -> Self {
         Self {
             deadline,
+            delivery: (0..request_count).map(|_| Delivery::default()).collect(),
             round,
             settle,
         }
@@ -59,23 +62,25 @@ impl Job {
     fn run(self) -> bool {
         let Job {
             deadline,
+            delivery,
             round,
             settle,
         } = self;
-        let expired = Instant::now() >= deadline;
         let (result, panicked) =
-            match mds::host_panic::catching(AssertUnwindSafe(move || round(expired))) {
+            match mds::host_panic::catching(AssertUnwindSafe(|| round(deadline, &delivery))) {
                 Ok(result) => (result, false),
                 Err(_) => (Err(MdsError::Internal), true),
             };
-        let settled = mds::host_panic::catching(AssertUnwindSafe(move || settle(result)));
+        let settled = mds::host_panic::catching(AssertUnwindSafe(move || settle(result, delivery)));
         !panicked && settled.is_ok()
     }
 
     /// Settle the job with `error`; its round never runs.
     fn fail(self, error: MdsError) {
-        let settle = self.settle;
-        let _ = mds::host_panic::catching(AssertUnwindSafe(move || settle(Err(error))));
+        let Job {
+            delivery, settle, ..
+        } = self;
+        let _ = mds::host_panic::catching(AssertUnwindSafe(move || settle(Err(error), delivery)));
     }
 }
 
@@ -225,8 +230,12 @@ pub fn spawn_named(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{spawn_named, Job, SendPool};
-    use mds::{FetchState, MdsError};
+    use mds::{AllowItem, FetchContext, FetchState, MdsError, NetworkPolicy, RunKey, Step};
+    use mds_fetch::{send_round_tracked, Delivery, Fetcher};
+    use std::io::Read;
+    use std::net::TcpListener;
     use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Arc;
     use std::thread::{self, ThreadId};
     use std::time::{Duration, Instant};
 
@@ -267,14 +276,17 @@ mod tests {
         let settled = events.clone();
         Job::new(
             deadline,
-            Box::new(move |expired| {
-                started.send(Event::Started(id, expired)).unwrap();
+            0,
+            Box::new(move |deadline, _| {
+                started
+                    .send(Event::Started(id, Instant::now() >= deadline))
+                    .unwrap();
                 if let Some(release) = release {
                     release.recv_timeout(WAIT).unwrap();
                 }
                 Ok(FetchState::new())
             }),
-            Box::new(move |result: Result<FetchState, MdsError>| {
+            Box::new(move |result: Result<FetchState, MdsError>, _| {
                 let code = result.err().map(|error| error.serialize().code);
                 settled.send(Event::Settled(id, code)).unwrap();
             }),
@@ -286,17 +298,19 @@ mod tests {
         let workers = workers.clone();
         let Job {
             deadline,
+            delivery,
             round,
             settle,
         } = job;
-        Job::new(
+        Job {
             deadline,
-            Box::new(move |expired| {
+            delivery,
+            round: Box::new(move |deadline, delivery| {
                 workers.send(thread::current().id()).unwrap();
-                round(expired)
+                round(deadline, delivery)
             }),
             settle,
-        )
+        }
     }
 
     fn next(events: &Receiver<Event>) -> Event {
@@ -351,8 +365,9 @@ mod tests {
         let (sender, receiver) = channel();
         pool.submit(Job::new(
             Instant::now() + WAIT,
-            Box::new(|_| Ok(FetchState::new())),
-            Box::new(move |result: Result<FetchState, MdsError>| {
+            0,
+            Box::new(|_, _| Ok(FetchState::new())),
+            Box::new(move |result: Result<FetchState, MdsError>, _| {
                 let shown = result.err().map(|error| error.serialize().message);
                 sender.send(shown).unwrap();
             }),
@@ -417,8 +432,9 @@ mod tests {
         let settled = events.clone();
         pool.submit(Job::new(
             Instant::now() + WAIT,
-            Box::new(|_| panic!("a planted panic of the test")),
-            Box::new(move |result: Result<FetchState, MdsError>| {
+            0,
+            Box::new(|_, _| panic!("a planted panic of the test")),
+            Box::new(move |result: Result<FetchState, MdsError>, _| {
                 let code = result.err().map(|error| error.serialize().code);
                 settled.send(Event::Settled(1, code)).unwrap();
             }),
@@ -442,17 +458,19 @@ mod tests {
         let (release, held) = channel();
         let Job {
             deadline,
+            delivery,
             round,
             settle,
         } = job(1, &events, Some(held));
-        let first = Job::new(
+        let first = Job {
             deadline,
-            Box::new(move |expired| {
-                round(expired)?;
+            delivery,
+            round: Box::new(move |deadline, delivery| {
+                round(deadline, delivery)?;
                 panic!("a planted panic of the test");
             }),
             settle,
-        );
+        };
         pool.submit(observe_worker(first, &workers));
         assert_eq!(next(&seen), Event::Started(1, false));
         let original = generations.recv_timeout(WAIT).unwrap();
@@ -508,24 +526,85 @@ mod tests {
         assert!(seen.try_recv().is_err());
     }
 
-    /// With no thread for it, a round fails with `mds::internal` and never runs, and the
-    /// pool counts no worker. Control: the same job runs on a pool that starts threads.
     #[test]
-    fn with_no_thread_a_round_fails_as_internal() {
-        let failing: &'static SendPool = Box::leak(Box::new(SendPool::new(1, 4, no_thread)));
-        let (events, seen) = channel();
-        failing.submit(job(1, &events, None));
+    fn an_internal_error_preserves_which_requests_started() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let policy = NetworkPolicy::new(vec![AllowItem::parse(&origin).unwrap()]).unwrap();
+        let ctx = FetchContext::new(policy.clone(), RunKey::from_bytes([7; 32]));
+        let source =
+            format!("---\ndata:\n  a: {{url: '{origin}/a'}}\n  b: {{url: '{origin}/b'}}\n---\n");
+        let Step::Need(requests) = mds::compile_step_str(
+            &source,
+            None,
+            None,
+            mds::CompileOptions::default(),
+            &ctx,
+            &FetchState::new(),
+        )
+        .unwrap() else {
+            panic!("expected a round");
+        };
+        assert_eq!(requests.len(), 2);
+        let fetcher = Fetcher::new(Arc::new(policy), &[]).unwrap();
+        let make_job = || {
+            let (settled, result) = channel();
+            let requests = requests.clone();
+            let fetcher = fetcher.clone().with_deadline(Duration::from_secs(1));
+            let job = Job::new(
+                Instant::now() + WAIT,
+                requests.len(),
+                Box::new(move |deadline, delivery| {
+                    send_round_tracked(
+                        &fetcher,
+                        &requests[..1],
+                        deadline,
+                        FetchState::new(),
+                        &delivery[..1],
+                    )?;
+                    panic!("a planted panic after the first send");
+                }),
+                Box::new(move |result, delivery| {
+                    let flags: Vec<_> = delivery.iter().map(Delivery::may_have_sent).collect();
+                    settled
+                        .send((result.unwrap_err().serialize().code, flags))
+                        .unwrap();
+                }),
+            );
+            (job, result)
+        };
+
+        let failing = Box::leak(Box::new(SendPool::new(1, 4, no_thread)));
+        let (job, seen) = make_job();
+        failing.submit(job);
         assert_eq!(
-            next(&seen),
-            Event::Settled(1, Some("mds::internal".to_owned()))
+            seen.recv_timeout(WAIT).unwrap(),
+            ("mds::internal".to_owned(), vec![false, false])
         );
         assert_eq!(failing.workers(), 0);
-        assert!(seen.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
 
         let working = pool(1, 4);
-        working.submit(job(2, &events, None));
-        assert_eq!(next(&seen), Event::Started(2, false));
-        assert_eq!(next(&seen), Event::Settled(2, None));
+        let (job, seen) = make_job();
+        working.submit(job);
+        assert_eq!(
+            seen.recv_timeout(WAIT).unwrap(),
+            ("mds::internal".to_owned(), vec![true, false])
+        );
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut head = [0; 4];
+        stream.take(4).read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"GET ");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         wait_idle(working);
     }
 }

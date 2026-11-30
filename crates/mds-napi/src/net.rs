@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds::{FetchContext, FetchState, MdsError, Response, TransportFailure, Value};
-use mds_fetch::Fetcher;
+use mds::{FetchContext, FetchState, MdsError, Value};
+use mds_fetch::{Delivery, Fetcher};
 use napi::bindgen_prelude::*;
-use napi::{sys, Env};
+use napi::{sys, Env, Property, PropertyAttributes};
 use napi_derive::napi;
 use serde_json::{Map, Value as Json};
 
@@ -464,48 +464,46 @@ fn send_deadline(env: &Env, deadline_ms: f64) -> napi::Result<Instant> {
     )
 }
 
-/// One round of `send` on a pool thread. A round that starts past its deadline answers
-/// each request with a timeout and opens no connection.
-fn round(
-    fetcher: &Fetcher,
-    requests: &[mds::Request],
-    deadline: Instant,
-    state: FetchState,
-    expired: bool,
-) -> CoreResult<FetchState> {
-    if expired {
-        let timeouts = requests
-            .iter()
-            .map(|_| Ok(Response::failed(TransportFailure::Timeout)))
-            .collect();
-        return mds_fetch::add_group(state, requests, timeouts, mds::MAX_RESPONSE_BYTES);
-    }
-    mds_fetch::send_round(fetcher, requests, deadline, state)
-}
-
 /// The resolve of the Promise of `send`, on the JS thread.
-type Resolve = Box<dyn FnOnce(Env) -> napi::Result<Json>>;
+type Resolve = Box<dyn FnOnce(Env) -> napi::Result<sys::napi_value>>;
 
-/// The value of the Promise of `send`: the JSON form of the new state, or the error of
-/// the round with its code, message and help.
-fn settle(env: &Env, result: CoreResult<FetchState>) -> napi::Result<Json> {
-    match result {
-        Ok(state) => Ok(state.to_json()),
-        Err(error) => Err(rejection(env, &error)),
-    }
+/// Attach host data to an object without a change to its JSON form.
+fn attach_delivery(env: &Env, raw: sys::napi_value, delivery: &[Delivery]) -> napi::Result<()> {
+    let flags: Vec<_> = delivery.iter().map(Delivery::may_have_sent).collect();
+    let property = Property::new()
+        .with_name(env, "mayHaveSent")?
+        .with_property_attributes(PropertyAttributes::Default)
+        .with_napi_value(env, flags)?;
+    // SAFETY: The caller gives a state or Error object in this JS thread's scope.
+    let mut object = unsafe { Object::from_napi_value(env.raw(), raw) }?;
+    object.define_properties(&[property])
 }
 
-/// The rejection of a round: the JS Error of `error`, as a thrown core error has it.
-fn rejection(env: &Env, error: &MdsError) -> napi::Error {
-    let serialized = error.serialize();
-    let raw = create_mds_error(env, &serialized);
-    if raw.is_null() {
-        return napi::Error::new(Status::GenericFailure, serialized.message);
-    }
-    // SAFETY: `raw` is an Error object of this scope on the JS thread.
-    match unsafe { Unknown::from_napi_value(env.raw(), raw) } {
-        Ok(value) => napi::Error::from(value),
-        Err(error) => error,
+/// Give the canonical state or the normal error. Both carry the delivery state of
+/// each request of this call, in request order.
+fn settle(
+    env: &Env,
+    result: CoreResult<FetchState>,
+    delivery: &[Delivery],
+) -> napi::Result<sys::napi_value> {
+    match result {
+        Ok(state) => {
+            // SAFETY: `env` belongs to this scope on the JS thread.
+            let raw = unsafe { Json::to_napi_value(env.raw(), state.to_json()) }?;
+            attach_delivery(env, raw, delivery)?;
+            Ok(raw)
+        }
+        Err(error) => {
+            let serialized = error.serialize();
+            let raw = create_mds_error(env, &serialized);
+            if raw.is_null() {
+                return Err(napi::Error::new(Status::GenericFailure, serialized.message));
+            }
+            attach_delivery(env, raw, delivery)?;
+            // SAFETY: `raw` is an Error object of this scope on the JS thread.
+            let value = unsafe { Unknown::from_napi_value(env.raw(), raw) }?;
+            Err(napi::Error::from(value))
+        }
     }
 }
 
@@ -532,7 +530,11 @@ fn rejection(env: &Env, error: &MdsError) -> napi::Error {
 ///
 /// ## Returns
 ///
-/// A Promise of the new fetch state. The addon uses its own pool, not the libuv pool.
+/// A Promise of the new fetch state. The state and any round rejection have a
+/// non-enumerable `mayHaveSent` array of booleans in request order. A true value means
+/// the request may have reached the server. The fetch state JSON stays the same.
+///
+/// The addon uses its own pool, not the libuv pool.
 /// The pool runs up to 8 rounds at once per process, with up to 8 requests in flight
 /// per round. This gives up to 8 pool workers, 64 send threads and 64 connections.
 /// Up to 256 more rounds can wait. These limits do not cap all process threads or
@@ -565,11 +567,16 @@ pub fn send(
             Fetcher::new(Arc::new(policy), &[]).map_err(|_| MdsError::Internal)
         }),
     )?;
-    let (deferred, promise) = env.create_deferred::<Json, Resolve>()?;
+    let (deferred, promise) = env.create_deferred::<sys::napi_value, Resolve>()?;
     let job = Job::new(
         deadline,
-        Box::new(move |expired| round(&fetcher, &requests, deadline, state, expired)),
-        Box::new(move |result| deferred.resolve(Box::new(move |env| settle(&env, result)))),
+        requests.len(),
+        Box::new(move |deadline, delivery| {
+            mds_fetch::send_round_tracked(&fetcher, &requests, deadline, state, delivery)
+        }),
+        Box::new(move |result, delivery| {
+            deferred.resolve(Box::new(move |env| settle(&env, result, &delivery)))
+        }),
     );
     run_catching(
         &env,

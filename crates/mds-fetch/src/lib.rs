@@ -4,7 +4,8 @@
 //! [`mds::Response`] that the host adds to the [`mds::FetchState`] of the next step.
 //! [`Driver`] runs the step compiles of one run to the end over the sender, under the run
 //! cap, one deadline per compile and the body share of each send; in a repeated build it
-//! keeps the session record of the effect requests that it sent. [`send_round`] sends
+//! keeps the session record of the effect requests that may have reached the server.
+//! [`send_round`] sends
 //! one round for a host that runs its own loop. This crate holds the HTTP, TLS and root
 //! list crates, so `mds-core` and `mds-wasm` depend on none of them.
 //!
@@ -51,10 +52,10 @@ mod resolve;
 mod send;
 mod tls;
 
-pub use drive::{add_group, body_share, send_round, Driver};
+pub use drive::{add_group, body_share, send_round, send_round_tracked, Driver};
 pub use resolve::{Lookup, SystemLookup};
 pub use rustls::pki_types::CertificateDer;
-pub use send::Fetcher;
+pub use send::{Delivery, Fetcher};
 pub use tls::parse_pem_roots;
 
 /// Why the sender can not start. The message is fixed text and holds no input.

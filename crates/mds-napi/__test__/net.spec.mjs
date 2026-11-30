@@ -674,11 +674,15 @@ test('a send past its deadline opens no connection, and a state rule of the core
     for (const deadline of [0, -0]) {
       const state = await send([request], sender, START, deadline);
       assert.deepEqual(state, { responses: { [request.id]: { failed: 'timeout' } } });
+      assert.deepEqual(state.mayHaveSent, [false]);
+      assert.equal(Object.hasOwn(state, 'mayHaveSent'), true);
+      assert.equal(Object.prototype.propertyIsEnumerable.call(state, 'mayHaveSent'), false);
     }
     assert.equal(server.connections(), 0, 'a round past its deadline opens no connection');
     // Control: with time left, the round connects.
     const answered = await send([request], sender, START, DEADLINE_MS);
     assert.equal(server.connections(), 1);
+    assert.deepEqual(answered.mayHaveSent, [true]);
     const err = await send([request], sender, answered, 0).then(
       () => assert.fail('the Promise rejects'),
       (error) => error,
@@ -686,6 +690,8 @@ test('a send past its deadline opens no connection, and a state rule of the core
     assert.ok(err instanceof Error);
     assert.equal(err.code, 'mds::invalid_options');
     assert.equal(err.message, 'invalid options: the fetch state already holds a response for this request');
+    assert.deepEqual(err.mayHaveSent, [false]);
+    assert.equal(Object.prototype.propertyIsEnumerable.call(err, 'mayHaveSent'), false);
     assert.equal(server.connections(), 1);
   } finally {
     await server.close();
@@ -829,12 +835,22 @@ test('TP-110 (napi part): a sender narrower than the step opens no connection, a
     assert.equal(a.connections(), 0, 'the refused origin gets no connection');
     assert.equal(b.connections(), 1);
     assert.deepEqual(state.responses[need.requests[0].id], { failed: 'origin-refused' });
+    assert.deepEqual(state.mayHaveSent, [false, true]);
     const err = thrown(() => compileStep(source, options, state));
     assert.deepEqual(errorForm(err), refusal('origin-refused', a));
+    // The duplicate answer rejects the round. Only the request to B can leave.
+    const partial = await send(need.requests, { allow: [b.origin] }, state, DEADLINE_MS).then(
+      () => assert.fail('the Promise rejects'),
+      (error) => error,
+    );
+    assert.equal(partial.code, 'mds::invalid_options');
+    assert.deepEqual(partial.mayHaveSent, [false, true]);
+    assert.equal(a.connections(), 0);
+    assert.equal(b.connections(), 2);
     // Control: equal networks send each request once.
     const equal = await send(need.requests, { allow: [a.origin, b.origin] }, START, DEADLINE_MS);
     assert.equal(a.connections(), 1);
-    assert.equal(b.connections(), 2);
+    assert.equal(b.connections(), 3);
     assert.equal(compileStep(source, options, equal).result.output, '11\n');
   } finally {
     await a.close();

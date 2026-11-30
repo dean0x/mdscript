@@ -21,7 +21,7 @@ use mds::{
     MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
 
-use crate::{run_key, Fetcher, SetupError};
+use crate::{run_key, Delivery, Fetcher, SetupError};
 
 /// The driver of the step compiles of one run: the network grant of the run (the policy
 /// and the per-run key), the sender, the count of the requests that the run sent, the
@@ -32,9 +32,9 @@ use crate::{run_key, Fetcher, SetupError};
 ///
 /// The run is one session. When the policy of the context is the policy of a repeated
 /// build ([`NetworkPolicy::is_repeated_build`]), the driver records the outcome of each
-/// effect request that it sends, a failure too, and gives an unchanged effect request
-/// its recorded outcome with no send. A changed method, URL, header or body gives a new
-/// request identity, so that request is sent once more. A session records at most
+/// effect request that may have reached the server, even if it got no answer. An
+/// unchanged request gets its recorded outcome with no send. A request that did not
+/// start its send can send in a later compile. A session records at most
 /// [`MAX_EFFECT_SENDS_PER_SESSION`] effect requests and [`MAX_EFFECT_RECORD_BYTES`] of
 /// their answer bodies. The record lives in memory: a new driver sends again.
 ///
@@ -193,9 +193,9 @@ impl Driver {
 
     /// Send a round of effect requests of a repeated build through the session record.
     /// A request that the record holds gets its recorded outcome, with no send and no
-    /// slot of the run cap. Each other request is sent once, and its outcome, a failure
-    /// too, enters the record before an error ends the round: the server can have acted
-    /// on it. Each send reads at most its share of the record bytes left and of the body
+    /// slot of the run cap. The record keeps the outcome of each started send before an
+    /// error ends the round. It does not keep an outcome when no send started. Each
+    /// send reads at most its share of the record bytes left and of the body
     /// bytes that the compile can still take. The lock stays held over the sends, so two
     /// compiles of one session can not send one request twice.
     fn effect_round(
@@ -215,6 +215,14 @@ impl Driver {
         if new.is_empty() {
             return Ok(state);
         }
+        // The record wait can take the time left for this compile. Keep the replay
+        // above, but do not reserve slots for requests that cannot start.
+        if Instant::now() >= deadline {
+            for request in new {
+                state = state.with_response(request.id(), timeout_response())?;
+            }
+            return Ok(state);
+        }
         // The count binds before any send and before the run cap.
         let count = record.outcomes.len().checked_add(new.len());
         if count.is_none_or(|count| count > MAX_EFFECT_SENDS_PER_SESSION) {
@@ -229,13 +237,22 @@ impl Driver {
             let compile_share = body_share(state.body_bytes_left(), group.len());
             let record_share = body_share(record.bytes_left(), group.len());
             let share = compile_share.min(record_share);
-            let responses = send_group(&self.fetcher, group.iter().copied(), deadline, share);
+            let delivery: Vec<_> = (0..group.len()).map(|_| Delivery::default()).collect();
+            let responses = send_group(
+                &self.fetcher,
+                group.iter().copied(),
+                deadline,
+                share,
+                &delivery,
+            );
             let mut outcomes = Vec::with_capacity(group.len());
-            for (request, response) in group.iter().zip(responses) {
+            for ((request, response), delivery) in group.iter().zip(responses).zip(delivery) {
                 let outcome = response.and_then(|response| {
                     effect_outcome(response, share, record_share <= compile_share)
                 });
-                record.add(request.id(), outcome.clone());
+                if delivery.may_have_sent() {
+                    record.add(request.id(), outcome.clone());
+                }
                 outcomes.push(outcome);
             }
             for (request, outcome) in group.iter().zip(outcomes) {
@@ -294,11 +311,42 @@ pub fn send_round(
     fetcher: &Fetcher,
     requests: &[Request],
     deadline: Instant,
-    mut state: FetchState,
+    state: FetchState,
 ) -> Result<FetchState, MdsError> {
+    send_round_inner(fetcher, requests, deadline, state, &[])
+}
+
+/// Like [`send_round`], with one fresh [`Delivery`] per request in request order.
+/// The delivery states remain available even when the round returns an error.
+///
+/// # Errors
+///
+/// The errors of [`send_round`], or `MdsError::Internal` if the counts differ.
+pub fn send_round_tracked(
+    fetcher: &Fetcher,
+    requests: &[Request],
+    deadline: Instant,
+    state: FetchState,
+    delivery: &[Delivery],
+) -> Result<FetchState, MdsError> {
+    if delivery.len() != requests.len() {
+        return Err(MdsError::Internal);
+    }
+    send_round_inner(fetcher, requests, deadline, state, delivery)
+}
+
+fn send_round_inner(
+    fetcher: &Fetcher,
+    requests: &[Request],
+    deadline: Instant,
+    mut state: FetchState,
+    delivery: &[Delivery],
+) -> Result<FetchState, MdsError> {
+    let mut delivery_groups = delivery.chunks(MAX_PARALLEL_SENDS);
     for group in requests.chunks(MAX_PARALLEL_SENDS) {
         let share = body_share(state.body_bytes_left(), group.len());
-        let responses = send_group(fetcher, group.iter(), deadline, share);
+        let delivery = delivery_groups.next().unwrap_or_default();
+        let responses = send_group(fetcher, group.iter(), deadline, share, delivery);
         state = add_group(state, group, responses, share)?;
     }
     Ok(state)
@@ -312,36 +360,38 @@ fn send_group<'a>(
     group: impl ExactSizeIterator<Item = &'a Request>,
     deadline: Instant,
     share: u64,
+    delivery: &[Delivery],
 ) -> Vec<Result<Response, MdsError>> {
+    if Instant::now() >= deadline {
+        return group.map(|_| Ok(timeout_response())).collect();
+    }
     let fetcher = fetcher.clone().with_body_cap(share);
     let fetcher = &fetcher;
     let mut responses = Vec::with_capacity(group.len());
     thread::scope(|scope| {
         let sends: Vec<_> = group
-            .map(|request| {
+            .enumerate()
+            .map(|(index, request)| {
+                let send = move || fetcher.send_tracked(request, deadline, delivery.get(index));
                 thread::Builder::new()
-                    .spawn_scoped(scope, move || send(fetcher, request, deadline))
-                    .map_err(|_| request)
+                    .spawn_scoped(scope, send)
+                    .map_err(|_| send)
             })
             .collect();
         for send_thread in sends {
             responses.push(match send_thread {
-                // Each thread is joined, so the scope itself never panics.
                 Ok(handle) => handle.join().map_err(|_| MdsError::Internal),
-                // With no thread for it, the request is sent on this thread.
-                Err(request) => Ok(send(fetcher, request, deadline)),
+                // If no thread starts, try on this thread and settle all siblings.
+                Err(send) => mds::host_panic::catching(std::panic::AssertUnwindSafe(send))
+                    .map_err(|_| MdsError::Internal),
             });
         }
     });
     responses
 }
 
-/// Send one request before `deadline`. With no time left, it is not sent.
-fn send(fetcher: &Fetcher, request: &Request, deadline: Instant) -> Response {
-    if Instant::now() >= deadline {
-        return Response::failed(TransportFailure::Timeout);
-    }
-    fetcher.send(request, deadline)
+fn timeout_response() -> Response {
+    Response::failed(TransportFailure::Timeout)
 }
 
 /// The body cap of each of `sends` sends of one group: an equal share of the `left` body
