@@ -81,8 +81,8 @@ input. The compiler enforces several defense-in-depth controls:
   `crates/mds-wasm/tests/web.rs`). `mds build` and `mds watch`
   never write an output over a data file that the run reads (`mds::io`, exit 2).
 - **URL data entries** (spec §4.12 "Network access", `crates/mds-core/src/data/policy.rs`,
-  `crates/mds-fetch`): the network is off by default. Only three inputs send requests, and only
-  `GET` and `HEAD`: `mds build --allow-net <origins>`, the Rust step API, and the `network`
+  `crates/mds-fetch`): the network is off by default. Only three inputs send requests:
+  `mds build --allow-net <origins>`, the Rust step API, and the `network`
   option of the napi, WASM and Python bindings, of `@mdscript/mds` and of the bundler plugins
   (spec §4.12 "Binding hosts"). Without a grant, a URL entry with no runtime value fails with
   `mds::network_denied`. `mds watch`, `mds check`, `mds lint`, `mds fmt` and each binding call
@@ -101,6 +101,28 @@ input. The compiler enforces several defense-in-depth controls:
   - The sender follows no redirect. The core checks each hop against the allow list, refuses
     a hop from `https` to `http`, stops after 5 hops, and drops secret and credential headers
     on a hop to another origin.
+  - `GET` and `HEAD` need no method grant. Each other method (`POST`, `PUT`, `PATCH`, `DELETE`
+    and `OPTIONS`) is an effect method and needs its own grant: `--allow-methods`, or
+    `allowMethods` in the `network` option (Python `allow_methods`). The core checks the
+    method, and each sender checks it again before the name lookup, so a sender with a narrower
+    grant opens no connection. An effect request waits for the other requests that the compile
+    derives before it, and it is not sent when one of them fails. It follows no redirect, and
+    it is sent once, with no retry. An effect method is allowed in the entry module only. See
+    the tests that spec §4.12 "Network access", "Methods", "Effect requests" and "Entry
+    module", lists.
+  - A build that compiles the same templates again refuses each effect method unless the host
+    also gives the separate grant (`--allow-repeated-methods`, `allowRepeatedMethods`). A
+    directory build of `mds build` and each bundler build that is not a proven one-time build
+    are such builds. With the separate grant, a session sends an unchanged effect request once
+    and gives its recorded answer to the later compiles. A session records at most 64 effect
+    requests and 10 MiB of answers. `mds watch` sends no request. See the tests that spec §4.12
+    lists under "Network access" ("Repeated builds" and "Session record") and under "Binding
+    hosts" ("Bundler build modes").
+  - With the strict origin option (`--strict-origins`, `strictOrigins`, Python
+    `strict_origins`), a request with a secret header or an effect method can use only
+    frontmatter values, local data and the URL entries of its own origin. The option is off by
+    default. The lint rule `cross-origin-reference` reports the same uses. See the tests that
+    spec §4.12 "Network access", "Strict origins", lists.
   - The sender ignores the proxy environment variables. It uses TLS 1.2 or 1.3 with the
     certificate check always on. The trust roots are the Mozilla list and the `--tls-root`
     files, never the system or environment roots.
@@ -112,8 +134,8 @@ input. The compiler enforces several defense-in-depth controls:
     exact bytes only, so a server that returns the value in a changed form (for example
     base64 or percent encoding) is not detected.
   - Messages show the URL as declared and the origin, never the expanded URL, a header
-    value or response text. The request, redirect, size and time limits are in spec §4.1
-    "Network limits".
+    value, a request body or response text. The request, redirect, size and time limits are in
+    spec §4.1 "Network limits".
   - Each sender checks the origin of each request against its own allow list before the name
     lookup. A sender with a narrower allow list than the step opens no connection for a
     refused origin, and the step fails with `mds::network_denied` at `allow-list`. This
@@ -398,6 +420,8 @@ place each check runs, and the tests that pin them — in `spec.md` §4.6
 | Max data text | 32 MiB (33,554,432 bytes) of data file text per compile, and of data text in a binding's virtual module map | `limits.rs` (`MAX_DATA_BYTES_PER_COMPILE`) |
 | Max requests | 64 per compile, 512 per `mds build` run, 5 redirects per entry, 8 requests in flight per round | `limits.rs` (`MAX_REQUESTS_PER_COMPILE`, `MAX_REQUESTS_PER_RUN`, `MAX_REDIRECTS`, `MAX_PARALLEL_SENDS`) |
 | Max response size | 16 KiB of status line and headers, 10 MiB of body | `limits.rs` (`MAX_RESPONSE_HEADER_BYTES`, `MAX_RESPONSE_BYTES`) |
+| Max request body | 1 MiB (1,048,576 bytes) per request body, as the serializer writes it | `limits.rs` (`MAX_REQUEST_BODY_BYTES`) |
+| Effect record | 64 effect requests and 10 MiB of answer bodies per session | `limits.rs` (`MAX_EFFECT_SENDS_PER_SESSION`, `MAX_EFFECT_RECORD_BYTES`) |
 | Network time | 10 s per request, 30 s of network work per compile | `limits.rs` (`REQUEST_TIMEOUT`, `COMPILE_DEADLINE`) |
 | napi send pool | Per process: 8 rounds at once, up to 8 requests in flight per round, and up to 256 rounds in the queue. Up to 8 pool workers, 64 send threads and 64 connections. No cap here on all process threads or name lookup threads. | `crates/mds-napi/src/pool.rs` (`MAX_QUEUED_SENDS`), `limits.rs` (`MAX_PARALLEL_SENDS`) |
 
