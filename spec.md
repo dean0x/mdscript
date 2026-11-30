@@ -171,12 +171,33 @@ A data value nested deeper than 64 levels fails with `mds::data`
 
 These two values are choices of this release. 32 headers is above the header count of usual
 API requests. 8 KiB is the header field limit of usual HTTP servers, so a longer value
-fails at the server. Together they bound the header text of one request to 256 KiB.
+fails at the server. Together they bound the declared header text of one request to 256 KiB.
+For a request with a body and no declared `content-type`, the core adds that one header after
+the count (§4.12 "Requests", "Request bodies"), so such a request can send 33 headers.
 Each fails with `mds::resource_limit`:
 `"<module>", entry "<entry>", field "headers": too many headers (max 32 per request)` and
 `"<module>", entry "<entry>", field "<header>": header value exceeds the maximum length of 8192 bytes`
 (`header_count_cap_admits_exactly_the_cap` in `crates/mds-core/src/data/decl_tests.rs`,
 `the_header_value_cap_admits_exactly_the_cap` in `crates/mds-core/src/data/encode_tests.rs`).
+
+**Request body limit:**
+
+| Limit | Value and stage |
+|-------|-----------------|
+| `MAX_REQUEST_BODY_BYTES` | 1 MiB (1,048,576 bytes) per request body: the JSON text that the serializer writes for a mapping body, escapes included, or the text of a literal string body. The encoder checks it before each write |
+
+The body depth (64 levels, `mds::data`) and the reference cap of an entry bind first, at
+declaration. For a body with no reference, the frontmatter byte cap (1 MiB) binds before this
+cap, unless escapes make the JSON text longer than the YAML text. For a body with references
+this cap binds, because one data value can hold up to the data file cap. The compile memory
+budget binds last. The limit fails with `mds::resource_limit` when the core derives the
+request, so the request is never sent:
+`"<module>", entry "<entry>", field "body": request body exceeds the maximum length of 1048576 bytes`
+(`the_body_cap_admits_exactly_the_cap_and_refuses_one_more_byte` in
+`crates/mds-core/src/data/encode_tests.rs`,
+`request_body_cap_passes_a_body_at_the_cap_and_refuses_one_more_byte` in
+`crates/mds-core/tests/data_limits.rs`, `a_body_at_the_value_depth_cap_passes_and_one_more_level_fails`
+in `crates/mds-core/src/data/decl_tests.rs`).
 
 **Network limits** (§4.12 "Network access"):
 
@@ -195,6 +216,9 @@ Each fails with `mds::resource_limit`:
 | `MAX_RESOLVED_ADDRS` | 64 addresses per name lookup |
 | `MAX_ALLOW_ITEMS` | 64 items per allow list, when the host makes the policy |
 | `MAX_SECRETS` | 16 host secrets per policy, when the host makes the policy |
+| `MAX_ALLOW_METHODS` | 5 effect methods per method grant, when the host makes the policy. The count binds before the `GET` and `HEAD` check and before the repeat check |
+| `MAX_EFFECT_SENDS_PER_SESSION` | 64 effect requests that one session records (§4.12 "Network access", "Session record"), counted before a new effect request is sent. A recorded answer does not count again |
+| `MAX_EFFECT_RECORD_BYTES` | 10 MiB (10,485,760 bytes) of raw answer bodies that one session records, of every status |
 
 These bounds bind in this order:
 
@@ -207,6 +231,17 @@ These bounds bind in this order:
   compile memory budget before the body cap, as a data file can.
 - When less than 10 s of the compile deadline is left, the deadline binds before the request
   timeout. With no time left, the request is not sent and fails as a timeout.
+- In a session, the record count binds first for answers smaller than 160 KiB on average, and
+  the record byte total binds first for larger answers. The per-run cap counts sends only, so a
+  recorded answer takes no slot of it. A 65th effect request fails with `mds::resource_limit`
+  (`a session sends at most 64 effect requests`) before it is sent. An answer that takes the
+  record past its byte total fails with `mds::resource_limit` (`a session records at most
+  10485760 bytes of effect answers`). Tests: `the_session_record_refuses_effect_request_65_before_any_send`,
+  `the_session_record_holds_at_most_10_mib_of_answer_bodies` and
+  `a_recorded_answer_takes_no_slot_of_the_run_cap` in `crates/mds-fetch/tests/drive.rs`, and
+  'TP-136 (JS part): a full record fails the limit code with no new connection, on each surface'
+  and 'the record takes answers up to its byte bound, and one byte more fails the limit code;
+  the request is then not sent again' in `packages/mds/__test__/net-session.spec.mjs`.
 - The body total counts every body that the host gives, before a step compile reads it. The
   body of a redirect answer and of an error answer count too. For the bodies that entries
   convert, the 32 MiB data total (`MAX_DATA_BYTES_PER_COMPILE`) binds first, in the next step
@@ -1163,7 +1198,7 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
 |------|---------|-----------------|
 | Local file | `./settings.json`, `../shared/rows.yml` | MDS reads and converts the file. |
 | URL | `https://example.com/items/{{id}}` | MDS checks the declaration. A host with a network grant ("Replay and network access" below) sends a `GET` request. |
-| Request map | `{url: "https://example.com/items", method: HEAD, envelope: true}` | MDS checks the declaration. A host with a network grant sends a `GET` or `HEAD` request. Other methods are refused. |
+| Request map | `{url: "https://example.com/items", method: HEAD, envelope: true}` | MDS checks the declaration. A host with a network grant sends a `GET` or `HEAD` request. A `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS` request also needs the method grant of the host ("Network access" below). |
 
 - A string that starts with `./` or `../` is a local file entry. The path rules are in §4.6
   "Filesystem constraints", row "Data file path".
@@ -1185,7 +1220,8 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
   `forever`, or `off`. `envelope` is `true` or `false` (the default).
   A header name is a literal token. A header value is a string, or a map of `secret` (an
   identifier) and `prefix` (literal header text: visible ASCII characters and spaces). A `body`
-  is a mapping or a literal string, with no YAML tags. Another field fails (`unknown request field`).
+  is a mapping or a literal string, with no YAML tags ("Requests", "Request bodies" below).
+  Another field fails (`unknown request field`).
 - A `GET` or `HEAD` request cannot have a body. A `HEAD` request requires `envelope: true`.
 - The headers `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Api-Key`, in any letter
   case, take the secret form only (`use the secret form for this header`).
@@ -1299,13 +1335,88 @@ host secrets. The core checks each request against it before the request leaves 
   the import opt-in. The allow list applies first
   (`origins_need_the_allow_list_then_the_import_opt_in`,
   `a_url_entry_of_an_imported_module_needs_the_import_opt_in` in `step_tests.rs`).
-- **Methods.** This release sends `GET` and `HEAD` only. Another method fails with
-  `mds::network_denied` (`method`) (`only_get_and_head_pass_the_method_check`).
+- **Methods.** `GET` and `HEAD` need no method grant. `POST`, `PUT`, `PATCH`, `DELETE` and
+  `OPTIONS` are effect methods: a request of one can change data on the server. Each effect
+  method needs the method grant of the host: a list of 0 to 5 effect methods, each named once
+  (`--allow-methods`, `allowMethods`, Python `allow_methods`). The list checks bind in this
+  order: more than 5 methods, then `GET` or `HEAD` in the list, then a method that the list
+  names twice. A request of an effect method that the grant does not hold fails with
+  `mds::network_denied` (`method`, `the method is not in the method grant of the host`)
+  (`each_effect_method_needs_the_method_grant` and `the_method_list_checks_bind_in_order` in
+  `policy_tests.rs`, `an_effect_method_needs_the_method_grant` in
+  `crates/mds-cli/tests/cli_net.rs`).
+- **Effect requests.** A need step holds effect requests only when it holds no other request.
+  Thus an effect request waits for each other request that the compile derives before it, and
+  when one of them fails, the compile fails and the effect request is not sent
+  (`an_effect_request_waits_for_every_other_request` and
+  `sixty_four_requests_with_effect_requests_stay_within_the_round_bound` in `step_tests.rs`,
+  `an_effect_request_waits_for_the_other_requests_of_its_level` in `cli_net.rs`, 'TP-102 (JS
+  part): a level with a POST and a failing GET sends no POST; control: after a good GET the POST
+  goes last' in `packages/mds/__test__/net.spec.mjs`,
+  `compile_step_gives_the_post_of_a_level_after_its_get` in `crates/mds-wasm/tests/web.rs`). An
+  effect request follows no redirect ("Redirects" below). The Rust driver sends it once, with no
+  retry (`an_effect_request_is_sent_once_with_no_retry` in `crates/mds-fetch/tests/drive.rs`,
+  `an_effect_request_follows_no_redirect_and_is_not_sent_again` in `cli_net.rs`), and so does
+  the JS driver ('TP-101 (JS part): a POST entry needs allowMethods; with it each surface sends
+  one POST with its body, and a reset is not sent again' in `packages/mds/__test__/net.spec.mjs`).
+- **Entry module.** An effect method is allowed in the entry module only. In a step compile, an
+  effect entry of an imported module or of an `@extends` base fails with `mds::network_denied`
+  (`method`, `an effect method is allowed in the entry module only`). This applies also with the
+  import opt-in and the method grant, and also when replay satisfies the entry
+  (`an_effect_method_in_an_imported_module_is_refused` in `crates/mds-core/tests/data_step.rs`
+  and in `cli_net.rs`,
+  `test_tp105_python_part_a_delete_entry_in_an_imported_module_is_refused` in
+  `crates/mds-python/tests/test_net.py`). A secret header of such a module fails with `mds::data`
+  ("Step compiles" below).
+- **Repeated builds.** A host marks its policy as the policy of a repeated build when it
+  compiles the same templates more than once: a directory build of `mds build` (§7.2), and a
+  compile of `@mdscript/mds` with a network session ("Binding hosts" below), which the bundler
+  plugins use in each build that is not a proven one-time build. A step host sets the mark with
+  `repeatedBuild: true`. In a repeated build, an effect method also needs the separate grant
+  (`--allow-repeated-methods`, `allowRepeatedMethods`). Without it, the request fails with
+  `mds::network_denied` (`repeated-build`, `an effect method in a repeated build needs its
+  separate grant`). This check binds before the method grant check. The separate grant opens no
+  method that the method grant does not hold, and with no mark it has no effect
+  (`a_repeated_build_refuses_effect_methods_without_the_second_grant` in `policy_tests.rs`,
+  `the_network_option_builds_the_method_grant_and_the_repeated_build_mark` in `wire_tests.rs`).
+  Python has no repeated-build key. `mds watch` keeps the network off (§7.2).
+- **Session record.** With the separate grant, a host driver keeps a record of the effect
+  requests that one session sent. A session is one `mds build` run in the Rust driver, or one
+  network session of the JS driver ("Binding hosts" below). An effect request with the identity
+  of a recorded request gets the recorded answer from memory and is not sent again. The record
+  keeps a failed send too, so the session does not send that request again: the server can have
+  acted on it. A change of the method, the URL, a header or the body gives a new request
+  identity, which is sent once. A session records at most 64 effect requests and 10 MiB of
+  answer bodies (§4.1 "Network limits"). The record lives in memory only ("Known limits"
+  below). Tests: `a_repeated_build_gets_the_recorded_answer_of_an_unchanged_effect_request`,
+  `a_changed_body_sends_the_effect_request_once_more` and
+  `a_failed_effect_send_is_recorded_and_not_sent_again` in `crates/mds-fetch/tests/drive.rs`,
+  `a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant` in
+  `cli_net.rs`, and 'TP-136 (JS part, …): with one session and the separate grant, an unchanged
+  POST is sent once over three compiles, and a changed body once more' and 'the record keeps a
+  failed answer and the error of a failed round, so neither request is sent again' in
+  `packages/mds/__test__/net-session.spec.mjs`.
+- **Strict origins.** The strict origin option of a host (`--strict-origins`, `strictOrigins`,
+  Python `strict_origins`) is off by default. With it, a request with a secret header or an
+  effect method can reference frontmatter values, local data entries and the URL entries of
+  its own literal origin only. A reference to a runtime value (a replayed entry too) or to a URL
+  entry of another origin fails with `mds::network_denied` (`reference-origin`, `a secret or
+  effect request references a value of another origin or a runtime value`). The check reads
+  the declarations, so the compile sends no request first. It reads direct references only: a
+  value that passes through an entry of the same origin is not traced. The lint rule
+  `cross-origin-reference` (§7.5) reports the same references. Tests:
+  `a_strict_effect_request_refuses_a_value_of_another_origin` and
+  `a_strict_secret_or_effect_request_refuses_a_runtime_value` in `data_step.rs`,
+  `strict_origins_refuse_a_cross_origin_effect_request_before_any_send` in `cli_net.rs`, and
+  'TP-104 (JS part, strict): a DELETE that uses a value of another origin fails before any send;
+  control: the same origin sends once' in `packages/mds/__test__/net.spec.mjs`.
 - **Narrowing.** A host can make a narrower policy from a wider one. Each item must permit no
   request that the wider list refuses, and the import opt-in can be on only when the wider
   policy has it. An IP address item with a port can open a refused address (below), so it needs
   a port in the wider item too (`narrowing_never_widens_a_policy`,
-  `narrowing_cannot_add_the_port_that_opens_an_address`).
+  `narrowing_cannot_add_the_port_that_opens_an_address`). A narrower method grant holds only
+  methods of the wider grant. A narrower policy can not get the separate grant, and it keeps the
+  repeated-build mark (`narrow_can_not_add_a_method_or_the_second_grant`).
 - **Secrets.** A host secret has a name (an identifier), a value (one or more visible ASCII
   characters) and one `https` origin. A policy has at most 16, each with its own name. A secret
   header of the entry module (`{secret: NAME, prefix: …}`) binds only to a secret of that name
@@ -1373,8 +1484,44 @@ Tests: `scalars_become_text_only_as_strings_booleans_and_exact_integers`,
 `crates/mds-core/src/data/encode_tests.rs`, and `each_value_source_gives_the_same_request_bytes_or_refusal`
 in `step_tests.rs`.
 
+**Request bodies.** Only a request of an effect method can have a body. The core builds the body
+once, after the headers:
+
+- A mapping body becomes one JSON value, with its keys in declaration order. A literal number, a
+  boolean and `null` keep their JSON type. A literal number must be finite, and an integer in it
+  has an absolute value of at most 2^53 (`mds::data`, field `body`). A key cannot contain `{{`,
+  so a key is never a reference (`mds::data`, `` a body key cannot contain `{{` ``). A body nests
+  at most 64 levels (`mds::data`).
+- A string leaf that is exactly one reference takes the value with its JSON type: a string, a
+  finite number, a boolean or `null`. An array, an object or a number that is not finite fails
+  with `mds::type_error`, and the message names the field `body`. A leaf with other text becomes
+  one JSON string: each reference in it becomes text by the value table above, with no
+  percent-encoding, and `\{{` writes `{{`. The core writes a number in decimal digits with no
+  exponent, for example `1e21` as `1000000000000000000000`.
+- A string body is literal text with no reference (`mds::data`, `a string body cannot contain
+  references`). `\{{` writes `{{`. MDS has no form encoding.
+- The serializer writes the body once, with the 1 MiB cap of §4.1 "Request body limit".
+- For a body with no declared `content-type` header, in any letter case, the core adds
+  `content-type: application/json` for a mapping body or `content-type: text/plain;
+  charset=utf-8` for a string body. A declared `content-type` stays the only one. The Rust
+  sender adds no `content-type` of its own
+  (`an_effect_request_with_no_body_sends_no_content_type` in `crates/mds-fetch/tests/plain.rs`).
+
+Tests: `get_and_head_requests_cannot_have_a_body`, `a_mapping_body_keeps_its_tree_in_declaration_order`,
+`a_body_key_cannot_contain_a_reference`, `a_body_number_must_be_finite_and_an_integer_at_most_2_to_the_53`
+and `only_string_leaves_in_url_headers_and_body_produce_references` in `decl_tests.rs`;
+`a_whole_leaf_reference_keeps_the_type_of_its_value`, `a_leaf_with_other_text_becomes_one_json_string`,
+`an_array_or_object_at_a_body_leaf_fails_with_the_type_error` and
+`literal_body_nodes_serialize_as_written` in `encode_tests.rs`;
+`the_need_form_holds_the_body_of_a_request_with_a_body` in `crates/mds-core/src/data/wire_tests.rs`.
+The Rust sender, the Node sender and the `fetch` sender send the same method, content type and
+body bytes for each effect method (`each_effect_method_sends_its_method_and_its_body_once`
+in `crates/mds-fetch/tests/plain.rs`, 'TP-134 (JS part): each effect method reaches the listener
+with its body bytes, equal on the Node, fetch and native senders' in
+`packages/mds/__test__/net-transport.spec.mjs`).
+
 The strict URL parser then reads the expanded URL. A request carries the method, the URL, the
-`accept` format and the headers in declaration order. Every sender adds
+`accept` format, the headers in declaration order and the body. Every sender adds
 `Accept: application/json, application/yaml, text/plain`. The Rust sender of `mds-fetch` (the CLI,
 napi and Python) and the Node sender of `@mdscript/mds` also add `User-Agent: mds-fetch/<version>`.
 The browser `fetch` sender sets no `User-Agent`: the browser sends its own, so a cross-origin GET
@@ -1404,19 +1551,28 @@ the same way. A step compile fails with `mds::data`
 written as 64 lower-case hex digits. The text is a sequence of fields, each its byte length as
 a u64 big-endian number and then its bytes: the version tag `mds-request-1`, the method, the
 URL, the format (`json`, `yaml` or `text`), the header count, each header key in byte order, and
-an empty body. A text header key is its lower-case name, NUL, `t`, and then the name and the text
+the body bytes. The body field is empty for a request with no body. A text header key is its
+lower-case name, NUL, `t`, and then the name and the text
 as netstrings. A secret header key has `s`, the name, the secret name, the prefix and the hex
 HMAC-SHA-256 of the secret value under the `RunKey` of the run. Thus equal requests share one
 ID, any change of a part changes it, and the ID never shows a secret value
-(`the_id_is_the_digest_of_the_canonical_text`, `each_request_part_changes_the_id` and
-`the_run_key_changes_only_secret_request_ids` in `crates/mds-core/src/data/request_tests.rs`).
+(`the_id_is_the_digest_of_the_canonical_text`, `each_request_part_changes_the_id`,
+`the_run_key_changes_only_secret_request_ids`, `the_body_bytes_are_part_of_the_id` and
+`a_request_with_no_body_keeps_its_fixed_id` in `crates/mds-core/src/data/request_tests.rs`).
 
-A request ID is not a redaction. The input to its SHA-256 digest includes the expanded URL and
-each text header value. Only a secret header value uses an HMAC under the run key. A reader with
-the logged ID and the template can check a guessed low-entropy value against the ID.
+A request ID is not a redaction. The input to its SHA-256 digest includes the expanded URL,
+each text header value and the body. Only a secret header value uses an HMAC under the run key.
+A reader with the logged ID and the template can check a guessed low-entropy value against the
+ID.
 
 **Redirects.** The sender follows no redirect. A `301`, `302`, `303`, `307` or `308` answer
-goes back to the core, which checks the hop and derives the next request:
+to an effect request is not a redirect: it binds with the envelope and fails without it, as a
+status that is not 2xx, and the core derives no next request
+(`an_effect_request_follows_no_redirect` in `step_tests.rs` and in
+`crates/mds-fetch/tests/plain.rs`, 'TP-132 (JS part, …): a POST answered 302 is not followed,
+and the step fails or binds the status' in `packages/mds/__test__/net-transport.spec.mjs`). For a
+`GET` or `HEAD` request, such an answer goes back to the core, which checks the hop and derives
+the next request:
 
 - The answer has exactly one `location` header. It is an absolute URL or an absolute path, and
   the strict URL parser reads it. Else the request fails with `mds::network_denied`
@@ -1445,12 +1601,16 @@ network access denied for data entries: "main.mds", entry "u", URL "https://api.
 ```
 
 The checks are `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
-`secret-binding`, `transport-address`, `response-check` and `method`. Each check has its own
-fixed help. A `response-check` refusal ends with the secret name, as ` (secret "NAME")`. A
-transport failure gives `network error in <request>: <reason>`. The message never holds
-the expanded URL, a header value, a secret value or response text
-(`layer_names_are_distinct_kebab_case_words` in `policy_tests.rs`,
-`a_response_value_in_a_failed_url_never_reaches_stderr` in `crates/mds-cli/tests/cli_net.rs`).
+`secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` and
+`reference-origin`. Each check has its own fixed help. A `response-check` refusal ends with the
+secret name, as ` (secret "NAME")`. A transport failure gives `network error in <request>:
+<reason>`. The message never holds the expanded URL, a header value, a body byte, a secret
+value or response text (`layer_names_are_distinct_kebab_case_words` in `policy_tests.rs`,
+`a_response_value_in_a_failed_url_never_reaches_stderr` and
+`a_request_body_value_never_reaches_stderr_or_stdout` in `crates/mds-cli/tests/cli_net.rs`,
+`a_request_body_reaches_the_needed_request_list_only` and
+`an_effect_method_refusal_has_the_fixed_help_of_its_check` in
+`crates/mds-core/tests/net_sinks.rs`).
 
 #### Step compiles
 
@@ -1466,7 +1626,8 @@ and `compile_step_str`. Each takes the arguments of its compile function plus a 
 - Each call is a fresh compile with a fresh budget. It derives every request again and runs every
   check again, so a narrower policy on a later call takes effect.
 - An imported module and an `@extends` base are modules other than the entry module, so their URL
-  entries need the import opt-in of the policy (`import-opt-in`) and cannot use a secret header
+  entries need the import opt-in of the policy (`import-opt-in`), cannot use an effect method
+  (`mds::network_denied`, "Network access" above, "Entry module") and cannot use a secret header
   (`mds::data`, `a secret header is allowed in the entry module only`)
   (`a_base_url_entry_reads_a_child_frontmatter_variable` and
   `an_extends_base_cannot_use_a_secret_header` in `crates/mds-core/src/data/step_tests.rs`).
@@ -1483,7 +1644,10 @@ and `compile_step_str`. Each takes the arguments of its compile function plus a 
   did not request fails with `mds::invalid_options` (§5).
 - A host gives a failure as a fixed `TransportFailure` kind. `AddressRefused` fails with
   `mds::network_denied` (`transport-address`), `OriginRefused` with `mds::network_denied`
-  (`allow-list`, "Network access" above), and each other kind with `mds::network`. napi and
+  (`allow-list`, "Network access" above), `MethodRefused` with `mds::network_denied`
+  (`method`, `the sender refuses a method that its own grant does not allow`,
+  `a_method_refused_answer_is_denied_at_the_method_layer` in
+  `crates/mds-core/tests/data_step.rs`), and each other kind with `mds::network`. napi and
   Python give the same code, message and help for each kind ('AC-38: each failure kind of a
   planted state gives the code, the message and the help of the core' in
   `crates/mds-napi/__test__/net.spec.mjs`,
@@ -1495,10 +1659,11 @@ and `compile_step_str`. Each takes the arguments of its compile function plus a 
   and origin, never the expanded URL. `dependencies` never lists a URL. The canonical JSON writes
   `remoteInputs` only when the list is not empty, with each field WIRE-escaped (§7.5).
 - A message, a help, a warning, a `Debug` view and a result field show the URL as declared and
-  the origin only. They never show the expanded path or query, a header value, a secret value or
-  response text. A data rule error of a response body names the entry, without the key path that
-  a data file error names (§4.12 "Conversion"). `Debug` of a `Request` shows its ID, method, URL
-  as declared, origin and header names.
+  the origin only. They never show the expanded path or query, a header value, a body byte, a
+  secret value or response text. A data rule error of a response body names the entry, without
+  the key path that a data file error names (§4.12 "Conversion"). `Debug` of a `Request` shows
+  its ID, method, URL as declared, origin, header names and body length
+  (`debug_output_of_a_request_shows_the_body_length_only` in `request_tests.rs`).
 
 Tests: `crates/mds-core/tests/data_step.rs` and `crates/mds-core/tests/net_sinks.rs`.
 
@@ -1517,7 +1682,7 @@ a request ID or the run key.
   and zero pad bits. A header value has one character from U+0000 to U+00FF for each byte, so
   each byte of a header and of a body crosses intact. A request with no HTTP answer is
   `{"failed": "<kind>"}`, where the kind is `timeout`, `connect`, `tls`, `address-refused`,
-  `origin-refused`, `body-too-large`, `headers-too-large` or `protocol`. Each response goes
+  `origin-refused`, `method-refused`, `body-too-large`, `headers-too-large` or `protocol`. Each response goes
   through `FetchState::with_response`, so the response caps and the 200 MiB body total apply,
   and a body past the bytes left fails before it is decoded. Any other key or form fails, at
   any level, also an `options` field: for example `invalid options: the fetch state holds a key
@@ -1533,37 +1698,64 @@ a request ID or the run key.
   and `compile_step_refuses_an_unknown_state_field_or_failure_kind` in `crates/mds-wasm/tests/web.rs`.
 - **Step form.** `{"kind": "done", "result": <result>}`, where `result` is the canonical JSON of
   the compile result, or `{"kind": "need", "requests": [<request>, …], "bodyBytesLeft": <n>}`.
-  A request is `{"id", "method", "url", "template", "origin", "headers"}`: the request ID, `GET`
-  or `HEAD`, the expanded URL, the URL as declared, the origin and the headers in declaration
-  order. A text header is `{"name", "value"}`. A secret header is `{"name", "secret", "prefix"}`:
+  A request is `{"id", "method", "url", "template", "origin", "headers"}`: the request ID, the
+  method name (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`), the expanded URL,
+  the URL as declared, the origin and the headers in declaration order. A request with a body
+  also has `"body"`: the body bytes as base64 text. A request with no body has no `body` key.
+  A text header is `{"name", "value"}`. A secret header is `{"name", "secret", "prefix"}`:
   the secret name and the literal prefix, never the value. `template` and `origin` are
-  wire-escaped (§7.5). `bodyBytesLeft` is the body bytes that the state can still take. The
-  request list is for the sender only: the expanded URL and the header values reach no other
-  sink. Tests: `the_need_form_holds_the_request_fields_and_the_secret_descriptor_only` and
+  wire-escaped (§7.5). `bodyBytesLeft` is the body bytes that the state can still take. A need
+  holds effect requests only when it holds no other request. The request list is for the sender
+  only: the expanded URL, the header values and the body reach no other sink. Tests:
+  `the_need_form_holds_the_request_fields_and_the_secret_descriptor_only`,
+  `the_need_form_holds_the_body_of_a_request_with_a_body` and
   `the_need_form_gives_the_body_bytes_left_of_its_state` in `wire_tests.rs`, and
-  `the_need_form_holds_the_expanded_url_in_its_url_field_only` in
-  `crates/mds-core/tests/net_sinks.rs`.
+  `the_need_form_holds_the_expanded_url_in_its_url_field_only` and
+  `a_request_body_reaches_the_needed_request_list_only` in `crates/mds-core/tests/net_sinks.rs`.
 - **Network option.** In the JS spelling (napi, WASM and `@mdscript/mds`):
   `{"allow": ["api.example"], "allowImports": false, "secrets": {"TOKEN": {"value": "…",
-  "origin": "api.example"}}, "runKey": "<64 lower-case hex digits>"}`. The Python spelling is
-  `allow`, `allow_imports`, `secrets` and `run_key`. `allow` is required and holds 1 to 64 allow
+  "origin": "api.example"}}, "runKey": "<64 lower-case hex digits>", "allowMethods": ["POST"],
+  "repeatedBuild": false, "allowRepeatedMethods": false, "strictOrigins": false}`. The Python
+  spelling is `allow`, `allow_imports`, `secrets`, `run_key`, `allow_methods` and
+  `strict_origins`. `allow` is required and holds 1 to 64 allow
   items ("Network access" above). `allowImports` is the import opt-in, false when absent.
   `secrets` holds at most 16 host secrets, and the `origin` of a secret is the allow item of its
-  one `https` origin. A step function requires the run key. A loop driver makes its own run key,
+  one `https` origin. `allowMethods` is the method grant: an array of 0 to 5 effect method
+  names, in upper case. `repeatedBuild` is the repeated-build mark, `allowRepeatedMethods` its
+  separate grant and `strictOrigins` the strict origin option ("Network access" above). Each of
+  the three is a boolean, false when absent. Python has no repeated build, so it refuses
+  `repeated_build` and `allow_repeated_methods` as unknown keys. A step function requires the
+  run key. A loop driver makes its own run key,
   so it refuses `runKey` as an unknown key. A message names the field path, such as
   `network.allow[2]` or `network.secrets.NAME.origin`, never a secret value, an allow item or the
   run key: for example `invalid options: network needs the key "runKey"`,
-  `invalid options: network.runKey must be 64 lower-case hex digits` and
+  `invalid options: network.runKey must be 64 lower-case hex digits`,
+  `invalid options: network.allowMethods[1]: expected POST, PUT, PATCH, DELETE or OPTIONS`,
+  `invalid options: network.allowMethods: GET and HEAD need no method grant` and
   `invalid options: network: unknown option key "x"; recognised keys are: allow, allowImports,
-  secrets, runKey`. Tests: `the_network_option_builds_the_grant_that_it_states`,
-  `the_network_option_names_an_unknown_key_in_the_spelling_of_its_surface` and
-  `each_network_option_error_names_its_field_path_and_no_value` in `wire_tests.rs`.
+  secrets, runKey, allowMethods, repeatedBuild, allowRepeatedMethods, strictOrigins`. Tests:
+  `the_network_option_builds_the_grant_that_it_states`,
+  `the_network_option_names_an_unknown_key_in_the_spelling_of_its_surface`,
+  `each_network_option_error_names_its_field_path_and_no_value`,
+  `the_network_option_builds_the_method_grant_and_the_repeated_build_mark` and
+  `each_method_option_error_names_its_field_path_and_no_value` in `wire_tests.rs`, and
+  'TP-131 (napi part): a method grant of six items, with GET, with a repeated name or an unknown
+  name fails on each export' in `crates/mds-napi/__test__/net.spec.mjs`,
+  `test_tp131_python_part_the_method_grant_list_rules_and_no_repeated_build_key` in
+  `crates/mds-python/tests/test_net.py` and 'U-OV-38: the network manifests hold the effect keys
+  in core order, and a bad method grant throws at once on both backends (TP-131)' in
+  `packages/mds/__test__/options-validation.spec.mjs`.
 
 The shared encoder vectors give the same request bytes or the same refusal code on each surface
 (`each_shared_vector_gives_its_request_bytes_or_its_code` in `data_step.rs`, 'TP-75 (napi row)'
 in `crates/mds-napi/__test__/net.spec.mjs`,
 `test_tp75_python_row_each_shared_vector_gives_its_request_bytes_or_its_code` in `test_net.py`,
-`compile_step_gives_each_shared_vector_its_request_bytes_or_its_code` in `web.rs`).
+`compile_step_gives_each_shared_vector_its_request_bytes_or_its_code` in `web.rs`). Their body
+rows give the same body bytes in the Rust core, napi and Python
+(`each_shared_body_vector_gives_its_body_bytes` in `data_step.rs`, 'TP-75 (napi body row)' in
+`crates/mds-napi/__test__/net.spec.mjs`,
+`test_tp75_python_body_row_each_shared_vector_with_a_body_row_gives_its_body_bytes` in
+`test_net.py`).
 
 #### Binding hosts
 
@@ -1580,7 +1772,7 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
 
 | Surface | Loop driver: the binding sends | Step API: the host sends |
 |---------|--------------------------------|--------------------------|
-| `@mdscript/mds`, Node and browser entries | `compileAsync(source, { network })`; on Node also `compileFile(path, { network })` | `compileStep(source, { network: { …, runKey } }, state?)` |
+| `@mdscript/mds`, Node and browser entries | `compileAsync(source, { network, session? })`; on Node also `compileFile(path, { network, session? })`; `createNetSession()` | `compileStep(source, { network: { …, runKey } }, state?)` |
 | napi (`@mdscript/mds-napi`) | none | `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` |
 | WASM (`@mdscript/mds-wasm`) | none | `compileStep`, `checkNetwork`, `netLimits` |
 | Python (`markdown-script`) | `compile`, `compile_file` and `compile_virtual` with `network=` | `compile_step(source, *, network=…, state=…)` |
@@ -1644,9 +1836,48 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   `test_net.py`, and 'TP-89 (JS part, native)' and 'TP-89 (JS part, wasm)' in
   `packages/mds/__test__/net.spec.mjs`. The JS tests also show that each JS loop call makes one
   new key.
+- **Network sessions.** `createNetSession()` of `@mdscript/mds` (Node and browser entries)
+  makes a network session. Give it as the `session` option of `compileAsync` and `compileFile`.
+  A compile with a session has the repeated-build mark, whatever `repeatedBuild` holds. The
+  compiles of one session share one run key and one record of their effect requests ("Network
+  access" above, "Session record"). Two compiles of one session at the same time send an
+  unchanged effect request once. A session shows no field and no run key: its JSON is `{}`. With
+  no `network`, a session has no effect, but a value that is not a session fails with
+  `mds::invalid_options` at once. A session of the Node entry also serves the browser entry.
+  `compileStep` has no `session` option. Tests in `packages/mds/__test__/net-session.spec.mjs`:
+  'TP-103 (JS part): a session compile refuses an effect method with no separate grant, and a
+  user value can not clear the mark', 'TP-136 (JS part): two compiles of one session at the same
+  time send one POST, on each surface', 'a session shows no field and no run key, and keeps one
+  run key for every step of every compile' and 'a session of the Node entry serves the browser
+  entry, and a value that is not a session is refused at once'.
+- **Bundler build modes.** Each plugin instance and each loader instance reads the build mode
+  of its bundler. Only a proven one-time build is a one-time build: a Vite build (`command:
+  'build'`) with no `build.watch`, a Rollup build whose `this.meta.watchMode` is `false`, and a
+  webpack or rspack build whose compiler and root compiler both have `watchMode: false`. Each
+  other build is a repeated build: a dev server, a serve, a watch, and a build with no mode
+  signal. In a repeated build with `network`, the instance makes one network session at its
+  first transform and gives it to each compile, so an effect method needs
+  `allowRepeatedMethods`, and the instance sends an unchanged effect request once. The plugin
+  gives `network` to `compileFile` as given. Tests: 'TP-103 (vite part): a Vite dev server
+  refuses a POST on each of three changes and opens no connection; control: a one-time Vite
+  build sends one POST', 'TP-136 (plugin part): with the separate grant, a Vite dev server sends
+  one POST over three changes; control: a new dev server sends again' and 'TP-137: Rollup in
+  watch mode and each loader in a watch or with no compiler refuse a POST and open no
+  connection; control: a one-time build of each sends one POST' in
+  `packages/bundler-utils/__test__/net.spec.mjs`, and the build mode tests in
+  `packages/vite-plugin/__test__/plugin.spec.mjs`, `packages/rollup-plugin/__test__/watch.spec.mjs`
+  and `packages/bundler-utils/__test__/loader.spec.mjs`.
+- **Step hosts.** The step functions of napi, WASM and `@mdscript/mds` take `repeatedBuild` and
+  `allowRepeatedMethods` in the network option. The core can not detect a repeated loop: a host
+  that runs its own repeated loop sets `repeatedBuild` itself and keeps its own record. The napi
+  `send` keeps no record. Python has no repeated-build key, so its loop driver never uses a
+  record.
 - **Request objects.** A JS request (the napi `NetRequest`, and each request of the WASM backend
   of `@mdscript/mds`) gives the fields `id`, `method`, `template` and `origin`. `url` (the
-  expanded URL) and `headers` are not enumerable. `toJSON()` gives the template form
+  expanded URL), `headers` and `body` are not enumerable. `body` is the body bytes, or `null` for
+  a request with no body: a `Buffer` on napi, and a new `Uint8Array` copy for each read on the
+  WASM backend of `@mdscript/mds`. In Python, `Request.body` is `bytes` or `None`. `toJSON()`
+  gives the template form
   `{ id, method, template, origin }`. In `@mdscript/mds`, `util.inspect` gives the same form; on
   the raw napi addon, a default `util.inspect` shows no field, because each getter is on the
   prototype. JS code can not construct a `NetRequest`.
@@ -1659,7 +1890,14 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   not enumerable, and JS can not make a request' in `crates/mds-napi/__test__/net.spec.mjs`,
   'TP-89 (JS part, …)' in `packages/mds/__test__/net.spec.mjs`, and
   `test_need_step_gives_the_need_form_of_the_core_and_its_repr_shows_the_template_form` and
-  `test_the_step_classes_are_frozen_and_python_can_not_make_a_request` in `test_net.py`.
+  `test_the_step_classes_are_frozen_and_python_can_not_make_a_request` in `test_net.py`. A body
+  is absent from the JSON, `inspect`, `repr` and error texts, and only the `body` field holds
+  it ('TP-142 (napi part): the body marker is absent from the JSON, inspect and error texts, and
+  the body getter holds it' in `crates/mds-napi/__test__/net.spec.mjs`, 'TP-142 (JS part): a body
+  marker is absent from the JSON, inspect and error texts of both backends; control: the body
+  getter holds it' in `packages/mds/__test__/net.spec.mjs`,
+  `test_tp142_python_part_the_body_marker_is_absent_from_each_repr_and_error_and_the_body_holds_it`
+  in `test_net.py`).
 - **Errors.** `mds::network` and `mds::network_denied` reach napi, WASM, Python and
   `@mdscript/mds` with the code, message and help of the core. A message shows the URL as
   declared and the origin only ('TP-119 (JS part)' and 'TP-96 (JS part)' in
@@ -1681,9 +1919,13 @@ creates a Promise or opens a connection. `deadlineMs` is from 0 to 30,000. Each 
 at most its share of the body bytes left. See §4.1 "Network limits".
 
 `network` is the sender option: the network option with no `runKey`. The sender option narrows
-the allow list only. A request carries no mark that names it as a request from an import.
-Narrow `allowImports` at the compile step, not at `send`. See 'send does not repeat the compile
-step import check' in `crates/mds-napi/__test__/net.spec.mjs`.
+the allow list and the method grant. A request carries no mark that names it as a request from
+an import. Narrow `allowImports` at the compile step, not at `send`. See 'send does not repeat
+the compile step import check' in `crates/mds-napi/__test__/net.spec.mjs`. A sender option whose
+method grant does not hold the method of a request answers it with `method-refused` and opens no
+connection, and the next step fails at `method` ('TP-133 (napi part): a sender with no POST
+grant gets method-refused with zero connections, and the step fails at method' in the same
+file).
 
 The addon uses its own pool, not the libuv pool. The pool runs at most 8 rounds at once per
 process, with up to 8 requests in flight per round. This gives up to 8 pool workers, 64 send
@@ -1731,9 +1973,12 @@ sync compile of an HTTP entry fails network_denied with no connection, and a tim
 compileAsync waits' in `packages/mds/__test__/net.spec.mjs`.
 
 **JS sender.** The JS sender of the WASM backend keeps no network rule of its own, by design.
-Before a send, it asks the core (the WASM `checkNetwork`) about the origin of the request and
-about the origin of each secret of the request. A refusal answers the request with
-`origin-refused` and opens no connection ('AC-35: the sender fills a secret header for the origin
+Before a send, it asks the core (the WASM `checkNetwork`) about the method of the request: a
+refused method answers `method-refused`, with no lookup and no connection ('TP-133 (JS part,
+…): a sender grant with no POST gets method-refused with no lookup or connection, and the step
+fails at method' in `packages/mds/__test__/net-transport.spec.mjs`). It also asks about the
+origin of the request and about the origin of each secret of the request. A refusal answers
+the request with `origin-refused` and opens no connection ('AC-35: the sender fills a secret header for the origin
 of its secret only, and a missing or other secret sends nothing' in
 `packages/mds/__test__/net-transport.spec.mjs` for a secret, and 'TP-110 (fetch)' and
 'TP-110 (node)' in the same file for the origin of the request). A URL
@@ -1786,7 +2031,9 @@ binds `{status, headers, body}` for any final status from 200 to 599:
   the same key fail with `mds::data` (`two response header names give the same envelope key`).
 - A header value follows the character rule of data strings below. A value that breaks it fails
   with `mds::data`. The message names the field `headers`, never a header name or value.
-- A redirect is followed as without the envelope. The envelope holds the final answer.
+- For a `GET` or `HEAD` request, a redirect is followed as without the envelope, and the
+  envelope holds the final answer. An effect request follows no redirect, so its envelope can
+  hold a 3xx status ("Requests", "Redirects" above).
 - One response can bind a body entry and an envelope entry of the same request.
 
 Tests: `envelope_tests.rs` in `crates/mds-core/src/data/`, and
@@ -2087,6 +2334,31 @@ on a case-insensitive volume, a resolved key with no data extension
 - A string source has the module name `<source>` on the native backend of `@mdscript/mds` and
   `input.mds` on the WASM backend. This name also shows in the messages and in `remoteInputs`
   ('TP-116 (JS part)' in `packages/mds/__test__/net.spec.mjs`).
+- `mds watch` keeps the network off. A URL entry with no replay value, an effect entry too,
+  fails with `mds::network_denied` there, and the parser refuses `--allow-methods` on
+  `mds watch` with exit 2 (`watch_never_sends_an_effect_request` in
+  `crates/mds-cli/tests/cli_watch.rs`).
+- The effect requests of one round go out in parallel, at most 8 at a time, in the derive order
+  of the need step. A failure of one does not stop the others of that round.
+- A one-time bundler build can send an effect request once for each compile of the template:
+  for example once in a client pass and once in a server pass, and once in each worker
+  process. With effect methods, the output of a build can depend on the state of the server.
+- The session record lives in memory only. A new process, a new `mds build` run, a new network
+  session and a new plugin instance send an effect request again.
+- The Rust driver caps each effect send at its share of the record bytes left. The JS driver
+  checks the record total after each round. Thus a round whose answers fit the total but pass
+  a share of it fails in the Rust driver and passes in the JS driver.
+- When a round of new effect requests fails, the JS driver records the error for each new
+  request of the round. The Rust driver records the outcomes of the groups that it sent.
+- The strict origin option is off by default. Without it, the lint rule
+  `cross-origin-reference` warns and the compile sends. The strict check and the lint rule read
+  direct references only. The lint rule can not tell a runtime variable from a name that the
+  host never sets, so it reports both as a runtime value.
+- A string body is literal text only. MDS has no form encoding of a body.
+- `mds.json` has no key for the method grant, its separate grant or the strict origin option:
+  only the flags of `mds build` set them.
+- In a browser, a JSON body and the methods `PUT`, `PATCH`, `DELETE` and `OPTIONS` make the
+  browser send a CORS preflight request first, so the server must answer it.
 
 ---
 
@@ -2304,7 +2576,7 @@ and I/O failures are described below the table.
 | `mds::undefined_fn` | Function not defined with `@define` or imported | validator | 1 / 2 | all |
 | `mds::arity` | Wrong number of arguments in a call | validator | 1 / 2 | all |
 | `mds::builtin` | A built-in function rejected its arguments at runtime | evaluator | 1 / 2 | all |
-| `mds::type_error` | `@for` over a value that is not an array; or a data value in a request URL or header that is not a string, a boolean or an exact integer up to 2^53 (null, an array, an object or another number). The data message names the project-relative module, the entry and the field, escaped, with no source span | evaluator, resolver | 1 / 2 | all |
+| `mds::type_error` | `@for` over a value that is not an array; or a data value in a request URL or header, or in a body leaf with other text, that is not a string, a boolean or an exact integer up to 2^53 (null, an array, an object or another number); or a value that is exactly one body leaf and is an array, an object or a number that is not finite (§4.12 "Requests", "Request bodies"). The data message names the project-relative module, the entry and the field, escaped, with no source span | evaluator, resolver | 1 / 2 | all |
 | `mds::type_mismatch` | Cross-type `==` / `!=` comparison | evaluator | 1 / 2 | all |
 | `mds::circular_import` | Import graph contains a cycle | resolver | 1 / 2 | all |
 | `mds::file_not_found` | Entry file, import target or local data file (§4.12) does not exist, or a directory above it does not, or the path cannot otherwise be resolved — a symlink loop, a name too long, a directory that cannot be searched (native filesystem) | `NativeFs`, CLI input check; `@mdscript/mds`'s WASM-backend file pre-scanner, with the native message | 2 / 2 | CLI, Rust, napi, Python, `@mdscript/mds` |
@@ -2528,6 +2800,9 @@ mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dis
 | `--allow-net-imports` | Let the URL entries of imported modules and `@extends` bases send. Requires `--allow-net`. |
 | `--secret NAME=env:VAR@ORIGIN` | Give the host secret `NAME` with the value of the environment variable `VAR`, for requests to the `https` origin `ORIGIN` only (§4.12 "Network access"). Repeatable, at most 16. Requires `--allow-net`. A message names the index, `NAME` and `VAR`, never the value or the flag text: for example `--secret[0] "TOKEN": the environment variable API_TOKEN is not set` (`mds::invalid_options`, exit 2). In a directory build, each `.mds` file of the tree that is not a partial compiles as its own entry module with the same network flags, so each such file can use the secret header form (`{secret: NAME, prefix: …}`). |
 | `--tls-root <FILE>` | Add the certificates of a PEM file to the trust roots. Repeatable. Requires `--allow-net`. A forbidden path character and a final symlink are refused, and the file must be a regular file of at most 1 MiB (`mds::io`, exit 2; a larger file is `mds::resource_limit`, exit 3). A file that is not PEM, holds no certificate or holds a root that is not a valid trust anchor fails with `mds::invalid_options` (exit 2) and names the file. |
+| `--allow-methods <METHODS>` | The method grant (§4.12 "Network access", "Methods"): let the URL entries of the entry module send these effect methods. A comma-separated or repeated list of 1 to 5 of `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, each named once, in upper case. `GET` and `HEAD` need no grant. Requires `--allow-net`. A refused list fails with `mds::invalid_options` (exit 2) before the compile starts, and the message names the flag and at most one item: for example `--allow-methods item "TRACE": expected POST, PUT, PATCH, DELETE or OPTIONS` or `--allow-methods: GET and HEAD need no method grant`. |
+| `--allow-repeated-methods` | The separate grant of a repeated build: let a directory build send the methods of `--allow-methods`. It has no effect on a single-file build or a stdin build. Requires `--allow-methods`. |
+| `--strict-origins` | The strict origin option (§4.12 "Network access", "Strict origins"): refuse a request with a secret header or an effect method that references a runtime value or a URL entry of another origin. Requires `--allow-net`. |
 
 **Network access** (`--allow-net`):
 
@@ -2539,6 +2814,11 @@ mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dis
   network work of a compile from its first send, and one run sends at most 512 requests over all
   of its files (§4.1 "Network limits"). A directory build uses one grant and one count for all of
   its files. Stdin builds send too.
+- A directory build is a repeated build (§4.12 "Network access", "Repeated builds"). Without
+  `--allow-repeated-methods`, each file with an effect request fails at `repeated-build`, and
+  the run sends no effect request. With it, the run keeps one session record for all of its
+  files, so an unchanged effect request goes out once per run
+  (`a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant`).
 - The sender ignores the proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
   `NO_PROXY`, in upper or lower case). It uses TLS 1.2 or 1.3 and always checks the certificate. The
   trust roots are the Mozilla list and the `--tls-root` files, never the roots of the system or
@@ -2551,7 +2831,16 @@ Tests: `crates/mds-cli/tests/cli_net.rs` (`no_flag_opens_no_connection_whatever_
 `an_echoed_secret_stops_the_chain_and_tls_needs_the_host_root`,
 `an_unlisted_origin_is_denied_and_no_answer_is_a_network_failure`,
 `an_imported_url_entry_needs_the_import_opt_in`, `proxy_variables_change_no_target`,
-`stdin_and_directory_builds_send` and `tooling_never_sends_and_refuses_the_network_flags`).
+`stdin_and_directory_builds_send`, `tooling_never_sends_and_refuses_the_network_flags`,
+`an_effect_method_needs_the_method_grant`,
+`an_effect_request_follows_no_redirect_and_is_not_sent_again`,
+`an_effect_request_waits_for_the_other_requests_of_its_level`,
+`strict_origins_refuse_a_cross_origin_effect_request_before_any_send`,
+`an_effect_method_in_an_imported_module_is_refused`,
+`a_refused_method_grant_names_the_flag_and_one_item_at_most`,
+`a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant` and
+`a_request_body_value_never_reaches_stderr_or_stdout`), and `watch_never_sends_an_effect_request`
+in `crates/mds-cli/tests/cli_watch.rs`.
 
 **Output path resolution** (precedence order, highest first):
 
@@ -3082,7 +3371,9 @@ Place `mds.json` in the repository root or any ancestor directory of the input f
 | `network.allow_imports` | bool | The import opt-in for `mds build --allow-net`. `true` needs `--allow-net-imports`; else `mds build` fails with `mds::invalid_options`, exit 2 (`./mds.json network.allow_imports: true needs --allow-net-imports`). `false` turns the opt-in off. Default: the value of `--allow-net-imports`. |
 
 The `network` section can only narrow the flags. Without `--allow-net`, the network stays off,
-whatever the section holds. Another key in `network` fails config loading (exit 1). `mds watch`,
+whatever the section holds. Another key in `network` fails config loading (exit 1), so the
+section has no key for the method grant, its separate grant or the strict origin option: only
+the flags set them (§7.2). `mds watch`,
 `mds check`, `mds lint` and `mds fmt` send nothing, so the section has no effect on them.
 
 Maximum config file size: 1 MiB (1,048,576 bytes).
