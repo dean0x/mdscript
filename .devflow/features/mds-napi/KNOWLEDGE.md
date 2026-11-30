@@ -47,6 +47,7 @@ updated: 2026-11-30
 - **KB-AP-11** Do not show the `NetRequest.body` bytes to a sink other than the sender: the getter is not enumerable and `toJSON` keeps the template form; test `TP-142` pins it.
 - **KB-INV-11** napi `send` keeps no session record of effect requests: it calls `mds_fetch::send_round`, not `mds_fetch::Driver`. The JS driver keeps the record.
 - **KB-INV-12** `send` gives `method-refused` to a request whose method its own `allowMethods` does not hold, before the name lookup, and opens no connection (test `TP-133`).
+- **KB-INV-13** `send` sets an own, non-enumerable `mayHaveSent` (`boolean[]`, in `requests` order) on its result array and on a rejected `Error`: `false` means no HTTP write started (a deadline that passed, a local refusal, a pool refusal before dispatch), `true` means the request can have reached the server. The JS driver records an effect outcome only for `true`, and reads an absent value as `true`. A sync argument error has no `mayHaveSent`.
 
 ## Overview
 
