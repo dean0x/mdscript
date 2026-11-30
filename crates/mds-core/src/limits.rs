@@ -340,9 +340,10 @@ pub(crate) const MAX_EFFECT_SENDS_PER_SESSION: usize = 64;
 
 /// Maximum raw body bytes of the answers that one session of a host driver records: the
 /// body cap of one response, 10 MiB.
-/// The unit is one body byte of a recorded answer, for every status. The driver caps each
-/// effect send at the record bytes left, so the record can not pass this bound. For
-/// answers smaller than 160 KiB on average, `MAX_EFFECT_SENDS_PER_SESSION` binds first.
+/// The unit is one body byte of a recorded answer, for every status. The Rust driver
+/// caps each effect response read at its share of the record bytes left. The JS driver
+/// checks the answer size after the read and before it records the answer. For answers
+/// smaller than 160 KiB on average, `MAX_EFFECT_SENDS_PER_SESSION` binds first.
 pub(crate) const MAX_EFFECT_RECORD_BYTES: u64 = MAX_RESPONSE_BYTES;
 
 /// Maximum body bytes of one response: the data file cap, 10 MiB.
