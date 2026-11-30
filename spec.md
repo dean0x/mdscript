@@ -1543,6 +1543,10 @@ one notice. A store failure gives one warning per run and does not fail the buil
 `--quiet` suppresses both. The cache does not evict entries. Stale entries stay on disk
 until removed. Use `mds cache clear` (§7.11) to remove recognized entries.
 
+**Known limit.** Each run sets its budget from the folder totals at its first eligible store.
+If *N* runs share one folder at the same time, they can exceed each cap by at most *N*
+times the initial free budget.
+
 Tests in `crates/mds-cli/tests/cli_cache.rs`: `default_cache_ignores_the_project_entry`,
 `the_cache_needs_both_a_flag_and_a_positive_rule`,
 `the_strictest_shared_rule_can_turn_a_hit_into_one_send`, `only_enabled_builds_read_the_cache`,
