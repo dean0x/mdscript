@@ -667,6 +667,16 @@ fn a_repeated_build_refuses_effect_methods_without_the_second_grant() {
     assert_eq!(method_refusal(&opened, Method::Delete), Err(NOT_GRANTED));
 }
 
+#[test]
+fn the_strict_origin_option_stays_on() {
+    let plain = policy(&["a.example"]);
+    assert!(!plain.clone().with_strict_origins(false).strict_origins());
+
+    let strict = plain.with_strict_origins(true);
+    assert!(strict.strict_origins());
+    assert!(strict.with_strict_origins(false).strict_origins());
+}
+
 /// TP-131 (core part): the method grant checks bind in order: more than five methods
 /// first, then GET or HEAD, then a repeat. Controls: five distinct effect methods and
 /// an empty list pass, and the empty list grants no effect method.
