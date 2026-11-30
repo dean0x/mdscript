@@ -136,11 +136,14 @@ input. The compiler enforces several defense-in-depth controls:
   - The disk response cache is off by default. With `mds build --cache`, eligible response
     bodies and headers go to disk only after their compile succeeds. The store omits cookie
     headers that the envelope excludes. It skips responses whose retained bytes contain an
-    exact host secret value. Treat the folder as response data. If you commit a project
-    cache folder, every reader of the repository can read its contents.
+    exact host secret value. Treat the folder as request and response data. A reader of
+    an entry can learn details about the request from its ID and read the stored response.
+    If you commit a project cache folder, every reader of the repository can read its contents.
   - The 32-byte cache key stays in the per-user cache folder. `--cache-dir` selects only
-    the folder for response entries. On Unix, the cache folders and key must belong to the
-    effective user and give no access to other users. Windows files take the folder ACL.
+    the folder for response entries. On Unix, both folders and the key must belong to the
+    effective user. Their mode bits must give no permissions to the group or other users.
+    The mode checks do not cover access that an inherited access control list (ACL) gives.
+    Restrict that access yourself. Windows files take the folder ACL.
     If you save the per-user folder in a CI cache, the key goes with it. Restore that folder
     only from a cache you trust.
   - Each hit must pass the core policy and the sender's origin and method checks. The reader

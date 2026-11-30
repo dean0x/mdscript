@@ -1489,10 +1489,10 @@ The selected environment variable must contain an absolute path with no forbidde
 character (§4.6). An unset, empty or invalid selected value gives `mds::io`, exit 2.
 The cache does not use the current folder as a fallback. On Unix, if MDS creates the base,
 it uses the default directory mode. Below that base, MDS creates only the `mds` folder
-with mode `0700`, subject to the umask. A cache folder must belong to the effective user
-and give no access to the group or other users. If you own the folder, set its mode to
-`0700`. If another user owns it, ask that user to remove it. Keep any files you need before
-you remove the folder.
+with mode `0700`, subject to the umask. On Unix, the per-user folder must belong to the
+effective user. Its mode bits must give no permissions to the group or other users. If you
+own the folder, set its mode to `0700`. If another user owns it, ask that user to remove it.
+Keep any files you need before you remove the folder.
 
 Use `--cache-dir <DIR>` to select a different entry folder. The path must be valid UTF-8
 and have no forbidden path character (§4.6). Its last component must name a folder, not
@@ -1500,11 +1500,16 @@ and have no forbidden path character (§4.6). Its last component must name a fol
 must not be a symlink or the filesystem root. It anchors folder access.
 The entry folder itself must not be a symlink. The user must be able to list and access its entries.
 A cache build creates the folder if necessary.
-The same Unix owner and mode rules apply. The key always stays at `<per-user>/key`.
-It must be a regular file of 32 bytes, not a symbolic link.
-If the folder or key does not pass its checks, the build exits 2 (`mds::io`) before any
-connection. Windows has no Unix mode checks. The files take the folder ACL, and the
-file operations use paths on Windows (see §7.2 "Output writing").
+The same Unix owner and mode checks apply to this folder. The key always stays at
+`<per-user>/key`. It must be a regular file of 32 bytes, not a symbolic link. On Unix,
+the key must belong to the effective user. Its mode bits must give no permissions to the
+group or other users.
+
+The mode checks for both cache folders and the key do not cover access that an inherited
+access control list (ACL) gives. Restrict that access yourself. If a folder or the key does
+not pass its checks, the build exits 2 (`mds::io`) before any connection. Windows has no
+Unix mode checks. The files take the folder ACL, and the file operations use paths on
+Windows (see §7.2 "Output writing").
 
 **Hits.** The core checks the request policy first. The sender then checks its own origin
 and method grants before a cache lookup. The reader uses the checked folder as its anchor
@@ -1532,8 +1537,10 @@ response if its body or a retained header contains the exact value of a host sec
 
 The file stores the format tag and version, request ID, fetch time, status, response
 headers that the envelope permits, body and MAC. It omits `Set-Cookie` and `Set-Cookie2`.
-It has no field for the request URL or request header text. The entry name is the
-lowercase hex HMAC of the request ID. The private write rules are in §7.2.
+The entry has no separate fields for the expanded URL or the request headers. The request
+ID can reveal details about the expanded URL, request header values and request body to a
+reader. The entry name is the lowercase hex HMAC of the request ID. The private write rules
+are in §7.2.
 
 **Store limit.** At the first eligible store, the run measures the folder once. The
 budget is 4,096 entries and 1 GiB of entry bytes. The scan counts regular files with
