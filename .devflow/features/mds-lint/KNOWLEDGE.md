@@ -1,7 +1,7 @@
 ---
 feature: mds-lint
 name: mds lint — Static Analysis Engine and Tiered --fix
-description: "Use when adding or modifying lint rules, extending the --fix pipeline, changing the JSON wire format, wiring lint into a binding layer, debugging unexpected exit codes and reverify gate refusals, or working on the ESC/bidi/newline injection defences. Keywords: mds lint, LintDiagnostic, fix_removals, fix_edits, TextEdit, FixLineSpan, diag_to_edits, LintResult, LintConfig, to_canonical_json, fix tier, reverify gate, FixOutcome, PartiallyFixed, apply_fixes_incremental, preview_fixes, PreviewOutcome, set_diag_display_path, AnalysisContext, ElseifBranch, end_offset, DefineFact, assertKnownKeys, CheckOptions, unreachable-branch, unused-variable, duplicate-import, empty-block, legacy-interpolation, literal-directive, is_output_neutral, all_output_neutral, Tier A Tier B Tier C, structural-standalone, compile-clean, is_standalone, sanitize_control_chars, sanitize_control_chars_wire, named_source_for_render, neutralize_source_for_render, SanitizedReport, SanitizedNode, MAX_AUX_DEPTH, EscapeMode, HUMAN WIRE, eprint_warning, safe_path, safe_inline, safe_file_display, escape_path_for_message, preview_text_for, print_discipline, reverify_failure_reason, precheck, RegressionGate, Verdict, splice_edit, apply_per_edit, summarize_rejections, fallback_cap_rejected, FALLBACK_MAX_EDITS, check_if_block, check_primary, check_elseifs, LintDirCtx, config_cache, dedup_contained_or_identical, EXIT 0 1 2 3, render_error_sanitized, eprint_error, display_sanitized, MdsError::display_sanitized, ESC-injection, CWE-150, CWE-117, bidi, Trojan-Source, CVE-2021-42574, U+061C, U+202E, U+FEFF, U+2028, U+2029, PF-014, PF-005, construction-time sanitization, per-field rule, Cow, #176, ADR-008, ResultSink, from_rules_checked, relative_display, write_bytes, PF-020, #309, emit-ordering, Severity FromStr, ParseSeverityError, SeveritySpellings, parse_rule_severities, deserialize_lint_rules, sanitizeControlCharsWire, assertKnownKeys, format_unknown_keys_error, read_verified_capped, resolve_path_intrinsic_source, lint_native_fs, EntryPin, VarsFile, #175, #418, #428, #414, #417, #413."
+description: "Use when adding or modifying lint rules, extending the --fix pipeline, changing the JSON wire format, wiring lint into a binding layer, debugging unexpected exit codes and reverify gate refusals, or working on the ESC/bidi/newline injection defences. Keywords: mds lint, LintDiagnostic, fix_removals, fix_edits, TextEdit, FixLineSpan, diag_to_edits, LintResult, LintConfig, to_canonical_json, fix tier, reverify gate, FixOutcome, PartiallyFixed, apply_fixes_incremental, preview_fixes, PreviewOutcome, set_diag_display_path, AnalysisContext, ElseifBranch, end_offset, DefineFact, assertKnownKeys, CheckOptions, unreachable-branch, unused-variable, duplicate-import, empty-block, legacy-interpolation, literal-directive, is_output_neutral, all_output_neutral, Tier A Tier B Tier C, structural-standalone, compile-clean, is_standalone, sanitize_control_chars, sanitize_control_chars_wire, named_source_for_render, neutralize_source_for_render, SanitizedReport, SanitizedNode, MAX_AUX_DEPTH, EscapeMode, HUMAN WIRE, eprint_warning, safe_path, safe_inline, safe_file_display, escape_path_for_message, preview_text_for, print_discipline, reverify_failure_reason, precheck, RegressionGate, Verdict, splice_edit, apply_per_edit, summarize_rejections, fallback_cap_rejected, FALLBACK_MAX_EDITS, check_if_block, check_primary, check_elseifs, LintDirCtx, config_cache, dedup_contained_or_identical, EXIT 0 1 2 3, render_error_sanitized, eprint_error, display_sanitized, MdsError::display_sanitized, ESC-injection, CWE-150, CWE-117, bidi, Trojan-Source, CVE-2021-42574, U+061C, U+202E, U+FEFF, U+2028, U+2029, PF-014, PF-005, construction-time sanitization, per-field rule, Cow, #176, ADR-008, ResultSink, from_rules_checked, relative_display, write_bytes, PF-020, #309, emit-ordering, Severity FromStr, ParseSeverityError, SeveritySpellings, parse_rule_severities, deserialize_lint_rules, sanitizeControlCharsWire, assertKnownKeys, format_unknown_keys_error, read_verified_capped, resolve_path_intrinsic_source, lint_native_fs, EntryPin, VarsFile, #175, #418, #428, #414, #417, #413, cross-origin-reference, DataRequestFact, literal_origin, sends_secret."
 category: domain-knowledge
 directories:
   - crates/mds-core/src/lint
@@ -11,7 +11,7 @@ directories:
   - crates/mds-python/src
   - packages/mds/src
 created: 2026-07-11
-updated: 2026-11-24
+updated: 2026-11-30
 ---
 
 # mds lint — Static Analysis Engine and Tiered --fix
@@ -21,10 +21,12 @@ updated: 2026-11-24
 - **KB-INV-1** `literal-directive` is Tier C and has no fix: it sets neither `fix_removals` nor `fix_edits`. It is registered after `legacy-interpolation` in `ALL_RULE_NAMES` and in `run_rules`. The tier table test pins the rule count (`registry_and_tier_table_are_bidirectionally_consistent`). Details: Rule Semantics.
 - **KB-INV-2** The JSON lint output carries no source excerpt: a diagnostic holds the rule, severity, `message`, `help`, `fixable`, a byte `span` (offset and length) and `fix_edits`. A consumer reads the flagged text by slicing the source with the span. Details: Canonical JSON Wire Format.
 - **KB-AP-1** Expect `literal-directive` to fire on a line the lexer already treats as a directive: it reads only `Token::Text` and unmarked-fence `Token::CodeContent`, never `Token::Directive`. With `indented-directives: true` indented conditionals are directives and are not flagged. Details: Rule Semantics.
+- **KB-INV-3** `cross-origin-reference` is Tier C with no fix. Its facts take the origin from `data::step::literal_origin` and the secret-header fact from `RequestTemplate::sends_secret`, the same functions the strict origin check of a step compile calls. Do not add a second origin parser or header test to lint. Details: Rule Semantics.
+- **KB-AP-2** Do not expect `cross-origin-reference` to see `@extends` base entries: it reads only the module's own `data:` entries and frontmatter keys. It reports a reference to a base entry as "a runtime value", also when `--set` gives the name. Details: Gotchas.
 
 ## Overview
 
-`mds lint` is a phase-3.5 static analysis pass: it runs AFTER `mds check` (resolve+validate) confirms the template compiles, then applies 11 rules over the raw AST and token stream. The engine lives entirely in `crates/mds-core/src/lint/` and is exposed unchanged via all five surfaces: CLI, WASM, napi, Python, and the `packages/mds` universal wrapper.
+`mds lint` is a phase-3.5 static analysis pass: it runs AFTER `mds check` (resolve+validate) confirms the template compiles, then applies the rules of `rules::ALL_RULE_NAMES` (the tier table test pins the count) over the raw AST, the token stream and the frontmatter facts. The engine lives entirely in `crates/mds-core/src/lint/` and is exposed unchanged via all five surfaces: CLI, WASM, napi, Python, and the `packages/mds` universal wrapper.
 
 The feature has two key design invariants that touch every layer: (1) `LintResult::to_canonical_json()` is the ONE serializer for all surfaces — byte-parity across surfaces is enforced by goldens; (2) `tier.rs` is the single source of truth for which rules are auto-fixable — both `diagnostic.rs` and `fix.rs` import from it to break what would otherwise be a circular dependency.
 
@@ -38,7 +40,7 @@ Issue #61 closes the v0.4.0 gate. Users are prompt-library authors (dead `@defin
 
 ### Rule Catalog
 
-Eleven rules across three severities (3 Error, 7 Warn, 1 Info that is default-off). Defaults are built-in and overridable per-rule in `mds.json`.
+The rules of `rules::ALL_RULE_NAMES` (alphabetical; `registry_and_tier_table_are_bidirectionally_consistent` in `tier.rs` pins the count) use three severities: Error, Warn, and Info, which is default-off. Defaults are built-in and overridable per-rule in `mds.json`.
 
 | Rule | Default Severity | Fix Tier | Notes |
 |------|-----------------|----------|-------|
@@ -53,6 +55,9 @@ Eleven rules across three severities (3 Error, 7 Warn, 1 Info that is default-of
 | `unused-variable` | Warn | C | Frontmatter keys with no body reference; Tier C = report-only |
 | `redundant-else` | Warn | C | @else body structurally identical to @if then-body via structural_eq |
 | `shadow-variable` | Info | C | Default OFF — must be enabled in mds.json; never affects exit code |
+| `insecure-data-origin` | Warn | C | A URL data entry requests an `http://` URL (`DataRequestFact.plain_http`); also in partials and `@extends` templates |
+| `literal-credential-header` | Warn | C | A URL data entry sets a credential-named header to literal text; the message names the entry and header, never the value |
+| `cross-origin-reference` | Warn | C | A URL data entry with a secret header or an effect method uses a URL entry of another literal origin or a runtime value (see Rule Semantics) |
 
 ### The Tier Model
 
@@ -60,7 +65,7 @@ Tier classification is the central safety contract for `--fix`. `tier.rs` is a d
 
 - **Tier A**: Auto-fixable via `fix_removals` (line-removal) or `fix_edits` (text-replacement) + gated by the reverify pipeline. Currently: duplicate-import, duplicate-export, unreachable-branch, empty-block, legacy-interpolation.
 - **Tier B**: Fixable only when the file is "structural-standalone" (no `@import` or `@extends`). Currently: `unused-function` (has `fix_removals = Some([whole-@define block])`, applied when standalone); `unused-import` has `fix_removals: None` — partial-name removal from an import list is structurally ambiguous and unsafe, so the rule is Tier B but never emits an edit (report-only in practice). A file that triggers `unused-import` is, by definition, not structural-standalone.
-- **Tier C**: Never fixed — report-only. Currently: literal-directive, unused-variable, redundant-else, shadow-variable.
+- **Tier C**: Never fixed — report-only. Currently: literal-directive, unused-variable, redundant-else, shadow-variable, insecure-data-origin, literal-credential-header, cross-origin-reference. `rule_tier` has no Tier C arm: these rules fall to the `_` arm. The `EXPECTED` table of the tier table test names each rule with its tier, and the tier tables in the module docs of `tier.rs` and `fix.rs` restate it, so a new rule changes all three and the test's three length pins (`EXPECTED`, `ALL_RULE_NAMES`, `KNOWN_LINT_RULES`).
 
 **Terminology (spec §7.5)**:
 - **Structural-standalone**: a file with no `@import`, `@extends`, or use as a partial target. Gates Tier B `--fix`.
@@ -73,7 +78,7 @@ pub fn rule_tier(rule: &str) -> FixTier {
         "duplicate-import" | "duplicate-export" | "unreachable-branch"
         | "empty-block" | "legacy-interpolation" => FixTier::A,
         "unused-import" | "unused-function" => FixTier::B,
-        _ => FixTier::C, // literal-directive, unused-variable, redundant-else, shadow-variable, unknown rules
+        _ => FixTier::C, // the report-only rules and unknown names
     }
 }
 
@@ -97,6 +102,14 @@ The `fixable` flag in the canonical JSON output is computed as `(fix_removals.is
 - `Token::Text`: only whole source lines (`complete_lines` drops a token's partial first or last line), and only a line that starts with a space or tab. An unindented line is a real directive and never reaches the rule. `Token::Directive` is never inspected.
 - Unmarked fences: a `CodeFence` token followed by exactly one `CodeContent` and the closing `CodeFence` (a fence with content). The opener must end at a CR or LF in the source (a `+mds` opener is cut before its marker, so it is excluded), and its first info word must not be `mds` (exact, lowercase). `check_fence` reports every conditional-shaped line of the fence, but only if the fence has an `@if` line and a later `@end` line; otherwise it reports none.
 - Each finding has a fixed message and fixed help text (the help names the `indented-directives: true` key, the `+mds` marker and the `mds` label) and a `span` of the line without its CR/LF, with `line` and `column` as `None`. The rule stops when the diagnostic cap refuses a push (`findings_stop_at_the_diagnostic_cap`). The file key does not silence warnings in unmarked fences; it only removes the indented-text warnings by making those lines directives. Pinned by tests in `literal_directive.rs` (`message_and_help_do_not_use_source_text`, `off_suppresses_the_rule_and_findings_have_no_fix`).
+
+**cross-origin-reference** (`rules/cross_origin_reference.rs`, KB-INV-3): a semantic rule, default Warn, registered last of the semantic rules in `run_rules` (after `literal-credential-header`, `lint/mod.rs:135`). It reads only `ctx.data_requests`, one `DataRequestFact` for each URL data entry (`facts.rs:115`). `collect_data_entries` (`facts.rs:376`) fills four fields for it:
+- `origin`: the text (`Origin` `Display`) of `data::step::literal_origin(&template.url, &mut mem)` (`facts.rs:410`, `data/step.rs:1176`), or `None` when it fails. The facts use their own `MemBudget`. Because the text comes from `Display`, a default port and no port give the same text.
+- `sends_secret`: `RequestTemplate::sends_secret()` (`data/decl.rs:64`), true when a header has the `{secret: …}` form.
+- `effect_method`: `Method::is_effect()` (`data/request.rs:110`), true for every method but GET and HEAD, OPTIONS included.
+- `ref_roots`: the root name of each `{{…}}` reference (the text before the first `.`), each once, in first-use order.
+
+Only a request with `sends_secret` or `effect_method` is checked. For each root, `foreign_source` (`cross_origin_reference.rs:77`) gives the finding. When the root names a URL entry of the module, the rule reports "a value from another origin" unless both origins are `Some` and equal, so an origin that does not parse is always reported. When the root is a frontmatter key or a data entry of another kind (a local file), it gives no finding. When the root is any other name, it reports "a runtime value". One diagnostic per root, with fixed help text and a span on the entry name (`approx_offset`, `length` = name length). The message names the entry and the root, never a value or a URL (`each_cross_origin_edge_warns` checks first that a planted value is absent). No fix. The rule stops when the diagnostic cap refuses a push. It reads direct references only: a value that goes through a same-origin entry is not followed. A step compile with the strict origin option refuses the same references (layer `reference-origin`, `data/step.rs:627` `check_reference_origins`); lint only warns. Pinned by the three unit tests in the rule file and `the_cross_origin_reference_rule_names_no_value_in_the_json_output` in `crates/mds-cli/tests/cli_lint.rs`.
 
 **Suppression configs**: `examples/edge-cases/mds.json`, `examples/stress-test/edge/mds.json`, and `crates/mds-cli/tests/fixtures/mds.json` all set `"legacy-interpolation": "off"` — these directories intentionally contain literal-brace teaching content.
 
@@ -624,9 +637,11 @@ LintDiagnostic.fix_removals (FixLineSpan)  OR  .fix_edits (TextEdit)
 
 **Containment coalescing resolves same-block multi-rule conflicts**: When two rules fire on the same block (e.g. `unreachable-branch` spans the full dead `@if`/`@end`, `empty-block` spans only the inner `@else` body), the containment step keeps only the wider edit.
 
-**Partial-overlap from the 11 real rules is structurally impossible via CLI**: All current rules emit spans that are disjoint or containment-related. The `overlap_rejected` path is only reachable with synthetic diagnostics. Regression anchors: `fix.rs::a4_partial_overlap_still_rejected_after_dedup` and `lint.rs::preview_fixes_surfaces_rejected_on_overlap`.
+**Partial-overlap from the registered rules is structurally impossible via CLI**: All current rules emit spans that are disjoint or containment-related. The `overlap_rejected` path is only reachable with synthetic diagnostics. Regression anchors: `fix.rs::a4_partial_overlap_still_rejected_after_dedup` and `lint.rs::preview_fixes_surfaces_rejected_on_overlap`.
 
-**span.line / span.column are never in lint diagnostic JSON**: All 11 rules pass `None` for `line`/`column`.
+**span.line / span.column are never in lint diagnostic JSON**: Every rule passes `None` for `line`/`column`.
+
+**KB-AP-2 — `cross-origin-reference` sees only the module's own names**: `foreign_source` (`cross_origin_reference.rs:82-87`) looks up a root in `ctx.data_requests` and `ctx.frontmatter_vars`, and `collect_facts` fills both from the linted module only (`facts.rs:401`, `facts.rs:419`). The compile merges `data:` entries by name along the `@extends` chain, and references use the merged scope (`spec.md`, the `@extends` merge rules; `crates/mds-core/tests/data_extends.rs`). Thus in a child, a reference to a base entry or to a base frontmatter key gets "a runtime value", and a URL entry of the base is never compared by origin. The rule does not check `is_partial_or_extends`, so it is not suppressed in an `@extends` child as the unused-* rules are. Values from `--set` or `--vars` do not change the facts: the CLI test passes `--set x=…` and still expects the runtime-value finding for `x`. A user silences a known case with `"cross-origin-reference": "off"` in `mds.json`.
 
 **examples/stress-test/errors/ fixtures contain intentional errors**: Running `mds lint examples/` will exit 2 by design.
 
@@ -701,11 +716,14 @@ LintDiagnostic.fix_removals (FixLineSpan)  OR  .fix_edits (TextEdit)
 - `crates/mds-core/src/lint/fix.rs` — `plan_fixes_with_options`, `diag_to_edits`, `ByteEdit`, `apply_plan_unchecked`, `splice_edit`, `dedup_contained_or_identical`, `apply_fixes_incremental` and its private helpers (`precheck`, `RegressionGate`, `Verdict`, `apply_one`, `apply_per_edit`, `summarize_rejections`, `fallback_cap_rejected`), `FALLBACK_MAX_EDITS`, `FixOutcome`; `reverify_failure_reason()` (WIRE; the only reason that embeds an `MdsError`)
 - `crates/mds-core/src/lint/rules/literal_directive.rs` — Tier C token-based rule: conditional lines that stay literal (indented text without the file key, unmarked fences); no fix
 - `crates/mds-core/src/lint/rules/legacy_interpolation.rs` — Tier A token-based rule; atomic single TextEdit per finding; two-pass artifact for backslash-escape fixing
-- `crates/mds-core/src/lint/facts.rs` — `collect_facts()`, `AnalysisContext`, `DefineFact { name, offset, end_offset }`
+- `crates/mds-core/src/lint/rules/cross_origin_reference.rs` — Tier C semantic rule over `DataRequestFact`; `foreign_source`; no fix
+- `crates/mds-core/src/lint/facts.rs` — `collect_facts()`, `AnalysisContext`, `DefineFact { name, offset, end_offset }`; `DataRequestFact` and `collect_data_entries` (the facts of the data rules)
+- `crates/mds-core/src/data/step.rs` — `literal_origin` (the one origin rule, shared by lint facts and the step checks); `check_reference_origins` (the strict compile check that matches `cross-origin-reference`)
+- `crates/mds-core/src/data/decl.rs` — `RequestTemplate::sends_secret` (the one secret-header fact)
 - `crates/mds-core/src/lint/config.rs` — `LintConfig` (lives in mds-core; CLI converts to it)
 - `crates/mds-core/src/options.rs` — `parse_rule_severities` (the one `rules`-map reader shared by napi, WASM, Python and the CLI's `mds.json` `lint.rules`), `format_unknown_keys_error`, `reject_unknown_json_keys` (#418)
 - `crates/mds-core/src/ast.rs` — `ElseifBranch { offset }`, `IfBlock { else_offset, end_offset }`, `ForBlock/DefineBlock { end_offset }`
-- `crates/mds-core/src/lint/rules/` — 11 rule modules + `structural_eq.rs`
+- `crates/mds-core/src/lint/rules/` — one module per rule + `structural_eq.rs`; `mod.rs` holds `ALL_RULE_NAMES`
 - `crates/mds-cli/src/lint.rs` — CLI subcommand; `render_diag_human` (HUMAN for message/help; filename+source via `named_source_for_render`; all status lines via `safe_path`); `set_diag_display_path`, `LintDirCtx`; the rule-name list lives in `mds::KNOWN_LINT_RULES`, not in this crate (#224)
 - `crates/mds-cli/src/output.rs` — `atomic_write_file`; `eprint_error` (single CLI stderr choke-point, wraps in `SanitizedReport`); `SanitizedReport` / `SanitizedNode` / `MAX_AUX_DEPTH`; `render_error_sanitized` (private, plain `format!("{report:?}")` on sanitized wrapper); `eprint_warning` (HUMAN, new); `safe_path` / `safe_file_display` (WIRE + `\t`, via `mds::escape_path_for_message`) / `safe_inline` (WIRE only); `preview_text_for` (TTY-gated source neutralization for `--diff`); `render_unified_diff` / `colorize_unified_diff`
 - `crates/mds-cli/src/build/config.rs` — `LintCliConfig` struct, `into_core_config()`, `MdsConfig.lint` field; `deserialize_lint_rules` (`mds.json` `lint.rules` via `mds::parse_rule_severities`, #175)
@@ -715,10 +733,10 @@ LintDiagnostic.fix_removals (FixLineSpan)  OR  .fix_edits (TextEdit)
 - `crates/mds-wasm/src/lib.rs` — `lint()` and `lintVirtual()` exports; `parse_check_options` strict allow-list
 - `crates/mds-napi/src/lib.rs` — `lint`, `lintFile`, `lintVirtual`; `extract_rules_direct`; `parse_lint_file_opts`
 - `crates/mds-python/src/lib.rs` — `LintDiagnostic` frozen pyclass; `LintResult::new()` calls `sanitize_lint_value()` (WIRE, construction-time — closes PF-004 parallel-path gap)
-- `packages/mds/src/types.ts` — `LintDiagnostic.fix_edits`; `CheckOptions { vars? }`
+- `packages/mds/src/types.ts` — `LintDiagnostic.fix_edits`; `CheckOptions { vars? }`; the `LintRuleName` union and the `LINT_RULE_NAMES` array (a new rule goes in both; `packages/mds/__test__/lint.spec.mjs` pins the array)
 - `packages/mds/src/util/options.ts` — `assertKnownKeys` (strict unknown-option rejection, keys WIRE-escaped via `sanitizeControlCharsWire`)
 - `packages/mds/src/util/path-chars.ts` — `sanitizeControlCharsWire`, `escapePathForMessage`, `isForbiddenPathChar` (the TS mirror of Rust's WIRE escape class, minus TAB)
-- `crates/mds-cli/tests/cli_lint.rs` — L-CLI-RESOURCE (exit-3), L-CLI-DIR2 (file-order determinism); T-5..T-9 ESC-injection anchors
+- `crates/mds-cli/tests/cli_lint.rs` — L-CLI-RESOURCE (exit-3), L-CLI-DIR2 (file-order determinism); T-5..T-9 ESC-injection anchors; `unknown_rule_cli_exact_golden` and `unknown_rule_cli_exact_golden_single_file` (the alphabetical list of recognised rule names: a new rule changes both)
 
 ## Related
 

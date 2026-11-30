@@ -1,7 +1,7 @@
 ---
 feature: mds-cli
 name: MDS CLI (mds-cli)
-description: "Use when adding new subcommands, changing output-path resolution logic, modifying the watch architecture, adding new compile paths, updating mds.json config handling, debugging stdout/stderr stream separation, investigating exit codes, adding directory-mode build/check support, working on stale-output cleanup, or on the CLI's input refusals (forbidden path characters, directory-argument validation, or the entry-overwrite refusal). Keywords: mds build, mds check, mds watch, mds init, OutputKind, run_build, run_watch, build.rs, build/admit.rs, build/config.rs, build/directory.rs, build/entry.rs, build/flags.rs, build/out_paths.rs, build/single.rs, build/source_map.rs, build/stdio.rs, build/vars.rs, output.rs, watch.rs, input.rs, mds.json, output_dir, resolve_output_base, OutputBase, output_path_for, compile_and_write, compile_to_content, intrinsic extension, run_build_directory, run_check_directory, is_partial, collect_mds_files, probe_and_remove_stale, canonicalize_out_dir, output_base_no_ext, continue-on-error, subtree mirror, symlink guard, 10 MiB cap, load_config, reject_forbidden_output_path, reject_forbidden_resolved_output_path, resolve_directory_argument, ensure_existing_mds_file, forbidden path characters, #265, #413, #417, #425, #428, read_canonical_source, read_stdin, read_at_most, safe_path, safe_file_display, escape_path_for_message, display_native_path, #409, mds init filename, admit_output, refuse_output_over_entry, file_identity, EntryPaths, WatchedPath, Watched, WorkingDir, CompileWriteOutcome, has_sidecar_head, verify_then_delete_map."
+description: "Use when changing mds build, check, watch or init: input and output paths, directory mode, mds.json, exit codes, the entry-overwrite refusal, or the network flags (--allow-net, --allow-methods). Keywords: mds-cli."
 category: component-patterns
 directories: ["crates/mds-cli/"]
 referencedFiles:
@@ -16,9 +16,12 @@ referencedFiles:
   - crates/mds-cli/tests/forbidden_paths.rs
   - crates/mds-cli/tests/intrinsic_output.rs
   - crates/mds-cli/tests/cli_watch.rs
+  - crates/mds-cli/tests/cli_net.rs
+  - crates/mds-cli/tests/common/mod.rs
+  - crates/mds-cli/tests/print_discipline.rs
   - crates/mds-cli/Cargo.toml
 created: 2026-06-26
-updated: 2026-11-18
+updated: 2026-11-30
 ---
 
 # MDS CLI (mds-cli)
@@ -28,10 +31,16 @@ updated: 2026-11-18
 - **KB-AP-1** Never `expect`/index the walk result for a walked file's pin: a missing entry must fail only that file through `walked_pin`'s `Result` (see Walked entries and source readers).
 - **KB-AP-2** Never name the canonical absolute path in a `read_canonical_source` refusal: it can leak a hostile ancestor name; use the typed path via `safe_path`.
 - **KB-INV-1** A directory rewrite (`fmt`, `lint --fix`) lands in the directory held before the replace, whatever the path leads to by then (see Gotchas).
+- **KB-AP-3** Never copy the method-grant text into the CLI: `parse_methods` shows `mds::METHOD_GRANT_GRAMMAR`, the one owner of that text; a copy drifts from `Method`.
+- **KB-AP-4** Never construct a `NetRun` with `repeated = false` for a run that compiles more than one template: an effect method then skips its separate grant (`--allow-repeated-methods`).
+- **KB-AP-5** Never add a network flag to `mds watch`, `check`, `lint` or `fmt`: they keep the network off, and clap refuses `--allow-net` and `--allow-methods` there as a usage error (exit 2).
+- **KB-AP-6** Never add or remove a `reason` site in `build/net.rs` without its `PATH_FREE_ERRORS` count in `tests/print_discipline.rs`: the count is exact and the test fails.
+- **KB-AP-7** A test listener for a request with a body must read the body (`common::read_request`); if not, its close resets the connection before the client reads the answer.
+- **KB-INV-2** `mds.json` `network` can only narrow the flag grant: it never opens the network and never changes the method grant, the separate grant or `--strict-origins`.
 
 ## Overview
 
-`crates/mds-cli/` implements the `mds` binary with six subcommands: `build`, `check`, `fmt`, `lint`, `watch`, and `init`. The CLI delegates all compilation to `mds-core`; its job is input resolution, output routing, config loading, and process lifecycle. The output extension is derived from the compiled result's kind — there is no `--format` flag. Markdown templates produce `.md` files; messages templates produce `.json` files.
+`crates/mds-cli/` implements the `mds` binary with six subcommands: `build`, `check`, `fmt`, `lint`, `watch`, and `init`. The CLI delegates all compilation to `mds-core`; its job is input resolution, output routing, config loading, and process lifecycle. The output extension is derived from the compiled result's kind — there is no `--format` flag. Markdown templates produce `.md` files; messages templates produce `.json` files. Only `mds build` can send requests for URL data entries, and only with `--allow-net` (see build/net.rs below).
 
 The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary.
 
@@ -174,6 +183,25 @@ If the startup working directory exists again at the same canonical path, `resto
 - **Per-source retarget** (directory mode): `compile_source` → `ensure_unmoved` returning `Err` is caught by `compile_one_source`'s `Err` arm — `eprint_error` + `state.record_error(src)` — non-fatal, that one source is skipped until it changes again.
 - **Startup output-route refusal, no stdout fallback**: `dir_watch_startup` calls `resolve_output_base(...)?` before the walk or the first compile — an unresolvable route (`mds.json build.output_dir` with `..`) ends `mds watch <dir>` at startup, exit 2, nothing compiled. Directory mode's output base is resolved once and never re-derived, so (unlike the pre-#425 file-mode bug) there was never a stdout-fallback path to close here.
 
+### build/net.rs — the network flags of `mds build` (#405)
+
+The flag fields are in `main.rs` (`Commands::Build`). `NetFlags` keeps them as typed. Clap applies each `requires`; a missing flag is a usage error (exit 2).
+
+| Flag | Requires | Effect |
+|---|---|---|
+| `--allow-net=<ORIGINS>` | — | GET and HEAD to the listed origins. Without it the network is off, whatever `mds.json` holds. |
+| `--allow-methods=<METHODS>` | `--allow-net` | The method grant of the entry module: POST, PUT, PATCH, DELETE or OPTIONS (comma-separated or repeatable). An effect request follows no redirect and is sent once. |
+| `--allow-repeated-methods` | `--allow-methods` | The separate grant of a directory build. A single-file build accepts it, and it has no effect there. |
+| `--strict-origins` | `--allow-net` | Refuses, before any send, a request with a `--secret` header or an effect method that uses a runtime value or a URL entry of another origin. |
+
+`effective_policy(flags, config, repeated)` makes the policy in this order: `NetworkPolicy::new` → `with_imports` → `with_methods(parse_methods(..)?)` → `with_strict_origins` → (with `repeated`) `for_repeated_build(flags.repeated_methods)` → secrets → the `mds.json` `network` narrowing. The core narrowing keeps the method grant, the repeated-build mark and the strict option; `mds.json` has no key for methods (KB-INV-2).
+
+- **Names in the CLI, list rules in the core.** `parse_methods` parses each item with `Method::parse` (exact upper-case name only). An unknown item gives `--allow-methods item "<item>": ` followed by `mds::METHOD_GRANT_GRAMMAR`, with the item through `safe_inline`, so a message shows one item at most. The list rules (count, no GET or HEAD, no repeat) stay in `NetworkPolicy::with_methods`; its `PolicyError` shows as `--allow-methods: <reason>`. Both are `mds::invalid_options` (exit 2). The grammar constant is public in mds-core (`data/policy.rs`); the core wire parser uses the same constant (KB-AP-3).
+- **The repeated-build mark.** `NetRun::from_flags(flags, config, repeated)` takes it. `build/directory.rs` passes `true`: one `NetRun` serves the whole run, so its one driver sends an unchanged effect request once per run. `build/single.rs` passes `false` for the stdin and file modes (KB-AP-4).
+- **The method grant covers the entry module only.** An effect method in an imported module fails with `mds::network_denied`, also with `--allow-net-imports`.
+- **Commands with no network.** `mds watch`, `check`, `lint` and `fmt` have no network flag. `mds watch` keeps the network off: a URL entry fails each compile with `mds::network_denied`, and the session continues (KB-AP-5).
+- This module prints nothing. Each refusal is an `MdsError` that names a flag, a field, a file or a limit, never a value.
+
 ### Resource limits and bounded reads
 
 - `MAX_FILE_SIZE` (10 MiB): enforced by `mds-core` for file inputs; enforced in `read_stdin`/`read_stdin_from` for stdin via `mds::read_at_most(reader, MAX_FILE_SIZE + 1, 0)` — reads at most one byte past the cap and never grows its buffer further (#428), so an oversized or still-growing stdin stream is never held in memory whole.
@@ -206,8 +234,8 @@ File-mode build uses `mds::compile_with_deps`; stdin uses `mds::compile_str_with
 
 Exit codes:
 - 0: success
-- 1: compile/logic error, or `fail_count > 0` in directory mode (`std::process::exit(1)`) whatever the failing file's error
-- 2: I/O or filesystem error (`MdsError::Io`, `FileNotFound`, `NotMdsFile`) — including (#265) an `-o`/`--out-dir`/`mds.json build.output_dir`/`mds init <filename>` value carrying a forbidden path character (typed or resolved form), a `build.output_dir` with a `..` component, a directory argument that is a symlink or the filesystem root (#413), and the #425 entry-overwrite refusal
+- 1: compile/logic error, or `fail_count > 0` in directory mode (`output::exit(1)`). `eprint_file_failure` records the class of each failed file, so a file that fails with an exit-2 or exit-3 error lifts the run to that code (a directory build of effect methods with no separate grant ends `0 built, N failed`, exit 2)
+- 2: a clap usage error (a flag with no `requires` partner, or a network flag on a command that has none); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal); I/O or filesystem error (`MdsError::Io`, `FileNotFound`, `NotMdsFile`) — including (#265) an `-o`/`--out-dir`/`mds.json build.output_dir`/`mds init <filename>` value carrying a forbidden path character (typed or resolved form), a `build.output_dir` with a `..` component, a directory argument that is a symlink or the filesystem root (#413), and the #425 entry-overwrite refusal
 - 3: resource limit exceeded (`MdsError::ResourceLimit`)
 
 `MdsError::NotMdsFile { path }` now holds the path **as the caller typed it**, escaped (#417) — it used to hold the resolved canonical path. `run_build_directory` calls `output::exit(1)` in `build.rs` when `fail_count > 0`.
@@ -221,6 +249,9 @@ Exit codes:
 - **Re-implementing a per-subcommand symlink/root check on a directory argument** — always call `input::resolve_directory_argument` instead; a hand-rolled `symlink_metadata` check walks straight past a trailing `link/` and does not know the filesystem-root rule.
 - **Text-comparing a typed path with a canonical one** — every identity check in this crate (`WatchedPath::ensure_unmoved`, `refuse_output_over_entry`/`file_identity`) canonicalizes both sides first (#408); a raw string/PartialEq comparison of `typed` against `canonical` is always wrong on a case-insensitive volume or through a symlink.
 - **Adding a rebuild-side re-derivation of the output route** — `FileCompileCtx::rebuild_output_path` was deleted because its `.unwrap_or(None)` swallowed a route failure into a silent stdout fallback (#425); the route is resolved once at startup and reused.
+- **KB-AP-3: a CLI copy of the method-grant text** — the core constant is public, and the CLI and the core wire parser both show `mds::METHOD_GRANT_GRAMMAR`. A local copy compiles and passes until `Method` gets a new name; then the CLI message names the wrong set. The `build::net` unit test `a_refused_method_item_names_the_flag_and_the_item` pins the full text.
+- **KB-AP-4: a wrong repeated-build mark** — a new route that compiles more than one template in one run (a new directory-like mode) must pass `repeated = true` to `NetRun::from_flags`. With `false`, `--allow-methods` alone lets each template send its effect requests, and the user gave no separate grant. `a_directory_build_needs_the_separate_grant` (unit) and `a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant` (`cli_net.rs`) pin the directory route.
+- **KB-AP-5: a network flag on a command that never sends** — `mds watch` rebuilds on each save, so an effect request would go again on each save. It has no network flag, and the parser refuses `--allow-net` and `--allow-methods` before any compile. Do not add one; keep the refusal a clap usage error, not a runtime check.
 
 ## Gotchas
 
@@ -241,6 +272,9 @@ Exit codes:
 - KB-INV-1: rewrite writer contract (`write.rs` `read_stamped`/`replace_if_unchanged`): a rewrite lands in the directory the writer holds, whatever its path leads to by the replace. `tests/anchored_writes.rs` covers `fmt <dir>` and `lint --fix <dir>` with a folder swapped for a symlink between read and replace (debug-assertions pause hook, Unix only): the held file gets the rewrite, the victim keeps its bytes and entries, and a test-side edit must change the victim snapshot (control). The separate "swapped before its read" tests expect a refusal.
 - `tests/panic_hook.rs` `build_entry_points_leave_debug_panics_off` scans the python, napi, wasm (`packages/mds-wasm/package.json`) and release-workflow build inputs, and asserts the wasm input is present so the gate cannot omit it.
 - Walk-handshake waits in `tests/common/mod.rs` (`run_after_walk`) derive their poll bounds from `READY_TIMEOUT` (`WALK_POLL`, `WALK_MAX_POLLS`); `after_walk_wait_covers_the_readiness_timeout` pins that.
+- KB-AP-6: `PATH_FREE_ERRORS` in `tests/print_discipline.rs` lists, per file and expression, the exact count of error values a message shows with no path helper, each with its reason text. The `net.rs` `reason` entry covers `PolicyError`, `NarrowError` and `mds_fetch::SetupError` text (the `--allow-methods` grant too). A new or removed site fails the test until its count and reason change with it. The counts are per file, so a site moved to another file needs its entry moved too.
+- KB-AP-7: the shared listener helpers are in `tests/common/mod.rs`: `read_head` (head up to the blank line, capped), `read_request` (head plus the `Content-Length` body, capped) and `header_value` (case-insensitive header lookup). `cli_net.rs` and `cli_watch.rs` use them. A test that plants a body value takes it from `--set`, not from the source (a source snippet in a diagnostic can show source text), and checks its absence in stdout and stderr first, with fixed failure messages that print no captured text (`assert_no_body_marker`, `a_request_body_value_never_reaches_stderr_or_stdout`).
+- A zero-connection count without a sleep loop: `connections_before_probe` (in `cli_watch.rs`, not in `common`) opens a probe connection (first byte `!`) and counts the connections the listener takes before it, in arrival order. Its self-test `connections_before_probe_counts_an_earlier_connection` shows that it counts an earlier closed connection, and `watch_never_sends_an_effect_request` has a control `mds build` that sends the same POST, so its zero count can fail.
 - File-mode build holds the typed entry path; watch holds both typed and canonical forms in `WatchedPath`. `file_identity` canonicalizes the entry for output comparison. Directory sources use `.mds`; compiled outputs use `.md` or `.json`.
 
 ## Key Files
@@ -250,7 +284,8 @@ Exit codes:
 - `crates/mds-cli/src/build.rs` — `run_build`, `run_build_directory`, `compile_to_content`, `ensure_existing_mds_file` (fmt/lint only), `CompileOutput`
 - `crates/mds-cli/src/build/admit.rs` — `EntryPaths`, `file_identity`, `resolve_dir_as_created`, `refuse_output_over_entry`, `admit_output` (#425)
 - `crates/mds-cli/src/build/config.rs` — `load_config` and config types
-- `crates/mds-cli/src/build/directory.rs` — directory build setup and per-file output
+- `crates/mds-cli/src/build/directory.rs` — directory build setup and per-file output; makes the one `NetRun` of the run with the repeated-build mark
+- `crates/mds-cli/src/build/net.rs` — `NetFlags`, `NetRun::from_flags`, `effective_policy`, `parse_methods`, `compile_native`/`compile_source_text`
 - `crates/mds-cli/src/build/entry.rs` — `resolve_input` and `auto_detect_mds_file`
 - `crates/mds-cli/src/build/flags.rs` — shared flag and warning logic
 - `crates/mds-cli/src/build/out_paths.rs` — `OutputKind` and single-file output-path helpers
@@ -263,11 +298,14 @@ Exit codes:
 - `crates/mds-cli/src/watch.rs` — `WatchedPath`/`Watched` (typed-vs-canonical duality), `WorkingDir`, `compile_and_write`/`CompileWriteOutcome`, `FileCompileCtx`, `DirWatchState` (`forget`/`forget_graph`), `compile_one_source`, `dir_watch_startup`, `rebuild_dir_batch`/`process_dir_batch_incremental`
 - `crates/mds-cli/tests/forbidden_paths.rs` — #265 walker matrix (build/check/fmt/lint/watch), single-file-argument refusals, output-location (typed and resolved) and `mds init` refusals
 - `crates/mds-cli/tests/dir_build.rs` — directory-mode integration tests
-- `crates/mds-cli/tests/cli_watch.rs` — watch integration tests, including the #425 startup-route-refusal tests (`watch_refuses_at_startup_an_output_route_that_fails`, `watch_startup_route_refusal_controls`)
+- `crates/mds-cli/tests/cli_watch.rs` — watch integration tests, including the #425 startup-route-refusal tests (`watch_refuses_at_startup_an_output_route_that_fails`, `watch_startup_route_refusal_controls`) and `watch_never_sends_an_effect_request`
+- `crates/mds-cli/tests/cli_net.rs` — `mds build` network tests: effect methods, the method grant refusals, strict origins, the directory build, the commands that never send
+- `crates/mds-cli/tests/common/mod.rs` — shared test helpers, including the listener readers `read_head`, `read_request`, `header_value`
+- `crates/mds-cli/tests/print_discipline.rs` — the lexical print-discipline gate and its exact `PATH_FREE_ERRORS` counts
 - `crates/mds-cli/tests/intrinsic_output.rs` — tests asserting `--format` is rejected
 
 ## Related
 
-- Feature: mds-compiler — provides `mds::CompileResult`, `mds::CompiledOutput`, `mds::compile_with_deps`, `mds::NativeFs::check_directory`, `mds::reject_forbidden_path`, `mds::read_at_most`
+- Feature: mds-compiler — provides `mds::CompileResult`, `mds::CompiledOutput`, `mds::compile_with_deps`, `mds::NativeFs::check_directory`, `mds::reject_forbidden_path`, `mds::read_at_most`, and the network policy (`NetworkPolicy`, `Method`, `METHOD_GRANT_GRAMMAR`, the repeated-build mark) that `build/net.rs` builds
 - Feature: mds-napi — parallel consumer of `CompileResult`; uses the same `kind` discriminant
 - Feature: bundler-plugins — parallel consumer of the kind-based branch for bundler emitted modules
