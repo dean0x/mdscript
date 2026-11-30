@@ -1249,6 +1249,29 @@ fn clear_reports_when_the_walk_stops_at_its_limit() {
 
 #[cfg(unix)]
 #[test]
+fn the_selected_cache_folder_must_allow_reads_before_the_build() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = Server::ok();
+    let p = Project::new(&server);
+    p.set(&entry_module(&http_url(&server, "/u")));
+    let folder = p.path("entries");
+    fs::create_dir(&folder).unwrap();
+    let flags = ["--cache-dir", "entries"];
+    for permissions in [0o400, 0o300] {
+        mode(&folder, permissions);
+        let out = p.fetch(&flags);
+        mode(&folder, 0o700);
+        assert_fails(&out, "mds::io", "--cache-dir");
+        assert_eq!(server.connections(), 0);
+    }
+    assert_rendered(&p.fetch(&flags), "the accessible folder permits the build");
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_read_only_cache_warns_once_and_keeps_the_render() {
     // SAFETY: `geteuid` takes no arguments and has no memory preconditions.
     if unsafe { libc::geteuid() } == 0 {

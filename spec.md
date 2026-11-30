@@ -1498,7 +1498,8 @@ Use `--cache-dir <DIR>` to select a different entry folder. The path must be val
 and have no forbidden path character (§4.6). Its last component must name a folder, not
 `.` or `..`. The shared directory resolver checks its parent. The parent must exist and
 must not be a symlink or the filesystem root. It anchors folder access.
-The entry folder itself must not be a symlink. A cache build creates it if necessary.
+The entry folder itself must not be a symlink. The user must be able to list and access its entries.
+A cache build creates the folder if necessary.
 The same Unix owner and mode rules apply. The key always stays at `<per-user>/key`.
 It must be a regular file of 32 bytes, not a symbolic link.
 If the folder or key does not pass its checks, the build exits 2 (`mds::io`) before any

@@ -1817,7 +1817,9 @@ mod unix {
             }
             Err(failure) => return Err(failure.into()),
         };
-        let meta = File::from(folder).metadata().map_err(PrivateIo::Io)?;
+        let meta = open_directory_to_read(folder.as_fd())
+            .and_then(|dir| dir.metadata())
+            .map_err(PrivateIo::Io)?;
         if !owner_only(meta.uid(), meta.mode() & 0o077 != 0) {
             return Err(PrivateIo::FolderNotPrivate);
         }
@@ -2401,11 +2403,16 @@ mod unix {
     fn sync_directory(dir: BorrowedFd<'_>) -> std::io::Result<()> {
         #[cfg(test)]
         super::sync_probe::directory_sync()?;
-        let readable = File::from(fs::openat(dir, ".", TO_SYNC, Mode::empty())?);
+        let readable = open_directory_to_read(dir)?;
         settle_directory_sync(
             || readable.sync_all(),
             || fs::fsync(&readable).map_err(std::io::Error::from),
         )
+    }
+
+    /// Open the checked directory for list access. The lookup of `.` also needs search access.
+    fn open_directory_to_read(dir: BorrowedFd<'_>) -> std::io::Result<File> {
+        Ok(File::from(fs::openat(dir, ".", TO_SYNC, Mode::empty())?))
     }
 
     /// The directory sync's outcome, from `full`, the sync asked for first, and `plain`,
@@ -2530,7 +2537,10 @@ mod windows {
     ) -> Result<Option<DirIdentity>, PrivateIo> {
         let check_folder = || {
             let dir = walk(below, anchor, parents)?;
-            directory_below(&dir.join(below.name), parents)?.ok_or(Failure::LinkAtTarget)
+            let path = dir.join(below.name);
+            let meta = directory_below(&path, parents)?.ok_or(Failure::LinkAtTarget)?;
+            drop(std::fs::read_dir(path)?);
+            Ok(meta)
         };
         match check_folder() {
             Ok(meta) => Ok(Some(DirIdentity::of_metadata(&meta))),
