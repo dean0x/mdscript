@@ -32,15 +32,17 @@ export function makeNetSession(): NetSession {
 /**
  * The state of the `session` option `value`, or `undefined` when the option is absent
  * (`undefined` or `null`). Throws `mds::invalid_options` for each other value that
- * {@link makeNetSession} did not make.
+ * {@link makeNetSession} did not make, and for a session when the `network` option of
+ * the same compile is absent (`undefined` or `null`).
  */
-export function sessionOf(value: unknown): SessionState | undefined {
+export function sessionOf(value: unknown, network: unknown): SessionState | undefined {
   if (value == null) return undefined;
   const state = typeof value === 'object' ? sessions.get(value) : undefined;
   if (state === undefined) {
     const kind = Array.isArray(value) ? 'array' : typeof value;
     throw invalidOptions(`invalid options: session must be a value of createNetSession(), got ${kind}`);
   }
+  if (network == null) throw invalidOptions('invalid options: session needs a network option');
   return state;
 }
 

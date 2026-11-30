@@ -343,7 +343,8 @@ export interface CompileAsyncOptions extends CompileOptions {
   /**
    * The network session of a repeated build ({@link NetSession}). With it, the network
    * option has the repeated-build mark (`repeatedBuild: true`), whatever its own value.
-   * With no `network`, a session has no effect.
+   * A session with no `network` (`undefined` or `null`) fails with
+   * `mds::invalid_options` at once.
    */
   session?: NetSession | undefined;
 }

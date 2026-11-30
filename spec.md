@@ -1841,15 +1841,17 @@ in `packages/mds/__test__/net.spec.mjs`, 'TP-99 (napi part)' and 'TP-121 (napi p
   A compile with a session has the repeated-build mark, whatever `repeatedBuild` holds. The
   compiles of one session share one run key and one record of their effect requests ("Network
   access" above, "Session record"). Two compiles of one session at the same time send an
-  unchanged effect request once. A session shows no field and no run key: its JSON is `{}`. With
-  no `network`, a session has no effect, but a value that is not a session fails with
-  `mds::invalid_options` at once. A session of the Node entry also serves the browser entry.
+  unchanged effect request once. A session shows no field and no run key: its JSON is `{}`. A
+  value that is not a session fails with `mds::invalid_options` at once, and a session with no
+  `network` fails the same way. A session of the Node entry also serves the browser entry.
   `compileStep` has no `session` option. Tests in `packages/mds/__test__/net-session.spec.mjs`:
   'TP-103 (JS part): a session compile refuses an effect method with no separate grant, and a
   user value can not clear the mark', 'TP-136 (JS part): two compiles of one session at the same
   time send one POST, on each surface', 'a session shows no field and no run key, and keeps one
-  run key for every step of every compile' and 'a session of the Node entry serves the browser
-  entry, and a value that is not a session is refused at once'.
+  run key for every step of every compile', 'a session of the Node entry serves the browser
+  entry, and a value that is not a session is refused at once' and 'a session with no network
+  option is refused at once on each entry; control: the same session with a network option
+  compiles'.
 - **Bundler build modes.** Each plugin instance and each loader instance reads the build mode
   of its bundler. Only a proven one-time build is a one-time build: a Vite build (`command:
   'build'`) with no `build.watch`, a Rollup build whose `this.meta.watchMode` is `false`, and a

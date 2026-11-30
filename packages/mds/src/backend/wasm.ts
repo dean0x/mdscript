@@ -624,7 +624,7 @@ export function createWasmBackend(
     compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
       // Each option error throws here, before the Promise exists.
       if (options?.basePath != null) throwWasmBasePathError();
-      const session = sessionOf(options?.session);
+      const session = sessionOf(options?.session, options?.network);
       const network = options?.network;
       if (network == null) return (async () => compile(source, options))();
       wasmModule.checkNetwork(network);

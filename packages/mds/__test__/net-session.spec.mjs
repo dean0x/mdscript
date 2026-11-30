@@ -332,6 +332,31 @@ test('a session of the Node entry serves the browser entry, and a value that is 
   }
 });
 
+test('a session with no network option is refused at once on each entry; control: the same session with a network option compiles', async (t) => {
+  const network = { allow: ['api.example'] };
+  const dir = project({ 'main.mds': 'a\n' });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const main = path.join(dir, 'main.mds');
+  const calls = [
+    ['browser compileAsync', (options) => browser.compileAsync('a\n', options)],
+    ['node compileAsync', (options) => node.compileAsync('a\n', options)],
+    ['wasm compileAsync', (options) => wasmNode.compileAsync('a\n', options)],
+    ['node compileFile (native)', (options) => node.compileFile(main, options)],
+    ['node compileFile (wasm)', (options) => wasmEntry.compileFile(main, options)],
+  ];
+  for (const [name, call] of calls) {
+    const session = node.createNetSession();
+    // thrown: the error comes before any Promise exists, for an absent and a null network.
+    for (const options of [{ session }, { session, network: undefined }, { session, network: null }]) {
+      const err = thrown(() => call(options));
+      assert.equal(err.code, 'mds::invalid_options', name);
+      assert.equal(err.message, 'invalid options: session needs a network option', name);
+    }
+    // Control: the same session and the same call with a network option compile.
+    assert.equal((await call({ network, session })).output, 'a\n', name);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The effect record of the JS driver: the bounds and the recorded failures
 // ---------------------------------------------------------------------------

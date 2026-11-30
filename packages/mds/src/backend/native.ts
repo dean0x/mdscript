@@ -172,7 +172,7 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
 
     compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
       // A bad session or network option throws here, before the Promise exists.
-      const session = sessionOf(options?.session);
+      const session = sessionOf(options?.session, options?.network);
       const network = options?.network;
       if (network == null) return (async () => compile(source, options))();
       addon.checkNetwork(network);
@@ -207,7 +207,7 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
         const bpErr = getBasePathError(options, 'compileFile');
         if (bpErr != null) throw bpErr;
       }
-      const session = sessionOf(options?.session);
+      const session = sessionOf(options?.session, options?.network);
       const forwarded = forwardOpts(options, 'compileFile');
       const network = options?.network;
       if (network != null) {

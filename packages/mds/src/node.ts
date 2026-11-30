@@ -116,7 +116,7 @@ function wrapWithFileOps(
         const bpErr = getBasePathError(options, 'compileFile');
         if (bpErr != null) throw bpErr;
       }
-      const session = sessionOf(options?.session);
+      const session = sessionOf(options?.session, options?.network);
       const { source, opts, dataRefusals } = await prepareFileArgs(path, options, true);
       const network = options?.network;
       if (network != null) {
@@ -380,7 +380,7 @@ export function compileFile(path: string, options?: CompileFileOptions): Promise
   const ready = assertReady();
   // A bad network option or session throws here too, before any read or send.
   if (options?.network != null) ready.checkNetwork(options.network);
-  sessionOf(options?.session);
+  sessionOf(options?.session, options?.network);
   return ready.compileFile(path, options);
 }
 
