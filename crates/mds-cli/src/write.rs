@@ -5359,13 +5359,6 @@ mod tests {
         );
     }
 
-    /// A new file's commit that writes its content in place — no rename that never
-    /// replaces, no hard links — and fails part-way removes the file it created again
-    /// (#160): left partly written, `mds watch` would keep it as a file it did not write
-    /// for the rest of the session. The write's own failure is reported, and no temporary
-    /// file is left. A file put at the name before that removal is left as it is: only the
-    /// file the write created is removed. Control: the same commit, its content written
-    /// whole, leaves the file.
     #[cfg(unix)]
     #[test]
     fn a_private_in_place_write_gives_no_permissions_to_other_users() {
@@ -5420,6 +5413,13 @@ mod tests {
         assert_eq!(write("private", Access::Private), 0o600);
     }
 
+    /// A new file's commit that writes its content in place — no rename that never
+    /// replaces, no hard links — and fails part-way removes the file it created again
+    /// (#160): left partly written, `mds watch` would keep it as a file it did not write
+    /// for the rest of the session. The write's own failure is reported, and no temporary
+    /// file is left. A file put at the name before that removal is left as it is: only the
+    /// file the write created is removed. Control: the same commit, its content written
+    /// whole, leaves the file.
     #[cfg(unix)]
     #[test]
     fn a_new_file_written_in_place_that_fails_part_way_is_removed_again() {
