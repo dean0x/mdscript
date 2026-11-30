@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use serde_json::{json, Map};
 
 use mds::{
-    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, MdsError, Method, NativeFs,
-    NetworkPolicy, Request, RequestId, Response, RunKey, Secret, SecretValue, Step,
-    TransportFailure, VirtualFs,
+    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, HeaderValue, MdsError,
+    Method, NativeFs, NetworkPolicy, Request, RequestId, Response, RunKey, Secret, SecretValue,
+    Step, TransportFailure, VirtualFs,
 };
 
 fn context(items: &[&str]) -> FetchContext {
@@ -831,4 +831,84 @@ fn a_strict_secret_or_effect_request_refuses_a_runtime_value() {
             assert_eq!(requests[0].url().path(), "/x/v1", "{label}");
         }
     }
+}
+
+const POST_URL: &str = "https://b.example/write";
+
+fn assert_post_reference_refused(result: Result<Step, MdsError>) {
+    let Err(err) = result else {
+        panic!("expected a reference origin refusal before any need");
+    };
+    assert_eq!(code(&err), "mds::network_denied");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            r#"network access denied for data entries: "main.mds", entry "post", URL "{POST_URL}", origin "https://b.example": {STRICT_REFUSAL}"#
+        )
+    );
+}
+
+fn runtime_post(field: &str) -> Request {
+    let main = format!(
+        "---\ndata:\n  post: {{url: '{POST_URL}', method: POST, {field}}}\n---\n{{{{post}}}}\n"
+    );
+    let files = [("main.mds", main.as_str())];
+    let vars = || Some(HashMap::from([("id".to_owned(), mds::Value::from("v1"))]));
+    assert_post_reference_refused(step_files(&files, vars(), &strict_context(true)));
+
+    let mut requests = need(step_files(&files, vars(), &strict_context(false)));
+    assert_eq!(requests.len(), 1);
+    let request = requests.pop().unwrap();
+    assert_eq!(request.method(), Method::Post);
+    assert_eq!(request.url().to_text(), POST_URL);
+    request
+}
+
+#[test]
+fn a_strict_post_refuses_a_runtime_value_in_the_body() {
+    let request = runtime_post("body: {id: '{{id}}'}");
+    assert_eq!(request.body(), Some(r#"{"id":"v1"}"#.as_bytes()));
+}
+
+#[test]
+fn a_strict_post_refuses_a_runtime_value_in_a_text_header() {
+    let request = runtime_post("headers: {X-Item: '{{id}}'}");
+    let header = request
+        .headers()
+        .iter()
+        .find(|header| header.name().eq_ignore_ascii_case("X-Item"))
+        .expect("expected an X-Item header");
+    assert_eq!(header.value(), &HeaderValue::Text("v1".to_owned()));
+}
+
+#[test]
+fn a_strict_post_refuses_a_body_value_of_another_origin() {
+    let source = |host| {
+        format!(
+            "---\ndata:\n  input: https://{host}/input\n  post: {{url: '{POST_URL}', method: POST, body: {{id: '{{{{input.id}}}}'}}}}\n---\n{{{{post}}}}\n"
+        )
+    };
+    let strict = strict_context(true);
+    let start = FetchState::new();
+    assert_post_reference_refused(step(&source("a.example"), &strict, &start));
+
+    let same_origin = source("b.example");
+    let first = need(step(&same_origin, &strict, &start));
+    let [get] = first.as_slice() else {
+        panic!("expected one request for the input");
+    };
+    assert_eq!(get.method(), Method::Get);
+    assert_eq!(get.url().to_text(), "https://b.example/input");
+
+    let second = need(step(
+        &same_origin,
+        &strict,
+        &answered(&first, r#"{"id":"v1"}"#),
+    ));
+    let [post] = second.as_slice() else {
+        panic!("expected one POST request");
+    };
+    assert_eq!(post.method(), Method::Post);
+    assert_eq!(post.url().to_text(), POST_URL);
+    assert_eq!(post.body(), Some(r#"{"id":"v1"}"#.as_bytes()));
 }
