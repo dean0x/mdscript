@@ -31,7 +31,14 @@ const PATH_HEADS: &[&str] = &["fs", "process"];
 
 /// The files that the walk of `src/` must read: the sender, its lookup and TLS parts,
 /// and the round driver.
-const KNOWN_FILES: &[&str] = &["lib.rs", "drive.rs", "resolve.rs", "send.rs", "tls.rs"];
+const KNOWN_FILES: &[&str] = &[
+    "lib.rs",
+    "drive.rs",
+    "resolve.rs",
+    "send.rs",
+    "store.rs",
+    "tls.rs",
+];
 
 /// The deepest directory level that the walk reads.
 const MAX_DIRS: usize = 64;

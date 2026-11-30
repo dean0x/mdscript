@@ -6,7 +6,7 @@ use super::envelope::envelope;
 use super::{DataInput, DataLabel};
 use crate::evaluator::budget::MemBudget;
 use crate::value::MAX_VALUE_DEPTH;
-use crate::{MdsError, Value};
+use crate::{envelope_keeps_header, MdsError, Value};
 
 const LABEL: DataLabel<'static> = DataLabel {
     module: "main.mds",
@@ -116,6 +116,30 @@ fn cookie_headers_are_dropped() {
         fields,
         HashMap::from([("set_cookie_policy".to_owned(), text("strict"))])
     );
+}
+
+#[test]
+fn the_store_header_rule_matches_the_envelope() {
+    for (name, keep) in [
+        ("Content-Type", true),
+        ("Cache-Control", true),
+        ("-X1", true),
+        ("set_cookie", true),
+        ("set-cookie-policy", true),
+        ("Set-Cookie", false),
+        ("SET-COOKIE2", false),
+        ("x.dotted", false),
+        ("1st", false),
+        ("café", false),
+        ("", false),
+    ] {
+        assert_eq!(envelope_keeps_header(name), keep, "{name}");
+        assert_eq!(
+            !headers(&[(name, b"ok")]).unwrap().is_empty(),
+            keep,
+            "{name}"
+        );
+    }
 }
 
 /// A repeated header joins its values with `, `, in received order, in any letter case.

@@ -76,6 +76,19 @@ fn equal_requests_have_one_id() {
     );
 }
 
+#[test]
+fn a_cache_rule_changes_neither_the_id_nor_the_request_forms() {
+    let request = request(URL, Vec::new(), &key(1));
+    let cached = request.clone().with_cache(CacheRule::Forever);
+    assert_eq!(request.cache(), CacheRule::Off);
+    assert_eq!(cached.cache(), CacheRule::Forever);
+    assert_eq!(request.id(), cached.id());
+    assert_eq!(format!("{request:?}"), format!("{cached:?}"));
+    let state = crate::FetchState::new();
+    let form = |request| crate::Step::Need(vec![request]).to_canonical_json(&state);
+    assert_eq!(form(request), form(cached));
+}
+
 /// A change to any one part of a request gives another ID.
 #[test]
 fn each_request_part_changes_the_id() {

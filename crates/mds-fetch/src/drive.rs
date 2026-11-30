@@ -3,14 +3,13 @@
 //! use this one driver, so the run cap, the compile deadline and the body share of each
 //! send have one owner.
 //!
-//! The driver prints nothing. Each refusal of the driver is an [`MdsError`] with fixed
-//! text that names a limit, never a request. The core builds every message about a
-//! request.
+//! The driver prints nothing. A driver error names a limit or gives a fixed host refusal,
+//! never a request. The core builds every message about a request.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +20,8 @@ use mds::{
     MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
 
-use crate::{run_key, Delivery, Fetcher, SetupError};
+use crate::store::{cacheable, store_answer};
+use crate::{run_key, Delivery, Fetcher, ResponseStore, SetupError};
 
 /// The driver of the step compiles of one run: the network grant of the run (the policy
 /// and the per-run key), the sender, the count of the requests that the run sent, the
@@ -38,10 +38,12 @@ use crate::{run_key, Delivery, Fetcher, SetupError};
 /// [`MAX_EFFECT_SENDS_PER_SESSION`] effect requests and [`MAX_EFFECT_RECORD_BYTES`] of
 /// their answer bodies. The record lives in memory: a new driver sends again.
 ///
+/// The driver starts online with no response store. The host can set a store, an
+/// offline refusal, or both.
+///
 /// This type is `#[non_exhaustive]`: obtain values from [`Driver::for_new_run`] or
 /// [`Driver::new`].
 #[non_exhaustive]
-#[derive(Debug)]
 pub struct Driver {
     ctx: FetchContext,
     fetcher: Fetcher,
@@ -50,6 +52,20 @@ pub struct Driver {
     deadline: Duration,
     /// The effect requests that the session sent in a repeated build.
     record: Mutex<Record>,
+    store: Option<Arc<dyn ResponseStore>>,
+    offline: Option<MdsError>,
+}
+
+impl fmt::Debug for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Driver")
+            .field("ctx", &self.ctx)
+            .field("fetcher", &self.fetcher)
+            .field("sent", &self.sent)
+            .field("deadline", &self.deadline)
+            .field("record", &self.record)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The effect requests that one session sent: the outcome of each send by request ID, a
@@ -110,6 +126,8 @@ impl Driver {
             sent: AtomicUsize::new(0),
             deadline: COMPILE_DEADLINE,
             record: Mutex::new(Record::default()),
+            store: None,
+            offline: None,
         }
     }
 
@@ -123,72 +141,154 @@ impl Driver {
         }
     }
 
+    /// Read from `store` for requests with a cache rule. Store eligible answers only
+    /// after the compile succeeds.
+    #[must_use]
+    pub fn with_store(self, store: Arc<dyn ResponseStore>) -> Self {
+        Self {
+            store: Some(store),
+            ..self
+        }
+    }
+
+    /// Send no requests. If an admitted request has no hit, return the host's fixed
+    /// `refusal`. This does not change the sender's policy refusals.
+    #[must_use]
+    pub fn with_offline(self, refusal: MdsError) -> Self {
+        Self {
+            offline: Some(refusal),
+            ..self
+        }
+    }
+
     /// Run step compiles to the end: each round sends the requests that the compile
     /// needs and runs the compile again with every response. At most one round per
     /// request of a compile and one more. One deadline binds the network work of the
     /// compile from its first send; each request is sent once, with no retry. The state
     /// counts the raw bodies of the compile against one total, and each send reads at
-    /// most its share of the bytes left. In a repeated build, the effect requests go
-    /// through the session record of the run (see [`Driver`]).
+    /// most its share of the bytes left. Cache hits count against the body total, not
+    /// the run cap. In a repeated build, the effect requests go through the session
+    /// record of the run (see [`Driver`]).
     ///
     /// # Errors
     ///
-    /// The error of `step`, the run cap of [`Driver::reserve`], the refusals of
-    /// [`send_round`], the refusals of the session record (`mds::resource_limit` past
+    /// The error of `step`, the run cap of [`Driver::reserve`], a store read error,
+    /// the host's offline refusal, the refusals of [`FetchState::with_response`] and
+    /// [`send_round`], and the refusals of the session record (`mds::resource_limit` past
     /// [`MAX_EFFECT_SENDS_PER_SESSION`] requests or [`MAX_EFFECT_RECORD_BYTES`] answer
-    /// bytes, and the recorded error of an unchanged effect request), and
-    /// `MdsError::Internal` when a round needs nothing and is not done, when the compile
-    /// needs more rounds than the core allows, when a round of a repeated build holds an
-    /// effect request and another request, or when the record lock is poisoned.
+    /// bytes, and the recorded error of an unchanged effect request).
+    /// Also `MdsError::Internal` when a round needs nothing and is not done, when the
+    /// compile needs more requests or rounds than the core allows, when a round of a
+    /// repeated build mixes effects with other requests, or when the record lock is poisoned.
     pub fn drive(
         &self,
         mut step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
     ) -> Result<CompileResult, MdsError> {
         let mut deadline = None;
         let mut state = FetchState::new();
+        let mut sent: Vec<Request> = Vec::new();
         for _ in 0..=MAX_REQUESTS_PER_COMPILE {
             let requests = match step(&self.ctx, &state)? {
-                Step::Done(result) => return Ok(*result),
-                Step::Need(requests) if !requests.is_empty() => requests,
-                // A round that needs nothing and is not done can not end.
+                Step::Done(result) => {
+                    if let Some(store) = self.store.as_deref() {
+                        for request in sent {
+                            if let Some(response) = state.response(request.id()) {
+                                store_answer(store, self.ctx.policy(), &request, response);
+                            }
+                        }
+                    }
+                    return Ok(*result);
+                }
+                Step::Need(requests)
+                    if (1..=MAX_REQUESTS_PER_COMPILE).contains(&requests.len()) =>
+                {
+                    requests
+                }
                 _ => return Err(MdsError::Internal),
             };
-            let deadline = match deadline {
-                Some(deadline) => deadline,
-                None => *deadline.insert(
-                    Instant::now()
-                        .checked_add(self.deadline)
-                        .ok_or(MdsError::Internal)?,
-                ),
-            };
-            state = self.round(&requests, deadline, state)?;
+            state = self.round(requests, &mut deadline, state, &mut sent)?;
         }
         // The core needs at most one round per request of a compile and one more.
         Err(MdsError::Internal)
     }
 
-    /// Send the requests of one round. In a repeated build, a round of effect requests
-    /// goes through the session record ([`Driver::effect_round`]). Each other round
-    /// counts its requests against the run cap and sends them.
+    /// Resolve hits and refusals before either send path. Count and send only the
+    /// pending requests, or use the session record for a repeated effect round.
     fn round(
         &self,
-        requests: &[Request],
-        deadline: Instant,
+        requests: Vec<Request>,
+        deadline: &mut Option<Instant>,
         state: FetchState,
+        sent: &mut Vec<Request>,
     ) -> Result<FetchState, MdsError> {
-        let effects = requests
-            .iter()
-            .filter(|request| request.method().is_effect())
-            .count();
-        if effects == 0 || !self.ctx.policy().is_repeated_build() {
-            self.reserve(requests.len())?;
-            return send_round(&self.fetcher, requests, deadline, state);
-        }
-        // The core gives the effect requests of a level in a round of their own.
-        if effects != requests.len() {
+        // Check the full round. A hit must not make a mixed effect round valid.
+        let effects = if self.ctx.policy().is_repeated_build() {
+            requests
+                .iter()
+                .filter(|request| request.method().is_effect())
+                .count()
+        } else {
+            0
+        };
+        if effects != 0 && effects != requests.len() {
             return Err(MdsError::Internal);
         }
-        self.effect_round(requests, deadline, state)
+        let (requests, state) = self.pending(requests, state)?;
+        if requests.is_empty() {
+            return Ok(state);
+        }
+        let deadline = match *deadline {
+            Some(deadline) => deadline,
+            None => *deadline.insert(
+                Instant::now()
+                    .checked_add(self.deadline)
+                    .ok_or(MdsError::Internal)?,
+            ),
+        };
+        if effects != 0 {
+            return self.effect_round(&requests, deadline, state);
+        }
+        self.reserve(requests.len())?;
+        let state = send_round(&self.fetcher, &requests, deadline, state)?;
+        if self.store.is_some() {
+            sent.extend(requests.into_iter().filter(cacheable));
+        }
+        Ok(state)
+    }
+
+    /// Add hits and admission refusals to the state. A pending request is a miss
+    /// offline, even when its rule is off. Do not send any part of that round.
+    fn pending(
+        &self,
+        requests: Vec<Request>,
+        mut state: FetchState,
+    ) -> Result<(Vec<Request>, FetchState), MdsError> {
+        if self.store.is_none() && self.offline.is_none() {
+            return Ok((requests, state));
+        }
+        let mut pending = Vec::with_capacity(requests.len());
+        for request in requests {
+            let store = self.store.as_deref().filter(|_| cacheable(&request));
+            if store.is_some() || self.offline.is_some() {
+                if let Err(failure) = self.fetcher.admit(&request) {
+                    state = state.with_response(request.id(), Response::failed(failure))?;
+                    continue;
+                }
+            }
+            if let Some(response) = store
+                .map(|store| store.lookup(&request))
+                .transpose()?
+                .flatten()
+            {
+                state = state.with_response(request.id(), response)?;
+            } else {
+                pending.push(request);
+            }
+        }
+        if let Some(refusal) = self.offline.as_ref().filter(|_| !pending.is_empty()) {
+            return Err(refusal.clone());
+        }
+        Ok((pending, state))
     }
 
     /// Send a round of effect requests of a repeated build through the session record.

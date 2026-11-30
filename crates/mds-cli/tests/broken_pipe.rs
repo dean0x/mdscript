@@ -839,6 +839,55 @@ fn lint_json_fix_diff_of_a_directory_with_stdout_closed_exits_1() {
     });
 }
 
+fn clear_entry_with_stream(closed: Option<Stream>) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("entries");
+    std::fs::create_dir(&cache).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let entry = cache.join("a".repeat(64));
+    // Clear requires the format prefix, not the entry MAC or a key.
+    std::fs::write(&entry, b"MDSCACHE\0\x01").unwrap();
+    let result = run(
+        dir.path(),
+        &["cache", "clear", "--cache-dir", "entries"],
+        "",
+        closed,
+    );
+    assert_eq!(result.code, Some(0));
+    assert!(!entry.exists(), "clear must remove the proven entry");
+    result
+}
+
+#[test]
+fn cache_clear_with_stdout_closed_exits_0_and_removes_the_entry() {
+    let open = clear_entry_with_stream(None);
+    assert!(open.stdout.is_empty());
+    assert!(open
+        .stderr
+        .contains("removed 1 cache entries; kept 0 files"));
+    assert_eq!(
+        clear_entry_with_stream(Some(Stream::Stdout)).stderr,
+        open.stderr
+    );
+}
+
+#[test]
+fn cache_clear_with_stderr_closed_exits_0_and_removes_the_entry() {
+    let open = clear_entry_with_stream(None);
+    assert!(open
+        .stderr
+        .contains("removed 1 cache entries; kept 0 files"));
+    assert!(open.stdout.is_empty());
+    assert_eq!(
+        clear_entry_with_stream(Some(Stream::Stderr)).stdout,
+        open.stdout
+    );
+}
+
 // ── The subcommand × closed-stream table ─────────────────────────────────────
 
 /// One cell of the table: the test that closes `stream` under `subcommand`, in `file`
@@ -855,6 +904,18 @@ struct Cell {
 /// with the other watch tests: stdout closed ends its session with exit 0, stderr closed
 /// leaves it watching.
 const TABLE: &[Cell] = &[
+    Cell {
+        subcommand: "cache",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "cache_clear_with_stdout_closed_exits_0_and_removes_the_entry",
+    },
+    Cell {
+        subcommand: "cache",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "cache_clear_with_stderr_closed_exits_0_and_removes_the_entry",
+    },
     Cell {
         subcommand: "build",
         stream: Stream::Stdout,

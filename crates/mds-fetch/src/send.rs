@@ -159,6 +159,16 @@ impl Fetcher {
             .unwrap_or_else(Response::failed)
     }
 
+    /// Check the sender's origin and method grants before a cache read or a send.
+    pub(crate) fn admit(&self, request: &Request) -> Result<(), TransportFailure> {
+        self.policy
+            .check_allow_list(&request.url().origin())
+            .map_err(|_| TransportFailure::OriginRefused)?;
+        self.policy
+            .check_method(request.method())
+            .map_err(|_| TransportFailure::MethodRefused)
+    }
+
     fn try_send(
         &self,
         request: &Request,
@@ -173,18 +183,9 @@ impl Fetcher {
         if now >= deadline {
             return Err(TransportFailure::Timeout);
         }
+        self.admit(request)?;
         let url = request.url();
         let origin = url.origin();
-        // The sender checks its own allow list before the URI parse, the name lookup and
-        // the agent, so a refused origin gets no lookup and no connection.
-        self.policy
-            .check_allow_list(&origin)
-            .map_err(|_| TransportFailure::OriginRefused)?;
-        // The method check of the sender binds before the URI parse and the name lookup
-        // too, so a method that its own grant refuses gets no lookup and no connection.
-        self.policy
-            .check_method(request.method())
-            .map_err(|_| TransportFailure::MethodRefused)?;
         let uri: Uri = url
             .to_text()
             .parse()

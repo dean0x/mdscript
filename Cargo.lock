@@ -697,11 +697,13 @@ dependencies = [
  "miette",
  "notify",
  "rcgen",
+ "ring",
  "rustix",
  "rustls",
  "serde",
  "serde_json",
  "similar",
+ "subtle",
  "tempfile",
  "thiserror",
 ]

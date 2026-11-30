@@ -44,7 +44,7 @@ enum Commands {
     /// All other templates compile to Markdown (.md).
     /// The output extension is derived automatically from the compiled kind.
     #[command(
-        after_help = "Examples:\n  mds build                                  Auto-detect the .mds file in current dir\n  mds build template.mds                     Compile to template.md (next to source)\n  mds build chat.mds                         Compile @message template to chat.json\n  mds build template.mds -o -               Compile to stdout\n  mds build template.mds -o output.md       Compile to specific file\n  mds build template.mds --out-dir dist     Compile to dist/template.md or dist/template.json\n  mds build template.mds --vars vars.json   With variable overrides\n  mds build template.mds --set name=Alice   Set a single variable\n  mds build template.mds --allow-net api.example  Fetch URL data entries from api.example\n  mds build template.mds --allow-net api.example --allow-methods POST  Also send POST requests to api.example\n  echo \"Hello {{name}}!\" | mds build -       Compile from stdin (writes to stdout)"
+        after_help = "Examples:\n  mds build                                  Auto-detect the .mds file in current dir\n  mds build template.mds                     Compile to template.md (next to source)\n  mds build chat.mds                         Compile @message template to chat.json\n  mds build template.mds -o -               Compile to stdout\n  mds build template.mds -o output.md       Compile to specific file\n  mds build template.mds --out-dir dist     Compile to dist/template.md or dist/template.json\n  mds build template.mds --vars vars.json   With variable overrides\n  mds build template.mds --set name=Alice   Set a single variable\n  mds build template.mds --allow-net api.example  Fetch URL data entries from api.example\n  mds build template.mds --allow-net api.example --allow-methods POST  Also send POST requests to api.example\n  mds build template.mds --allow-net api.example --cache  Use the cache for URL data entries with a cache rule\n  echo \"Hello {{name}}!\" | mds build -       Compile from stdin (writes to stdout)"
     )]
     Build {
         /// Input .mds file (use "-" for stdin; omit to auto-detect in current directory)
@@ -128,6 +128,23 @@ enum Commands {
         /// runtime value or a URL entry of another origin. Requires --allow-net
         #[arg(long = "strict-origins", requires = "allow_net")]
         strict_origins: bool,
+        /// Use the disk cache for eligible URL data entries with a cache rule. Requires --allow-net
+        #[arg(long, requires = "allow_net")]
+        cache: bool,
+        /// Skip cache entries from earlier runs. Requires --cache. Conflicts with --offline
+        #[arg(long, requires = "cache", conflicts_with = "offline")]
+        refresh: bool,
+        /// Use fresh cache entries and send no requests. Requires --cache. Conflicts with --refresh
+        #[arg(long, requires = "cache", conflicts_with = "refresh")]
+        offline: bool,
+        /// Use this folder for cache entries instead of the per-user folder. Requires --cache
+        #[arg(long, value_name = "DIR", requires = "cache")]
+        cache_dir: Option<PathBuf>,
+    },
+    /// Manage the disk response cache
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
     },
     /// Validate an MDS file without rendering
     #[command(
@@ -292,6 +309,16 @@ enum Commands {
         /// Non-zero values are clamped to a 50ms minimum.
         #[arg(long = "poll-interval", value_name = "MS", default_value = "1000")]
         poll_interval: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Remove recognized response cache entries
+    Clear {
+        /// Use this folder for cache entries instead of the per-user folder
+        #[arg(long, value_name = "DIR")]
+        cache_dir: Option<PathBuf>,
     },
 }
 
@@ -606,6 +633,10 @@ fn run(cli: Cli) -> Result<()> {
             allow_methods,
             allow_repeated_methods,
             strict_origins,
+            cache,
+            refresh,
+            offline,
+            cache_dir,
         } => run_build(BuildArgs {
             input,
             output,
@@ -626,8 +657,15 @@ fn run(cli: Cli) -> Result<()> {
                 methods: allow_methods,
                 repeated_methods: allow_repeated_methods,
                 strict_origins,
+                cache,
+                refresh,
+                offline,
+                cache_dir,
             },
         }),
+        Commands::Cache {
+            command: CacheCommand::Clear { cache_dir },
+        } => build::run_cache_clear(cache_dir.as_deref(), quiet),
         Commands::Check {
             input,
             vars,

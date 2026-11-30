@@ -320,9 +320,9 @@ const PRINT_MACROS: &[&str] = &[
 /// that removes the print, never a side effect.
 const SITE_FLOORS: &[(&str, usize)] = &[
     ("build.rs", 3),
+    ("cache.rs", 4),
     ("directory.rs", 4),
     ("flags.rs", 2),
-    ("single.rs", 1),
     ("out_paths.rs", 1),
     ("source_map.rs", 6),
     ("stdio.rs", 1),
@@ -651,22 +651,6 @@ const ALLOWED_UNTRACED_HELPER_ARGS: &[(&str, &str, &str)] = &[
          testing them would be vacuous (PF-013). See this file's module doc.",
     ),
     (
-        "single.rs",
-        "w",
-        "`for w in &result.warnings` — `w` is a whole warning string produced by \
-         `mds-core`, not a value this crate interpolates. HUMAN mode is the correct mode \
-         for it: it is prose, legitimately multi-line. What makes it safe is that \
-         `mds-core`'s three untrusted-value warning producers WIRE-escape at construction: \
-         `resolver.rs`'s imported-module filename, and `evaluator.rs`'s two `@include` \
-         alias warnings — see the boundary table in \
-         `crates/mds-core/src/lint/diagnostic.rs`. That is PRODUCER DISCIPLINE, which this \
-         lexical guard cannot follow across a crate boundary to confirm. It is upheld by \
-         review, plus one test on the only producer whose input can carry a hostile \
-         character: `producer_discipline.rs` in this crate. The two alias sites are upheld \
-         by review alone — the parser restricts an alias to `[A-Za-z_][A-Za-z0-9_]*`, so \
-         testing them would be vacuous (PF-013). See this file's module doc.",
-    ),
-    (
         "main.rs",
         "w",
         "`for w in &warnings` on the `mds check` file, stdin and directory paths — same \
@@ -825,6 +809,12 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
          lossy text when it is a symlink, for every command that takes the flag.",
     ),
     (
+        "cache.rs",
+        "digest_name",
+        1,
+        "Checks whether a directory entry has a lowercase digest name; the name reaches no message.",
+    ),
+    (
         "input.rs",
         "refusal",
         1,
@@ -874,7 +864,7 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
 /// with every path it carries dropped (`output.rs`, #390). An error reaches a message
 /// only as one of these, escaped: `safe_inline(io_cause(&e))`. Bare, it reaches only
 /// [`CAUSE_ESCAPING_CALLS`], which escape the cause themselves.
-const CAUSE_PRODUCERS: &[&str] = &["io_cause", "notify_cause"];
+const CAUSE_PRODUCERS: &[&str] = &["io_cause", "notify_cause", "private_cause", "folder_cause"];
 
 /// The fewest message sinks the path-sink rule must find across mds-cli's sources, so it
 /// cannot pass because the scan read nothing.
@@ -1061,6 +1051,9 @@ fn cli_print_sites_sanitize_every_interpolated_value() {
             .iter()
             .find(|(name, _)| name == file)
             .map(|(_, n)| *n);
+        if *file == "cache.rs" {
+            assert_eq!(found, Some(*floor), "response cache print site count");
+        }
         assert!(
             found.is_some_and(|n| n >= *floor),
             "non-vacuity: expected at least {floor} print sites in {file}, found {found:?}. \
@@ -2284,6 +2277,9 @@ fn messages_interpolate_an_error_only_as_its_cause() {
         let values = message_values(src);
         sinks += values.sinks;
         causes += values.causes;
+        if name == "cache.rs" {
+            assert_eq!(values.causes, 7, "response cache cause site count");
+        }
         for (line, sink, expr) in values.raw {
             let listed = PATH_FREE_ERRORS
                 .iter()

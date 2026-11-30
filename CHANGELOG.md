@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional disk cache for eligible HTTP responses in native `mds build` (#405). Use
+  `--allow-net` with `--cache` and set a positive `cache` duration or `forever` on a URL
+  entry. Use `--offline` to build without a send, or `--refresh` to skip older entries.
+  Use `--cache-dir <DIR>` to select the entry folder. `mds cache clear` removes recognized
+  entries. See spec §4.12 "Response cache".
 - Effect methods in URL entries (#405). A request map can use `POST`, `PUT`, `PATCH`, `DELETE`
   and `OPTIONS`. Each of these effect methods needs the method grant: `mds build
   --allow-methods <methods>`, or `allowMethods` in the `network` option (Python
@@ -61,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `mds check` and all other parse surfaces now reject a `cache:` field on `POST`, `PUT`,
+  `PATCH`, `DELETE` and `OPTIONS` with `mds::data` at field `cache` (#405). In v0.8.0, a
+  valid `cache:` value on such a request passed `mds check`. Remove the field, even if it
+  is `cache: off`.
 - A request map can use `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` with the method grant
   (#405).
 - The bundler plugins treat a dev server, a serve, a watch and a build with no mode signal as a

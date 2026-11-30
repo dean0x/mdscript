@@ -13,9 +13,12 @@
 //! run sends an unchanged effect request once. `mds.json` can not change the method
 //! grant, the separate grant or `--strict-origins`: its narrowing keeps all three.
 //!
-//! This module and the driver print nothing. Each refusal is an `MdsError` that names a
-//! flag, a field, a file or a limit, never a secret value; the core builds every message
-//! about a request.
+//! Only `--cache` opens a disk store. The driver checks the request policy before it
+//! reads an entry. `--refresh` skips entries from earlier runs. `--offline` permits
+//! hits but sends no requests. Tool commands have no cache flags.
+//!
+//! The driver prints nothing. The caller asks for cache notes once after the run.
+//! Each refusal is an `MdsError`. The core builds the policy refusals for requests.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,8 +30,9 @@ use mds::{
 };
 use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
+use super::cache::{offline_refusal, DiskCache};
 use super::config::ProjectConfig;
-use crate::output::{io_cause, safe_inline, safe_path};
+use crate::output::{io_cause, safe_inline, safe_path, Panicked};
 
 /// The largest `--tls-root` file: 1 MiB, the cap of `mds.json`.
 const MAX_ROOT_FILE_BYTES: u64 = 1024 * 1024;
@@ -51,12 +55,20 @@ pub(crate) struct NetFlags {
     pub(crate) repeated_methods: bool,
     /// `--strict-origins`: the strict origin option.
     pub(crate) strict_origins: bool,
+    /// `--cache`: use the disk response store.
+    pub(crate) cache: bool,
+    /// `--refresh`: skip entries from earlier runs.
+    pub(crate) refresh: bool,
+    /// `--offline`: refuse all sends.
+    pub(crate) offline: bool,
+    /// `--cache-dir`: the folder for entries, as typed.
+    pub(crate) cache_dir: Option<PathBuf>,
 }
 
-/// The network grant of one `mds build` run: the round driver of its step compiles, with
-/// the policy and the per-run key of every step compile, the sender and the run cap.
+/// The driver and optional disk store of one `mds build` run.
 pub(crate) struct NetRun {
     driver: Driver,
+    cache: Option<Arc<DiskCache>>,
 }
 
 impl NetRun {
@@ -64,12 +76,13 @@ impl NetRun {
     /// narrowed by the `network` section of the `mds.json` in force, with the host roots
     /// of `--tls-root` and a new run key. With `repeated` (a directory build) the policy
     /// has the repeated-build mark, with the separate grant of `--allow-repeated-methods`.
+    /// With `--cache`, open and check the disk store before any request.
     ///
     /// # Errors
     ///
     /// `mds::invalid_options` for a flag or a `network` key that the narrowing rule
     /// refuses, and `mds::io` or `mds::resource_limit` for a root file that can not be
-    /// read. `mds::io` when the system random source fails.
+    /// read. `mds::io` if the disk store is not available or the random source fails.
     pub(crate) fn from_flags(
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
@@ -81,14 +94,54 @@ impl NetRun {
         let (roots, owners) = read_roots(&flags.tls_roots)?;
         let fetcher = Fetcher::new(Arc::new(policy.clone()), &roots)
             .map_err(|reason| root_error(&flags.tls_roots, &owners, reason))?;
-        Self::new(policy, fetcher).map(Some)
+        let cache = flags
+            .cache
+            .then(|| DiskCache::open(flags.cache_dir.as_deref(), flags.refresh))
+            .transpose()?;
+        Self::new(policy, fetcher, cache, flags.offline).map(Some)
     }
 
-    fn new(policy: NetworkPolicy, fetcher: Fetcher) -> Result<Self, MdsError> {
-        let driver = Driver::for_new_run(policy, fetcher).map_err(|reason| MdsError::Io {
+    fn new(
+        policy: NetworkPolicy,
+        fetcher: Fetcher,
+        cache: Option<DiskCache>,
+        offline: bool,
+    ) -> Result<Self, MdsError> {
+        let mut driver = Driver::for_new_run(policy, fetcher).map_err(|reason| MdsError::Io {
             message: format!("cannot start the network sender: {reason}"),
         })?;
-        Ok(Self { driver })
+        let cache = cache.map(Arc::new);
+        if let Some(cache) = &cache {
+            driver = driver.with_store(cache.clone());
+        }
+        let driver = if offline {
+            driver.with_offline(offline_refusal())
+        } else {
+            driver
+        };
+        Ok(Self { driver, cache })
+    }
+
+    /// Write this compile's held entries only if the compile succeeds.
+    pub(super) fn finish_cache_compile<T>(
+        net: Option<&Self>,
+        compiled: Result<&miette::Result<T>, &Panicked>,
+    ) {
+        if let Some(cache) = net.and_then(|net| net.cache.as_deref()) {
+            cache.finish_compile(compiled);
+        }
+    }
+
+    /// Take the cache paths for the output check at the end of each compile.
+    pub(super) fn take_cache_reads(net: Option<&Self>) -> Result<Vec<PathBuf>, MdsError> {
+        net.and_then(|net| net.cache.as_ref())
+            .map_or_else(|| Ok(Vec::new()), |cache| cache.take_reads())
+    }
+
+    pub(super) fn print_cache_notes(net: Option<&Self>, quiet: bool) {
+        if let Some(cache) = net.and_then(|net| net.cache.as_deref()) {
+            cache.print_notes(quiet);
+        }
     }
 }
 
@@ -573,7 +626,7 @@ mod tests {
         let source = "---\ndata:\n  item: {url: 'https://api.test/item', headers: {Authorization: {secret: token, prefix: 'Bearer '}}}\n---\n{{item}}\n";
         let new_run = || {
             let fetcher = Fetcher::new(Arc::new(policy.clone()), &[]).unwrap();
-            NetRun::new(policy.clone(), fetcher).expect("the CLI run must start")
+            NetRun::new(policy.clone(), fetcher, None, false).expect("the CLI run must start")
         };
         let request_id = |run: &NetRun| {
             let mut id = None;
