@@ -200,9 +200,70 @@ fn exact_method_accept_and_cache_grammars() {
         } else {
             format!("{{item: {{url: '{URL}', {field}: {value}}}}}")
         };
-        refusal(&raw, Some(field));
+        let error = refusal(&raw, Some(field));
+        if field == "cache" {
+            assert!(error
+                .message
+                .ends_with("expected a duration in s, m, h or d, forever or off"));
+        }
     }
     refusal("{item: {method: GET}}", Some("url"));
+}
+
+#[test]
+fn cache_field_keeps_distinct_rules_and_normalizes_zero() {
+    assert_eq!(
+        template(&format!("{{item: '{URL}'}}")).cache,
+        CacheRule::Off
+    );
+    assert_eq!(
+        template(&format!("{{item: {{url: '{URL}'}}}}")).cache,
+        CacheRule::Off
+    );
+    for (text, rule) in [
+        ("off", CacheRule::Off),
+        ("0s", CacheRule::Off),
+        ("forever", CacheRule::Forever),
+        ("1s", CacheRule::Ttl(Duration::from_secs(1))),
+        ("2m", CacheRule::Ttl(Duration::from_secs(120))),
+        ("3h", CacheRule::Ttl(Duration::from_secs(10_800))),
+        ("4d", CacheRule::Ttl(Duration::from_secs(345_600))),
+        (
+            "18446744073709551615s",
+            CacheRule::Ttl(Duration::from_secs(u64::MAX)),
+        ),
+    ] {
+        assert_eq!(
+            template(&format!("{{item: {{url: '{URL}', cache: {text}}}}}")).cache,
+            rule,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn effect_methods_refuse_any_cache_field_in_either_order() {
+    for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        assert!(parse(&format!("{{item: {{url: '{URL}', method: {method}}}}}")).is_ok());
+        for cache in ["1h", "off", "0s", "forever"] {
+            assert!(parse(&format!(
+                "{{item: {{url: '{URL}', method: GET, cache: {cache}}}}}"
+            ))
+            .is_ok());
+            for fields in [
+                format!("method: {method}, cache: {cache}"),
+                format!("cache: {cache}, method: {method}"),
+            ] {
+                let error = refusal(
+                    &format!("{{item: {{url: '{URL}', {fields}}}}}"),
+                    Some("cache"),
+                );
+                assert!(error
+                    .message
+                    .ends_with("an effect request cannot be cached"));
+            }
+        }
+    }
 }
 
 #[test]

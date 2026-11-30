@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
 
 use super::digest::{hex, hmac_sha256, sha256};
 use super::policy::{NetworkPolicy, Refusal, SecretValue};
@@ -50,6 +51,18 @@ impl fmt::Debug for RunKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RunKey(..)")
     }
+}
+
+/// The cache rule of a network request.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheRule {
+    /// Do not cache the response.
+    Off,
+    /// Keep the response fresh for this duration.
+    Ttl(Duration),
+    /// Keep the response fresh without a time limit.
+    Forever,
 }
 
 /// The method of a request. GET and HEAD read. Each other method is an effect method

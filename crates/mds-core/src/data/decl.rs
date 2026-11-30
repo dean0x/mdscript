@@ -1,12 +1,13 @@
 //! Parse and check data declarations before replay or any I/O.
 
 use std::mem::size_of;
+use std::time::Duration;
 
 use serde_yaml_ng::{Mapping, Value};
 
 use super::encode::{check_header_value, EncodeRefusal, MAX_EXACT_INTEGER, MAX_EXACT_INTEGER_U64};
 use super::refs::{pieces, references, Piece};
-use super::request::Method;
+use super::request::{CacheRule, Method};
 use super::url::{self, UrlError};
 use super::{Accept, DataLabel};
 use crate::error::data_location;
@@ -31,6 +32,7 @@ const RESERVED_NAMES: [&str; 6] = [
 const RENAME_HELP: &str = "`data` is reserved for data sources; rename the variable";
 const METHOD_GRAMMAR: &str = "expected GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS";
 const ACCEPT_GRAMMAR: &str = "expected json, yaml or text";
+const CACHE_GRAMMAR: &str = "expected a duration in s, m, h or d, forever or off";
 const HEADER_GRAMMAR: &str = "expected a string or a secret name with a literal prefix";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub(crate) struct RequestTemplate {
     pub(crate) url: String,
     /// GET when the map does not name a method.
     pub(crate) method: Method,
+    /// Off when the declaration does not name a cache rule.
+    pub(crate) cache: CacheRule,
     /// `json` when the declaration does not name a format.
     pub(crate) accept: Accept,
     /// Bind the status, the headers and the body of the response, not the body only.
@@ -314,6 +318,7 @@ impl DataLabel<'_> {
                 RequestTemplate {
                     url: owned(url, mem)?,
                     method: Method::Get,
+                    cache: CacheRule::Off,
                     accept: Accept::Json,
                     envelope: false,
                     headers: Vec::new(),
@@ -353,6 +358,7 @@ impl DataLabel<'_> {
         let mut refs = Vec::new();
         self.parse_url(url, UrlForm::Map, &mut refs, mem)?;
         let mut method = Method::Get;
+        let mut cache = None;
         let mut accept = Accept::Json;
         let mut envelope = false;
         for (key, value) in fields {
@@ -375,18 +381,27 @@ impl DataLabel<'_> {
                     }
                     None => ACCEPT_GRAMMAR,
                 },
-                ("cache", Value::String(s)) if valid_cache(s) => continue,
+                ("cache", Value::String(text)) => match parse_cache(text) {
+                    Some(parsed) => {
+                        cache = Some(parsed);
+                        continue;
+                    }
+                    None => CACHE_GRAMMAR,
+                },
                 ("envelope", Value::Bool(flag)) => {
                     envelope = *flag;
                     continue;
                 }
                 ("method", _) => METHOD_GRAMMAR,
                 ("accept", _) => ACCEPT_GRAMMAR,
-                ("cache", _) => "expected a duration in s, m, h or d, forever or off",
+                ("cache", _) => CACHE_GRAMMAR,
                 ("envelope", _) => "expected true or false",
                 _ => "unknown request field",
             };
             return Err(self.error(Some(field), reason));
+        }
+        if cache.is_some() && method.is_effect() {
+            return Err(self.error(Some("cache"), "an effect request cannot be cached"));
         }
         let headers = match fields.get("headers") {
             Some(headers) => self.parse_headers(headers, &mut refs, mem)?,
@@ -426,6 +441,7 @@ impl DataLabel<'_> {
         Ok(RequestTemplate {
             url: owned(url, mem)?,
             method,
+            cache: cache.unwrap_or(CacheRule::Off),
             accept,
             envelope,
             headers,
@@ -687,26 +703,28 @@ pub(super) fn has_scheme(text: &str) -> bool {
     })
 }
 
-fn valid_cache(text: &str) -> bool {
-    if matches!(text, "forever" | "off") {
-        return true;
+fn parse_cache(text: &str) -> Option<CacheRule> {
+    match text {
+        "off" => return Some(CacheRule::Off),
+        "forever" => return Some(CacheRule::Forever),
+        _ => {}
     }
-    let Some((count, unit)) = text.split_at_checked(text.len().saturating_sub(1)) else {
-        return false;
-    };
+    let (count, unit) = text.split_at_checked(text.len().saturating_sub(1))?;
     let scale = match unit {
         "s" => 1,
         "m" => 60,
         "h" => 3_600,
         "d" => 86_400,
-        _ => return false,
+        _ => return None,
     };
-    count.bytes().all(|b| b.is_ascii_digit())
-        && count
-            .parse::<u64>()
-            .ok()
-            .and_then(|n| n.checked_mul(scale))
-            .is_some()
+    if !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = count.parse::<u64>().ok()?.checked_mul(scale)?;
+    Some(match seconds {
+        0 => CacheRule::Off,
+        seconds => CacheRule::Ttl(Duration::from_secs(seconds)),
+    })
 }
 
 fn header_token(name: &str) -> bool {
