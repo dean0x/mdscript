@@ -568,12 +568,12 @@ fn a_string_source_steps_as_a_module_does() {
     assert_eq!(result.into_markdown().unwrap(), "4\n");
 }
 
-/// A context for `a.example` with the import opt-in and the method grant of POST.
-fn effect_context() -> FetchContext {
+/// A context for `a.example` with the import opt-in and a grant for `method`.
+fn effect_context(method: Method) -> FetchContext {
     let policy = NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()])
         .unwrap()
         .with_imports(true)
-        .with_methods(vec![Method::Post])
+        .with_methods(vec![method])
         .unwrap();
     FetchContext::new(policy, RunKey::from_bytes([7; 32]))
 }
@@ -602,14 +602,14 @@ fn step_files(
 const EFFECT_MODULE: &str =
     "---\ndata:\n  a: {url: 'https://a.example/write', method: POST}\n---\n{{a}}\n";
 
-/// TP-105 and TP-141 (core parts): an effect method in an imported module and in an
+/// TP-105 (core part): an effect method in an imported module and in an
 /// `@extends` base fails with the policy code at the method check, with the import
 /// opt-in and the method grant, replayed or not, and no request exists. Control: the
 /// same entry in the entry module gives one need, and replayed there it renders the
 /// runtime value.
 #[test]
 fn an_effect_method_in_an_imported_module_is_refused() {
-    let ctx = effect_context();
+    let ctx = effect_context(Method::Post);
     let replay = || {
         Some(HashMap::from([(
             "a".to_owned(),
@@ -645,12 +645,35 @@ fn an_effect_method_in_an_imported_module_is_refused() {
     assert_eq!(result.into_markdown().unwrap(), "replayed\n");
 }
 
+/// TP-141: a replayed DELETE in an imported module gives the policy code.
+/// The same entry in the entry module completes with no request.
+#[test]
+fn a_replayed_delete_in_an_imported_module_is_refused() {
+    let ctx = effect_context(Method::Delete);
+    let source = "---\ndata:\n  a: {url: 'https://a.example/item', method: DELETE}\n---\n{{a}}\n";
+    let replay = || {
+        Some(HashMap::from([(
+            "a".to_owned(),
+            mds::Value::from("replayed"),
+        )]))
+    };
+    let files = [
+        ("main.mds", "@import \"./lib.mds\" as lib\n@include lib\n"),
+        ("lib.mds", source),
+    ];
+    let err = step_files(&files, replay(), &ctx).expect_err("an imported DELETE must be refused");
+    assert_eq!(code(&err), "mds::network_denied");
+
+    let result = done(step_files(&[("main.mds", source)], replay(), &ctx));
+    assert_eq!(result.into_markdown().unwrap(), "replayed\n");
+}
+
 /// An answer that the sender refused for its own method grant gives the policy code at
 /// the method check, with the help of that check. Control: a 200 answer to the same
 /// request completes.
 #[test]
 fn a_method_refused_answer_is_denied_at_the_method_layer() {
-    let ctx = effect_context();
+    let ctx = effect_context(Method::Post);
     let requests = need(step(EFFECT_MODULE, &ctx, &FetchState::new()));
     let refused = FetchState::new()
         .with_response(
