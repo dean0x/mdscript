@@ -3,7 +3,6 @@
 //! This module re-exports the helpers other CLI modules use.
 //! Build children use `super::child::item` to refer to items in sibling modules.
 mod admit;
-#[allow(dead_code, reason = "the build flags connect the cache to the driver")]
 mod cache;
 mod config;
 mod directory;
@@ -86,7 +85,6 @@ pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     }
 }
 
-#[allow(dead_code, reason = "the cache clear command calls this function")]
 pub(crate) fn run_cache_clear(directory: Option<&Path>, quiet: bool) -> Result<()> {
     Ok(cache::run_clear(directory, quiet)?)
 }
@@ -381,6 +379,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
 /// churn).  The suppression gate itself is unchanged (AD-216-1): empty
 /// outputs are informational, not failures, so they do not force the summary
 /// through --quiet.
+/// Return the failed file count so the caller can report cache notes before exit.
 fn run_build_directory(
     dir: &Path,
     out_dir: Option<PathBuf>,
@@ -388,7 +387,7 @@ fn run_build_directory(
     flags: directory::WriteFlags,
     embed_sources: bool,
     net: Option<&NetRun>,
-) -> Result<()> {
+) -> Result<usize> {
     use crate::output::{is_partial, output_base_no_ext};
     use directory::{setup_walk, write_file, WriteOutcome};
 
@@ -448,10 +447,7 @@ fn run_build_directory(
         }
     }
 
-    if fail_count > 0 {
-        crate::output::exit(1);
-    }
-    Ok(())
+    Ok(fail_count)
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────

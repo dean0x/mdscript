@@ -63,14 +63,19 @@ pub(super) fn build_directory_mode(
         source_map: flags.use_source_map,
         inline,
     };
-    run_build_directory(
+    let failed = run_build_directory(
         &input,
         out_dir,
         resolved,
         write,
         flags.use_embed_sources,
         net.as_ref(),
-    )
+    );
+    NetRun::print_cache_notes(net.as_ref(), quiet);
+    if failed? > 0 {
+        crate::output::exit(1);
+    }
+    Ok(())
 }
 
 pub(super) struct DirectoryWalk {

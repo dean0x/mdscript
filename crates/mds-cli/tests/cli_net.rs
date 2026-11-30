@@ -1224,6 +1224,197 @@ fn a_request_body_value_never_reaches_stderr_or_stdout() {
     );
 }
 
+// ── Cache flags and run wiring ───────────────────────────────────────────────
+
+fn cache_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = command(dir, args);
+    cmd.env("HOME", dir)
+        .env("LOCALAPPDATA", dir)
+        .env_remove("XDG_CACHE_HOME");
+    cmd
+}
+
+fn cached_module(server: &Server) -> String {
+    format!(
+        "---\ndata:\n  u: {{url: '{}', cache: forever}}\n---\n{{{{u.n}}}}\n",
+        http_url(server, "/u")
+    )
+}
+
+#[test]
+fn build_help_lists_the_cache_flags_and_an_example() {
+    let dir = project(&[]);
+    let out = run(dir.path(), &["build", "--help"]);
+    let (code, help) = code_and_stdout(&out);
+    assert_eq!(code, Some(0));
+    for line in [
+        "--cache",
+        "--offline",
+        "--refresh",
+        "--cache-dir <DIR>",
+        "--allow-net api.example --cache",
+    ] {
+        assert!(help.contains(line), "missing from build help: {line}");
+    }
+}
+
+#[test]
+fn cache_flags_require_their_grants_and_offline_conflicts_with_refresh() {
+    let dir = project(&[("main.mds", "Hello\n")]);
+    let build = |flags: &[&str]| {
+        cache_command(dir.path(), &["build", "main.mds", "-o", "-"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    for (flags, required) in [
+        (&["--cache"][..], "--allow-net"),
+        (&["--allow-net", "api.test", "--refresh"], "--cache"),
+        (&["--allow-net", "api.test", "--offline"], "--cache"),
+        (
+            &["--allow-net", "api.test", "--cache-dir", "entries"],
+            "--cache",
+        ),
+    ] {
+        let out = build(flags);
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(2), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("required arguments were not provided"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(required), "{stderr}");
+    }
+    let out = build(&[
+        "--allow-net",
+        "api.test",
+        "--cache",
+        "--offline",
+        "--refresh",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_of(&out).contains("cannot be used with"));
+    for mode in ["--offline", "--refresh"] {
+        let out = build(&["--allow-net", "api.test", "--cache", mode]);
+        assert_eq!(
+            code_and_stdout(&out),
+            (Some(0), "Hello\n".into()),
+            "{}",
+            stderr_of(&out)
+        );
+    }
+}
+
+#[test]
+fn an_unavailable_user_cache_stops_only_a_cache_build() {
+    let server = Server::ok();
+    let dir = project(&[("main.mds", &entry_module(&http_url(&server, "/u")))]);
+    let item = http_item(&server);
+    let build = |flags: &[&str]| {
+        cache_command(
+            dir.path(),
+            &["build", "main.mds", "-o", "-", "--allow-net", &item],
+        )
+        .env("HOME", "relative")
+        .env("LOCALAPPDATA", "relative")
+        .args(flags)
+        .output()
+        .unwrap()
+    };
+    assert_fails(
+        &build(&["--cache"]),
+        "mds::io",
+        "the per-user cache folder is unavailable",
+    );
+    assert_rendered(&build(&[]), "control: the cache is off without the flag");
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[test]
+fn a_cached_response_serves_file_and_stdin_builds_until_clear() {
+    let server = Server::ok();
+    let source = cached_module(&server);
+    let dir = project(&[("main.mds", &source)]);
+    let item = http_item(&server);
+    let build = |input| {
+        cache_command(
+            dir.path(),
+            &[
+                "build",
+                input,
+                "-o",
+                "-",
+                "--allow-net",
+                &item,
+                "--cache",
+                "--cache-dir",
+                "entries",
+            ],
+        )
+    };
+    assert_rendered(&build("main.mds").output().unwrap(), "seed the cache");
+    assert_rendered(
+        &build("main.mds").arg("--offline").output().unwrap(),
+        "file hit",
+    );
+    let mut stdin = build("-")
+        .arg("--offline")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    assert_rendered(&stdin.wait_with_output().unwrap(), "stdin hit");
+
+    let cleared = run(dir.path(), &["cache", "clear", "--cache-dir", "entries"]);
+    assert_eq!(code_and_stdout(&cleared), (Some(0), String::new()));
+    assert!(stderr_of(&cleared).contains("removed 1 cache entries; kept 0 files"));
+    assert_fails(
+        &build("main.mds").arg("--offline").output().unwrap(),
+        "mds::io",
+        "--offline: a request has no fresh cache entry, and the run sends nothing",
+    );
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[test]
+fn a_directory_build_with_a_failed_file_reports_the_cache_notice_once() {
+    let server = Server::ok();
+    let source = cached_module(&server);
+    let dir = project(&[
+        ("a.mds", &source),
+        ("b.mds", "{{missing}}\n"),
+        ("c.mds", &source),
+    ]);
+    let item = http_item(&server);
+    let args = ["--allow-net", &item, "--cache", "--cache-dir", "entries"];
+    let init = cache_command(dir.path(), &["build", "a.mds", "-o", "-"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_rendered(&init, "control: the cache is not full");
+    let notice = "notice: the response cache is full (4096 entries or 1 GiB)";
+    assert_eq!(count_occurrences(&stderr_of(&init), notice), 0);
+    for i in 0..4096 {
+        fs::write(dir.path().join("entries").join(format!("{i:064x}")), []).unwrap();
+    }
+    let out = cache_command(dir.path(), &["build", "."])
+        .args(args)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("2 built, 1 failed"), "{stderr}");
+    assert_eq!(count_occurrences(&stderr, notice), 1, "{stderr}");
+}
+
 // ── Commands that never send ─────────────────────────────────────────────────
 
 /// `mds check`, `mds lint` and `mds fmt --check` open no connection, and the parser

@@ -60,8 +60,9 @@ pub(super) fn run_build_stdin(input: PathBuf, vars: RuntimeVars, run: &BuildRun)
     let source = read_stdin()?;
     // AD-211-1 / AD-211-5: same stdin relabel as `compile_to_content`; `None` is the
     // working directory, shown as "." (see `read_stdin`).
-    let result = compile_source_text(&source, vars.vars, opts, net.as_ref())
-        .map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
+    let compiled = compile_source_text(&source, vars.vars, opts, net.as_ref());
+    NetRun::print_cache_notes(net.as_ref(), quiet);
+    let result = compiled.map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
     if !quiet {
         for w in &result.warnings {
             crate::output::eprint_warning(w);
@@ -163,7 +164,9 @@ pub(super) fn run_build_file(input: PathBuf, vars: RuntimeVars, run: &BuildRun) 
         .with_source_map_base(source_map_base);
 
     let net = NetRun::from_flags(net, config.as_ref(), false)?;
-    let compiled = compile_to_content(&input, vars.vars, quiet, opts, net.as_ref())?;
+    let compiled = compile_to_content(&input, vars.vars, quiet, opts, net.as_ref());
+    NetRun::print_cache_notes(net.as_ref(), quiet);
+    let compiled = compiled?;
     let inputs = compile_inputs(
         Some(&input),
         &compiled.dependencies,
