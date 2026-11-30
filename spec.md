@@ -1381,21 +1381,18 @@ host secrets. The core checks each request against it before the request leaves 
   (`a_repeated_build_refuses_effect_methods_without_the_second_grant` in `policy_tests.rs`,
   `the_network_option_builds_the_method_grant_and_the_repeated_build_mark` in `wire_tests.rs`).
   Python has no repeated-build key. `mds watch` keeps the network off (§7.2).
-- **Session record.** With the separate grant, a host driver keeps a record of the effect
-  requests that one session sent. A session is one `mds build` run in the Rust driver, or one
-  network session of the JS driver ("Binding hosts" below). An effect request with the identity
-  of a recorded request gets the recorded answer from memory and is not sent again. The record
-  keeps a failed send too, so the session does not send that request again: the server can have
-  acted on it. A change of the method, the URL, a header or the body gives a new request
-  identity, which is sent once. A session records at most 64 effect requests and 10 MiB of
-  answer bodies (§4.1 "Network limits"). The record lives in memory only ("Known limits"
-  below). Tests: `a_repeated_build_gets_the_recorded_answer_of_an_unchanged_effect_request`,
+- **Session record.** With the separate grant, a host driver records the outcome of an effect
+  request that may have reached the server. A session is one `mds build` run in the Rust driver,
+  or one network session of the JS driver ("Binding hosts" below). A request with a recorded
+  identity gets its recorded answer or error from memory. The driver does not send it again.
+  If the driver did not start a send, it reports the error but does not record the request.
+  A later compile can send that request. A change to the method, URL, headers or body gives
+  a new request identity. A session records at most 64 effect requests and 10 MiB of answer
+  bodies (§4.1 "Network limits"). The record lives in memory only ("Known limits" below).
+  Tests: `a_repeated_build_gets_the_recorded_answer_of_an_unchanged_effect_request`,
   `a_changed_body_sends_the_effect_request_once_more` and
-  `a_failed_effect_send_is_recorded_and_not_sent_again` in `crates/mds-fetch/tests/drive.rs`,
-  `a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant` in
-  `cli_net.rs`, and 'TP-136 (JS part, …): with one session and the separate grant, an unchanged
-  POST is sent once over three compiles, and a changed body once more' and 'the record keeps a
-  failed answer and the error of a failed round, so neither request is sent again' in
+  `a_post_that_expires_at_the_record_can_send_in_the_next_compile` in
+  `crates/mds-fetch/tests/drive.rs`, and the session deadline and refusal tests in
   `packages/mds/__test__/net-session.spec.mjs`.
 - **Strict origins.** The strict origin option of a host (`--strict-origins`, `strictOrigins`,
   Python `strict_origins`) is off by default. With it, a request with a secret header or an
@@ -2349,10 +2346,10 @@ on a case-insensitive volume, a resolved key with no data extension
 - The session record lives in memory only. A new process, a new `mds build` run, a new network
   session and a new plugin instance send an effect request again.
 - The Rust driver caps each effect send at its share of the record bytes left. The JS driver
-  checks the record total after each round. Thus a round whose answers fit the total but pass
-  a share of it fails in the Rust driver and passes in the JS driver.
-- When a round of new effect requests fails, the JS driver records the error for each new
-  request of the round. The Rust driver records the outcomes of the groups that it sent.
+  checks the record total after it reads the answers and before it stores them. A round whose
+  answers fit the total but exceed a share fails in the Rust driver and passes in the JS driver.
+- If a native round gives the JS driver no delivery information, the JS driver treats its
+  requests as possible sends.
 - The strict origin option is off by default. Without it, the lint rule
   `cross-origin-reference` warns and the compile sends. The strict check and the lint rule read
   direct references only. The lint rule can not tell a runtime variable from a name that the

@@ -99,6 +99,22 @@ interface NapiAddon {
   NetRequest: abstract new (...args: never[]) => object;
 }
 
+/** Read the addon's own delivery flags. Without valid flags, delivery is unknown. */
+function noteNativeUnsent(
+  raw: unknown,
+  requests: readonly NetRequest[],
+  noteUnsent: ((request: NetRequest) => void) | undefined,
+): void {
+  if (noteUnsent === undefined || typeof raw !== 'object' || raw === null) return;
+  const flags: unknown = Object.getOwnPropertyDescriptor(raw, 'mayHaveSent')?.value;
+  if (!Array.isArray(flags) || flags.length !== requests.length) return;
+  const delivery = requests.map((_request, index): unknown => Object.getOwnPropertyDescriptor(flags, index)?.value);
+  if (!delivery.every((flag) => typeof flag === 'boolean')) return;
+  for (const [index, request] of requests.entries()) {
+    if (delivery[index] === false) noteUnsent(request);
+  }
+}
+
 /**
  * The step API of a native backend: the step compiles, the option check, and the round
  * driver with the sender pool of the addon. With a session, the effect rounds go
@@ -127,8 +143,17 @@ function nativeNet(addon: NapiAddon): {
     async drive(network, session, compileStep) {
       limits ??= readNetLimits(addon.netLimits(), DRIVER_LIMIT_KEYS);
       const run = networkRun(network, session);
-      const send: RoundFunction = async (requests, state, _bodyBytesLeft, deadline) =>
-        roundState(await addon.send(requests, run.network, state, Math.max(0, Math.floor(deadline - now()))));
+      const send: RoundFunction = async (requests, state, _bodyBytesLeft, deadline, noteUnsent) => {
+        let raw: unknown;
+        try {
+          raw = await addon.send(requests, run.network, state, Math.max(0, Math.floor(deadline - now())));
+        } catch (error) {
+          noteNativeUnsent(error, requests, noteUnsent);
+          throw error;
+        }
+        noteNativeUnsent(raw, requests, noteUnsent);
+        return roundState(raw);
+      };
       return drive(
         (state) => step(compileStep(run.stepNetwork, state)),
         run.record === undefined ? send : recordRound(send, run.record, limits),

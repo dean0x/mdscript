@@ -586,7 +586,10 @@ export async function driveWasm(
     fetch: transport.fetch,
   };
   const run = networkRun(network, session);
-  const send = groupRound((request, bodyCap, deadline) => sendRequest(request, run.network, deadline, bodyCap, deps), limits);
+  const send = groupRound(
+    (request, bodyCap, deadline, onSend) => sendRequest(request, run.network, deadline, bodyCap, deps, onSend),
+    limits,
+  );
   return drive(
     (state) => step(run.stepNetwork, state),
     run.record === undefined ? send : recordRound(send, run.record, limits),

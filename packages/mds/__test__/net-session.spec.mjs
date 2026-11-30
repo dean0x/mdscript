@@ -22,7 +22,8 @@ import * as browser from '../dist/browser.js';
 import { initWasmNode, createWasmBackend } from '../dist/backend/wasm.js';
 import { createNativeBackend } from '../dist/backend/native.js';
 import { readNetLimits, DRIVER_LIMIT_KEYS } from '../dist/backend/contract.js';
-import { EffectRecord, recordRound } from '../dist/net/driver.js';
+import { EffectRecord, groupRound, recordRound } from '../dist/net/driver.js';
+import { now } from '../dist/net/transport.js';
 
 const require = createRequire(import.meta.url);
 const addon = require('../../../crates/mds-napi/mds-napi.node');
@@ -61,8 +62,9 @@ const FILE_SURFACES = [
   ['wasm', (file, options) => wasmEntry.compileFile(file, options)],
 ];
 
-/** One POST entry `a` at `url` with a JSON body that holds the runtime value `v`. */
-const postEntry = (url) => `---\ndata:\n  a:\n    url: "${url}"\n    method: POST\n    body: {v: '{{v}}'}\n---\n{{a.n}}\n`;
+/** Declare a POST at `url` with a JSON body that holds the runtime value `v`. */
+const postDecl = (name, url) => `  ${name}:\n    url: "${url}"\n    method: POST\n    body: {v: '{{v}}'}\n`;
+const postEntry = (url) => `---\ndata:\n${postDecl('a', url)}---\n{{a.n}}\n`;
 
 /** The network option of a POST at `server`, with the separate grant when `repeated`. */
 const postNetwork = (server, repeated = true) => ({
@@ -93,9 +95,9 @@ function thrown(fn) {
 
 /**
  * An HTTP listener on 127.0.0.1:0 that reads the body of each request, keeps its method
- * and its body as UTF-8 text, and answers `{"n": 1}`. It counts its connections.
+ * and its body as UTF-8 text, and calls `answer`. It counts its connections.
  */
-async function listenBodies() {
+async function listenBodies(answer = (_req, res) => answerPost(res)) {
   const requests = [];
   const decoder = new TextDecoder('utf-8');
   const server = http.createServer((req, res) => {
@@ -103,8 +105,7 @@ async function listenBodies() {
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
       requests.push({ method: req.method, body: decoder.decode(Buffer.concat(chunks)) });
-      res.writeHead(200, { 'content-length': 8, connection: 'close' });
-      res.end('{"n": 1}');
+      answer(req, res);
     });
   });
   let connections = 0;
@@ -127,6 +128,11 @@ async function listenBodies() {
       await new Promise((resolve) => server.close(resolve));
     },
   };
+}
+
+function answerPost(res, status = 200, body = '{"n": 1}') {
+  res.writeHead(status, { 'content-length': Buffer.byteLength(body), connection: 'close' });
+  res.end(body);
 }
 
 /** A temp directory with `files` (name to text), removed by the caller. */
@@ -208,6 +214,125 @@ test('TP-136 (JS part): two compiles of one session at the same time send one PO
     await server.close();
   }
 });
+
+const deadlineBackends = [
+  ['native', (ms) => createNativeBackend({ ...addon, netLimits: () => ({ ...addon.netLimits(), compileDeadlineMs: ms }) })],
+  ...['node', 'fetch'].map((kind) => [`WASM ${kind}`, (ms) => createWasmBackend({
+    ...wasm, netLimits: () => ({ ...wasm.netLimits(), compileDeadlineMs: ms }),
+  }, { kind })]),
+];
+
+for (const [name, backend] of deadlineBackends) {
+  test(`${name}: a POST past its deadline in the queue can send later`, { timeout: 5000 }, async (t) => {
+    const received = Promise.withResolvers();
+    const server = await listenBodies((req, res) => {
+      if (req.url === '/a') received.resolve(res);
+      else answerPost(res);
+    });
+    t.after(() => server.close());
+    const session = node.createNetSession();
+    const options = { vars: { v: 'one' }, network: postNetwork(server), session };
+    const compile = (path, ms) => backend(ms).compileAsync(postEntry(`${server.origin}/${path}`), options);
+    let time = 10;
+    const clock = t.mock.method(performance, 'now', () => time);
+    try {
+      const first = compile('a', 2000);
+      const res = await Promise.race([received.promise, first.then(() => assert.fail('the first POST must wait'))]);
+      const queued = rejection(compile('b', 100));
+      time += 101;
+      answerPost(res);
+      assert.equal((await first).output, '1\n');
+      assert.match((await queued).message, /the request timed out$/);
+      assert.equal(server.posts().length, 1);
+      assert.equal((await compile('b', 2000)).output, '1\n');
+      assert.equal(server.posts().length, 2);
+    } finally {
+      clock.mock.restore();
+    }
+  });
+
+  test(`${name}: a POST that reaches the server before timeout stays in the record`, { timeout: 5000 }, async (t) => {
+    const server = await listenBodies(() => {});
+    t.after(() => server.close());
+    const session = node.createNetSession();
+    const options = { vars: { v: 'one' }, network: postNetwork(server), session };
+    const compile = (ms) => backend(ms).compileAsync(postEntry(`${server.origin}/b`), options);
+    const err = await rejection(compile(500));
+    assert.match(err.message, /the request timed out$/);
+    assert.equal(server.posts().length, 1, 'the listener got the POST');
+    assert.equal((await rejection(compile(1000))).message, err.message);
+    assert.equal(server.posts().length, 1);
+  });
+}
+
+for (const [name, backend] of [
+  ['native', createNativeBackend(addon)],
+  ['WASM Node', createWasmBackend(wasm, {
+    kind: 'node', lookup: (_hostname, _options, callback) => callback(null, [{ address: '127.0.0.1', family: 4 }]),
+  })],
+]) {
+  test(`${name}: a local address refusal does not use a record entry`, { timeout: 5000 }, async (t) => {
+    const server = await listenBodies();
+    t.after(() => server.close());
+    const local = new URL(server.origin);
+    local.hostname = 'localhost';
+    const source = postEntry(`${local.origin}/a`);
+    const session = node.createNetSession();
+    const network = { ...postNetwork(server), allow: [local.origin] };
+    const compile = (grant) => backend.compileAsync(source, { vars: { v: 'one' }, network: grant, session });
+    assert.match((await rejection(compile(network))).message, /transport-address: the address is in a refused range$/);
+    assert.equal(server.posts().length, 0);
+    const allowed = { ...network, allow: [local.origin, server.origin, `http://[::1]:${local.port}`] };
+    assert.equal((await compile(allowed)).output, '1\n');
+    assert.equal(server.posts().length, 1);
+  });
+
+  test(`${name}: an HTTP refusal stays in the record`, { timeout: 5000 }, async (t) => {
+    let status = 403;
+    const server = await listenBodies((_req, res) => answerPost(res, status));
+    t.after(() => server.close());
+    const source = postEntry(`${server.origin}/a`);
+    const options = { vars: { v: 'one' }, network: postNetwork(server), session: node.createNetSession() };
+    const err = await rejection(backend.compileAsync(source, options));
+    assert.match(err.message, /the server answered with HTTP status 403$/);
+    assert.equal(server.posts().length, 1);
+    status = 200;
+    assert.equal((await rejection(backend.compileAsync(source, options))).message, err.message);
+    assert.equal(server.posts().length, 1);
+  });
+}
+
+for (const [name, partial] of [['a pool refusal', false], ['a partial round', true]]) {
+  test(`native: ${name} lets an untouched POST send later`, { timeout: 5000 }, async (t) => {
+    const server = await listenBodies();
+    t.after(() => server.close());
+    const urlA = `${server.origin}/a`;
+    const urlB = `${server.origin}/b`;
+    const pair = `---\ndata:\n${postDecl('a', urlA)}${postDecl('b', urlB)}---\n{{a.n}} {{b.n}}\n`;
+    const broken = Object.assign(new Error('internal compiler error'), { code: 'mds::internal' });
+    let first = true;
+    const backend = createNativeBackend({
+      ...addon,
+      async send(requests, ...args) {
+        if (!first) return addon.send(requests, ...args);
+        first = false;
+        assert.equal(requests.length, 2);
+        const delivery = requests.map((request) => partial && request.url === urlA);
+        if (partial) await addon.send(requests.filter((_request, index) => delivery[index]), ...args);
+        throw Object.defineProperty(broken, 'mayHaveSent', { value: delivery });
+      },
+    });
+    const options = { vars: { v: 'one' }, network: postNetwork(server), session: node.createNetSession() };
+    const compile = (source) => backend.compileAsync(source, options);
+    await assert.rejects(compile(pair), { code: broken.code, message: broken.message });
+    assert.equal(server.posts().length, Number(partial));
+    if (partial) await assert.rejects(compile(postEntry(urlA)), { code: broken.code, message: broken.message });
+    else assert.equal((await compile(postEntry(urlA))).output, '1\n');
+    assert.equal(server.posts().length, 1);
+    assert.equal((await compile(postEntry(urlB))).output, '1\n');
+    assert.equal(server.posts().length, 2);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // TP-103 (JS part): a session is a repeated build
@@ -384,46 +509,111 @@ test('the record takes answers up to its byte bound, and one byte more fails the
   const inner = countedRound((request) => bytes(request.id.startsWith('a') ? 10 : 1));
   const round = recordRound(inner, new EffectRecord(), small);
   // At the bound: 10 bytes enter the record.
-  const first = await round([effectRequest('a')], START, 1000, 0);
+  const first = await round([effectRequest('a')], START, 1000, now() + 1000);
   assert.equal(Object.keys(first.responses).length, 1);
   // One byte more: the limit code, after the send.
-  const err = await rejection(round([effectRequest('b')], START, 1000, 0));
+  const err = await rejection(round([effectRequest('b')], START, 1000, now() + 1000));
   assert.equal(err.code, 'mds::resource_limit');
   assert.equal(err.message, 'resource limit exceeded: a session records at most 10 bytes of effect answers');
   assert.equal(inner.calls, 2);
   // The refused request keeps its error: no send. The recorded one keeps its answer.
-  const again = await rejection(round([effectRequest('b')], START, 1000, 0));
+  const again = await rejection(round([effectRequest('b')], START, 1000, now() + 1000));
   assert.equal(again.message, err.message);
-  const replayed = await round([effectRequest('a')], START, 1000, 0);
+  const replayed = await round([effectRequest('a')], START, 1000, now() + 1000);
   assert.deepEqual(replayed, first);
   assert.equal(inner.calls, 2, 'a recorded outcome needs no send');
+});
+
+test('a two-byte answer does not fit in one byte of record space', { timeout: 5000 }, async (t) => {
+  const bodies = { '/a': '123456789', '/b': '12', '/c': '1' };
+  const server = await listenBodies((req, res) => answerPost(res, 200, bodies[req.url]));
+  t.after(() => server.close());
+  const backend = createWasmBackend({
+    ...wasm, netLimits: () => ({ ...wasm.netLimits(), maxEffectRecordBytes: 10 }),
+  }, { kind: 'node' });
+  const options = { vars: { v: 'one' }, network: postNetwork(server), session: node.createNetSession() };
+  const compile = (route) => backend.compileAsync(postEntry(`${server.origin}${route}`).replace('{{a.n}}', '{{a}}'), options);
+  assert.equal((await compile('/a')).output, '123456789\n');
+  await assert.rejects(compile('/b'), {
+    code: 'mds::resource_limit',
+    message: 'resource limit exceeded: a session records at most 10 bytes of effect answers',
+  });
+  assert.equal(server.posts().length, 2, 'the listener got the POST for the two-byte answer');
+  assert.equal((await compile('/c')).output, '1\n');
+  assert.equal(server.posts().length, 3, 'the one-byte answer fits after the refusal');
 });
 
 test('the record keeps a failed answer and the error of a failed round, so neither request is sent again', async () => {
   const inner = countedRound(() => ({ failed: 'connect' }));
   const record = new EffectRecord();
   const round = recordRound(inner, record, limits);
-  const failed = await round([effectRequest('c')], START, 1000, 0);
+  const failed = await round([effectRequest('c')], START, 1000, now() + 1000);
   assert.deepEqual(Object.values(failed.responses), [{ failed: 'connect' }]);
-  assert.deepEqual(await round([effectRequest('c')], START, 1000, 0), failed);
+  assert.deepEqual(await round([effectRequest('c')], START, 1000, now() + 1000), failed);
   assert.equal(inner.calls, 1, 'a failed answer is recorded');
 
   const broken = Object.assign(new Error('response bodies exceed the total'), { code: 'mds::resource_limit' });
   const throwing = recordRound(async () => { throw broken; }, record, limits);
-  assert.equal((await rejection(throwing([effectRequest('d'), effectRequest('e', 'PUT')], START, 1000, 0))).code, broken.code);
+  assert.equal((await rejection(throwing([effectRequest('d'), effectRequest('e', 'PUT')], START, 1000, now() + 1000))).code, broken.code);
   for (const id of ['d', 'e']) {
-    const err = await rejection(round([effectRequest(id)], START, 1000, 0));
+    const err = await rejection(round([effectRequest(id)], START, 1000, now() + 1000));
     assert.deepEqual({ code: err.code, message: err.message }, { code: broken.code, message: broken.message });
   }
   assert.equal(inner.calls, 1, 'a request of a failed round is not sent again');
 });
 
+test('a round does not start another group after its deadline', async (t) => {
+  let time = 10;
+  t.mock.method(performance, 'now', () => time);
+  const calls = [];
+  const a = effectRequest('a');
+  const b = effectRequest('b');
+  const round = groupRound(async (request) => {
+    calls.push(request);
+    time += 101;
+    return bytes(1);
+  }, { ...limits, maxParallelSends: 1 });
+  const state = await round([a, b], START, 1000, time + 100);
+  assert.deepEqual(state.responses, { [a.id]: bytes(1), [b.id]: { failed: 'timeout' } });
+  assert.deepEqual(calls, [a]);
+});
+
+test('a failed round keeps the record until its other sends end', { timeout: 5000 }, async () => {
+  const held = Promise.withResolvers();
+  const a = effectRequest('a');
+  const b = effectRequest('b');
+  const c = effectRequest('c');
+  const broken = Object.assign(new Error('internal compiler error'), { code: 'mds::internal' });
+  const calls = [];
+  const send = async (request, _cap, _deadline, onSend) => {
+    calls.push(request);
+    if (request === a) throw broken;
+    onSend?.();
+    if (request === b) await held.promise;
+    return bytes(1);
+  };
+  const round = recordRound(groupRound(send, { ...limits, maxParallelSends: 2 }), new EffectRecord(), limits);
+  let ended = false;
+  const failed = rejection(round([a, b, c], START, 1000, now() + 3000)).then((err) => {
+    ended = true;
+    return err;
+  });
+  const later = round([c], START, 1000, now() + 3000).catch((err) => err);
+  const beforeRelease = await new Promise((resolve) => setImmediate(() => resolve(ended)));
+  held.resolve();
+  assert.equal((await failed).code, broken.code);
+  const result = await later;
+  assert.equal(beforeRelease, false, 'the round must wait for its other send');
+  assert.deepEqual(result.responses, { [c.id]: bytes(1) });
+  assert.deepEqual(calls, [a, b, c]);
+});
+
 test('the record sends each round of GET and HEAD requests, and refuses a round that mixes them with an effect request', async () => {
   const inner = countedRound(() => bytes(1));
   const round = recordRound(inner, new EffectRecord(), limits);
-  for (let call = 0; call < 2; call += 1) await round([effectRequest('g', 'GET'), effectRequest('h', 'HEAD')], START, 1000, 0);
+  for (let call = 0; call < 2; call += 1) await round([effectRequest('g', 'GET'), effectRequest('h', 'HEAD')], START, 1000, now() + 1000);
   assert.equal(inner.calls, 2, 'a round with no effect request goes to the sender each time');
-  const err = await rejection(round([effectRequest('g', 'GET'), effectRequest('p')], START, 1000, 0));
+  const err = await rejection(round([effectRequest('g', 'GET'), effectRequest('p')], START, 1000, now() + 1000));
   assert.equal(err.code, 'mds::internal');
   assert.equal(inner.calls, 2);
 });

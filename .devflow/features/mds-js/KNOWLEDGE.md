@@ -74,7 +74,7 @@ updated: 2026-11-30
 - **KB-AP-27** Do not put the repeated-build mark before the caller keys: with `{ repeatedBuild: true, ...network }`, a caller `repeatedBuild: false` clears it, and an effect method sends with no separate grant.
 - **KB-AP-28** Do not send a round of effect requests outside `recordRound` and `EffectRecord.exclusive`: two compiles of one session can then send one request two times.
 - **KB-AP-29** Do not give a reader the stored body bytes of a request, or decode a body before its length and base64 check: the `body` getter gives a new copy for each read.
-- **KB-AP-30** Do not expect the JS effect record to equal the Rust one: it checks the record byte bound after the round, and a failed round records an error for each new request.
+- **KB-AP-30** Do not record an effect request that did not start a send. The JS driver checks the record byte bound after it reads an answer and before it stores it.
 - **KB-INV-1** `compileFile`, `checkFile` and `lintFile` throw every option-validation error synchronously, before any I/O.
 - **KB-INV-2** `assertResultShape` reads no array element (`Array.isArray` only), and the inactive field of a `CompileResult` is absent.
 - **KB-INV-3** `validateBackendMethods` requires exactly the names in `WASM_EXPORTS`, `preflightData` and the step API included; the WASM module can export more.
@@ -275,9 +275,10 @@ The core decides each network question; this package only runs the loop and, for
 - An effect round runs in `record.exclusive`. A recorded answer goes into the state with no send. A recorded error is thrown again as a new error of the core form (`code`, `message`, no `help`).
 - When replayed answers take the body bytes left below zero, nothing is sent; the next step refuses the state with the body total error of the core.
 - `maxEffectSendsPerSession` binds before any send: `mds::resource_limit`, `resource limit exceeded: a session sends at most <n> effect requests`.
-- Each new outcome goes into the record, a failure too, because the server can have acted on the request. An answer past the bytes that the record can still take keeps `resource limit exceeded: a session records at most <n> bytes of effect answers`. A recorded request is never sent again in that session.
+- An outcome enters the record only if the request may have reached the server. A deadline or refusal before a send leaves no entry. JS waits for each group's sends to end before it releases the record. Native delivery flags identify requests that did not start a send. If no valid flag list is available, the JS driver treats all requests in that native round as possible sends.
+- An answer past the bytes left keeps `resource limit exceeded: a session records at most <n> bytes of effect answers` in place of its body. The session does not send a recorded request again.
 
-**Two differences from the Rust driver (KB-AP-30).** The spec names both under "Known limits". (1) The Rust driver caps each effect send at its share of the record bytes left; the JS record checks its byte bound after the round (the napi `send` takes no record share either). So a round whose answers fit the bound but pass a share fails in Rust and passes in JS. (2) When a round of new effect requests fails, the JS record keeps the error for each new request of the round; Rust records only the outcomes of the groups that it sent. Tests in `net-session.spec.mjs`: TP-136 (JS part; one POST over three compiles, a full record, two compiles at the same time), `the record takes answers up to its byte bound…`, `the record keeps a failed answer and the error of a failed round…`, `the record sends each round of GET and HEAD requests…`.
+**Record byte bound (KB-AP-30).** Rust caps each effect send at its share of the record bytes left. JS checks the bound after each read and before it stores an answer. A round whose answers fit the bound but exceed a share fails in Rust and passes in JS. See the session deadline, refusal and byte-bound tests in `net-session.spec.mjs`.
 
 ### Requests (`net/request.ts`, KB-AP-23)
 
@@ -466,7 +467,7 @@ export const WASM_EXPORTS = [
 - **KB-AP-27 Putting the mark before the caller keys** — the spread order decides which value wins. With the mark first, a caller `repeatedBuild: false` turns a watch into a one-time build, and the core then sends an effect method with no `allowRepeatedMethods`. TP-103 (JS part) fails with that order.
 - **KB-AP-28 Sending an effect round outside the record** — two compiles of one session can run at the same time (a dev server). With no lock, both find no outcome for a request and both send it. `recordRound` puts each effect round in `exclusive`, and test `two compiles of one session at the same time send one POST` fails without the lock.
 - **KB-AP-29 Giving out the stored body, or decoding first** — a caller that changes a shared array changes what the sender sends after the checks. A decode before the length check lets a long base64 text make a large buffer. Check, then decode, then copy at each read.
-- **KB-AP-30 Expecting the Rust record** — a test that compares a JS session with the Rust driver must avoid the two named cases (a round that passes a per-send share, a failed round with more than one group), or it fails for a documented reason.
+- **KB-AP-30 Unsent requests and the record byte bound** — a request that did not start a send has no recorded outcome. JS and Rust enforce the record byte bound at different stages.
 
 ## Gotchas
 
