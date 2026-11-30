@@ -1179,10 +1179,7 @@ fn scan_secrets<'p>(value: &Value, policy: &'p NetworkPolicy) -> Result<Option<&
 
 /// The name of the first host secret whose value is in `text`, as an exact byte match.
 fn find_secret<'p>(text: &str, policy: &'p NetworkPolicy) -> Option<&'p str> {
-    policy
-        .secrets()
-        .find(|(_, secret)| text.contains(secret.expose_for_send()))
-        .map(|(name, _)| name)
+    policy.secret_name_in(text)
 }
 
 fn response_check() -> Refusal {

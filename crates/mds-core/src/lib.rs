@@ -65,6 +65,7 @@ pub(crate) mod vars_json;
 #[cfg(any(windows, test))]
 pub(crate) mod verbatim;
 
+pub use data::envelope::envelope_keeps_header;
 pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
     METHOD_GRANT_GRAMMAR,

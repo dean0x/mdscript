@@ -194,6 +194,35 @@ fn debug_output_does_not_show_a_secret_value() {
     assert!(debug.contains("token"), "Debug must show the secret name");
 }
 
+#[test]
+fn store_check_finds_a_secret_value_in_raw_bytes() {
+    let empty = policy(&["api.example"]);
+    let other = Secret::new(
+        "other",
+        value("different-value"),
+        origin("https://api.example/"),
+    )
+    .unwrap();
+    let net = empty
+        .clone()
+        .with_secret(other)
+        .and_then(|net| net.with_secret(secret("token", "https://api.example/")))
+        .unwrap();
+
+    let bytes = b"\xff[planted-secret-value]\xc2";
+    assert!(net.holds_secret_value(bytes), "must find the exact value");
+    assert!(!empty.holds_secret_value(bytes), "no host secret is set");
+    assert!(!net.holds_secret_value(b"token"), "a name is not a value");
+    assert!(
+        !net.holds_secret_value(b"Planted-secret-value"),
+        "case must match"
+    );
+    assert!(
+        !net.holds_secret_value(b"planted-secret-\xffvalue"),
+        "bytes must be adjacent"
+    );
+}
+
 /// A secret binds only to its declared name and its exact origin.
 #[test]
 fn secrets_bind_to_their_name_and_origin_only() {
