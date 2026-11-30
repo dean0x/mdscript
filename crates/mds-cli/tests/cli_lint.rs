@@ -9394,3 +9394,59 @@ fn the_cross_origin_reference_rule_names_no_value_in_the_json_output() {
         "control: {rules:?}"
     );
 }
+
+/// TP-142 (lint part): lint reports the body reference but does not show body values.
+#[test]
+fn lint_json_omits_post_body_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("main.mds");
+    let source = r#"---
+note: planted-frontmatter-text
+data:
+  a: https://a.example/item
+  b:
+    url: https://b.example/write
+    method: POST
+    body: {literal: planted-body-text, note: '{{note}}', id: '{{a.id}}'}
+---
+{{b}}
+"#;
+    fs::write(&file, source).unwrap();
+
+    let markers = ["planted-body-text", "planted-frontmatter-text"];
+    let out = lint_path(&file, &["--format", "json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for marker in markers {
+        assert!(
+            !stdout.contains(marker),
+            "stdout must not show a body value"
+        );
+        assert!(
+            !stderr.contains(marker),
+            "stderr must not show a body value"
+        );
+    }
+
+    assert!(!stdout.is_empty(), "lint must write JSON to stdout");
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("lint must write valid JSON"));
+    let decoded = json.to_string();
+    for marker in markers {
+        assert!(
+            !decoded.contains(marker),
+            "decoded JSON must not show a body value"
+        );
+        assert!(
+            source.contains(marker),
+            "the source must hold the test value"
+        );
+    }
+    assert_eq!(out.status.code(), Some(1), "lint must report a warning");
+    assert!(
+        json["files"][0]["diagnostics"]
+            .as_array()
+            .is_some_and(|items| { items.iter().any(|d| d["rule"] == "cross-origin-reference") }),
+        "lint JSON must report the cross-origin-reference rule"
+    );
+}
