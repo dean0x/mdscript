@@ -148,9 +148,12 @@ test('verification accepts locks with CRLF line ends', (t) => {
 test('bump updates only workspace lock fields and keeps CRLF', (t) => {
   const repo = fixture(t);
   const version = canonical();
-  const pattern = new RegExp(`^version = "${version.replaceAll('.', '\\.')}"$`, 'gm');
-  const cargo = repo.read('Cargo.lock');
-  assert.equal([...cargo.matchAll(pattern)].length, 6);
+  const pattern = new RegExp(
+    `^(name = "(?:${LOCK_MEMBERS.join('|')})"\\nversion = )"${version.replaceAll('.', '\\.')}"$`, 'gm');
+  // A registry package can have the workspace version. The bump must keep it.
+  const cargo = `${repo.read('Cargo.lock')}\n[[package]]\nname = "planted"\nversion = "${version}"\n`
+    + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n';
+  assert.equal([...cargo.matchAll(pattern)].length, LOCK_MEMBERS.length);
   const crlf = (text) => text.replace(/\r?\n/g, '\r\n');
   repo.write('Cargo.lock', crlf(cargo));
   const lock = JSON.parse(repo.read('package-lock.json'));
@@ -160,7 +163,7 @@ test('bump updates only workspace lock fields and keeps CRLF', (t) => {
 
   const result = repo.run('scripts/bump-version.mjs', NEXT);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(repo.read('Cargo.lock'), crlf(cargo.replace(pattern, `version = "${NEXT}"`)));
+  assert.equal(repo.read('Cargo.lock'), crlf(cargo.replace(pattern, `$1"${NEXT}"`)));
   const cli = repo.read('crates/mds-cli/Cargo.toml');
   for (const crate of ['package = "mds-core"', 'mds-fetch = {']) {
     const line = cli.split('\n').find((text) => text.includes(crate));
