@@ -320,6 +320,7 @@ const PRINT_MACROS: &[&str] = &[
 /// that removes the print, never a side effect.
 const SITE_FLOORS: &[(&str, usize)] = &[
     ("build.rs", 3),
+    ("cache.rs", 4),
     ("directory.rs", 4),
     ("flags.rs", 2),
     ("single.rs", 1),
@@ -825,6 +826,12 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
          lossy text when it is a symlink, for every command that takes the flag.",
     ),
     (
+        "cache.rs",
+        "digest_name",
+        1,
+        "Checks whether a directory entry has a lowercase digest name; the name reaches no message.",
+    ),
+    (
         "input.rs",
         "refusal",
         1,
@@ -874,7 +881,7 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
 /// with every path it carries dropped (`output.rs`, #390). An error reaches a message
 /// only as one of these, escaped: `safe_inline(io_cause(&e))`. Bare, it reaches only
 /// [`CAUSE_ESCAPING_CALLS`], which escape the cause themselves.
-const CAUSE_PRODUCERS: &[&str] = &["io_cause", "notify_cause"];
+const CAUSE_PRODUCERS: &[&str] = &["io_cause", "notify_cause", "private_cause", "folder_cause"];
 
 /// The fewest message sinks the path-sink rule must find across mds-cli's sources, so it
 /// cannot pass because the scan read nothing.
@@ -2284,6 +2291,9 @@ fn messages_interpolate_an_error_only_as_its_cause() {
         let values = message_values(src);
         sinks += values.sinks;
         causes += values.causes;
+        if name == "cache.rs" {
+            assert_eq!(values.causes, 7, "response cache cause site count");
+        }
         for (line, sink, expr) in values.raw {
             let listed = PATH_FREE_ERRORS
                 .iter()

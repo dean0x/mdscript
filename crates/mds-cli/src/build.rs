@@ -3,6 +3,8 @@
 //! This module re-exports the helpers other CLI modules use.
 //! Build children use `super::child::item` to refer to items in sibling modules.
 mod admit;
+#[allow(dead_code, reason = "the build flags connect the cache to the driver")]
+mod cache;
 mod config;
 mod directory;
 mod entry;
@@ -82,6 +84,11 @@ pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     } else {
         1
     }
+}
+
+#[allow(dead_code, reason = "the cache clear command calls this function")]
+pub(crate) fn run_cache_clear(directory: Option<&Path>, quiet: bool) -> Result<()> {
+    Ok(cache::run_clear(directory, quiet)?)
 }
 
 // ── Input-validation helpers ──────────────────────────────────────────────────

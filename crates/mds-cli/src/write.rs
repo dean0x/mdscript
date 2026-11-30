@@ -586,15 +586,12 @@ enum Access {
 
 /// Why a private file operation failed. No variant holds a path.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "the response cache is the caller of this interface"
-)]
 pub(crate) enum PrivateIo {
     Exists,
     AnchorMoved,
     Link,
     NotAFile,
+    #[cfg(unix)]
     FolderNotPrivate,
     Io(std::io::Error),
     NotSynced(std::io::Error),
@@ -617,10 +614,6 @@ impl From<Failure> for PrivateIo {
 
 /// Replace an entry. Create missing directories and request owner-only access below
 /// the anchor. The entry can be made again, so do not sync it.
-#[allow(
-    dead_code,
-    reason = "the response cache is the caller of this interface"
-)]
 pub(crate) fn write_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
     write_bytes(
         target,
@@ -634,10 +627,6 @@ pub(crate) fn write_private(target: &WriteTarget, content: &[u8]) -> Result<(), 
 }
 
 /// Write and sync a new key in an existing folder. Never replace a file.
-#[allow(
-    dead_code,
-    reason = "the response cache is the caller of this interface"
-)]
 pub(crate) fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
     let landed = write_bytes(
         target,
@@ -667,10 +656,6 @@ pub(crate) enum CappedRead {
 
 /// Read at most `cap` bytes from a regular file below the anchor, without following
 /// a link there. Return `None` for a missing file or folder.
-#[allow(
-    dead_code,
-    reason = "the response cache is the caller of this interface"
-)]
 pub(crate) fn read_capped(target: &WriteTarget, cap: u64) -> Result<Option<CappedRead>, PrivateIo> {
     let below = Below::of(target).map_err(PrivateIo::Io)?;
     imp::read_capped(&below, target.checked_anchor(), cap).map_err(PrivateIo::from)
@@ -691,10 +676,6 @@ fn read_opened_capped(
 
 /// Check a folder below the anchor and give back its identity. Create it only when
 /// `create` is true. On Windows the folder takes the ACL of its parent.
-#[allow(
-    dead_code,
-    reason = "the response cache is the caller of this interface"
-)]
 pub(crate) fn private_folder(
     target: &WriteTarget,
     create: bool,
