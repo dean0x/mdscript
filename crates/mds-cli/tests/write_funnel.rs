@@ -191,9 +191,9 @@ const ALLOWED_RAW_WRITES: &[(&str, &str, usize, &str)] = &[
          following a symlink — one call each, made again once the directory is created, \
          or to read where a search-only open is refused — the directory a rewrite's \
          rename was made in, opened again to read so it can be synced, the temporary \
-         file, created new without following one, the file a rewrite reads again before \
-         it replaces it, or a removal's proof reads before it is removed, opened \
-         read-only without following one, and the file a new file's commit writes in \
+         file, created new without following one, and one read-only open for a rewrite, \
+         a removal's proof, or a capped cache read, without following a symlink; also \
+         the file a new file's commit writes in \
          place on a filesystem without hard links, created new without following one \
          (#160)",
     ),

@@ -697,6 +697,7 @@ dependencies = [
  "miette",
  "notify",
  "rcgen",
+ "ring",
  "rustix",
  "rustls",
  "serde",

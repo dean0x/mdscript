@@ -547,16 +547,165 @@ fn write_below_anchor(
     parents: Parents,
     commit: Commit<'_>,
 ) -> std::result::Result<Landed, Failure> {
-    let below = Below::of(target)?;
-    let anchor = target.checked_anchor();
-    imp::write(
-        &below,
-        anchor,
+    write_bytes(
+        target,
         content.as_bytes(),
         durability,
         parents,
         commit,
+        Access::Shared,
     )
+}
+
+fn write_bytes(
+    target: &WriteTarget,
+    content: &[u8],
+    durability: Durability,
+    parents: Parents,
+    commit: Commit<'_>,
+    access: Access,
+) -> Result<Landed, Failure> {
+    let below = Below::of(target)?;
+    imp::write(
+        &below,
+        target.checked_anchor(),
+        content,
+        durability,
+        parents,
+        commit,
+        access,
+    )
+}
+
+/// The permissions a write requests below the anchor on unix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Shared,
+    Private,
+}
+
+/// Why a private file operation failed. No variant holds a path.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "the response cache is the caller of this interface"
+)]
+pub(crate) enum PrivateIo {
+    Exists,
+    AnchorMoved,
+    Link,
+    NotAFile,
+    FolderNotPrivate,
+    Io(std::io::Error),
+    NotSynced(std::io::Error),
+}
+
+impl From<Failure> for PrivateIo {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Exists => Self::Exists,
+            Failure::AnchorMoved => Self::AnchorMoved,
+            Failure::LinkAtTarget | Failure::LinkBelowAnchor { .. } => Self::Link,
+            Failure::NotARegularFile => Self::NotAFile,
+            Failure::Io(e) | Failure::Unreadable(e) | Failure::UnreadMarkdown(e) => Self::Io(e),
+            Failure::Changed | Failure::Input | Failure::Module => {
+                Self::Io(std::io::ErrorKind::Other.into())
+            }
+        }
+    }
+}
+
+/// Replace an entry. Create missing directories and request owner-only access below
+/// the anchor. The entry can be made again, so do not sync it.
+#[allow(
+    dead_code,
+    reason = "the response cache is the caller of this interface"
+)]
+pub(crate) fn write_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    write_bytes(
+        target,
+        content,
+        Durability::RenameOnly,
+        Parents::Create,
+        Commit::Replace(None),
+        Access::Private,
+    )?;
+    Ok(())
+}
+
+/// Write and sync a new key in an existing folder. Never replace a file.
+#[allow(
+    dead_code,
+    reason = "the response cache is the caller of this interface"
+)]
+pub(crate) fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    let landed = write_bytes(
+        target,
+        content,
+        Durability::Fsync,
+        Parents::Existing,
+        Commit::New,
+        Access::Private,
+    )?;
+    match landed.not_synced {
+        Some(error) => Err(PrivateIo::NotSynced(error)),
+        None => Ok(()),
+    }
+}
+
+/// The result of a capped read of an existing file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CappedRead {
+    TooLarge,
+    /// On unix, `private` means that the effective user owns the file and that it
+    /// has no group or other permissions. Windows always reports `true` here.
+    Bytes {
+        bytes: Vec<u8>,
+        private: bool,
+    },
+}
+
+/// Read at most `cap` bytes from a regular file below the anchor, without following
+/// a link there. Return `None` for a missing file or folder.
+#[allow(
+    dead_code,
+    reason = "the response cache is the caller of this interface"
+)]
+pub(crate) fn read_capped(target: &WriteTarget, cap: u64) -> Result<Option<CappedRead>, PrivateIo> {
+    let below = Below::of(target).map_err(PrivateIo::Io)?;
+    imp::read_capped(&below, target.checked_anchor(), cap).map_err(PrivateIo::from)
+}
+
+fn read_opened_capped(
+    mut file: std::fs::File,
+    size: u64,
+    cap: u64,
+    private: bool,
+) -> std::io::Result<CappedRead> {
+    if size > cap {
+        return Ok(CappedRead::TooLarge);
+    }
+    let bytes = mds::read_at_most(&mut file, cap, size)?;
+    Ok(CappedRead::Bytes { bytes, private })
+}
+
+/// Check a folder below the anchor and give back its identity. Create it only when
+/// `create` is true. On Windows the folder takes the ACL of its parent.
+#[allow(
+    dead_code,
+    reason = "the response cache is the caller of this interface"
+)]
+pub(crate) fn private_folder(
+    target: &WriteTarget,
+    create: bool,
+) -> Result<Option<DirIdentity>, PrivateIo> {
+    let below = Below::of(target).map_err(PrivateIo::Io)?;
+    let parents = if create {
+        Parents::Create
+    } else {
+        Parents::Existing
+    };
+    imp::private_folder(&below, target.checked_anchor(), parents)
 }
 
 /// A write that landed: its file holds the new bytes. `dir` is the directory it went in —
@@ -1298,8 +1447,8 @@ mod unix {
     use rustix::io::Errno;
 
     use super::{
-        Below, Beside, Commit, DirIdentity, Durability, Failure, Inputs, Landed, Parents, Removal,
-        TEMP_PREFIX, TEMP_SUFFIX,
+        read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity, Durability,
+        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_SUFFIX,
     };
 
     /// How the walk opens a directory: for search alone (`O_PATH`) on Linux and Android, so
@@ -1367,6 +1516,22 @@ mod unix {
     /// The mode a directory a write creates asks for: `0777`, narrowed by the umask.
     const NEW_DIR: Mode = Mode::from_raw_mode(0o777);
 
+    impl Access {
+        fn file_mode(self) -> Mode {
+            match self {
+                Self::Shared => NEW_FILE,
+                Self::Private => OWNER_ONLY,
+            }
+        }
+
+        fn directory_mode(self) -> Mode {
+            match self {
+                Self::Shared => NEW_DIR,
+                Self::Private => Mode::from_raw_mode(0o700),
+            }
+        }
+    }
+
     /// How many temporary names a write tries before it gives up: each is random, so a
     /// clash is another writer's file or a leftover, and sixteen in a row is not chance.
     pub(super) const MAX_TEMP_ATTEMPTS: usize = 16;
@@ -1384,9 +1549,10 @@ mod unix {
         durability: Durability,
         parents: Parents,
         commit: Commit<'_>,
+        access: Access,
     ) -> Result<Landed, Failure> {
-        let dir = walk(below, anchor, parents)?;
-        replace(dir, below.name, content, durability, commit)
+        let dir = walk(below, anchor, parents, access)?;
+        replace(dir, below.name, content, durability, commit, access)
     }
 
     /// Whether anything has `name` in `dir`, looked at without following a symlink: only a
@@ -1406,6 +1572,7 @@ mod unix {
         below: &Below<'_>,
         anchor: Option<DirIdentity>,
         parents: Parents,
+        access: Access,
     ) -> Result<OwnedFd, Failure> {
         let mut dir = match anchor {
             Some(checked) => match open_anchor(&below.anchor, Parents::Existing) {
@@ -1418,7 +1585,7 @@ mod unix {
             None => open_anchor(&below.anchor, parents)?,
         };
         for (depth, name) in below.dirs.iter().enumerate() {
-            let next = open_below(dir.as_fd(), name, parents)
+            let next = open_below(dir.as_fd(), name, parents, access)
                 .map_err(|errno| below_failure(dir.as_fd(), name, depth, errno))?;
             dir = next;
         }
@@ -1476,7 +1643,7 @@ mod unix {
         anchor: Option<DirIdentity>,
         read: &[u8],
     ) -> Result<Held, Failure> {
-        let dir = walk(below, anchor, Parents::Existing)?;
+        let dir = walk(below, anchor, Parents::Existing, Access::Shared)?;
         let mut file = match open_to_read(dir.as_fd(), below.name) {
             Ok(file) => file,
             Err(Errno::LOOP) => return Err(Failure::LinkAtTarget),
@@ -1510,7 +1677,14 @@ mod unix {
         durability: Durability,
     ) -> Result<Landed, Failure> {
         let commit = Commit::Replace(Some(&held.stamp));
-        replace(held.dir, &held.name, content, durability, commit)
+        replace(
+            held.dir,
+            &held.name,
+            content,
+            durability,
+            commit,
+            Access::Shared,
+        )
     }
 
     /// Replace the file `held` was read from with `content` as [`replace_held`] does in the
@@ -1518,7 +1692,14 @@ mod unix {
     /// directory is given back for its caller to sync ([`sync_owed`]).
     pub(super) fn rename_held(held: Held, content: &[u8]) -> Result<Dir, Failure> {
         let commit = Commit::Replace(Some(&held.stamp));
-        put(held.dir, &held.name, content, Durability::Fsync, commit)
+        put(
+            held.dir,
+            &held.name,
+            content,
+            Durability::Fsync,
+            commit,
+            Access::Shared,
+        )
     }
 
     /// Sync `dir`, a directory a rewrite was renamed into by [`rename_held`]
@@ -1549,32 +1730,15 @@ mod unix {
         anchor: Option<DirIdentity>,
         proof: impl FnOnce(&mut File) -> std::io::Result<bool>,
     ) -> Result<Removal, Failure> {
-        let dir = match walk(below, anchor, Parents::Existing) {
+        let dir = match walk(below, anchor, Parents::Existing, Access::Shared) {
             Ok(dir) => dir,
             Err(Failure::Io(e)) if nothing_below(&e) => return Ok(Removal::Missing),
             Err(failure) => return Err(failure),
         };
         let name = below.name;
-        match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
-                FileType::RegularFile => {}
-                FileType::Symlink => return Err(Failure::LinkAtTarget),
-                _ => return Err(Failure::NotARegularFile),
-            },
-            // A name too long for the file system names no file: none can be there.
-            Err(Errno::NOENT | Errno::NAMETOOLONG) => return Ok(Removal::Missing),
-            Err(e) => return Err(Failure::Unreadable(e.into())),
-        }
-        let mut file = match open_to_read(dir.as_fd(), name) {
-            Ok(file) => file,
-            Err(Errno::LOOP) => return Err(Failure::LinkAtTarget),
-            Err(Errno::NOENT) => return Ok(Removal::Missing),
-            Err(e) => return Err(Failure::Unreadable(e.into())),
+        let Some((mut file, opened)) = open_regular(dir.as_fd(), name)? else {
+            return Ok(Removal::Missing);
         };
-        let opened = fs::fstat(&file).map_err(|e| Failure::Unreadable(e.into()))?;
-        if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
-            return Err(Failure::NotARegularFile);
-        }
         // Taken of the file opened before `proof` reads it, so an edit made while or after
         // it is read changes it too.
         let stamp = Stamp::of(&opened);
@@ -1595,6 +1759,85 @@ mod unix {
             Err(Errno::NOENT) => Ok(Removal::Missing),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Check the name before the open. Check the type again on the open file.
+    fn open_regular(
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+    ) -> Result<Option<(File, fs::Stat)>, Failure> {
+        match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Symlink => return Err(Failure::LinkAtTarget),
+                _ => return Err(Failure::NotARegularFile),
+            },
+            // A name too long for the file system names no file: none can be there.
+            Err(Errno::NOENT | Errno::NAMETOOLONG) => return Ok(None),
+            Err(e) => return Err(Failure::Unreadable(e.into())),
+        }
+        let file = match open_to_read(dir, name) {
+            Ok(file) => file,
+            Err(Errno::LOOP) => return Err(Failure::LinkAtTarget),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(Failure::Unreadable(e.into())),
+        };
+        let opened = fs::fstat(&file).map_err(|e| Failure::Unreadable(e.into()))?;
+        if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+            return Err(Failure::NotARegularFile);
+        }
+        Ok(Some((file, opened)))
+    }
+
+    pub(super) fn read_capped(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        cap: u64,
+    ) -> Result<Option<CappedRead>, Failure> {
+        let dir = match walk(below, anchor, Parents::Existing, Access::Private) {
+            Ok(dir) => dir,
+            Err(Failure::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(failure) => return Err(failure),
+        };
+        let Some((file, stat)) = open_regular(dir.as_fd(), below.name)? else {
+            return Ok(None);
+        };
+        let size = u64::try_from(stat.st_size)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        let private = owner_only(stat.st_uid, stat.st_mode & 0o077 != 0);
+        Ok(Some(read_opened_capped(file, size, cap, private)?))
+    }
+
+    pub(super) fn private_folder(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        parents: Parents,
+    ) -> Result<Option<DirIdentity>, PrivateIo> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let open_folder = || {
+            let dir = walk(below, anchor, parents, Access::Private)?;
+            open_below(dir.as_fd(), below.name, parents, Access::Private)
+                .map_err(|e| below_failure(dir.as_fd(), below.name, below.dirs.len(), e))
+        };
+        let folder = match open_folder() {
+            Ok(dir) => dir,
+            Err(Failure::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && parents == Parents::Existing =>
+            {
+                return Ok(None)
+            }
+            Err(failure) => return Err(failure.into()),
+        };
+        let meta = File::from(folder).metadata().map_err(PrivateIo::Io)?;
+        if !owner_only(meta.uid(), meta.mode() & 0o077 != 0) {
+            return Err(PrivateIo::FolderNotPrivate);
+        }
+        Ok(Some(DirIdentity::of_metadata(&meta)))
+    }
+
+    fn owner_only(uid: u32, group_or_other: bool) -> bool {
+        uid == rustix::process::geteuid().as_raw() && !group_or_other
     }
 
     /// Whether `e`, from the walk to a file to be removed or read again, says a directory
@@ -1685,7 +1928,12 @@ mod unix {
 
     /// Open the directory `name` in `dir` without following a symlink, creating it first
     /// when it is missing and `parents` says so.
-    fn open_below(dir: BorrowedFd<'_>, name: &OsStr, parents: Parents) -> Result<OwnedFd, Errno> {
+    fn open_below(
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        parents: Parents,
+        access: Access,
+    ) -> Result<OwnedFd, Errno> {
         let open = || {
             search_or_read(BELOW, SEARCH, |flags| {
                 fs::openat(dir, name, flags, Mode::empty())
@@ -1693,7 +1941,7 @@ mod unix {
         };
         match open() {
             Err(Errno::NOENT) if parents == Parents::Create => {
-                match fs::mkdirat(dir, name, NEW_DIR) {
+                match fs::mkdirat(dir, name, access.directory_mode()) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(e) => return Err(e),
                 }
@@ -1729,8 +1977,9 @@ mod unix {
         content: &[u8],
         durability: Durability,
         commit: Commit<'_>,
+        access: Access,
     ) -> Result<Landed, Failure> {
-        let dir = put(dir, name, content, durability, commit)?;
+        let dir = put(dir, name, content, durability, commit, access)?;
         let not_synced = match durability {
             Durability::Fsync => sync_directory(dir.as_fd()).err(),
             Durability::RenameOnly => None,
@@ -1746,6 +1995,7 @@ mod unix {
         content: &[u8],
         durability: Durability,
         commit: Commit<'_>,
+        access: Access,
     ) -> Result<OwnedFd, Failure> {
         // The target is looked at, never opened: a FIFO would block the open.
         let replaced = match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -1762,9 +2012,9 @@ mod unix {
             Err(Errno::NOENT) => None,
             Err(e) => return Err(e.into()),
         };
-        let (mut temp, file) = match &replaced {
-            Some(replaced) => create_replacement(dir.as_fd(), replaced)?,
-            None => create_temp(dir.as_fd(), NEW_FILE, temp_names())?,
+        let (mut temp, file) = match (&replaced, access) {
+            (Some(replaced), Access::Shared) => create_replacement(dir.as_fd(), replaced)?,
+            _ => create_temp(dir.as_fd(), access.file_mode(), temp_names())?,
         };
         fill(file, content, durability)?;
         match commit {
@@ -1779,7 +2029,7 @@ mod unix {
                 // A file that appears while the run pauses here is met by the commit
                 // itself, not by the look above.
                 super::pause_before_replace();
-                commit_new(temp, name, content, durability, &NO_CLOBBER)?;
+                commit_new(temp, name, content, durability, access, &NO_CLOBBER)?;
             }
         }
         Ok(dir)
@@ -1969,6 +2219,7 @@ mod unix {
         name: &OsStr,
         content: &[u8],
         durability: Durability,
+        access: Access,
         steps: &NewSteps<'_>,
     ) -> Result<(), Failure> {
         let dir = temp.dir;
@@ -1980,7 +2231,7 @@ mod unix {
             Err(errno) if no_such_rename(errno) => match (steps.link)(dir, &temp.name, name) {
                 Ok(()) => Ok(()),
                 Err(errno) if no_hard_links(errno) => {
-                    write_in_place(dir, name, content, durability, steps.fill)
+                    write_in_place(dir, name, content, durability, access, steps.fill)
                 }
                 Err(errno) => Err(refused_if_there(errno)),
             },
@@ -2035,9 +2286,12 @@ mod unix {
         name: &OsStr,
         content: &[u8],
         durability: Durability,
+        access: Access,
         fill: Fill<'_>,
     ) -> Result<(), Failure> {
-        let file = File::from(fs::openat(dir, name, IN_PLACE, NEW_FILE).map_err(refused_if_there)?);
+        let file = File::from(
+            fs::openat(dir, name, IN_PLACE, access.file_mode()).map_err(refused_if_there)?,
+        );
         // Which file the write created, taken before it is written: a look that fails
         // leaves nothing to tell it by, and a failed write then leaves the file.
         let created = fs::fstat(&file).ok();
@@ -2200,8 +2454,8 @@ mod windows {
     use std::time::SystemTime;
 
     use super::{
-        Below, Beside, Commit, DirIdentity, Durability, Failure, Inputs, Landed, Parents, Removal,
-        TEMP_PREFIX, TEMP_SUFFIX,
+        read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity, Durability,
+        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_SUFFIX,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2221,6 +2475,7 @@ mod windows {
         durability: Durability,
         parents: Parents,
         commit: Commit<'_>,
+        _access: Access,
     ) -> Result<Landed, Failure> {
         let dir = walk(below, anchor, parents)?;
         let target = dir.join(below.name);
@@ -2245,6 +2500,58 @@ mod windows {
         match std::fs::symlink_metadata(dir.join(name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Beside::Nothing,
             _ => Beside::Something,
+        }
+    }
+
+    pub(super) fn read_capped(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        cap: u64,
+    ) -> Result<Option<CappedRead>, Failure> {
+        use std::io::ErrorKind::NotFound;
+
+        let dir = match walk(below, anchor, Parents::Existing) {
+            Ok(dir) => dir,
+            Err(Failure::Io(e)) if e.kind() == NotFound => return Ok(None),
+            Err(failure) => return Err(failure),
+        };
+        let target = dir.join(below.name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(Failure::LinkAtTarget),
+            Ok(meta) if !meta.is_file() => return Err(Failure::NotARegularFile),
+            Ok(_) => {}
+            Err(e) if e.kind() == NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let file = match std::fs::File::open(&target) {
+            Ok(file) => file,
+            Err(e) if e.kind() == NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Failure::NotARegularFile);
+        }
+        Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
+    }
+
+    pub(super) fn private_folder(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        parents: Parents,
+    ) -> Result<Option<DirIdentity>, PrivateIo> {
+        let check_folder = || {
+            let dir = walk(below, anchor, parents)?;
+            directory_below(&dir.join(below.name), parents)?.ok_or(Failure::LinkAtTarget)
+        };
+        match check_folder() {
+            Ok(meta) => Ok(Some(DirIdentity::of_metadata(&meta))),
+            Err(Failure::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && parents == Parents::Existing =>
+            {
+                Ok(None)
+            }
+            Err(failure) => Err(failure.into()),
         }
     }
 
@@ -2599,17 +2906,16 @@ mod windows {
         let mut dir = below.anchor.clone();
         for (depth, name) in below.dirs.iter().enumerate() {
             dir.push(name);
-            if !directory_below(&dir, parents)? {
+            if directory_below(&dir, parents)?.is_none() {
                 return Err(Failure::LinkBelowAnchor { depth });
             }
         }
         Ok(dir)
     }
 
-    /// Whether `dir`, a directory below the anchor, is one that is not a symlink or a
-    /// junction — creating it first when it is missing and `parents` says so. `false`
-    /// when it is a link; an error when it is something else or cannot be looked at.
-    fn directory_below(dir: &Path, parents: Parents) -> std::io::Result<bool> {
+    /// Look at a directory below the anchor. Create it if `parents` permits it.
+    /// Return `None` for a symlink or junction, and an error for other files.
+    fn directory_below(dir: &Path, parents: Parents) -> std::io::Result<Option<std::fs::Metadata>> {
         let meta = match std::fs::symlink_metadata(dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && parents == Parents::Create => {
                 match std::fs::create_dir(dir) {
@@ -2620,12 +2926,12 @@ mod windows {
             looked => looked?,
         };
         if meta.file_type().is_symlink() {
-            return Ok(false);
+            return Ok(None);
         }
         if !meta.is_dir() {
             return Err(std::io::ErrorKind::NotADirectory.into());
         }
-        Ok(true)
+        Ok(Some(meta))
     }
 }
 
@@ -2753,6 +3059,202 @@ mod tests {
             durability,
             Parents::Existing,
         )
+    }
+
+    fn private_target(anchor: &Path, name: &str) -> WriteTarget {
+        WriteTarget::below(anchor, anchor, Path::new(name))
+    }
+
+    #[test]
+    fn private_writes_keep_the_key_and_replace_only_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = private_target(dir.path(), "key");
+        let entry = private_target(dir.path(), "nested/entry");
+        let bytes = [255, 0, 42];
+        create_new_private(&key, &bytes).unwrap();
+        assert!(matches!(
+            create_new_private(&key, b"other"),
+            Err(PrivateIo::Exists)
+        ));
+        assert_eq!(std::fs::read(&key.path).unwrap(), bytes);
+
+        write_private(&entry, &bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let parent = entry.path.parent().unwrap();
+            assert_eq!(
+                std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            std::fs::set_permissions(&entry.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private(&entry, b"other").unwrap();
+        assert_eq!(std::fs::read(&entry.path).unwrap(), b"other");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&key.path, &entry.path] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_sync_error_keeps_the_new_key_and_does_not_affect_entry_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = private_target(dir.path(), "key");
+        let entry = private_target(dir.path(), "entry");
+        let _sync_failure = sync_probe::failing_with(libc::EIO);
+        assert!(
+            matches!(create_new_private(&key, b"key"), Err(PrivateIo::NotSynced(e)) if e.raw_os_error() == Some(libc::EIO))
+        );
+        assert_eq!(std::fs::read(&key.path).unwrap(), b"key");
+        write_private(&entry, b"entry").unwrap();
+        assert_eq!(std::fs::read(&entry.path).unwrap(), b"entry");
+    }
+
+    #[test]
+    fn a_capped_read_accepts_a_file_at_the_cap_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = private_target(dir.path(), "nested/entry");
+        assert!(read_capped(&target, 3).unwrap().is_none());
+        private_folder(&private_target(dir.path(), "nested"), true)
+            .unwrap()
+            .unwrap();
+        assert!(read_capped(&target, 3).unwrap().is_none());
+        write_private(&target, b"abc").unwrap();
+        assert_eq!(
+            read_capped(&target, 3).unwrap(),
+            Some(CappedRead::Bytes {
+                bytes: b"abc".to_vec(),
+                private: true,
+            })
+        );
+        assert_eq!(read_capped(&target, 2).unwrap(), Some(CappedRead::TooLarge));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                read_capped(&target, 3).unwrap(),
+                Some(CappedRead::Bytes {
+                    bytes: b"abc".to_vec(),
+                    private: false,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_capped_read_refuses_directories_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = private_target(dir.path(), "entry");
+        write_private(&target, b"abc").unwrap();
+        assert!(matches!(
+            read_capped(&target, 3),
+            Ok(Some(CappedRead::Bytes { .. }))
+        ));
+        let folder = private_target(dir.path(), "folder");
+        std::fs::create_dir(&folder.path).unwrap();
+        assert!(matches!(read_capped(&folder, 3), Err(PrivateIo::NotAFile)));
+        let link = private_target(dir.path(), "link");
+        if make_symlink(&target.path, &link.path) {
+            assert!(matches!(read_capped(&link, 3), Err(PrivateIo::Link)));
+            assert!(matches!(
+                write_private(&link, b"other"),
+                Err(PrivateIo::Link)
+            ));
+            assert_eq!(std::fs::read(&target.path).unwrap(), b"abc");
+        }
+    }
+
+    #[test]
+    fn a_private_folder_is_created_only_on_request_and_refuses_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let target = private_target(&base, "cache");
+        assert!(private_folder(&target, false).unwrap().is_none());
+        assert!(!base.exists());
+        let identity = private_folder(&target, true).unwrap().unwrap();
+        assert_eq!(DirIdentity::of(&target.path), Some(identity));
+        assert_eq!(private_folder(&target, false).unwrap(), Some(identity));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let control = dir.path().join("control");
+            std::fs::create_dir(&control).unwrap();
+            assert_eq!(
+                std::fs::metadata(&base).unwrap().permissions(),
+                std::fs::metadata(control).unwrap().permissions()
+            );
+            assert_eq!(
+                std::fs::metadata(&target.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        let link = private_target(&base, "link");
+        if make_symlink(&target.path, &link.path) {
+            assert!(matches!(private_folder(&link, true), Err(PrivateIo::Link)));
+            let below = private_target(&base, "link/entry");
+            assert!(matches!(read_capped(&below, 3), Err(PrivateIo::Link)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_folder_refuses_permissions_for_other_users() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = private_target(dir.path(), "folder");
+        private_folder(&target, true).unwrap().unwrap();
+        std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            private_folder(&target, true),
+            Err(PrivateIo::FolderNotPrivate)
+        ));
+        std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_folder(&target, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn private_operations_refuse_a_missing_checked_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("anchor");
+        std::fs::create_dir(&anchor).unwrap();
+        let checked = DirIdentity::of(&anchor).unwrap();
+        let target = private_target(&anchor, "entry").below_checked_anchor(&anchor, 0, checked);
+        write_private(&target, b"original").unwrap();
+        assert!(matches!(
+            read_capped(&target, 8),
+            Ok(Some(CappedRead::Bytes { .. }))
+        ));
+
+        let moved = dir.path().join("moved");
+        std::fs::rename(&anchor, &moved).unwrap();
+        assert!(matches!(
+            read_capped(&target, 8),
+            Err(PrivateIo::AnchorMoved)
+        ));
+        assert!(matches!(
+            write_private(&target, b"other"),
+            Err(PrivateIo::AnchorMoved)
+        ));
+        assert!(matches!(
+            private_folder(&target, true),
+            Err(PrivateIo::AnchorMoved)
+        ));
+        assert!(!target.path.exists());
+        assert_eq!(std::fs::read(moved.join("entry")).unwrap(), b"original");
     }
 
     /// Names of leftover `.mds-tmp-*` entries directly inside `dir`.
@@ -4774,6 +5276,7 @@ mod tests {
                 OsStr::new("a.mds"),
                 b"new",
                 Durability::RenameOnly,
+                Access::Shared,
                 &steps,
             )
             .map_err(|failure| match failure {
@@ -4867,6 +5370,60 @@ mod tests {
     /// whole, leaves the file.
     #[cfg(unix)]
     #[test]
+    fn a_private_in_place_write_gives_no_permissions_to_other_users() {
+        use std::ffi::OsString;
+        use std::os::fd::{AsFd as _, BorrowedFd};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
+
+        use super::unix::{commit_new, create_temp, NewSteps, NO_CLOBBER};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fd = rustix::fs::open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        let no_rename = |_: BorrowedFd<'_>, _: &OsStr, _: &OsStr| Err(Errno::INVAL);
+        let no_link = |_: BorrowedFd<'_>, _: &OsStr, _: &OsStr| Err(Errno::PERM);
+        let steps = NewSteps {
+            rename: &no_rename,
+            link: &no_link,
+            fill: NO_CLOBBER.fill,
+        };
+        let write = |name: &str, access: Access| {
+            let (temp, file) = create_temp(
+                fd.as_fd(),
+                Mode::from_raw_mode(0o600),
+                [OsString::from("temp")],
+            )
+            .unwrap();
+            drop(file);
+            commit_new(
+                temp,
+                OsStr::new(name),
+                b"record",
+                Durability::RenameOnly,
+                access,
+                &steps,
+            )
+            .unwrap();
+            let path = dir.path().join(name);
+            assert_eq!(std::fs::read(&path).unwrap(), b"record");
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        let control = dir.path().join("control");
+        std::fs::write(&control, b"record").unwrap();
+        let shared_mode = std::fs::metadata(control).unwrap().permissions().mode() & 0o777;
+        assert_eq!(write("shared", Access::Shared), shared_mode);
+        assert_eq!(write("private", Access::Private), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_new_file_written_in_place_that_fails_part_way_is_removed_again() {
         use std::ffi::OsString;
         use std::fs::File;
@@ -4901,6 +5458,7 @@ mod tests {
                 OsStr::new("a.mds"),
                 CONTENT,
                 Durability::RenameOnly,
+                Access::Shared,
                 &steps,
             )
             .map_err(|failure| match failure {

@@ -39,9 +39,10 @@ miette = { workspace = true, features = ["fancy"] }
 notify = { workspace = true }
 ctrlc = { workspace = true }
 similar = { workspace = true }
+ring = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 
 # The Windows arm of the write primitive makes its temporary file with tempfile (#160);
 # the unix arm uses rustix and needs none.
