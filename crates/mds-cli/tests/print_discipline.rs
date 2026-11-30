@@ -1068,6 +1068,9 @@ fn cli_print_sites_sanitize_every_interpolated_value() {
             .iter()
             .find(|(name, _)| name == file)
             .map(|(_, n)| *n);
+        if *file == "cache.rs" {
+            assert_eq!(found, Some(*floor), "response cache print site count");
+        }
         assert!(
             found.is_some_and(|n| n >= *floor),
             "non-vacuity: expected at least {floor} print sites in {file}, found {found:?}. \

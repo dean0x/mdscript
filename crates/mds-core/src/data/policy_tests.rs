@@ -223,6 +223,22 @@ fn store_check_finds_a_secret_value_in_raw_bytes() {
     );
 }
 
+#[test]
+fn the_host_and_core_find_a_value_at_the_end_of_a_full_body() {
+    const VALUE: &str = "planted-secret-value";
+    let net = policy(&["api.example"])
+        .with_secret(secret("token", "https://api.example/"))
+        .unwrap();
+    let mut body = "x".repeat(crate::limits::MAX_RESPONSE_BYTES as usize);
+    assert!(!net.holds_secret_value(body.as_bytes()));
+    assert_eq!(net.secret_name_in(&body), None);
+
+    body.replace_range(body.len() - VALUE.len().., VALUE);
+    assert_eq!(body.len(), crate::limits::MAX_RESPONSE_BYTES as usize);
+    assert!(net.holds_secret_value(body.as_bytes()));
+    assert_eq!(net.secret_name_in(&body), Some("token"));
+}
+
 /// A secret binds only to its declared name and its exact origin.
 #[test]
 fn secrets_bind_to_their_name_and_origin_only() {
