@@ -397,6 +397,38 @@ describe('createMdsTransformer — the build mode', () => {
     assert.equal(sessions(), 1, 'control: a network option makes one session');
   });
 
+  test('a repeated build with a null network option makes no session; control: a network option makes one', async () => {
+    const { mds, sessions } = sessionMds();
+    await createMdsTransformer(mds, { network: null }, 'repeated').transform('/a.mds');
+    assert.equal(sessions(), 0, 'a null network option makes no session');
+    assert.deepEqual(mds.compileFileCalls[0].options, { network: null }, 'the null network option goes to compileFile as given');
+
+    const control = sessionMds();
+    await createMdsTransformer(control.mds, { network: { allow: ['http://127.0.0.1:9'] } }, 'repeated').transform('/a.mds');
+    assert.equal(control.sessions(), 1, 'control: a network option makes one session');
+  });
+
+  test('a repeated build with a null network option compiles on real @mdscript/mds; control: a network option makes one session', async () => {
+    const real = await import('../../mds/dist/node.js');
+    let made = 0;
+    const counted = { ...real, createNetSession() { made += 1; return real.createNetSession(); } };
+    const dir = mkdtempSync(join(tmpdir(), 'mds-null-network-'));
+    try {
+      const file = join(dir, 'a.mds');
+      writeFileSync(file, 'Hello null network\n');
+
+      const result = await createMdsTransformer(counted, { network: null }, 'repeated').transform(file);
+      assert.equal(made, 0, 'a null network option makes no session');
+      assert.ok(result.code.includes('Hello null network'), 'the compile has the template text');
+
+      const control = await createMdsTransformer(counted, { network: { allow: ['http://127.0.0.1:9'] } }, 'repeated').transform(file);
+      assert.equal(made, 1, 'control: a network option makes one session');
+      assert.ok(control.code.includes('Hello null network'), 'control: the compile has the template text');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a mode other than once counts as a repeated build', async () => {
     const network = { allow: ['http://127.0.0.1:9'] };
     for (const mode of [undefined, null, 'watch', 'ONCE']) {

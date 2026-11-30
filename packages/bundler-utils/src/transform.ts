@@ -101,9 +101,10 @@ function newSession(mds: MdsApi): unknown {
  *   {@link MdsApi.compileFile} call.
  * @param mode - The {@link BuildMode} of the bundler build, `'repeated'` when absent.
  *   Only `'once'` is a one-time build: each other value counts as `'repeated'`. In a
- *   repeated build with a `network` option, the transformer makes one network session at
- *   its first transform and gives it to each compile, so the compiles are marked as a
- *   repeated build and share one record of their effect requests. With no
+ *   repeated build with a `network` option (not `undefined` or `null`), the transformer
+ *   makes one network session at its first transform and gives it to each compile, so
+ *   the compiles are marked as a repeated build and share one record of their effect
+ *   requests. With no
  *   {@link MdsApi.createNetSession}, such a transform fails before the compile. The
  *   `network` value is not read or changed.
  * @returns An object with two methods:
@@ -122,7 +123,8 @@ export function createMdsTransformer(
   // Fail closed: only a proven one-time build has no session.
   const repeated = mode !== 'once';
   // The one network session of the transformer: made at the first transform with a
-  // network option, and given to each compile after it.
+  // network option, and given to each compile after it. A `null` network option is no
+  // network option: `compileFile` refuses a session with it.
   let session: unknown;
 
   return {
@@ -130,7 +132,7 @@ export function createMdsTransformer(
 
     async transform(id: string): Promise<TransformResult> {
       await initLazy.get();
-      if (repeated && options?.network !== undefined) session ??= newSession(mds);
+      if (repeated && options?.network != null) session ??= newSession(mds);
       // id is trusted — sourced from the bundler's module resolution pipeline.
       // Callers (vite-plugin, rollup-plugin, webpack-loader) are responsible for
       // stripping query/hash before calling transform().
