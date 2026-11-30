@@ -8,14 +8,14 @@ use super::admit::{admit_output, EntryPaths};
 use super::config::{compile_inputs, load_config, run_reads, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
 use super::net::{compile_source_text, NetFlags, NetRun};
-use super::out_paths::{resolve_output_path_for_kind, warn_output_extension_mismatch, OutputKind};
+use super::out_paths::{resolve_output_path_for_kind, warn_output_extension_mismatch};
 use super::source_map::{
     apply_source_map_file_label, compute_source_map_base, embed_map_in_content, file_name_of,
     map_path_for, verify_then_delete_map, write_sidecar_map, write_stdout_ladder,
 };
 use super::stdio::{read_stdin, write_output};
 use super::vars::RuntimeVars;
-use super::{compile_to_content, serialize_output};
+use super::{compile_to_content, compiled_content};
 use crate::output::WriteTarget;
 use crate::write::Inputs;
 
@@ -60,21 +60,15 @@ pub(super) fn run_build_stdin(input: PathBuf, vars: RuntimeVars, run: &BuildRun)
     let source = read_stdin()?;
     // AD-211-1 / AD-211-5: same stdin relabel as `compile_to_content`; `None` is the
     // working directory, shown as "." (see `read_stdin`).
-    let compiled = compile_source_text(&source, vars.vars, opts, net.as_ref());
+    let compiled = compile_source_text(&source, vars.vars, opts, net.as_ref())
+        .map_err(|e| crate::output::relabel_stdin_error(&e, &source))
+        .and_then(|result| compiled_content(result, quiet));
+    NetRun::finish_cache_compile(net.as_ref(), compiled.is_ok());
     NetRun::print_cache_notes(net.as_ref(), quiet);
-    let result = compiled.map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
-    if !quiet {
-        for w in &result.warnings {
-            crate::output::eprint_warning(w);
-        }
-    }
-
-    let source_map = result.source_map;
-    let kind = OutputKind::from(&result.output);
-    let content = serialize_output(result.output)?;
+    let compiled = compiled?;
     let inputs = compile_inputs(
         None,
-        &result.dependencies,
+        &compiled.dependencies,
         &run_reads(vars.vars_file.as_deref(), None),
     )
     .with_files(NetRun::take_cache_reads(net.as_ref())?);
@@ -86,14 +80,14 @@ pub(super) fn run_build_stdin(input: PathBuf, vars: RuntimeVars, run: &BuildRun)
         output,
         out_dir,
         &None,
-        kind,
+        compiled.kind,
     )?;
-    warn_output_extension_mismatch(output, kind, quiet);
+    warn_output_extension_mismatch(output, compiled.kind, quiet);
     finish_stdin_output(
         run,
         flags.use_source_map,
-        source_map,
-        content,
+        compiled.source_map,
+        compiled.content,
         output_path,
         inputs,
     )
@@ -166,6 +160,7 @@ pub(super) fn run_build_file(input: PathBuf, vars: RuntimeVars, run: &BuildRun) 
 
     let net = NetRun::from_flags(net, config.as_ref(), false)?;
     let compiled = compile_to_content(&input, vars.vars, quiet, opts, net.as_ref());
+    NetRun::finish_cache_compile(net.as_ref(), compiled.is_ok());
     NetRun::print_cache_notes(net.as_ref(), quiet);
     let compiled = compiled?;
     let inputs = compile_inputs(

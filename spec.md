@@ -1522,12 +1522,13 @@ no connection. The error is `mds::io`, exit 2:
 `--refresh` skips entries from before this build run. The run can store new responses
 and use them in later compiles of the same run.
 
-**Stores.** The driver can store a response only after the compile that sent its request
-succeeds. A later successful compile does not store a failed compile's responses. A hit
-is not stored again. The response must be a `2xx` answer for a request with an active
-cache rule. The driver does not store it if any `Cache-Control` header has a `no-store`
-directive, in any letter case or among other directives. It also does not store a body or
-a retained header that contains the exact value of a host secret.
+**Stores.** At a successful compiler step (`Done`), the driver gives eligible responses
+to the CLI. The CLI holds them in memory until the compile call returns. It writes
+them only if that call succeeds. If the call returns an error or panics, the CLI discards
+them. A hit does not cause a write. The response must be a `2xx` answer for a request
+with an active cache rule. The driver omits responses if any `Cache-Control` header has a
+`no-store` directive, in any letter case or among other directives. It also omits a
+response if its body or a retained header contains the exact value of a host secret.
 
 The file stores the format tag and version, request ID, fetch time, status, response
 headers that the envelope permits, body and MAC. It omits `Set-Cookie` and `Set-Cookie2`.
@@ -1537,9 +1538,12 @@ lowercase hex HMAC of the request ID. The private write rules are in §7.2.
 **Store limit.** At the first eligible store, the run measures the folder once. The
 budget is 4,096 entries and 1 GiB of entry bytes. The scan counts regular files with
 64 lowercase hex digits as names. A scan that reaches 4,160 names counts as full.
-The run charges each successful store against this budget, even a replacement. If a
-store would exceed either limit, the run stops all further stores. A full cache gives
-one notice. A store failure gives one warning per run and does not fail the build.
+A compile holds entries only up to the unused part of this budget. If the next entry
+would exceed either limit, the compile stops its store attempts. The run charges each
+successful write against the budget, even a replacement. If the refused entry would
+still exceed either limit after the writes, the run stops all further stores. A full
+cache gives one notice. A store failure gives one warning per run and does not fail the
+build.
 `--quiet` suppresses both. The cache does not evict entries. Stale entries stay on disk
 until removed. Use `mds cache clear` (§7.11) to remove recognized entries.
 

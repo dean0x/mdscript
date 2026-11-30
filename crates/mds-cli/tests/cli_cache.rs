@@ -365,7 +365,13 @@ fn offline_misses_when_missing_or_stale_and_hits_when_fresh() {
     let p = Project::new(&server);
     assert_fails(&p.fetch(&["--offline"]), "mds::io", OFFLINE);
     assert_rendered(&p.fetch(&[]), "seed");
+    let path = one_entry(&p.user());
+    let seeded = fs::read(&path).unwrap();
     assert_rendered(&p.fetch(&["--offline"]), "fresh");
+    assert!(
+        fs::read(&path).unwrap() == seeded,
+        "a hit does not rewrite the entry"
+    );
     let url = http_url(&server, "/u");
     std::thread::sleep(Duration::from_secs(1));
     p.set(&module(&url, ", cache: 1s", "u.n"));

@@ -261,8 +261,9 @@ mds build page.mds --allow-net api.example --cache --offline
 mds cache clear
 ```
 
-The first build can store a response. The offline build sends nothing and exits 2 if a
-required request has no fresh entry. The same origin grants apply in both builds.
+The first build can store a response after the compile succeeds. The offline build sends
+nothing and exits 2 if a required request has no fresh entry. The same origin grants apply
+in both builds.
 Use `--refresh` instead of `--offline` to skip entries from earlier runs. Only `mds build`
 uses the response cache. `mds watch`, `mds check`, `mds lint` and `mds fmt` do not accept
 cache flags.

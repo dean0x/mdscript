@@ -134,10 +134,10 @@ input. The compiler enforces several defense-in-depth controls:
     exact bytes only, so a server that returns the value in a changed form (for example
     base64 or percent encoding) is not detected.
   - The disk response cache is off by default. With `mds build --cache`, eligible response
-    bodies and headers go to disk. The store omits cookie headers that the envelope excludes
-    and skips responses whose retained bytes contain an exact host secret value. Treat the
-    folder as response data. If you commit a project cache folder, every reader of the
-    repository can read its contents.
+    bodies and headers go to disk only after their compile succeeds. The store omits cookie
+    headers that the envelope excludes. It skips responses whose retained bytes contain an
+    exact host secret value. Treat the folder as response data. If you commit a project
+    cache folder, every reader of the repository can read its contents.
   - The 32-byte cache key stays in the per-user cache folder. `--cache-dir` selects only
     the folder for response entries. On Unix, the cache folders and key must belong to the
     effective user and give no access to other users. Windows files take the folder ACL.

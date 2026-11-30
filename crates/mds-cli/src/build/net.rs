@@ -94,25 +94,39 @@ impl NetRun {
         let (roots, owners) = read_roots(&flags.tls_roots)?;
         let fetcher = Fetcher::new(Arc::new(policy.clone()), &roots)
             .map_err(|reason| root_error(&flags.tls_roots, &owners, reason))?;
-        Self::new(policy, fetcher, flags).map(Some)
+        let cache = flags
+            .cache
+            .then(|| DiskCache::open(flags.cache_dir.as_deref(), flags.refresh))
+            .transpose()?;
+        Self::new(policy, fetcher, cache, flags.offline).map(Some)
     }
 
-    fn new(policy: NetworkPolicy, fetcher: Fetcher, flags: &NetFlags) -> Result<Self, MdsError> {
-        let driver = Driver::for_new_run(policy, fetcher).map_err(|reason| MdsError::Io {
+    fn new(
+        policy: NetworkPolicy,
+        fetcher: Fetcher,
+        cache: Option<DiskCache>,
+        offline: bool,
+    ) -> Result<Self, MdsError> {
+        let mut driver = Driver::for_new_run(policy, fetcher).map_err(|reason| MdsError::Io {
             message: format!("cannot start the network sender: {reason}"),
         })?;
-        let (driver, cache) = if flags.cache {
-            let cache = Arc::new(DiskCache::open(flags.cache_dir.as_deref(), flags.refresh)?);
-            (driver.with_store(cache.clone()), Some(cache))
-        } else {
-            (driver, None)
-        };
-        let driver = if flags.offline {
+        let cache = cache.map(Arc::new);
+        if let Some(cache) = &cache {
+            driver = driver.with_store(cache.clone());
+        }
+        let driver = if offline {
             driver.with_offline(offline_refusal())
         } else {
             driver
         };
         Ok(Self { driver, cache })
+    }
+
+    /// Write this compile's held entries only if the compile succeeds.
+    pub(super) fn finish_cache_compile(net: Option<&Self>, succeeded: bool) {
+        if let Some(cache) = net.and_then(|net| net.cache.as_deref()) {
+            cache.finish_compile(succeeded);
+        }
     }
 
     /// Take the cache paths for the output check at the end of each compile.
@@ -609,8 +623,7 @@ mod tests {
         let source = "---\ndata:\n  item: {url: 'https://api.test/item', headers: {Authorization: {secret: token, prefix: 'Bearer '}}}\n---\n{{item}}\n";
         let new_run = || {
             let fetcher = Fetcher::new(Arc::new(policy.clone()), &[]).unwrap();
-            NetRun::new(policy.clone(), fetcher, &NetFlags::default())
-                .expect("the CLI run must start")
+            NetRun::new(policy.clone(), fetcher, None, false).expect("the CLI run must start")
         };
         let request_id = |run: &NetRun| {
             let mut id = None;

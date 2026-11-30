@@ -423,6 +423,7 @@ fn run_build_directory(
                 compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net)
             }),
         );
+        NetRun::finish_cache_compile(net, matches!(&compiled, Ok(Ok(_))));
         let cache_reads = NetRun::take_cache_reads(net)?;
         match compiled {
             Ok(Ok(compiled)) => {

@@ -413,10 +413,9 @@ impl Usage {
         Ok(None)
     }
 
-    fn plus(&self, bytes: u64) -> Option<Self> {
-        let entries = self.entries.checked_add(1)?;
-        let bytes = self.bytes.checked_add(bytes)?;
-        (entries <= STORE_ENTRIES && bytes <= STORE_BYTES).then_some(Self { entries, bytes })
+    fn can_add(&self, entries: usize, bytes: u64) -> bool {
+        self.entries.saturating_add(entries) <= STORE_ENTRIES
+            && self.bytes.saturating_add(bytes) <= STORE_BYTES
     }
 }
 
@@ -429,10 +428,24 @@ enum StoreBudget {
     Unavailable,
 }
 
+struct HeldEntry {
+    id: RequestId,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct HeldEntries {
+    entries: Vec<HeldEntry>,
+    bytes: u64,
+    refused_bytes: Option<u64>,
+}
+
 #[derive(Default)]
 struct StoreState {
     /// Entry paths for the current compile's output check.
     reads: Vec<PathBuf>,
+    /// One compile holds at most the unused part of the run's 4096 entries and 1 GiB.
+    held: HeldEntries,
     budget: StoreBudget,
     failure: Option<PrivateIo>,
 }
@@ -529,7 +542,7 @@ impl DiskCache {
         Ok(fresh(rule, fetched, now, refresh_after).then_some(response))
     }
 
-    fn store_entry(&self, id: RequestId, rule: CacheRule, response: &Response) {
+    fn hold_entry(&self, id: RequestId, rule: CacheRule, response: &Response) {
         if !enabled(rule) {
             return;
         }
@@ -549,20 +562,51 @@ impl DiskCache {
         let StoreBudget::Measured(usage) = &state.budget else {
             return;
         };
+        if state.held.refused_bytes.is_some() {
+            return;
+        }
         let Some(bytes) = epoch_nanos(SystemTime::now().max(self.start))
             .and_then(|time| encode(&self.key, id, time, response))
         else {
             state.record_failure(PrivateIo::Io(io::ErrorKind::InvalidData.into()));
             return;
         };
-        let Some(next) = usage.plus(bytes.len() as u64) else {
-            state.budget = StoreBudget::Full;
+        let len = bytes.len() as u64;
+        let next_bytes = state.held.bytes + len;
+        if !usage.can_add(state.held.entries.len() + 1, next_bytes) {
+            state.held.refused_bytes = Some(len);
+            return;
+        }
+        state.held.entries.push(HeldEntry { id, bytes });
+        state.held.bytes = next_bytes;
+    }
+
+    /// Write or discard the entries of this compile, outside its panic boundary.
+    pub(super) fn finish_compile(&self, succeeded: bool) {
+        let Ok(mut state) = self.store.lock() else {
             return;
         };
-        let target = self.folder.target(entry_name(&self.key, id));
-        match write_private(&target, &bytes) {
-            Ok(()) => state.budget = StoreBudget::Measured(next),
-            Err(failure) => state.record_failure(failure),
+        let held = std::mem::take(&mut state.held);
+        if !succeeded {
+            return;
+        }
+        for HeldEntry { id, bytes } in held.entries {
+            let target = self.folder.target(entry_name(&self.key, id));
+            match write_private(&target, &bytes) {
+                Ok(()) => {
+                    if let StoreBudget::Measured(usage) = &mut state.budget {
+                        usage.entries += 1;
+                        usage.bytes += bytes.len() as u64;
+                    }
+                }
+                Err(failure) => state.record_failure(failure),
+            }
+        }
+        // A failed write does not use any of the run's budget.
+        if let (Some(len), StoreBudget::Measured(usage)) = (held.refused_bytes, &state.budget) {
+            if !usage.can_add(1, len) {
+                state.budget = StoreBudget::Full;
+            }
         }
     }
 
@@ -607,7 +651,7 @@ impl ResponseStore for DiskCache {
     }
 
     fn store(&self, request: &Request, response: &Response) {
-        self.store_entry(request.id(), request.cache(), response);
+        self.hold_entry(request.id(), request.cache(), response);
     }
 }
 
@@ -921,7 +965,8 @@ mod tests {
             )],
             vec![b'x'; MAX_RESPONSE_BYTES as usize],
         );
-        cache.store_entry(id, rule, &answer);
+        cache.hold_entry(id, rule, &answer);
+        cache.finish_compile(true);
         let Some(Response::Http { body, headers, .. }) = cache.lookup_entry(id, rule).unwrap()
         else {
             panic!("expected the full size entry to hit");
@@ -960,7 +1005,8 @@ mod tests {
         let cache = cache(dir.path());
         let id = request_id('a');
         let rule = CacheRule::Forever;
-        cache.store_entry(id, rule, &answer());
+        cache.hold_entry(id, rule, &answer());
+        cache.finish_compile(true);
         assert!(cache.lookup_entry(id, rule).unwrap().is_some());
         let path = dir.path().join(entry_name(&key(1), id));
         fs::remove_file(&path).unwrap();
@@ -977,6 +1023,50 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_compile_writes_no_cache_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(dir.path());
+        let caught = crate::output::catch_compile(
+            Path::new("fixture.mds"),
+            std::panic::AssertUnwindSafe(|| {
+                cache.hold_entry(request_id('a'), CacheRule::Forever, &answer());
+                Err::<(), _>(MdsError::Internal)
+            }),
+        );
+        assert!(matches!(caught, Ok(Err(MdsError::Internal))));
+        assert_only_later_compile_writes(dir.path(), &cache, matches!(caught, Ok(Ok(()))));
+    }
+
+    #[test]
+    fn a_panicked_compile_writes_no_cache_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(dir.path());
+        let caught: Result<Result<(), MdsError>, _> = crate::output::catch_compile(
+            Path::new("fixture.mds"),
+            std::panic::AssertUnwindSafe(|| {
+                cache.hold_entry(request_id('a'), CacheRule::Forever, &answer());
+                panic!("fixture compile panic");
+            }),
+        );
+        assert!(caught.is_err());
+        assert_only_later_compile_writes(dir.path(), &cache, matches!(caught, Ok(Ok(()))));
+    }
+
+    fn assert_only_later_compile_writes(dir: &Path, cache: &DiskCache, succeeded: bool) {
+        cache.finish_compile(succeeded);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        let id = request_id('b');
+        cache.hold_entry(id, CacheRule::Forever, &answer());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        cache.finish_compile(true);
+        let paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(paths, [dir.join(entry_name(&key(1), id))]);
+    }
+
+    #[test]
     fn a_store_cannot_go_past_either_limit_and_a_store_that_fits_is_made() {
         let id = request_id('a');
         let rule = CacheRule::Forever;
@@ -984,15 +1074,19 @@ mod tests {
         for (entries, used, fits) in [
             (STORE_ENTRIES, 0, false),
             (0, STORE_BYTES - bytes + 1, false),
-            (STORE_ENTRIES - 1, STORE_BYTES - bytes, true),
+            (STORE_ENTRIES - 1, 0, true),
+            (0, STORE_BYTES - bytes, true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let cache = cache(dir.path());
             cache.set_usage(entries, used);
-            cache.store_entry(id, rule, &answer());
+            let next = request_id('b');
+            cache.hold_entry(id, rule, &answer());
+            cache.hold_entry(next, rule, &answer());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            cache.finish_compile(true);
             assert_eq!(cache.lookup_entry(id, rule).unwrap().is_some(), fits);
-            assert_eq!(cache.full(), !fits);
-            cache.store_entry(request_id('b'), rule, &answer());
+            assert!(cache.lookup_entry(next, rule).unwrap().is_none());
             assert!(cache.full());
         }
     }
@@ -1003,10 +1097,19 @@ mod tests {
         let cache = cache(dir.path());
         let blocked = request_id('a');
         fs::create_dir(dir.path().join(entry_name(&key(1), blocked))).unwrap();
-        cache.store_entry(blocked, CacheRule::Forever, &answer());
-        assert!(cache.write_failed());
+        cache.set_usage(STORE_ENTRIES - 1, 0);
         let id = request_id('b');
-        cache.store_entry(id, CacheRule::Forever, &answer());
+        cache.hold_entry(blocked, CacheRule::Forever, &answer());
+        cache.hold_entry(id, CacheRule::Forever, &answer());
+        cache.finish_compile(true);
+        assert!(cache.write_failed());
+        assert!(!cache.full());
+        assert!(cache
+            .lookup_entry(id, CacheRule::Forever)
+            .unwrap()
+            .is_none());
+        cache.hold_entry(id, CacheRule::Forever, &answer());
+        cache.finish_compile(true);
         assert!(cache
             .lookup_entry(id, CacheRule::Forever)
             .unwrap()
