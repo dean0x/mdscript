@@ -24,7 +24,12 @@ export function reply(res, text = '{"n": 1}', status = 200) {
 
 /**
  * An HTTP listener on 127.0.0.1:0 that counts its connections and keeps the path and the
- * method of each request. `handle` answers each request; the request body is discarded.
+ * method of each request. `handle` answers each request after the end of its body; the
+ * request body is discarded.
+ *
+ * The listener reads the full body before the answer. An answer with `connection: close`
+ * closes the socket. If body bytes are still unread at that time, Windows resets the
+ * connection, and the client can lose the answer ("the connection failed", #547).
  */
 export async function listen(handle = (_req, res) => reply(res)) {
   const paths = [];
@@ -32,8 +37,8 @@ export async function listen(handle = (_req, res) => reply(res)) {
   const server = http.createServer((req, res) => {
     paths.push(req.url);
     methods.push(req.method);
+    req.on('end', () => handle(req, res));
     req.resume();
-    handle(req, res);
   });
   let connections = 0;
   const sockets = new Set();
