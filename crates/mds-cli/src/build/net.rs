@@ -115,6 +115,12 @@ impl NetRun {
         Ok(Self { driver, cache })
     }
 
+    /// Take the cache paths for the output check at the end of each compile.
+    pub(super) fn take_cache_reads(net: Option<&Self>) -> Result<Vec<PathBuf>, MdsError> {
+        net.and_then(|net| net.cache.as_ref())
+            .map_or_else(|| Ok(Vec::new()), |cache| cache.take_reads())
+    }
+
     pub(super) fn print_cache_notes(net: Option<&Self>, quiet: bool) {
         if let Some(cache) = net.and_then(|net| net.cache.as_deref()) {
             cache.print_notes(quiet);

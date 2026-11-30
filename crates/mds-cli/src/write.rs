@@ -415,6 +415,13 @@ impl Inputs {
         }
     }
 
+    /// Include the cache files this compile used in the same output check.
+    #[must_use]
+    pub(crate) fn with_files(mut self, files: Vec<PathBuf>) -> Self {
+        self.files.extend(files);
+        self
+    }
+
     /// These inputs and the file `find` finds from `from`. The search is made only by a
     /// write that meets a file at its target, and then at that moment, after the files
     /// named: where nothing is, nothing is replaced, so nothing needs to be found.

@@ -367,6 +367,7 @@ fn fresh(rule: CacheRule, fetched: u64, now: u64, refresh_after: Option<u64>) ->
 pub(crate) struct DiskCache {
     folder: CacheFolder,
     key: hmac::Key,
+    key_path: PathBuf,
     start: SystemTime,
     refresh: bool,
     store: Mutex<StoreState>,
@@ -426,6 +427,8 @@ enum StoreBudget {
 
 #[derive(Default)]
 struct StoreState {
+    /// Entry paths for the current compile's output check.
+    reads: Vec<PathBuf>,
     budget: StoreBudget,
     failure: Option<PrivateIo>,
 }
@@ -452,18 +455,33 @@ impl DiskCache {
                 identity: user.identity,
             },
         };
-        let key = load_key(&user.target("key"))?;
-        Ok(Self::new(folder, key, refresh, start))
+        let target = user.target("key");
+        let key = load_key(&target)?;
+        Ok(Self::new(folder, key, target.path, refresh, start))
     }
 
-    fn new(folder: CacheFolder, key: hmac::Key, refresh: bool, start: SystemTime) -> Self {
+    fn new(
+        folder: CacheFolder,
+        key: hmac::Key,
+        key_path: PathBuf,
+        refresh: bool,
+        start: SystemTime,
+    ) -> Self {
         Self {
             folder,
             key,
+            key_path,
             refresh,
             start,
             store: Mutex::new(StoreState::default()),
         }
+    }
+
+    pub(super) fn take_reads(&self) -> Result<Vec<PathBuf>, MdsError> {
+        let mut state = self.store.lock().map_err(|_| MdsError::Internal)?;
+        let mut reads = std::mem::take(&mut state.reads);
+        reads.push(self.key_path.clone());
+        Ok(reads)
     }
 
     fn lookup_entry(&self, id: RequestId, rule: CacheRule) -> Result<Option<Response>, MdsError> {
@@ -471,6 +489,13 @@ impl DiskCache {
             return Ok(None);
         }
         let target = self.folder.target(entry_name(&self.key, id));
+        {
+            let mut state = self.store.lock().map_err(|_| MdsError::Internal)?;
+            if state.reads.len() >= mds::MAX_REQUESTS_PER_COMPILE {
+                return Err(MdsError::Internal);
+            }
+            state.reads.push(target.path.clone());
+        }
         let read = read_capped(&target, ENTRY_CAP as u64 + 1).map_err(|failure| {
             refusal(format!(
                 "cannot read the response cache: {}",
@@ -676,7 +701,13 @@ mod tests {
     }
 
     fn cache(dir: &Path) -> DiskCache {
-        DiskCache::new(folder(dir), key(1), false, SystemTime::now())
+        DiskCache::new(
+            folder(dir),
+            key(1),
+            dir.join("key"),
+            false,
+            SystemTime::now(),
+        )
     }
 
     fn answer() -> Response {

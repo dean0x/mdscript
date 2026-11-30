@@ -76,7 +76,8 @@ pub(super) fn run_build_stdin(input: PathBuf, vars: RuntimeVars, run: &BuildRun)
         None,
         &result.dependencies,
         &run_reads(vars.vars_file.as_deref(), None),
-    );
+    )
+    .with_files(NetRun::take_cache_reads(net.as_ref())?);
 
     // Stdin: no project config; output path follows -o flag or defaults to stdout.
     // There is no entry file to refuse (#425), so the `-o` warning is printed now.
@@ -171,7 +172,8 @@ pub(super) fn run_build_file(input: PathBuf, vars: RuntimeVars, run: &BuildRun) 
         Some(&input),
         &compiled.dependencies,
         &run_reads(vars.vars_file.as_deref(), config.as_ref()),
-    );
+    )
+    .with_files(NetRun::take_cache_reads(net.as_ref())?);
     // `mds build` holds only the typed path: the output is resolved from it, and
     // `admit_output` canonicalizes both sides itself.
     let entry = EntryPaths::as_typed(&input);

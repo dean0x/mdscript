@@ -235,6 +235,7 @@ pub(super) fn write_file(
     setup: &DirectoryWalk,
     flags: &WriteFlags,
     empty_count: &mut usize,
+    cache_reads: Vec<PathBuf>,
 ) -> WriteOutcome {
     let WriteFlags {
         quiet,
@@ -243,7 +244,7 @@ pub(super) fn write_file(
     } = *flags;
     let output_base = &setup.output_base;
     let ext = compiled.kind.extension();
-    let inputs = source_inputs(file, &compiled.dependencies, &setup.reads);
+    let inputs = source_inputs(file, &compiled.dependencies, &setup.reads).with_files(cache_reads);
     let target = output_path_for(file, RootPaths::as_typed(dir), output_base, ext);
 
     if let Some(ref mut sm) = compiled.source_map {

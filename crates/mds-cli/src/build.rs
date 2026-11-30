@@ -423,9 +423,18 @@ fn run_build_directory(
                 compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net)
             }),
         );
+        let cache_reads = NetRun::take_cache_reads(net)?;
         match compiled {
             Ok(Ok(compiled)) => {
-                match write_file(compiled, file, dir, &setup, &flags, &mut empty_count) {
+                match write_file(
+                    compiled,
+                    file,
+                    dir,
+                    &setup,
+                    &flags,
+                    &mut empty_count,
+                    cache_reads,
+                ) {
                     WriteOutcome::Built => ok_count += 1,
                     WriteOutcome::Failed => fail_count += 1,
                 }

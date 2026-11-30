@@ -179,6 +179,45 @@ fn a_project_entry_replacement_and_the_user_key_have_private_modes() {
 }
 
 #[test]
+fn cache_build_outputs_keep_the_key_and_the_entry() {
+    let server = Server::ok();
+    let p = Project::new(&server);
+    let flags = ["--cache-dir", "entries"];
+    assert_rendered(&p.fetch(&flags), "seed");
+    let output = |target: &Path| {
+        p.cmd(&[
+            "build",
+            "main.mds",
+            "--allow-net",
+            &p.allow,
+            "--cache",
+            "--offline",
+        ])
+        .args(flags)
+        .arg("-o")
+        .arg(target)
+        .output()
+        .unwrap()
+    };
+    for target in [p.user().join("key"), one_entry(&p.path("entries"))] {
+        let before = fs::read(&target).unwrap();
+        assert_fails(
+            &output(&target),
+            "mds::io",
+            "refusing to replace a file this run reads",
+        );
+        assert!(
+            fs::read(target).unwrap() == before,
+            "cache file must stay unchanged"
+        );
+    }
+    let rendered = p.path("rendered.md");
+    assert!(output(&rendered).status.success());
+    assert_eq!(fs::read_to_string(rendered).unwrap(), RENDERED);
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[test]
 fn offline_still_requires_the_cached_origin() {
     let server = Server::ok();
     let mut p = Project::new(&server);
