@@ -2343,7 +2343,7 @@ fn lint_types_exist() {
 /// AC-224-7 / AC-224-8: KNOWN_LINT_RULES and UnknownRuleNames honour ADR-010.
 ///
 /// - `KNOWN_LINT_RULES` is publicly reachable from an external crate.
-/// - It contains exactly the thirteen registered rule names.
+/// - It contains exactly the fourteen registered rule names.
 /// - Every entry in the registry is accepted by `LintConfig::from_rules_checked` without
 ///   unknowns.
 /// - `find_unknown_rule_names` returns `None` for all-known maps and `Some` for
