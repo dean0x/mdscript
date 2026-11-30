@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use mds::{
     AllowItem, CompileOptions, CompileResult, MdsError, Method, NarrowError, NativeFs,
-    NetworkPolicy, Secret, SecretValue, Value,
+    NetworkPolicy, Secret, SecretValue, Value, METHOD_GRANT_GRAMMAR,
 };
 use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
@@ -52,10 +52,6 @@ pub(crate) struct NetFlags {
     /// `--strict-origins`: the strict origin option.
     pub(crate) strict_origins: bool,
 }
-
-/// The text of a `--allow-methods` item that is not an effect method name. The names
-/// are the effect methods of `mds::Method` (`method_grammar_names_each_effect_method`).
-const METHOD_GRAMMAR: &str = "expected POST, PUT, PATCH, DELETE or OPTIONS";
 
 /// The network grant of one `mds build` run: the round driver of its step compiles, with
 /// the policy and the per-run key of every step compile, the sender and the run cap.
@@ -212,7 +208,7 @@ fn parse_methods(texts: &[String]) -> Result<Vec<Method>, MdsError> {
         .map(|text| {
             Method::parse(text).ok_or_else(|| {
                 refused(format!(
-                    "--allow-methods item \"{}\": {METHOD_GRAMMAR}",
+                    "--allow-methods item \"{}\": {METHOD_GRANT_GRAMMAR}",
                     safe_inline(text)
                 ))
             })
@@ -518,9 +514,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(code(&error), "mds::invalid_options");
         assert!(
-            error
-                .to_string()
-                .contains(&format!("--allow-methods item \"TRACE\": {METHOD_GRAMMAR}")),
+            error.to_string().contains(
+                "--allow-methods item \"TRACE\": expected POST, PUT, PATCH, DELETE or OPTIONS"
+            ),
             "{error}"
         );
         let error =
@@ -531,28 +527,6 @@ mod tests {
                 .contains("--allow-methods: GET and HEAD need no method grant"),
             "{error}"
         );
-    }
-
-    /// The names of [`METHOD_GRAMMAR`] are the effect methods: each one parses as an
-    /// effect method, and one grant takes all of them, so none is a repeat and the list
-    /// is not longer than a grant.
-    #[test]
-    fn method_grammar_names_each_effect_method() {
-        let names = METHOD_GRAMMAR
-            .trim_start_matches("expected ")
-            .split([',', ' '])
-            .filter(|word| !word.is_empty() && *word != "or")
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
-        let methods = names
-            .iter()
-            .map(|name| Method::parse(name).expect("a method name"))
-            .collect::<Vec<_>>();
-        assert!(methods.iter().all(|method| method.is_effect()));
-        let policy = NetworkPolicy::new(vec![AllowItem::parse("api.example").unwrap()])
-            .unwrap()
-            .with_methods(methods);
-        assert!(policy.is_ok(), "one grant takes every effect method");
     }
 
     /// The network stays off with no `--allow-net`, also when `mds.json` names an

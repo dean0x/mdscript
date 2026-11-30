@@ -14,7 +14,9 @@
 
 use serde_json::{json, Map, Value as Json};
 
-use super::policy::{AllowItem, NetworkPolicy, PolicyError, Secret, SecretValue, GRANT_GRAMMAR};
+use super::policy::{
+    AllowItem, NetworkPolicy, PolicyError, Secret, SecretValue, METHOD_GRANT_GRAMMAR,
+};
 use super::request::{HeaderValue, Method, Request, RequestId, RunKey};
 use super::step::{FetchState, Response, Step, TransportFailure};
 use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_SECRETS};
@@ -493,7 +495,7 @@ fn method_names(json: &Json, path: &str) -> Result<Vec<Method>, MdsError> {
             let text = item
                 .as_str()
                 .ok_or_else(|| type_error(&at, "a string", item))?;
-            Method::parse(text).ok_or_else(|| invalid(format!("{at}: {GRANT_GRAMMAR}")))
+            Method::parse(text).ok_or_else(|| invalid(format!("{at}: {METHOD_GRANT_GRAMMAR}")))
         })
         .collect()
 }

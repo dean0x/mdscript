@@ -29,9 +29,10 @@ export interface MdsApi {
   /**
    * Make a network session: the record of the effect requests of a repeated build. This
    * is the `createNetSession` of `@mdscript/mds`; its value has no field that a plugin
-   * reads.
+   * reads. An older `@mdscript/mds` has none: a repeated build with a `network` option
+   * then fails before its compile, and each other build compiles as before.
    */
-  createNetSession(): unknown;
+  createNetSession?(): unknown;
   /** Initialize the compiler backend. Must be awaited before calling compileFile. */
   init(): Promise<void>;
 }

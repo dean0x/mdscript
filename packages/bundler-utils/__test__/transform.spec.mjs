@@ -420,6 +420,31 @@ describe('createMdsTransformer — the build mode', () => {
     await createMdsTransformer(withSession, { network }, 'repeated').transform('/a.mds');
     assert.equal(withSession.compileFileCalls.length, 1, 'control: a session value compiles');
   });
+
+  test('with no createNetSession, a repeated build with a network option fails with no compile', async () => {
+    const network = { allow: ['http://127.0.0.1:9'] };
+    // The mock of an older @mdscript/mds: it has no createNetSession.
+    const old = createMockMds();
+    assert.equal('createNetSession' in old, false, 'the mock has no createNetSession');
+    for (const mode of ['repeated', undefined]) {
+      await assert.rejects(
+        createMdsTransformer(old, { network }, mode).transform('/a.mds'),
+        { message: '@mdscript/mds gave no network session: check that the installed version is compatible' },
+        `mode ${String(mode)}`,
+      );
+    }
+    assert.equal(old.compileFileCalls.length, 0, 'no compile without a session');
+
+    // Control: a one-time build and a repeated build with no network option compile.
+    await createMdsTransformer(old, { network }, 'once').transform('/a.mds');
+    await createMdsTransformer(old, { vars: { v: 1 } }, 'repeated').transform('/b.mds');
+    await createMdsTransformer(old).transform('/c.mds');
+    assert.deepEqual(
+      old.compileFileCalls.map((call) => call.options),
+      [{ network }, { vars: { v: 1 } }, undefined],
+      'control: the other builds compile with no session',
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

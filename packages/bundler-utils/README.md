@@ -65,9 +65,11 @@ absolute host paths, because the metadata literal is embedded in production bund
 `createMdsTransformer(mds, options, mode)` takes the `BuildMode` of the bundler build:
 `'once'` or `'repeated'`. Give `'once'` only for a proven one-time build, such as a build with
 no watch. A dev server, a serve, a watch and a build with no mode signal are `'repeated'`, and
-each value other than `'once'` counts as `'repeated'`. In a repeated build with a `network`
-option, the transformer makes one network session (`createNetSession()` of `@mdscript/mds`) at
-its first transform and gives it to each compile. So an effect method then also needs
+each value other than `'once'` counts as `'repeated'`. With no `mode`, the build is
+`'repeated'`. In a repeated build with a `network` option, the transformer makes one network
+session (`createNetSession()` of `@mdscript/mds`) at its first transform and gives it to each
+compile. If `mds` has no `createNetSession`, that transform fails before the compile. So an
+effect method then also needs
 `allowRepeatedMethods`, and the transformer sends an unchanged effect request once. The
 transformer gives `network` to `compileFile` as given. The package exports the types
 `BuildMode` and `EffectMethod`.

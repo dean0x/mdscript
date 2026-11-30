@@ -108,8 +108,10 @@ pub(crate) const REFERENCE_ORIGIN_REFUSED: Refusal = Refusal::new(
     "a secret or effect request references a value of another origin or a runtime value",
 );
 
-/// The text of a method grant item that is not a method name.
-pub(crate) const GRANT_GRAMMAR: &str = "expected POST, PUT, PATCH, DELETE or OPTIONS";
+/// The text of a method grant item that is not an effect method name: it names each
+/// effect method ([`Method::is_effect`]). The network option parser and the hosts that
+/// parse their own method grant (the CLI `--allow-methods`) give this one text.
+pub const METHOD_GRANT_GRAMMAR: &str = "expected POST, PUT, PATCH, DELETE or OPTIONS";
 
 impl Refusal {
     pub(crate) const fn new(layer: Layer, reason: &'static str) -> Self {

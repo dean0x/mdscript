@@ -67,6 +67,7 @@ pub(crate) mod verbatim;
 
 pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
+    METHOD_GRANT_GRAMMAR,
 };
 pub use data::request::{
     HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey, USER_AGENT,

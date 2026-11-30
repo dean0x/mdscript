@@ -75,11 +75,12 @@ function compileFileOptions(
 }
 
 /**
- * A new network session of `mds`. A session value that is absent fails: with no session,
- * a compile is not marked as a repeated build.
+ * A new network session of `mds`. An absent `createNetSession` (an older `@mdscript/mds`)
+ * or an absent session value fails: with no session, a compile is not marked as a
+ * repeated build.
  */
 function newSession(mds: MdsApi): unknown {
-  const session = mds.createNetSession();
+  const session = typeof mds.createNetSession === 'function' ? mds.createNetSession() : undefined;
   if (session == null) {
     throw new Error('@mdscript/mds gave no network session: check that the installed version is compatible');
   }
@@ -98,19 +99,21 @@ function newSession(mds: MdsApi): unknown {
  * @param options - The plugin options, or `undefined`.  `options.vars` (the runtime
  *   template variables) and `options.network` (the network grant) go to every
  *   {@link MdsApi.compileFile} call.
- * @param mode - The {@link BuildMode} of the bundler build. Only `'once'` is a one-time
- *   build: each other value counts as `'repeated'`. In a repeated build with a `network`
- *   option, the transformer makes one network session at its first transform and gives
- *   it to each compile, so the compiles are marked as a repeated build and share one
- *   record of their effect requests. The `network` value is not read or changed.
+ * @param mode - The {@link BuildMode} of the bundler build, `'repeated'` when absent.
+ *   Only `'once'` is a one-time build: each other value counts as `'repeated'`. In a
+ *   repeated build with a `network` option, the transformer makes one network session at
+ *   its first transform and gives it to each compile, so the compiles are marked as a
+ *   repeated build and share one record of their effect requests. With no
+ *   {@link MdsApi.createNetSession}, such a transform fails before the compile. The
+ *   `network` value is not read or changed.
  * @returns An object with two methods:
  *   - `shouldTransform(id)` — returns `true` when `id` refers to an `.mds` file.
  *   - `transform(id)` — compiles the file and returns the generated JS module source.
  */
 export function createMdsTransformer(
   mds: MdsApi,
-  options: MdsPluginOptions | undefined,
-  mode: BuildMode,
+  options?: MdsPluginOptions,
+  mode: BuildMode = 'repeated',
 ): {
   shouldTransform(id: string): boolean | Promise<boolean>;
   transform(id: string): Promise<TransformResult>;

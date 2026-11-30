@@ -3305,6 +3305,24 @@ fn effect_method_api_exists() {
         assert_eq!(method.is_effect(), !matches!(name, "GET" | "HEAD"));
     }
     assert_eq!(mds::Method::parse("post"), None);
+    // The method grant text names each effect method once, in the order of the method
+    // grammar, and one grant takes all of them.
+    let named = mds::METHOD_GRANT_GRAMMAR
+        .strip_prefix("expected ")
+        .unwrap()
+        .split([',', ' '])
+        .filter(|word| !word.is_empty() && *word != "or")
+        .map(|name| mds::Method::parse(name).unwrap())
+        .collect::<Vec<_>>();
+    let effects =
+        ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"].map(|name| mds::Method::parse(name).unwrap());
+    assert_eq!(named, effects);
+    assert!(
+        mds::NetworkPolicy::new(vec![mds::AllowItem::parse("a.example").unwrap()])
+            .unwrap()
+            .with_methods(named)
+            .is_ok()
+    );
     match mds::Method::Options {
         mds::Method::Get | mds::Method::Head => panic!("unexpected method"),
         mds::Method::Post | mds::Method::Put | mds::Method::Patch | mds::Method::Delete => {

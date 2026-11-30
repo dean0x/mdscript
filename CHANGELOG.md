@@ -207,7 +207,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_strict_origins`, `narrow_methods` and `check_method`; `TransportFailure::MethodRefused`;
   the `PolicyError` variants `TooManyMethods`, `MethodNeedsNoGrant` and `DuplicateMethod`;
   `NarrowError::MethodNotAllowed`; and the constants `MAX_REQUEST_BODY_BYTES`,
-  `MAX_EFFECT_SENDS_PER_SESSION` and `MAX_EFFECT_RECORD_BYTES`.
+  `MAX_EFFECT_SENDS_PER_SESSION`, `MAX_EFFECT_RECORD_BYTES` and `METHOD_GRANT_GRAMMAR`.
 
 ### Changed
 
@@ -232,8 +232,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bundler plugins treat a dev server, a serve, a watch and a build with no mode signal as a
   repeated build. Only a proven one-time build is a one-time build (#405).
 - `@mdscript/bundler-utils`: `createMdsTransformer(mds, options, mode)` takes the build mode as
-  a third argument, `'once'` or `'repeated'`. Each other value, an absent one too, counts as
-  `'repeated'`. `MdsApi` has the member `createNetSession` (#405).
+  an optional third argument, `'once'` or `'repeated'`. Each other value, an absent one too,
+  counts as `'repeated'`. `MdsApi` has the optional member `createNetSession`. Without it, a
+  repeated build with a `network` option fails before its compile (#405).
 
 ### Fixed
 

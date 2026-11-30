@@ -5,7 +5,8 @@ import { formatMdsError } from './errors.js';
 
 /**
  * Type guard that narrows `unknown` to `MdsApi` by checking the presence and
- * type of the three required functions. Existence checks are sufficient here —
+ * type of the two required functions, and the type of the optional
+ * `createNetSession` when it is present. Existence checks are sufficient here —
  * full arity/return-shape probing has diminishing returns for an internal peer
  * dep whose contract is documented in types.ts.
  */
@@ -14,7 +15,7 @@ function isMdsApi(m: unknown): m is MdsApi {
   const r = m as Record<string, unknown>;
   return (
     typeof r['compileFile'] === 'function' &&
-    typeof r['createNetSession'] === 'function' &&
+    (r['createNetSession'] === undefined || typeof r['createNetSession'] === 'function') &&
     typeof r['init'] === 'function'
   );
 }
@@ -149,7 +150,7 @@ export function createMdsLoader(): MdsLoaderApi {
     const mod = await importResult;
     if (!isMdsApi(mod)) {
       throw new Error(
-        '@mdscript/mds module shape is unexpected: compileFile, createNetSession and init must be functions. ' +
+        '@mdscript/mds module shape is unexpected: compileFile and init must be functions, and createNetSession a function when present. ' +
           'Check that the installed version is compatible.',
       );
     }
