@@ -1413,16 +1413,31 @@ fn declares_a_module(text: &str) -> bool {
 }
 
 /// The name every temporary file starts with, so a crash's leftover is recognisable.
-const TEMP_PREFIX: &str = ".mds-tmp-";
+pub(crate) const TEMP_PREFIX: &str = ".mds-tmp-";
 
 /// The extension every temporary file ends with: never `mds`, so no directory walk takes
 /// one for a source.
-const TEMP_SUFFIX: &str = ".tmp";
+pub(crate) const TEMP_SUFFIX: &str = ".tmp";
 
 #[cfg(unix)]
 const TEMP_RANDOM_LEN: usize = 16;
 #[cfg(windows)]
 const TEMP_RANDOM_LEN: usize = 6;
+
+/// Create a plain file with the Windows writer's temporary name.
+#[cfg(windows)]
+pub(crate) fn create_temporary_file(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .suffix(TEMP_SUFFIX)
+        .rand_bytes(TEMP_RANDOM_LEN)
+        .make_in(dir, |path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })
+}
 
 /// Whether the name has the exact shape this platform uses for a temporary file.
 pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
@@ -2472,9 +2487,8 @@ mod windows {
     use std::time::SystemTime;
 
     use super::{
-        read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity, Durability,
-        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_RANDOM_LEN,
-        TEMP_SUFFIX,
+        create_temporary_file, read_opened_capped, Access, Below, Beside, CappedRead, Commit,
+        DirIdentity, Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2774,16 +2788,7 @@ mod windows {
         durability: Durability,
         commit: Commit<'_>,
     ) -> Result<(), Failure> {
-        let mut temp = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .suffix(TEMP_SUFFIX)
-            .rand(TEMP_RANDOM_LEN)
-            .make_in(dir, |path| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-            })?;
+        let mut temp = create_temporary_file(dir)?;
         temp.as_file_mut().write_all(content)?;
         if durability == Durability::Fsync {
             temp.as_file().sync_all()?;

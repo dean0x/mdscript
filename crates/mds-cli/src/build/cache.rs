@@ -1320,15 +1320,32 @@ mod tests {
         assert!(path.is_file());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn clear_removes_a_temporary_file_from_the_windows_writer() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut temp = crate::write::create_temporary_file(dir.path()).unwrap();
+        temp.write_all(PREFIX).unwrap();
+        let (file, path) = temp.keep().unwrap();
+        drop(file);
+
+        assert_eq!(clear(&folder(dir.path())).unwrap().removed, 1);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn clear_removes_only_regular_cache_files_with_the_format_prefix() {
+        use crate::write::{TEMP_PREFIX, TEMP_SUFFIX};
+
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join(request_id('a').as_hex());
         let bad_tag = dir.path().join(request_id('b').as_hex());
         let directory = dir.path().join(request_id('c').as_hex());
         let wrong_version = dir.path().join(request_id('d').as_hex());
         let key_path = dir.path().join("key");
-        let unrelated = dir.path().join(".mds-tmp-test.tmp");
+        let unrelated = dir.path().join(format!("{TEMP_PREFIX}test{TEMP_SUFFIX}"));
         #[cfg(unix)]
         let [temp, incomplete, bad_alphabet, temp_dir] = [
             "0123456789abcdef",
@@ -1339,7 +1356,7 @@ mod tests {
         #[cfg(windows)]
         let [temp, incomplete, bad_alphabet, temp_dir] = ["aZ09Xy", "aZ09Xz", "aZ09_X", "aZ09Xd"];
         let [temp, incomplete, bad_alphabet, temp_dir] = [temp, incomplete, bad_alphabet, temp_dir]
-            .map(|part| dir.path().join(format!(".mds-tmp-{part}.tmp")));
+            .map(|part| dir.path().join(format!("{TEMP_PREFIX}{part}{TEMP_SUFFIX}")));
         let upper = dir.path().join("E".repeat(64));
         for path in [&good, &key_path, &temp, &unrelated, &bad_alphabet, &upper] {
             fs::write(path, PREFIX).unwrap();
