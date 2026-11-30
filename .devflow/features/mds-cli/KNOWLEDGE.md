@@ -1,7 +1,7 @@
 ---
 feature: mds-cli
 name: MDS CLI (mds-cli)
-description: "Use when changing mds build, check, watch or init: input and output paths, directory mode, mds.json, exit codes, the entry-overwrite refusal, or the network flags (--allow-net, --allow-methods). Keywords: mds-cli."
+description: "Use when you change build, check, watch, init or cache clear, or their paths, directory mode, mds.json, exit codes or entry-overwrite checks. Keywords: mds-cli, --allow-net, --allow-methods, --cache, --offline."
 category: component-patterns
 directories: ["crates/mds-cli/"]
 referencedFiles:
@@ -9,6 +9,8 @@ referencedFiles:
   - crates/mds-cli/src/input.rs
   - crates/mds-cli/src/build.rs
   - crates/mds-cli/src/build
+  - crates/mds-cli/src/build/cache.rs
+  - crates/mds-cli/src/write.rs
   - crates/mds-cli/src/output.rs
   - crates/mds-cli/src/watch.rs
   - crates/mds-cli/tests/cli_build.rs
@@ -37,10 +39,14 @@ updated: 2026-11-30
 - **KB-AP-6** Never add or remove a `reason` site in `build/net.rs` without its `PATH_FREE_ERRORS` count in `tests/print_discipline.rs`: the count is exact and the test fails.
 - **KB-AP-7** A test listener for a request with a body must read the body (`common::read_request`); if not, its close resets the connection before the client reads the answer.
 - **KB-INV-2** `mds.json` `network` can only narrow the flag grant: it never opens the network and never changes the method grant, the separate grant or `--strict-origins`.
+- **KB-INV-3** Only `mds build --cache` uses the disk cache for responses. `mds cache clear` has its own `--cache-dir`; `watch`, `check`, `lint` and `fmt` take no cache flags.
+- **KB-INV-4** Route cache file access through `write.rs` with the checked folder anchor. Keep entry replacement and key creation in their separate private write tiers.
+- **KB-INV-5** Every build mode passes its compile result to `NetRun::finish_cache_compile`: held cache entries are stored only on success, never after an error or panic. A new build path must call it too.
+- **KB-INV-6** `is_temporary_name` and the Windows `create_temporary_file` constructor in `write.rs` define the temporary name together. `mds cache clear` removes a regular file with that exact name only. Change both together.
 
 ## Overview
 
-`crates/mds-cli/` implements the `mds` binary with six subcommands: `build`, `check`, `fmt`, `lint`, `watch`, and `init`. The CLI delegates all compilation to `mds-core`; its job is input resolution, output routing, config loading, and process lifecycle. The output extension is derived from the compiled result's kind — there is no `--format` flag. Markdown templates produce `.md` files; messages templates produce `.json` files. Only `mds build` can send requests for URL data entries, and only with `--allow-net` (see build/net.rs below).
+The `mds` binary has seven top-level subcommands: `build`, `cache`, `check`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can reuse or store responses.
 
 The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary.
 
@@ -200,7 +206,16 @@ The flag fields are in `main.rs` (`Commands::Build`). `NetFlags` keeps them as t
 - **The repeated-build mark.** `NetRun::from_flags(flags, config, repeated)` takes it. `build/directory.rs` passes `true`: one `NetRun` serves the whole run, so its one driver sends an unchanged effect request once per run. `build/single.rs` passes `false` for the stdin and file modes (KB-AP-4).
 - **The method grant covers the entry module only.** An effect method in an imported module fails with `mds::network_denied`, also with `--allow-net-imports`.
 - **Commands with no network.** `mds watch`, `check`, `lint` and `fmt` have no network flag. `mds watch` keeps the network off: a URL entry fails each compile with `mds::network_denied`, and the session continues (KB-AP-5).
-- This module prints nothing. Each refusal is an `MdsError` that names a flag, a field, a file or a limit, never a value.
+- `build/net.rs` has no print sites. Build calls `NetRun::print_cache_notes` to send cache notices and warnings through `DiskCache::print_notes`.
+
+### Disk response cache (`build/cache.rs`)
+
+- `--cache` requires `--allow-net`. `--cache-dir <DIR>`, `--refresh` and `--offline` require `--cache` on `build`. The last two conflict. `mds.json` has no cache option. Only a positive TTL or `forever` permits a lookup or store.
+- `NetRun::from_flags` opens one `DiskCache` before any compile and gives it to `NetRun::new`. The constructor attaches it to `Driver::with_store`. `cache::offline_refusal` supplies `Driver::with_offline` with `mds::io` (exit 2): `--offline: a request has no fresh cache entry, and the run sends nothing`. A read refusal gives a different error. Refresh treats entries from before this run as stale.
+- `DiskCache` derives the per-user folder from an absolute environment path. It never uses the working folder as a fallback. `--cache-dir` changes the entry folder only. The shared directory resolver checks its parent. The key stays in the per-user folder. Invalid setup fails before a connection.
+- `private_folder` checks the folder; `read_capped` reads the key and entries. `create_new_private` syncs the new key and never replaces it; `write_private` uses the rename-only tier for entries. On Unix, private writes request mode `0600`, also on the in-place path. Cache folders and the key must belong to the effective user and permit no group or other access. Windows uses path operations and inherited ACLs.
+- Entry names use the keyed digest of the request ID. A hit requires a valid MAC before decode, a matching ID and a fresh entry. `decode` checks the tag in constant time (`subtle` `ct_eq`) over the entry domain and the payload, with no full copy of the payload. A link or non-file gives a refusal, not a miss. The store measures usage on its first attempt to hold an entry. The scan skips a name whose metadata read gives `NotFound` (a concurrent clear). A list, folder or other metadata error stops stores for the run. Each compile can hold only the unused part of the run's `STORE_ENTRIES` and `STORE_BYTES` limits. File, stdin and directory builds all pass the compile result to `NetRun::finish_cache_compile`, which calls `DiskCache::finish_compile` outside the per-file panic boundary. It writes the held entries only for `Ok(Ok(_))`. It discards them after an error or panic (KB-INV-5). There is no eviction.
+- `mds cache clear` never creates a folder or loads the key. A bounded walk calls `remove_proven` for each lowercase hex digest name or exact platform temporary name (`is_temporary_name` in `write.rs`; KB-INV-6). That check accepts only a regular file with the format tag and version. It needs no MAC. A link, an unrelated file or a partial-prefix name is kept. If the check detects a changed file, the command counts that file as kept and the walk continues. A folder change or a removal error still fails the command. The command reports counts and any walk limit on stderr unless quiet. A closed stream does not change the result.
 
 ### Resource limits and bounded reads
 
@@ -268,7 +283,8 @@ Exit codes:
 - `build::read_stdin` returns only the source string (`Result<String>`), no longer `(String, PathBuf)` — callers pass `None` as the base directory (core anchors `None` at cwd); `lint`'s stdin path passes `Path::new(".")` explicitly instead. A refusal of the working directory shows `"."`, never the absolute cwd.
 - Status-line and error-message paths go through `output::safe_path`/`safe_file_display`, which apply `mds::display_native_path` (strips a lossless Windows `\\?\` prefix, #409) then `mds::escape_path_for_message` (WIRE plus `\t`). `output::safe_inline` (general single-line-value escaper) stays WIRE-only, no TAB addition.
 - Debounce is a quiet period, not a fixed window (#379, `watch.rs`): the first relevant content event opens a `--debounce` window and every further content event restarts it; bounded by `debounce_cap = max(10 × window, 1s)`, `--debounce` clamped to `MAX_DEBOUNCE_MS = 60_000`, plus `MAX_DEBOUNCE_MESSAGES = 10_000`.
-- Every write funnels through `atomic_write_file` (`output.rs`, #227): temp-file + rename, refusing a symlink at the target. `Durability::Fsync` for source rewrites (`fmt`, `lint --fix`); `Durability::RenameOnly` for reproducible derived artifacts (`build`/`watch`/`init`, #386). `tests/write_funnel.rs` is a lexical guard against a new raw `fs::write`/`File::create` site. An empty directory, or one whose only `.mds` files are partials, is a hard failure (not silent success) for `build`/`check`/`fmt`/`lint` (#204, #387).
+- `write.rs` owns file writes, and `tests/write_funnel.rs` checks for raw write sites. Use the sync tier for source rewrites and the rename-only tier for reproducible outputs. Use the private tiers for cache files (mds-cli KB-INV-4).
+- An empty directory, or one with only partial `.mds` files, fails for `build`, `check`, `fmt` and `lint` (#204, #387).
 - KB-INV-1: rewrite writer contract (`write.rs` `read_stamped`/`replace_if_unchanged`): a rewrite lands in the directory the writer holds, whatever its path leads to by the replace. `tests/anchored_writes.rs` covers `fmt <dir>` and `lint --fix <dir>` with a folder swapped for a symlink between read and replace (debug-assertions pause hook, Unix only): the held file gets the rewrite, the victim keeps its bytes and entries, and a test-side edit must change the victim snapshot (control). The separate "swapped before its read" tests expect a refusal.
 - `tests/panic_hook.rs` `build_entry_points_leave_debug_panics_off` scans the python, napi, wasm (`packages/mds-wasm/package.json`) and release-workflow build inputs, and asserts the wasm input is present so the gate cannot omit it.
 - Walk-handshake waits in `tests/common/mod.rs` (`run_after_walk`) derive their poll bounds from `READY_TIMEOUT` (`WALK_POLL`, `WALK_MAX_POLLS`); `after_walk_wait_covers_the_readiness_timeout` pins that.
@@ -286,6 +302,8 @@ Exit codes:
 - `crates/mds-cli/src/build/config.rs` — `load_config` and config types
 - `crates/mds-cli/src/build/directory.rs` — directory build setup and per-file output; makes the one `NetRun` of the run with the repeated-build mark
 - `crates/mds-cli/src/build/net.rs` — `NetFlags`, `NetRun::from_flags`, `effective_policy`, `parse_methods`, `compile_native`/`compile_source_text`
+- `crates/mds-cli/src/build/cache.rs` — `DiskCache`, entry format, key setup, `offline_refusal` and `run_clear`
+- `crates/mds-cli/src/write.rs` — private file access and `remove_proven`
 - `crates/mds-cli/src/build/entry.rs` — `resolve_input` and `auto_detect_mds_file`
 - `crates/mds-cli/src/build/flags.rs` — shared flag and warning logic
 - `crates/mds-cli/src/build/out_paths.rs` — `OutputKind` and single-file output-path helpers
@@ -307,5 +325,6 @@ Exit codes:
 ## Related
 
 - Feature: mds-compiler — provides `mds::CompileResult`, `mds::CompiledOutput`, `mds::compile_with_deps`, `mds::NativeFs::check_directory`, `mds::reject_forbidden_path`, `mds::read_at_most`, and the network policy (`NetworkPolicy`, `Method`, `METHOD_GRANT_GRAMMAR`, the repeated-build mark) that `build/net.rs` builds
+- [Compiler knowledge base](../mds-compiler/KNOWLEDGE.md) — request cache rules, sender checks and the `Driver` store hook
 - Feature: mds-napi — parallel consumer of `CompileResult`; uses the same `kind` discriminant
 - Feature: bundler-plugins — parallel consumer of the kind-based branch for bundler emitted modules

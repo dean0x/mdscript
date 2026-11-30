@@ -7,254 +7,23 @@
 //! taking a connection first.
 
 mod common;
-use common::{count_occurrences, header_value, mds_bin, read_head, read_request, ChildGuard};
+#[path = "net_listener/mod.rs"]
+mod net_listener;
+use common::{count_occurrences, header_value, read_head, ChildGuard};
+use net_listener::{
+    answer, assert_fails, assert_no_secret, assert_rendered, cache_command, cached_module,
+    code_and_stdout, command, count_method, effect_module, entry_module, http_item, http_url, pki,
+    project, run_with_stdin, squash, stderr_of, Server, POLL, PROXY_VARS, RENDERED, SECRET,
+    SECRET_VAR,
+};
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, MAIN_SEPARATOR_STR};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::process::{Output, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
-
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
-
-/// The poll interval of a listener thread.
-const POLL: Duration = Duration::from_millis(5);
-/// The longest life of a listener thread.
-const LIFE: Duration = Duration::from_secs(60);
-/// The longest wait for a command that must stop at its argument parse.
-const PARSE_WAIT: Duration = Duration::from_secs(10);
-/// The body of a plain answer, and the output of `{{u.n}}` over it.
-const BODY: &str = r#"{"n": 1}"#;
-const RENDERED: &str = "1\n";
-/// The secret value of the secret tests. It must never reach stderr.
-const SECRET: &str = "planted-secret-405";
-/// The environment variable that holds [`SECRET`] for the child.
-const SECRET_VAR: &str = "MDS_TEST_NET_TOKEN";
-/// The YAML body of the effect tests, and the JSON text that the core sends for it.
-const EFFECT_BODY: &str = "{note: fixed}";
-const EFFECT_BODY_JSON: &str = r#"{"note":"fixed"}"#;
-/// A value that a runtime variable puts in a request body. It must never reach stderr
-/// or stdout.
-const BODY_MARKER: &str = "planted-body-marker-405";
-
-// ── Listeners ────────────────────────────────────────────────────────────────
-
-/// What a listener saw.
-#[derive(Debug, Default)]
-struct Seen {
-    connections: usize,
-    /// The text of each request: the head, and for a plain listener the body after it.
-    requests: Vec<String>,
-}
-
-/// A listener thread on `127.0.0.1:0`. `serve` handles each connection and gives the
-/// request text that it read.
-struct Server {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    seen: Arc<Mutex<Seen>>,
-    thread: JoinHandle<()>,
-}
-
-impl Server {
-    fn start(serve: impl Fn(TcpStream) -> Option<String> + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(Mutex::new(Seen::default()));
-        let (flag, record) = (Arc::clone(&stop), Arc::clone(&seen));
-        let thread = thread::spawn(move || {
-            let end = Instant::now() + LIFE;
-            // Accept until a stop, then take every connection still in the backlog.
-            while Instant::now() < end {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        record.lock().unwrap().connections += 1;
-                        stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
-                        if let Some(request) = serve(stream) {
-                            record.lock().unwrap().requests.push(request);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        if flag.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        thread::sleep(POLL);
-                    }
-                    Err(e) => panic!("accept failed: {e}"),
-                }
-            }
-        });
-        Self {
-            port,
-            stop,
-            seen,
-            thread,
-        }
-    }
-
-    /// A plain HTTP listener: `reply` gives the answer to a request (the head and the
-    /// body), or `None` to close with no answer.
-    fn plain(reply: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static) -> Self {
-        Self::start(move |mut stream| {
-            let request = read_request(&mut stream).ok()?;
-            if let Some(bytes) = reply(&request) {
-                let _ = stream.write_all(&bytes);
-                let _ = stream.flush();
-            }
-            Some(request)
-        })
-    }
-
-    /// A plain listener that reads the head of each request and closes, with the body
-    /// unread and no answer: the close resets the connection.
-    fn reset() -> Self {
-        Self::start(|mut stream| read_head(&mut stream).ok())
-    }
-
-    /// A plain listener that answers every request with 200 and [`BODY`].
-    fn ok() -> Self {
-        Self::plain(|_| Some(answer("200 OK", "", BODY)))
-    }
-
-    /// A TLS listener that presents the server certificate of `pki`.
-    fn tls(pki: &Pki, reply: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![pki.server.clone()], pki.key.clone_key())
-            .unwrap();
-        let config = Arc::new(config);
-        Self::start(move |stream| {
-            let connection = ServerConnection::new(Arc::clone(&config)).ok()?;
-            let mut tls = StreamOwned::new(connection, stream);
-            // A failed handshake ends the read: the client refused the certificate.
-            let head = read_head(&mut tls).ok().filter(|head| !head.is_empty())?;
-            if let Some(bytes) = reply(&head) {
-                let _ = tls.write_all(&bytes);
-            }
-            tls.conn.send_close_notify();
-            let _ = tls.flush();
-            Some(head)
-        })
-    }
-
-    /// The connections until now.
-    fn connections(&self) -> usize {
-        self.seen.lock().unwrap().connections
-    }
-
-    /// Stop the listener and give what it saw. It takes every connection that completed
-    /// before the stop, so a count with no new connection means that none came.
-    fn stop(self) -> Seen {
-        self.stop.store(true, Ordering::SeqCst);
-        self.thread.join().unwrap();
-        Arc::try_unwrap(self.seen).unwrap().into_inner().unwrap()
-    }
-}
-
-/// The number of requests in `seen` that start with the request line of `method`.
-fn count_method(seen: &Seen, method: &str) -> usize {
-    let line = format!("{method} ");
-    seen.requests
-        .iter()
-        .filter(|request| request.starts_with(&line))
-        .count()
-}
-
-/// An HTTP/1.1 answer with `status`, the extra header lines `headers` and `body`.
-fn answer(status: &str, headers: &str, body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
-}
-
-/// A test CA, its PEM text, and a server certificate and key that the CA signed.
-struct Pki {
-    ca_pem: String,
-    server: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
-}
-
-/// A CA and a certificate for `127.0.0.1`, made now: the repository holds no key.
-fn pki() -> Pki {
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
-    let key = KeyPair::generate().unwrap();
-    let server = CertificateParams::new(vec!["127.0.0.1".to_owned()])
-        .unwrap()
-        .signed_by(&key, &ca)
-        .unwrap();
-    Pki {
-        ca_pem: ca.pem(),
-        server: server.der().clone(),
-        key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-    }
-}
-
-// ── Projects and runs ────────────────────────────────────────────────────────
-
-/// A project directory (a `.mdsroot` marker) that holds `files`.
-fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join(".mdsroot"), "").unwrap();
-    for (name, text) in files {
-        fs::write(dir.path().join(name), text).unwrap();
-    }
-    dir
-}
-
-/// A module with one request-map entry `u` for `url`, that renders `{{u.n}}`.
-fn entry_module(url: &str) -> String {
-    format!("---\ndata:\n  u:\n    url: \"{url}\"\n---\n{{{{u.n}}}}\n")
-}
-
-/// A module with one request-map entry `u` that sends `method` to `url`, with the YAML
-/// `body` when it is not empty, and that renders `{{u.n}}`.
-fn effect_module(url: &str, method: &str, body: &str) -> String {
-    let body = if body.is_empty() {
-        String::new()
-    } else {
-        format!("    body: {body}\n")
-    };
-    format!("---\ndata:\n  u:\n    url: \"{url}\"\n    method: {method}\n{body}---\n{{{{u.n}}}}\n")
-}
-
-/// The allow item of a plain listener.
-fn http_item(server: &Server) -> String {
-    format!("http://127.0.0.1:{}", server.port)
-}
-
-/// A plain URL at a listener.
-fn http_url(server: &Server, path: &str) -> String {
-    format!("http://127.0.0.1:{}{path}", server.port)
-}
-
-/// `mds <args>` in `dir`, with no stdin and no proxy variable.
-fn command(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = mds_bin();
-    cmd.current_dir(dir).args(args).stdin(Stdio::null());
-    for var in PROXY_VARS {
-        cmd.env_remove(var);
-    }
-    cmd
-}
 
 fn run(dir: &Path, args: &[&str]) -> Output {
     command(dir, args).output().unwrap()
@@ -268,58 +37,21 @@ fn build(dir: &Path, items: &[&str], extra: &[&str]) -> Output {
     run(dir, &args)
 }
 
-fn stderr_of(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
+/// The longest wait for a command that must stop at its argument parse.
+const PARSE_WAIT: Duration = Duration::from_secs(10);
+/// The YAML body of the effect tests, and the JSON text that the core sends for it.
+const EFFECT_BODY: &str = "{note: fixed}";
+const EFFECT_BODY_JSON: &str = r#"{"note":"fixed"}"#;
+/// A value that a runtime variable puts in a request body. It must never reach stderr
+/// or stdout.
+const BODY_MARKER: &str = "planted-body-marker-405";
 
-/// The exit code and the stdout of `out`.
-fn code_and_stdout(out: &Output) -> (Option<i32>, String) {
-    (
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    )
-}
-
-/// `text` without whitespace or miette's frame marker, so that a message miette wrapped
-/// compares equal to the unwrapped one.
-fn squash(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_whitespace() && *c != '\u{2502}')
-        .collect()
-}
-
-/// Assert that `out` is a success that printed [`RENDERED`].
-fn assert_rendered(out: &Output, what: &str) {
-    assert_eq!(
-        code_and_stdout(out),
-        (Some(0), RENDERED.to_owned()),
-        "{what}; stderr: {}",
-        stderr_of(out)
-    );
-}
-
-/// Assert that `out` failed with exit 2, `code` and a message that holds `text`.
-fn assert_fails(out: &Output, code: &str, text: &str) {
-    let stderr = stderr_of(out);
-    assert_eq!(code_and_stdout(out), (Some(2), String::new()), "{stderr}");
-    assert!(stderr.contains(code), "expected {code}: {stderr}");
-    assert!(
-        squash(&stderr).contains(&squash(text)),
-        "expected {text:?}: {stderr}"
-    );
-}
-
-/// Assert that neither stream of `out` holds the planted secret value. The messages
-/// are fixed text, so a failure does not show the value.
-fn assert_no_secret(out: &Output) {
-    assert!(
-        !String::from_utf8_lossy(&out.stdout).contains(SECRET),
-        "stdout must not show the secret value"
-    );
-    assert!(
-        !stderr_of(out).contains(SECRET),
-        "stderr must not show the secret value"
-    );
+impl Server {
+    /// A plain listener that reads the head of each request and closes, with the body
+    /// unread and no answer: the close resets the connection.
+    fn reset() -> Self {
+        Self::start(|mut stream| read_head(&mut stream).ok())
+    }
 }
 
 /// Assert that neither stream of `out` holds [`BODY_MARKER`]. The messages are fixed
@@ -334,18 +66,6 @@ fn assert_no_body_marker(out: &Output) {
         "stderr must not show the body value"
     );
 }
-
-/// The proxy variables of common HTTP clients, in both letter cases.
-const PROXY_VARS: [&str; 8] = [
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
 
 // ── TP-84, TP-85, TP-99: the flag and mds.json ──────────────────────────────
 
@@ -1222,6 +942,175 @@ fn a_request_body_value_never_reaches_stderr_or_stdout() {
         seen.requests[0].contains(BODY_MARKER),
         "control: the listener must get the body value"
     );
+}
+
+// ── Cache flags and run wiring ───────────────────────────────────────────────
+
+#[test]
+fn build_help_lists_the_cache_flags_and_an_example() {
+    let dir = project(&[]);
+    let out = run(dir.path(), &["build", "--help"]);
+    let (code, help) = code_and_stdout(&out);
+    assert_eq!(code, Some(0));
+    for line in [
+        "--cache",
+        "--offline",
+        "--refresh",
+        "--cache-dir <DIR>",
+        "--allow-net api.example --cache",
+    ] {
+        assert!(help.contains(line), "missing from build help: {line}");
+    }
+}
+
+#[test]
+fn cache_flags_require_their_grants_and_offline_conflicts_with_refresh() {
+    let dir = project(&[("main.mds", "Hello\n")]);
+    let build = |flags: &[&str]| {
+        cache_command(dir.path(), dir.path(), &["build", "main.mds", "-o", "-"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    for (flags, required) in [
+        (&["--cache"][..], "--allow-net"),
+        (&["--allow-net", "api.test", "--refresh"], "--cache"),
+        (&["--allow-net", "api.test", "--offline"], "--cache"),
+        (
+            &["--allow-net", "api.test", "--cache-dir", "entries"],
+            "--cache",
+        ),
+    ] {
+        let out = build(flags);
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(2), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("required arguments were not provided"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(required), "{stderr}");
+    }
+    let out = build(&[
+        "--allow-net",
+        "api.test",
+        "--cache",
+        "--offline",
+        "--refresh",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_of(&out).contains("cannot be used with"));
+    for mode in ["--offline", "--refresh"] {
+        let out = build(&["--allow-net", "api.test", "--cache", mode]);
+        assert_eq!(
+            code_and_stdout(&out),
+            (Some(0), "Hello\n".into()),
+            "{}",
+            stderr_of(&out)
+        );
+    }
+}
+
+#[test]
+fn an_unavailable_user_cache_stops_only_a_cache_build() {
+    let server = Server::ok();
+    let dir = project(&[("main.mds", &entry_module(&http_url(&server, "/u")))]);
+    let item = http_item(&server);
+    let build = |flags: &[&str]| {
+        cache_command(
+            dir.path(),
+            dir.path(),
+            &["build", "main.mds", "-o", "-", "--allow-net", &item],
+        )
+        .env_remove("XDG_CACHE_HOME")
+        .env("HOME", "relative")
+        .env("LOCALAPPDATA", "relative")
+        .args(flags)
+        .output()
+        .unwrap()
+    };
+    assert_fails(
+        &build(&["--cache"]),
+        "mds::io",
+        "the per-user cache folder is unavailable",
+    );
+    assert_rendered(&build(&[]), "control: the cache is off without the flag");
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[test]
+fn a_cached_response_serves_file_and_stdin_builds_until_clear() {
+    let server = Server::ok();
+    let source = cached_module(&server);
+    let dir = project(&[("main.mds", &source)]);
+    let item = http_item(&server);
+    let build = |input| {
+        cache_command(
+            dir.path(),
+            dir.path(),
+            &[
+                "build",
+                input,
+                "-o",
+                "-",
+                "--allow-net",
+                &item,
+                "--cache",
+                "--cache-dir",
+                "entries",
+            ],
+        )
+    };
+    assert_rendered(&run_with_stdin(&mut build("-"), &source), "stdin seed");
+    assert_rendered(
+        &build("main.mds").arg("--offline").output().unwrap(),
+        "file hit after stdin seed",
+    );
+    assert_rendered(
+        &run_with_stdin(build("-").arg("--offline"), &source),
+        "stdin hit",
+    );
+
+    let cleared = run(dir.path(), &["cache", "clear", "--cache-dir", "entries"]);
+    assert_eq!(code_and_stdout(&cleared), (Some(0), String::new()));
+    assert!(stderr_of(&cleared).contains("removed 1 cache entries; kept 0 files"));
+    assert_fails(
+        &build("main.mds").arg("--offline").output().unwrap(),
+        "mds::io",
+        "--offline: a request has no fresh cache entry, and the run sends nothing",
+    );
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[test]
+fn a_directory_build_with_a_failed_file_reports_the_cache_notice_once() {
+    let server = Server::ok();
+    let source = cached_module(&server);
+    let dir = project(&[
+        ("a.mds", &source),
+        ("b.mds", "{{missing}}\n"),
+        ("c.mds", &source),
+    ]);
+    let item = http_item(&server);
+    let args = ["--allow-net", &item, "--cache", "--cache-dir", "entries"];
+    let init = cache_command(dir.path(), dir.path(), &["build", "a.mds", "-o", "-"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_rendered(&init, "control: the cache is not full");
+    let notice = "notice: the response cache is full (4096 entries or 1 GiB)";
+    assert_eq!(count_occurrences(&stderr_of(&init), notice), 0);
+    for i in 0..4096 {
+        fs::write(dir.path().join("entries").join(format!("{i:064x}")), []).unwrap();
+    }
+    let out = cache_command(dir.path(), dir.path(), &["build", "."])
+        .args(args)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("2 built, 1 failed"), "{stderr}");
+    assert_eq!(count_occurrences(&stderr, notice), 1, "{stderr}");
 }
 
 // ── Commands that never send ─────────────────────────────────────────────────

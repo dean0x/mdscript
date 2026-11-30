@@ -3,6 +3,7 @@
 //! This module re-exports the helpers other CLI modules use.
 //! Build children use `super::child::item` to refer to items in sibling modules.
 mod admit;
+mod cache;
 mod config;
 mod directory;
 mod entry;
@@ -82,6 +83,10 @@ pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     } else {
         1
     }
+}
+
+pub(crate) fn run_cache_clear(directory: Option<&Path>, quiet: bool) -> Result<()> {
+    Ok(cache::run_clear(directory, quiet)?)
 }
 
 // ── Input-validation helpers ──────────────────────────────────────────────────
@@ -374,6 +379,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
 /// churn).  The suppression gate itself is unchanged (AD-216-1): empty
 /// outputs are informational, not failures, so they do not force the summary
 /// through --quiet.
+/// Return the failed file count so the caller can report cache notes before exit.
 fn run_build_directory(
     dir: &Path,
     out_dir: Option<PathBuf>,
@@ -381,7 +387,7 @@ fn run_build_directory(
     flags: directory::WriteFlags,
     embed_sources: bool,
     net: Option<&NetRun>,
-) -> Result<()> {
+) -> Result<usize> {
     use crate::output::{is_partial, output_base_no_ext};
     use directory::{setup_walk, write_file, WriteOutcome};
 
@@ -417,9 +423,19 @@ fn run_build_directory(
                 compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net)
             }),
         );
+        NetRun::finish_cache_compile(net, compiled.as_ref());
+        let cache_reads = NetRun::take_cache_reads(net)?;
         match compiled {
             Ok(Ok(compiled)) => {
-                match write_file(compiled, file, dir, &setup, &flags, &mut empty_count) {
+                match write_file(
+                    compiled,
+                    file,
+                    dir,
+                    &setup,
+                    &flags,
+                    &mut empty_count,
+                    cache_reads,
+                ) {
                     WriteOutcome::Built => ok_count += 1,
                     WriteOutcome::Failed => fail_count += 1,
                 }
@@ -441,10 +457,7 @@ fn run_build_directory(
         }
     }
 
-    if fail_count > 0 {
-        crate::output::exit(1);
-    }
-    Ok(())
+    Ok(fail_count)
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
 
 use super::digest::{hex, hmac_sha256, sha256};
 use super::policy::{NetworkPolicy, Refusal, SecretValue};
@@ -49,6 +50,28 @@ impl RunKey {
 impl fmt::Debug for RunKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RunKey(..)")
+    }
+}
+
+/// The cache rule of a network request.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheRule {
+    /// Do not cache the response.
+    Off,
+    /// Keep the response fresh for this duration.
+    Ttl(Duration),
+    /// Keep the response fresh without a time limit.
+    Forever,
+}
+
+impl CacheRule {
+    pub(crate) fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Off, _) | (_, Self::Off) => Self::Off,
+            (Self::Ttl(a), Self::Ttl(b)) => Self::Ttl(a.min(b)),
+            (Self::Forever, rule) | (rule, Self::Forever) => rule,
+        }
     }
 }
 
@@ -259,6 +282,7 @@ pub struct Request {
     accept: Accept,
     headers: Vec<RequestHeader>,
     body: Option<Vec<u8>>,
+    cache: CacheRule,
 }
 
 impl fmt::Debug for Request {
@@ -283,6 +307,13 @@ impl Request {
     #[must_use]
     pub fn method(&self) -> Method {
         self.method
+    }
+
+    /// The strictest cache rule of the entries that need this request in the round.
+    /// Effect requests, requests with a secret header, and redirect hops have rule off.
+    #[must_use]
+    pub fn cache(&self) -> CacheRule {
+        self.cache
     }
 
     /// The URL as declared, with its `{{…}}` text. A message about the request shows
@@ -359,7 +390,18 @@ impl Request {
             accept,
             headers,
             body,
+            cache: CacheRule::Off,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn with_cache(mut self, cache: CacheRule) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub(crate) fn merge_cache(&mut self, cache: CacheRule) {
+        self.cache = self.cache.stricter(cache);
     }
 }
 

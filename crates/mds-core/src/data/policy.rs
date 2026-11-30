@@ -666,11 +666,23 @@ impl NetworkPolicy {
         Ok(&secret.value)
     }
 
-    /// The name and the value of each host secret, for the response check only.
-    pub(crate) fn secrets(&self) -> impl Iterator<Item = (&str, &SecretValue)> {
+    /// Check raw bytes for an exact host secret value before a host stores a response.
+    /// Use this check only for the store. It returns neither a secret value nor its name.
+    #[must_use]
+    pub fn holds_secret_value(&self, bytes: &[u8]) -> bool {
+        // The lossy view preserves each exact match because secret values are ASCII.
+        !self.secrets.is_empty()
+            && self
+                .secret_name_in(&String::from_utf8_lossy(bytes))
+                .is_some()
+    }
+
+    /// The name of the first host secret whose value occurs in `text`.
+    pub(crate) fn secret_name_in(&self, text: &str) -> Option<&str> {
         self.secrets
             .iter()
-            .map(|secret| (secret.name.as_str(), &secret.value))
+            .find(|secret| text.contains(secret.value.0.as_str()))
+            .map(|secret| secret.name.as_str())
     }
 
     fn allows(&self, origin: &Origin) -> bool {

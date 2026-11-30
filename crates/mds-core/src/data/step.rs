@@ -10,10 +10,9 @@
 //!
 //! # Sinks of request text
 //!
-//! The expanded URL, a header value, a secret value, a request body and response text
-//! reach no sink but the needed [`Request`] list, which is for the sender only. Its JSON
-//! form, the need form of [`Step::to_canonical_json`], is the same list. Each other sink
-//! has one builder:
+//! The expanded URL, request header values and request body are for the sender only.
+//! The needed [`Request`] list and its JSON form ([`Step::to_canonical_json`]) hold
+//! secret header descriptors, not secret values. Each other sink has one builder:
 //!
 //! - Error messages: [`request_label`] builds every message about a request
 //!   (`mds::network`, `mds::network_denied`, the redirect limit) from the module, the
@@ -40,6 +39,9 @@
 //!   session record (the effect request count and the answer bytes) name the limit
 //!   only, and each other error that it gives comes from the core. The record keeps a
 //!   recorded response for the next compile of the session only.
+//! - The CLI host disk cache: an entry holds the request ID, fetch time, status,
+//!   permitted response headers and body. It has no fields for the request URL,
+//!   request headers or request body.
 //! - The napi request class `NetRequest`: `toJSON` gives the template form, and the
 //!   `url` and `headers` getters are for the sender and are not enumerable. A secret
 //!   header holds its descriptor only.
@@ -76,7 +78,7 @@ use super::policy::{
 };
 use super::request::RunKey;
 use super::request::{
-    identity_bytes, HeaderValue, Method, Request, RequestHeader, RequestId, RequestParts,
+    identity_bytes, CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestParts,
 };
 use super::url::{self, Host, Origin};
 use super::{convert, envelope, Accept, DataInput, DataLabel};
@@ -297,6 +299,12 @@ impl FetchState {
         Arc::make_mut(&mut self.responses).insert(id, response);
         self.body_bytes = total;
         Ok(self)
+    }
+
+    /// The response that the host added for `id`, if present.
+    #[must_use]
+    pub fn response(&self, id: RequestId) -> Option<&Response> {
+        self.responses.get(&id)
     }
 
     /// The raw body bytes that the state can still take, of the 200 MiB total. A host
@@ -759,11 +767,24 @@ fn derive(
         body,
     };
     let first = new_request(parts, ctx, mem, &label)?;
+    let cache = if method.is_effect() || template.sends_secret() {
+        CacheRule::Off
+    } else {
+        template.cache
+    };
     let shape = Shape {
         accept: template.accept,
         envelope: template.envelope,
     };
-    follow(first, shape, node, label, ctx, mem, admit_bytes)
+    follow(
+        first.with_cache(cache),
+        shape,
+        node,
+        label,
+        ctx,
+        mem,
+        admit_bytes,
+    )
 }
 
 /// The headers of the first request of a URL entry, in declaration order: each text
@@ -895,7 +916,8 @@ fn follow(
             let value = Arc::clone(value);
             return bind_value(value, &chain[..=hop], shape, node, &label, ctx, mem);
         }
-        if ctx.needed.contains_key(&id) {
+        if let Some(needed) = ctx.needed.get_mut(&id) {
+            needed.merge_cache(request.cache());
             return Ok(Bound::Pending);
         }
         let Some(response) = responses.get(&id) else {
@@ -1157,10 +1179,7 @@ fn scan_secrets<'p>(value: &Value, policy: &'p NetworkPolicy) -> Result<Option<&
 
 /// The name of the first host secret whose value is in `text`, as an exact byte match.
 fn find_secret<'p>(text: &str, policy: &'p NetworkPolicy) -> Option<&'p str> {
-    policy
-        .secrets()
-        .find(|(_, secret)| text.contains(secret.expose_for_send()))
-        .map(|(name, _)| name)
+    policy.secret_name_in(text)
 }
 
 fn response_check() -> Refusal {

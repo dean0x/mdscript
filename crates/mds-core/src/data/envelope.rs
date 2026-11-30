@@ -21,6 +21,15 @@ use crate::MdsError;
 /// The response headers that the envelope never holds: they set client state.
 const DROPPED: [&str; 2] = ["set-cookie", "set-cookie2"];
 
+/// Whether a response header name can appear in the envelope. The lower-case name
+/// with `-` changed to `_` must be an identifier. The envelope drops cookie headers.
+#[must_use]
+pub fn envelope_keeps_header(name: &str) -> bool {
+    // ASCII letter case does not affect identifier validity.
+    !DROPPED.iter().any(|drop| name.eq_ignore_ascii_case(drop))
+        && is_valid_identifier(&name.replace('-', "_"))
+}
+
 /// The envelope of a response with `status`, `headers` in received order and the
 /// converted `body` (`Value::Null` for a HEAD request). The caller has checked the
 /// header byte cap. The header values are charged as `Buffers` once the value exists.
@@ -60,14 +69,11 @@ pub(crate) fn envelope(
     )?;
     let mut fields: HashMap<String, (String, String)> = HashMap::with_capacity(headers.len());
     for (name, value) in headers {
+        if !envelope_keeps_header(name) {
+            continue;
+        }
         let lower = name.to_ascii_lowercase();
-        if DROPPED.contains(&lower.as_str()) {
-            continue;
-        }
         let key = lower.replace('-', "_");
-        if !is_valid_identifier(&key) {
-            continue;
-        }
         let text = header_text(value, label)?;
         match fields.get_mut(&key) {
             Some((first, joined)) if *first == lower => {

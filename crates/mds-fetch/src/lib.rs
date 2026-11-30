@@ -50,12 +50,14 @@ use mds::RunKey;
 mod drive;
 mod resolve;
 mod send;
+mod store;
 mod tls;
 
 pub use drive::{add_group, body_share, send_round, send_round_tracked, Driver};
 pub use resolve::{Lookup, SystemLookup};
 pub use rustls::pki_types::CertificateDer;
 pub use send::{Delivery, Fetcher};
+pub use store::ResponseStore;
 pub use tls::parse_pem_roots;
 
 /// Why the sender can not start. The message is fixed text and holds no input.

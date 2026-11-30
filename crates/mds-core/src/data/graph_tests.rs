@@ -15,6 +15,7 @@ fn url_source(refs: Vec<String>) -> Source {
     Source::Url(Box::new(crate::data::decl::RequestTemplate {
         url: "https://example.test/".into(),
         method: crate::data::request::Method::Get,
+        cache: crate::data::request::CacheRule::Off,
         accept: crate::data::Accept::Json,
         envelope: false,
         headers: Vec::new(),

@@ -63,14 +63,19 @@ pub(super) fn build_directory_mode(
         source_map: flags.use_source_map,
         inline,
     };
-    run_build_directory(
+    let failed = run_build_directory(
         &input,
         out_dir,
         resolved,
         write,
         flags.use_embed_sources,
         net.as_ref(),
-    )
+    );
+    NetRun::print_cache_notes(net.as_ref(), quiet);
+    if failed? > 0 {
+        crate::output::exit(1);
+    }
+    Ok(())
 }
 
 pub(super) struct DirectoryWalk {
@@ -230,6 +235,7 @@ pub(super) fn write_file(
     setup: &DirectoryWalk,
     flags: &WriteFlags,
     empty_count: &mut usize,
+    cache_reads: Vec<PathBuf>,
 ) -> WriteOutcome {
     let WriteFlags {
         quiet,
@@ -238,7 +244,7 @@ pub(super) fn write_file(
     } = *flags;
     let output_base = &setup.output_base;
     let ext = compiled.kind.extension();
-    let inputs = source_inputs(file, &compiled.dependencies, &setup.reads);
+    let inputs = source_inputs(file, &compiled.dependencies, &setup.reads).with_files(cache_reads);
     let target = output_path_for(file, RootPaths::as_typed(dir), output_base, ext);
 
     if let Some(ref mut sm) = compiled.source_map {

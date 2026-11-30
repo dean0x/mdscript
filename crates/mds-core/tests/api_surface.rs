@@ -3000,6 +3000,10 @@ fn network_policy_api_exists() {
         .with_secret(secret)
         .unwrap();
     assert!(!format!("{policy:?}").contains("planted-value"));
+    let holds_secret: fn(&mds::NetworkPolicy, &[u8]) -> bool =
+        mds::NetworkPolicy::holds_secret_value;
+    assert!(holds_secret(&policy, b"[planted-value]"));
+    assert!(!holds_secret(&policy, b"token"));
 
     let narrowed = policy.narrow(vec![local.clone()], false).unwrap();
     assert!(narrowed
@@ -3018,6 +3022,13 @@ fn network_policy_api_exists() {
     let error: mds::PolicyError = mds::NetworkPolicy::new(Vec::new()).unwrap_err();
     let error: &dyn std::error::Error = &error;
     assert_eq!(error.to_string(), "an allow list needs at least one item");
+}
+
+#[test]
+fn envelope_header_rule_api_exists() {
+    let keeps_header: fn(&str) -> bool = mds::envelope_keeps_header;
+    assert!(keeps_header("Content-Type"));
+    assert!(!keeps_header("Set-Cookie"));
 }
 
 /// #405: the request types are reachable from the crate root. The core builds each
@@ -3040,6 +3051,13 @@ fn request_identity_api_exists() {
         (request.id(), request.method(), url.to_text())
     }
     let _ = accessors;
+    let _: fn(&mds::Request) -> mds::CacheRule = mds::Request::cache;
+    let ttl = std::time::Duration::from_secs(60);
+    match mds::CacheRule::Ttl(ttl) {
+        mds::CacheRule::Ttl(value) => assert_eq!(value, ttl),
+        mds::CacheRule::Off | mds::CacheRule::Forever => panic!("expected a cache TTL"),
+        _ => panic!("unexpected cache rule"),
+    }
 
     assert!(!format!("{:?}", mds::RunKey::from_bytes([7; 32])).contains('7'));
     match mds::Method::Head {
@@ -3114,12 +3132,19 @@ fn step_api_exists() {
     let state = mds::FetchState::new();
     assert!(state.is_empty());
     let id = mds::RequestId::parse_hex(&"ab".repeat(32)).unwrap();
+    let response: fn(&mds::FetchState, mds::RequestId) -> Option<&mds::Response> =
+        mds::FetchState::response;
+    assert!(response(&state, id).is_none());
     let answer = mds::Response::http(
         200,
         vec![("x-a".into(), b"marker".to_vec())],
         b"marker".to_vec(),
     );
     let state = state.with_response(id, answer).unwrap();
+    assert!(matches!(
+        response(&state, id),
+        Some(mds::Response::Http { status: 200, .. })
+    ));
     assert_eq!(state.len(), 1);
     assert!(!format!("{state:?}").contains("marker"));
     // The raw bodies of one compile share one 200 MiB total; a host caps its reads with
