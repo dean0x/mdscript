@@ -94,3 +94,4 @@ crates/mds-python/dist/
 !.devflow/features/*/KNOWLEDGE.md
 !.devflow/conventions.md
 .claudeignore
+!.devflow/policy.json
