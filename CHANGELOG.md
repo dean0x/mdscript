@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The `markdown-script` npm package. It is an alias of `@mdscript/mds` with the same API and
+  types, for ESM `import` and CommonJS `require` (Node.js 22.12 or later). The release
+  publishes it at the same version as the other packages.
+
 ## [0.9.0] — 2026-12-01
 
 ### Added

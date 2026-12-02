@@ -142,7 +142,7 @@ test('verification accepts locks with CRLF line ends', (t) => {
   const result = repo.run('scripts/verify-versions.mjs');
   assert.equal(result.status, 0, result.stderr);
   const version = canonical();
-  assert.equal(result.stdout, `✓ version gate: 8 packages + 5 crates all at ${version}; no file: refs; internal deps pinned to ^${version}; Python pyproject.toml name=markdown-script version=dynamic\n`);
+  assert.equal(result.stdout, `✓ version gate: 9 packages + 5 crates all at ${version}; no file: refs; internal deps pinned to ^${version}; Python pyproject.toml name=markdown-script version=dynamic\n`);
 });
 
 test('bump updates only workspace lock fields and keeps CRLF', (t) => {
@@ -258,10 +258,10 @@ import * as verify from './scripts/verify-versions.mjs';
 import * as bump from './scripts/bump-version.mjs';
 import * as manifest from './scripts/release-manifest.mjs';
 const { LOCK_MEMBERS, PKG_DIRS, PKG_PATHS, CRATE_CARGO_PATHS, FETCH_DEP_PATHS } = manifest;
-assert.equal(PKG_PATHS.length, 8);
+assert.equal(PKG_PATHS.length, 9);
 assert.equal(CRATE_CARGO_PATHS.length, 5);
 assert.deepEqual(FETCH_DEP_PATHS, ['crates/mds-cli/Cargo.toml', 'crates/mds-napi/Cargo.toml', 'crates/mds-python/Cargo.toml']);
-assert.equal(PKG_DIRS.length, 8);
+assert.equal(PKG_DIRS.length, 9);
 const cargo = readFileSync('Cargo.lock', 'utf8');
 const npm = readFileSync('package-lock.json', 'utf8');
 const version = ${JSON.stringify(canonical())};

@@ -17,7 +17,8 @@ asserts these are all equal before anything publishes:
   checks the members in `scripts/release-manifest.mjs`, not transitive versions.
 - Every publishable `package.json`: `@mdscript/mds-napi`, `@mdscript/mds`,
   `@mdscript/mds-wasm`, `@mdscript/bundler-utils`, `@mdscript/vite-plugin`,
-  `@mdscript/rollup-plugin`, `@mdscript/webpack-loader`, `@mdscript/rspack-loader`
+  `@mdscript/rollup-plugin`, `@mdscript/webpack-loader`, `@mdscript/rspack-loader`,
+  and `markdown-script` (the unscoped npm alias of `@mdscript/mds`)
 - All internal `@mdscript/*` dependency ranges are `^<version>` (no `file:`)
 - The `markdown-script` Python wheel version — maturin stamps it dynamically from
   the Cargo workspace at build time. The gate asserts `pyproject.toml` names the
@@ -32,7 +33,12 @@ These are **not** automated and must be done before the first release:
 2. **Configure npm publish auth** — either:
    - npm **trusted publisher / OIDC** for this repo's `release.yml` (preferred; no
      long-lived token), or
-   - add an `NPM_TOKEN` repo secret with publish rights to `@mdscript/*`.
+   - add an `NPM_TOKEN` repo secret with publish rights to `@mdscript/*` and
+     to the unscoped `markdown-script` package.
+   `release.yml` publishes `markdown-script` last. If the token has no rights to
+   it, the `@mdscript/*` packages publish first and the job then fails.
+   A new npm name can not use trusted publishing for its first version. A
+   maintainer publishes the first `markdown-script` version by hand.
    Provenance requires the `id-token: write` permission (already set on the
    publish job) plus publishing from GitHub Actions.
 3. **Add the `CARGO_REGISTRY_TOKEN` repo secret** with publish rights to

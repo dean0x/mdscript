@@ -1,0 +1,52 @@
+{
+  "name": "markdown-script",
+  "version": "0.9.0",
+  "description": "Markdown Script (MDS): composable LLM prompt template compiler. Same library as @mdscript/mds.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dean0x/mdscript.git",
+    "directory": "packages/markdown-script"
+  },
+  "homepage": "https://github.com/dean0x/mdscript#readme",
+  "bugs": "https://github.com/dean0x/mdscript/issues",
+  "keywords": [
+    "markdown-script",
+    "markdown",
+    "prompt",
+    "template",
+    "llm",
+    "mds"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.cjs",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.cjs",
+    "index.d.ts"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "tsc -p tsconfig.types.json && node --test __test__/*.spec.mjs"
+  },
+  "dependencies": {
+    "@mdscript/mds": "^0.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "typescript": "^7.0.2"
+  }
+}

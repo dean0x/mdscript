@@ -1,6 +1,7 @@
 import { dirname, basename } from 'node:path/posix';
 
-// Publishable npm packages (host napi package, universal, wasm and bundlers).
+// Publishable npm packages (host napi package, universal, wasm, bundlers and the
+// unscoped markdown-script alias of @mdscript/mds).
 export const PKG_PATHS = Object.freeze([
   'crates/mds-napi/package.json',
   'packages/mds/package.json',
@@ -10,6 +11,7 @@ export const PKG_PATHS = Object.freeze([
   'packages/rollup-plugin/package.json',
   'packages/webpack-loader/package.json',
   'packages/rspack-loader/package.json',
+  'packages/markdown-script/package.json',
 ]);
 
 // Workspace crates with a path and version dependency on mds-core.

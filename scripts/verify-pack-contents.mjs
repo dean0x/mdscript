@@ -32,7 +32,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// These 8 npm workspace identifiers match the paths in PKG_PATHS in
+// These 9 npm workspace identifiers match the paths in PKG_PATHS in
 // scripts/release-manifest.mjs. Each is an argument to `npm pack --dry-run -w <ws>`.
 export const WORKSPACES = [
   '@mdscript/mds',
@@ -43,6 +43,7 @@ export const WORKSPACES = [
   '@mdscript/webpack-loader',
   '@mdscript/rspack-loader',
   '@mdscript/mds-napi',
+  'markdown-script',
 ];
 
 // File extensions worth scanning for a sourceMappingURL trailer. A .map file
@@ -53,10 +54,10 @@ const TRAILER_EXTENSIONS = ['.js', '.cjs', '.mjs', '.d.ts', '.d.cts', '.d.mts'];
 
 // Non-vacuity floors (well below the real measured counts, so routine drift in
 // package contents never trips them — only a broken/empty scan does):
-//   8 workspaces is the exact publishable set; a lower count means a workspace
+//   9 workspaces is the exact publishable set; a lower count means a workspace
 //   was skipped (npm pack failed silently, or WORKSPACES drifted from reality).
 //   40 files is comfortably below the 59 trailer-candidate files the 8 packages pack today.
-const MIN_PACKAGES = 8;
+const MIN_PACKAGES = 9;
 const MIN_FILES_CHECKED = 40;
 const REQUIRED_PACKED = { '@mdscript/mds-wasm': ['LICENSE', 'NOTICE'] };
 

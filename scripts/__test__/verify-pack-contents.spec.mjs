@@ -125,11 +125,11 @@ describe('isTrailerCandidate', () => {
 // summarize — non-vacuity floors and success/failure shape
 // ---------------------------------------------------------------------------
 describe('summarize', () => {
-  const totals = { packageCount: 8, fileCount: 100, mapHits: [], trailerHits: [] };
+  const totals = { packageCount: 9, fileCount: 100, mapHits: [], trailerHits: [] };
 
   // A nested notice or a backup does not replace the root NOTICE (#136).
   for (const [paths, missing, message] of [
-    [['LICENSE', 'NOTICE'], [], 'pack-contents gate: 8 packages, 100 files, 0 maps'],
+    [['LICENSE', 'NOTICE'], [], 'pack-contents gate: 9 packages, 100 files, 0 maps'],
     [['LICENSE', 'doc/NOTICE', 'NOTICE.bak'], ['NOTICE'], '@mdscript/mds-wasm: missing required file "NOTICE"'],
     [['NOTICE'], ['LICENSE'], '@mdscript/mds-wasm: missing required file "LICENSE"'],
   ]) {
@@ -161,12 +161,12 @@ describe('summarize', () => {
   test('a clean run with real counts passes and reports 0 maps', () => {
     const result = summarize(totals, []);
     assert.equal(result.ok, true);
-    assert.match(result.message, /^pack-contents gate: 8 packages, 100 files, 0 maps$/);
+    assert.match(result.message, /^pack-contents gate: 9 packages, 100 files, 0 maps$/);
   });
 
   test('any mapHits entry fails regardless of floors', () => {
     const result = summarize({
-      packageCount: 8,
+      packageCount: 9,
       fileCount: 100,
       mapHits: [{ workspace: '@mdscript/mds', path: 'dist/index.js.map' }],
       trailerHits: [],
@@ -177,7 +177,7 @@ describe('summarize', () => {
 
   test('any trailerHits entry fails regardless of floors', () => {
     const result = summarize({
-      packageCount: 8,
+      packageCount: 9,
       fileCount: 100,
       mapHits: [],
       trailerHits: [{ workspace: '@mdscript/mds', path: 'dist/index.js' }],
@@ -189,21 +189,21 @@ describe('summarize', () => {
   test('the package-count floor trips on too few packages', () => {
     const result = summarize({ packageCount: 3, fileCount: 100, mapHits: [], trailerHits: [] }, []);
     assert.equal(result.ok, false);
-    assert.match(result.message, /non-vacuity floor: expected >= 8 packages, checked 3/);
+    assert.match(result.message, /non-vacuity floor: expected >= 9 packages, checked 3/);
   });
 
   test('the file-count floor trips on too few files', () => {
-    const result = summarize({ packageCount: 8, fileCount: 2, mapHits: [], trailerHits: [] }, []);
+    const result = summarize({ packageCount: 9, fileCount: 2, mapHits: [], trailerHits: [] }, []);
     assert.equal(result.ok, false);
     assert.match(result.message, /non-vacuity floor: expected >= \d+ files, checked 2/);
   });
 });
 
 // ---------------------------------------------------------------------------
-// WORKSPACES — golden set (all 8 publishable packages)
+// WORKSPACES — golden set (all 9 publishable packages)
 // ---------------------------------------------------------------------------
 describe('WORKSPACES', () => {
-  test('lists exactly the 8 publishable packages', () => {
+  test('lists exactly the 9 publishable packages', () => {
     assert.deepEqual(WORKSPACES, [
       '@mdscript/mds',
       '@mdscript/mds-wasm',
@@ -213,6 +213,7 @@ describe('WORKSPACES', () => {
       '@mdscript/webpack-loader',
       '@mdscript/rspack-loader',
       '@mdscript/mds-napi',
+      'markdown-script',
     ]);
   });
 });

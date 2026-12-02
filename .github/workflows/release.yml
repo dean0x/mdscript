@@ -1676,6 +1676,9 @@ jobs:
           publish_if_absent "@mdscript/rollup-plugin"
           publish_if_absent "@mdscript/webpack-loader"
           publish_if_absent "@mdscript/rspack-loader"
+          # Unscoped alias of @mdscript/mds. It is last, so the @mdscript/*
+          # packages publish first if the token has no rights to this name.
+          publish_if_absent "markdown-script"
 
   # ---------------------------------------------------------------------------
   # PyPI — Python wheels + sdist (OIDC trusted publishing, PEP 740 attestations).
