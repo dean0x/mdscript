@@ -8,7 +8,7 @@ use miette::Result;
 use super::config::compile_inputs;
 use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::manifest::ManifestTarget;
+use super::manifest::{check_vars_config, ManifestTarget};
 use super::net::NetRun;
 use super::out_paths::OutputKind;
 use super::record::{CompileRecord, DirectoryRecord};
@@ -82,6 +82,7 @@ pub(super) fn build_directory_mode(
             }
             setup.reads.extend(net_flags.tls_roots.iter().cloned());
             let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads);
+            check_vars_config(manifest.vars_file.as_deref(), config)?;
             if let Some(path) = &manifest.vars_file {
                 setup.reads.push(path.clone());
             }
@@ -332,11 +333,11 @@ pub(super) fn write_file(
     let stale =
         matches!(output_base, OutputBase::Dir { .. }).then(|| stale_output(&target, compiled.kind));
     if let Some((manifest, record)) = writer.manifest.as_mut().zip(record) {
-        let admitted = manifest.target.check_distinct(
-            stale.iter().map(|target| target.path.as_path()),
-            "manifest path conflicts with an output file",
-        );
-        let recorded = admitted.and_then(|()| {
+        let recorded = (|| {
+            manifest.target.check_distinct(
+                stale.iter().map(|target| target.path.as_path()),
+                "manifest path conflicts with an output file",
+            )?;
             manifest.artifacts(
                 record,
                 file,
@@ -345,9 +346,9 @@ pub(super) fn write_file(
                 sidecar.as_deref(),
                 &cache_reads,
             )
-        });
+        })();
         if let Err(e) = recorded {
-            crate::output::eprint_file_failure(e.into());
+            crate::output::eprint_file_failure(e);
             return WriteOutcome::Failed;
         }
         inputs = inputs.with_files(record.files().cloned().collect());

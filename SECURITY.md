@@ -417,8 +417,12 @@ changes the output hash. See `hidden_vars_have_no_value_or_hash_unless_named_in_
 and `directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`.
 
 The manifest keeps the vars file out of the input map. It records the file's hash
-separately only if `record_values` names every key in the file. For a request with a
-secret header or an answer with a host secret value, the body hash is `unrecorded`.
+separately only if `record_values` names every key in the file. A manifest build
+refuses the vars file if it resolves to `mds.json` or to a file the compile reads.
+This rule also applies if `record_values` names every key. See
+`manifest_refuses_the_config_as_a_vars_file` and `manifest_refuses_the_vars_file_as_a_compile_input`.
+
+For a request with a secret header or an answer with a host secret value, the body hash is `unrecorded`.
 See `hidden_vars_have_no_value_or_hash_unless_named_in_config` and
 `remote_digests_hide_secret_requests_and_answers`.
 

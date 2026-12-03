@@ -3695,6 +3695,9 @@ in the typed or resolved manifest path. These refusals exit 2. See
 `refuses_a_manifest_read_as_data_before_an_output_write`, `refuses_output_outside_the_base`,
 `refuses_forbidden_and_non_relative_config_paths_before_write`, and
 `a_resolved_forbidden_manifest_path_refuses_the_build`.
+If two directory outputs have the same manifest key, `mds` refuses the second output.
+The build reports `mds::io` (exit 2) and writes no manifest.
+See `directory_manifest_refuses_duplicate_output_keys`.
 
 **Format.** The file contains UTF-8 JSON with two-space indents and a final LF.
 `manifest_version` comes first and has value `1`. Other object keys use byte order.
@@ -3724,8 +3727,14 @@ add `*.mds text eol=lf` to `.gitattributes`. See
 **Values.** `variables` records runtime variable names. If `record_values` names a
 variable, its record is `{"value": ...}`. Otherwise its record is `"unrecorded"`, with
 no hash. `vars_file` gives a hash only if `record_values` names every key in that file.
-Otherwise `vars_file` is `"unrecorded"`. The vars file has no entry in `inputs`. The
-`body` and any `headers` hash use `"unrecorded"` for a request with a secret header or
+Otherwise `vars_file` is `"unrecorded"`. The vars file has no entry in `inputs`.
+If the vars file resolves to `mds.json`, `mds` exits 2 before the compile.
+If a compile reads the vars file, `mds` exits 2 and writes no output from that compile.
+Neither refusal writes a manifest. The rules also apply if `record_values` names every key.
+See `manifest_refuses_the_config_as_a_vars_file` and
+`manifest_refuses_the_vars_file_as_a_compile_input`.
+
+The `body` and any `headers` hash use `"unrecorded"` for a request with a secret header or
 an answer with a host secret value. See `hidden_vars_have_no_value_or_hash_unless_named_in_config`,
 `directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`, and
 `remote_digests_hide_secret_requests_and_answers`.
@@ -3736,9 +3745,18 @@ messages JSON. These limits give `mds::resource_limit` (exit 3). See
 `writer_rejects_size_after_escape_expansion`, `recorded_output_cap_is_the_core_output_cap`,
 and `final_messages_bytes_over_the_cap_are_not_written`.
 
+**Directory count limits.** A directory manifest can have up to 100,000 output records.
+Each output can have up to 10,000 input records and 512 remote records.
+`mds` checks these limits before it adds the output and any sidecar to the manifest.
+If a count exceeds its limit, `mds` reports `mds::resource_limit` (exit 2) and writes no manifest.
+See `directory_record_stops_at_the_output_count_limit`,
+`directory_record_refuses_an_output_over_the_input_count_limit`, and
+`directory_record_refuses_an_output_over_the_remote_count_limit`.
+
 The CLI integration tests are in `crates/mds-cli/tests/cli_manifest.rs` and
 `crates/mds-cli/tests/path_labels.rs`. The format unit tests are in
-`crates/mds-cli/src/build/manifest.rs`.
+`crates/mds-cli/src/build/manifest.rs`. The count unit tests are in
+`crates/mds-cli/src/build/record.rs`.
 
 ---
 

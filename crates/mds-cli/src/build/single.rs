@@ -7,7 +7,7 @@ use miette::Result;
 use super::admit::{admit_output, EntryPaths};
 use super::config::{compile_inputs, load_config, run_reads};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::manifest::{check_output_size, ManifestTarget, Variant};
+use super::manifest::{check_output_size, check_vars_config, ManifestTarget, Variant};
 use super::net::{NetFlags, NetRun};
 use super::out_paths::{resolve_output_path_for_kind, warn_output_extension_mismatch, OutputKind};
 use super::record::{variables, CompileCapture, CompileRecord};
@@ -78,6 +78,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     let mut variant = Variant::default();
     let mut capture = manifest.as_ref().map(|_| CompileCapture::new());
     if let Some(manifest) = &manifest {
+        check_vars_config(vars_file, config.as_ref())?;
         manifest.check_distinct(
             entry.into_iter().chain(reads.iter().map(PathBuf::as_path)),
             "manifest path conflicts with an input file",
