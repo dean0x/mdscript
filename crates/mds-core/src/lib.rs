@@ -2718,10 +2718,10 @@ pub fn load_vars_file_reporting_duplicates(path: &Path) -> Result<VarsLoad, MdsE
     load_vars_file_into(path, None)
 }
 
-/// [`load_vars_file_reporting_duplicates`], and record the file's byte count in `log`
-/// ([`ReadLog`]) when its bytes are read — also when the load then fails on them, as it
-/// does on an empty file, which holds no JSON object. The key is the file's canonical
-/// path, spelled as [`ReadLog::sizes`] spells a key.
+/// [`load_vars_file_reporting_duplicates`], and record the file's byte count and any
+/// enabled digest in `log` ([`ReadLog`]). The log gets the bytes even if the load then
+/// fails, as it does on an empty file. The key is the file's canonical path, spelled
+/// as [`ReadLog::sizes`] spells a key.
 ///
 /// # Errors
 ///
@@ -2737,7 +2737,7 @@ fn load_vars_file_into(path: &Path, log: Option<&ReadLog>) -> Result<VarsLoad, M
     let key = file.key().map(str::to_owned);
     let read = file.read(MAX_FILE_SIZE)?;
     if let (Some(log), Some(key), fs::Capped::Bytes(bytes)) = (log, &key, &read) {
-        log.record(key, bytes.len() as u64);
+        log.record(key, bytes);
     }
     let bytes = match read {
         fs::Capped::Bytes(bytes) if bytes.len() as u64 <= MAX_FILE_SIZE => bytes,
