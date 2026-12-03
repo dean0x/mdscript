@@ -392,22 +392,20 @@ fn the_observer_sees_each_redirect_answer_and_the_shared_final_answer_once() {
         "---\ndata:\n  a: {{url: '{origin}/start'}}\n  b: {{url: '{origin}/start'}}\n---\n{{{{a.n}}}} {{{{b.n}}}}\n"
     );
     let mut paths = Vec::new();
-    let result = driver(&[&origin])
-        .drive_observed(
-            |ctx, state| try_step(&source, ctx, state),
-            &mut |request, response, holds_secret| {
-                paths.push(request.url().path().to_owned());
-                assert!(request.template() == format!("{origin}/start"));
-                assert_eq!(request.method(), Method::Get);
-                assert!(!holds_secret);
-                match request.url().path() {
-                    "/start" => assert!(http(response) == Some((302, b"".as_slice()))),
-                    "/next" => assert!(http(response) == Some((200, OK))),
-                    _ => panic!("unexpected request path"),
-                }
-            },
-        )
-        .unwrap();
+    let observe = &mut |request: &Request, response: &Response, holds_secret: bool| {
+        paths.push(request.url().path().to_owned());
+        assert!(request.template() == format!("{origin}/start"));
+        assert_eq!(request.method(), Method::Get);
+        assert!(!holds_secret);
+        match request.url().path() {
+            "/start" => assert!(http(response) == Some((302, b"".as_slice()))),
+            "/next" => assert!(http(response) == Some((200, OK))),
+            _ => panic!("unexpected request path"),
+        }
+    };
+    let result: Result<CompileResult, MdsError> =
+        driver(&[&origin]).drive_observed(|ctx, state| try_step(&source, ctx, state), observe);
+    let result = result.unwrap();
 
     assert_eq!(result.output, CompiledOutput::Markdown("1 1\n".into()));
     assert_eq!(result.remote_inputs.len(), 2);

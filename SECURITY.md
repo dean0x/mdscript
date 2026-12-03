@@ -402,6 +402,29 @@ segment-count rules above are specified normatively — with their error codes, 
 place each check runs, and the tests that pin them — in `spec.md` §4.6
 "Filesystem constraints"; this section is the overview.
 
+### Build manifest
+
+The manifest detects changes in recorded bytes. It does not prove their origin.
+The output hash describes the bytes that `mds` emits. A public manifest can make a
+value in a private output easier to guess. Keep the manifest private if the output
+is private. See `file_routes_record_exact_output_and_raw_entry_bytes`.
+
+The manifest records runtime variable names, not their values, by default. For a
+name in `build.manifest.record_values`, it records the effective value. This can
+include a value from `--set` or `--set-string`. The `unrecorded` marker contains
+no hash and cannot show a change to that value. A change to the output bytes still
+changes the output hash. See `hidden_vars_have_no_value_or_hash_unless_named_in_config`
+and `directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`.
+
+The manifest keeps the vars file out of the input map. It records the file's hash
+separately only if `record_values` names every key in the file. For a request with a
+secret header or an answer with a host secret value, the body hash is `unrecorded`.
+See `hidden_vars_have_no_value_or_hash_unless_named_in_config` and
+`remote_digests_hide_secret_requests_and_answers`.
+
+These tests are in [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
+See the [manifest specification](spec.md#712-build-manifest) for the format.
+
 ### Resource limits
 
 | Limit | Value | Location |

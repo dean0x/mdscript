@@ -3114,6 +3114,9 @@ fn step_api_exists() {
     type VirtualStep = fn(mds::VirtualFs, &str, Vars, mds::CompileOptions, Ctx, State) -> Stepped;
     type StrStep =
         fn(&str, Option<&std::path::Path>, Vars, mds::CompileOptions, Ctx, State) -> Stepped;
+    type NativeStrStep =
+        fn(mds::NativeFs, &str, Option<&Path>, Vars, mds::CompileOptions, Ctx, State) -> Stepped;
+    let _: NativeStrStep = mds::compile_step_str_native_fs;
     let native = |fs: mds::NativeFs,
                   entry: &std::path::Path,
                   vars: Vars,
@@ -3190,9 +3193,31 @@ fn step_api_exists() {
     };
     let _: &[mds::RemoteInput] = &result.remote_inputs;
     for input in &result.remote_inputs {
-        let _: (&str, &str, &str, &str) =
-            (&input.module, &input.entry, &input.template, &input.origin);
+        let _: (&str, &str, &str, &str, bool) = (
+            &input.module,
+            &input.entry,
+            &input.template,
+            &input.origin,
+            input.envelope,
+        );
     }
+}
+
+#[test]
+fn native_string_compile_and_read_digest_apis_exist() {
+    type Hash = fn(&[u8]) -> [u8; 32];
+    type Digests = Vec<(String, Option<[u8; 32]>)>;
+    type Compile = fn(
+        mds::NativeFs,
+        &str,
+        Option<&Path>,
+        Option<HashMap<String, mds::Value>>,
+        mds::CompileOptions,
+    ) -> Result<mds::CompileResult, MdsError>;
+
+    let _: Compile = mds::compile_str_native_fs;
+    let _: fn(Hash) -> mds::ReadLog = mds::ReadLog::with_digest;
+    let _: fn(&mds::ReadLog) -> Digests = mds::ReadLog::digests;
 }
 
 /// #405: a host sender binds a secret header through the policy again before it writes

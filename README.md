@@ -145,7 +145,8 @@ Build/Watch options:
                               Requires --source-map. ⚠ Embeds full template text — avoid if
                               templates contain secrets or PII.
 
-Build-only options (URL data entries; mds watch keeps the network off):
+Build-only options:
+  --manifest <PATH>           Write a build manifest to PATH. See "Know what you ship".
   --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
   --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
   --secret NAME=env:VAR@ORIGIN  A host secret for a header, sent to ORIGIN only (repeatable).
@@ -272,6 +273,28 @@ cache flags.
 folder. If the build uses `--cache-dir <DIR>`, pass that same flag to `mds cache clear`.
 The command reports counts on stderr and keeps other files. See the
 [response cache rules](spec.md#response-cache).
+
+### Know what you ship
+
+```bash
+mds build page.mds --manifest ship.json
+```
+
+The JSON manifest records hashes of the output bytes and eligible input files.
+Use these hashes to detect changes, not to prove origin. The output
+hash identifies the bytes for any eval runner. See
+`file_routes_record_exact_output_and_raw_entry_bytes` in
+[`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
+
+Set `build.manifest.path` in `mds.json` to select a default destination. See
+`config_route_records_each_file_read_and_the_config`. For a directory build, use
+`mds build . --out-dir dist --manifest ship.json`. See
+`directory_records_exact_artifacts_and_each_sources_inputs`.
+
+Add `*.mds text eol=lf` to `.gitattributes` for consistent Git checkouts. The
+file input hash distinguishes CRLF from LF. See
+`file_routes_record_exact_output_and_raw_entry_bytes` and the
+[manifest format and limits](spec.md#712-build-manifest).
 
 ### Live preview with `mds watch`
 
