@@ -20,8 +20,10 @@ use mds::{
     MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
 
-use crate::store::{cacheable, store_answer};
+use crate::store::{answer_holds_secret, cacheable, store_answer};
 use crate::{run_key, Delivery, Fetcher, ResponseStore, SetupError};
+
+type AnswerObserver<'a> = dyn FnMut(&Request, &Response, bool) + 'a;
 
 /// The driver of the step compiles of one run: the network grant of the run (the policy
 /// and the per-run key), the sender, the count of the requests that the run sent, the
@@ -182,11 +184,40 @@ impl Driver {
     /// repeated build mixes effects with other requests, or when the record lock is poisoned.
     pub fn drive(
         &self,
+        step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
+    ) -> Result<CompileResult, MdsError> {
+        self.drive_inner(step, None)
+    }
+
+    /// Run a compile as in [`Self::drive`]. On success, call `observe` once for each
+    /// request ID, in round order. This includes store hits, redirect hops and answers
+    /// from the effect record. A failed compile calls no observer.
+    ///
+    /// The bool reports whether the raw body or a kept header name or value contains
+    /// a host secret value. This check does not cover request fields. The request and
+    /// response are raw values. Do not log them or their request ID.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::drive`].
+    #[must_use = "the result of the compile must be checked"]
+    pub fn drive_observed(
+        &self,
+        step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
+        observe: &mut dyn FnMut(&Request, &Response, bool),
+    ) -> Result<CompileResult, MdsError> {
+        self.drive_inner(step, Some(observe))
+    }
+
+    fn drive_inner(
+        &self,
         mut step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
+        observe: Option<&mut AnswerObserver<'_>>,
     ) -> Result<CompileResult, MdsError> {
         let mut deadline = None;
         let mut state = FetchState::new();
         let mut sent: Vec<Request> = Vec::new();
+        let mut observation = observe.map(|observe| (observe, Vec::<Request>::new()));
         for _ in 0..=MAX_REQUESTS_PER_COMPILE {
             let requests = match step(&self.ctx, &state)? {
                 Step::Done(result) => {
@@ -194,6 +225,14 @@ impl Driver {
                         for request in sent {
                             if let Some(response) = state.response(request.id()) {
                                 store_answer(store, self.ctx.policy(), &request, response);
+                            }
+                        }
+                    }
+                    if let Some((observe, requests)) = observation {
+                        for request in requests {
+                            if let Some(response) = state.response(request.id()) {
+                                let holds_secret = answer_holds_secret(self.ctx.policy(), response);
+                                observe(&request, response, holds_secret);
                             }
                         }
                     }
@@ -206,6 +245,11 @@ impl Driver {
                 }
                 _ => return Err(MdsError::Internal),
             };
+            if let Some((_, observed)) = &mut observation {
+                // Capture the whole round before cache lookup or effect replay. A
+                // successful round adds one response per ID within the state cap.
+                observed.extend_from_slice(&requests);
+            }
             state = self.round(requests, &mut deadline, state, &mut sent)?;
         }
         // The core needs at most one round per request of a compile and one more.
