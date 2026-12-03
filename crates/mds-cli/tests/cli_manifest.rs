@@ -1,4 +1,4 @@
-//! Test the manifest of a single-source build.
+//! Test the manifest of a build.
 
 mod common;
 #[allow(dead_code)] // Each integration target uses a subset of this shared harness.
@@ -168,6 +168,215 @@ fn maps_and_messages_are_hashed_as_written() {
             assert_artifact(&records[key], &fs::read(dir.path().join(key)).unwrap());
         }
     }
+}
+
+#[test]
+fn directory_records_exact_artifacts_and_each_sources_inputs() {
+    let entry = "---\nimports: [{path: ./_part.mds, as: p}]\n---\n@include p\n";
+    let dir = project(&[("main.mds", entry), ("_part.mds", SOURCE)]);
+    let chat = "@message user:\nHello\n@end\n";
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/chat.mds"), chat).unwrap();
+    for (flags, sidecars) in [(&[][..], true), (&["--inline"][..], false)] {
+        let args = [
+            ".",
+            "--manifest",
+            REPORT,
+            "--out-dir",
+            "dist",
+            "--source-map",
+        ];
+        success(&build(dir.path(), &[&args[..], flags].concat()));
+        let report = manifest(dir.path());
+        assert_eq!(report["run"]["base"], "directory");
+        assert_eq!(report["run"]["mode"], "directory");
+        let outputs = &report["variants"]["default"]["outputs"];
+        assert_eq!(
+            outputs.as_object().unwrap().len(),
+            if sidecars { 3 } else { 2 }
+        );
+        for (key, path, text) in [
+            ("dist/main.md", "main.mds", entry),
+            ("dist/sub/chat.json", "sub/chat.mds", chat),
+        ] {
+            let record = &outputs[key];
+            let bytes = fs::read_to_string(dir.path().join(key)).unwrap();
+            assert_artifact(record, bytes.as_bytes());
+            assert_eq!(record["entry"], path);
+            assert_eq!(record["inputs"][path], sri(text.as_bytes()));
+            assert_eq!(
+                bytes.contains("sourceMappingURL=data:"),
+                !sidecars && key.ends_with(".md")
+            );
+        }
+        if sidecars {
+            let key = "dist/main.md.map";
+            assert_artifact(&outputs[key], &fs::read(dir.path().join(key)).unwrap());
+            assert_eq!(outputs[key]["inputs"], outputs["dist/main.md"]["inputs"]);
+        }
+        assert_eq!(
+            outputs["dist/main.md"]["inputs"]["_part.mds"],
+            sri(SOURCE.as_bytes())
+        );
+        assert_eq!(
+            outputs["dist/sub/chat.json"]["inputs"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn directory_config_records_vars_once_and_omits_the_vars_file_from_inputs() {
+    let config = r#"{"build":{"manifest":{"path":"ship.json"}}}"#;
+    let vars = r#"{"name":"directory-unrecorded-control"}"#;
+    let dir = project(&[
+        ("mds.json", config),
+        (
+            "main.mds",
+            "---\ndata:\n  cfg: ./vars.json\n---\nHello {{cfg.name}}\n",
+        ),
+        ("vars.json", vars),
+    ]);
+    let out = build(dir.path(), &[".", "--vars", "vars.json", "--quiet"]);
+    let report_bytes = fs::read(dir.path().join(REPORT)).unwrap_or_default();
+    for bytes in [&out.stdout, &out.stderr, &report_bytes] {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains("directory-unrecorded-control"),
+            "unrecorded value must stay private"
+        );
+    }
+    success(&out);
+    let report = manifest(dir.path());
+    assert_eq!(report["run"]["base"], "config");
+    assert_eq!(report["config"]["sha256"], sri(config.as_bytes()));
+    let variant = &report["variants"]["default"];
+    assert_eq!(variant["vars_file"], "unrecorded");
+    assert_eq!(variant["variables"]["name"], "unrecorded");
+    let bytes = fs::read(dir.path().join("main.md")).unwrap();
+    assert!(
+        bytes == b"Hello directory-unrecorded-control\n",
+        "expected rendered value"
+    );
+    let record = &variant["outputs"]["main.md"];
+    assert_artifact(record, &bytes);
+    assert_eq!(record["inputs"].as_object().unwrap().len(), 1);
+    assert!(record["inputs"]["main.mds"].is_string());
+}
+
+#[test]
+fn directory_writes_other_outputs_and_keeps_the_previous_manifest_on_failure() {
+    let dir = project(&[("b.mds", "{{missing}}\n"), ("c.mds", SOURCE)]);
+    let path = dir.path().join(REPORT);
+    for previous in [None, Some("previous manifest")] {
+        if let Some(previous) = previous {
+            fs::write(&path, previous).unwrap();
+        }
+        let out = build(dir.path(), &[".", "--manifest", REPORT]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("1 built, 1 failed"));
+        assert_eq!(
+            fs::read(dir.path().join("c.md")).unwrap(),
+            SOURCE.as_bytes()
+        );
+        assert_eq!(fs::read(&path).ok().as_deref(), previous.map(str::as_bytes));
+        fs::remove_file(dir.path().join("c.md")).unwrap();
+    }
+}
+
+#[test]
+fn directory_refuses_different_source_digests_for_one_input() {
+    let entry = "---\ndata:\n  cfg: ./data.json\n---\n{{cfg.n}}\n";
+    let dir = project(&[
+        ("a.mds", entry),
+        ("c.mds", entry),
+        ("data.json", r#"{"n":1}"#),
+    ]);
+    let data = dir.path().join("data.json");
+    let server = Server::plain(move |_| {
+        fs::write(&data, r#"{"n":2}"#).unwrap();
+        Some(answer("200 OK", "", r#"{"n":7}"#))
+    });
+    let remote = net_listener::entry_module(&http_url(&server, "/answer"));
+    fs::write(dir.path().join("b.mds"), remote).unwrap();
+    let args = [
+        ".",
+        "--manifest",
+        REPORT,
+        "--allow-net",
+        &http_item(&server),
+    ];
+    refused(
+        &build(dir.path(), &args),
+        "a file changed between directory compiles",
+    );
+    assert_eq!(server.connections(), 1);
+    assert!(!dir.path().join(REPORT).exists());
+    success(&build(dir.path(), &args));
+    assert_eq!(server.stop().connections, 2);
+    let report = manifest(dir.path());
+    let outputs = &report["variants"]["default"]["outputs"];
+    for key in ["a.md", "c.md"] {
+        assert_eq!(outputs[key]["inputs"]["data.json"], sri(br#"{"n":2}"#));
+    }
+    assert_eq!(outputs["b.md"]["remote"][0]["body"], sri(br#"{"n":7}"#));
+}
+
+#[test]
+fn directory_refuses_a_manifest_at_an_output_path() {
+    let dir = project(&[
+        ("a.mds", SOURCE),
+        ("b.mds", SOURCE),
+        ("b.md.map", "previous manifest"),
+    ]);
+    refused(
+        &build(dir.path(), &[".", "--source-map", "--manifest", "b.md.map"]),
+        "manifest path conflicts with an output file",
+    );
+    assert!(!dir.path().join("a.md").exists());
+    assert_eq!(
+        fs::read(dir.path().join("b.md.map")).unwrap(),
+        b"previous manifest"
+    );
+    success(&build(
+        dir.path(),
+        &[".", "--source-map", "--manifest", REPORT],
+    ));
+    assert_artifact(
+        &manifest(dir.path())["variants"]["default"]["outputs"]["b.md.map"],
+        &fs::read(dir.path().join("b.md.map")).unwrap(),
+    );
+}
+
+#[test]
+fn directory_refuses_a_manifest_that_a_source_reads() {
+    let dir = project(&[
+        (
+            "main.mds",
+            "---\ndata:\n  report: ./ship.json\n---\n{{report.name}}\n",
+        ),
+        (REPORT, r#"{"name":"previous manifest"}"#),
+        ("main.md", "previous output"),
+    ]);
+    refused(
+        &build(dir.path(), &[".", "--manifest", REPORT]),
+        "manifest path conflicts with a file this compile reads",
+    );
+    assert_eq!(
+        fs::read(dir.path().join(REPORT)).unwrap(),
+        br#"{"name":"previous manifest"}"#
+    );
+    assert_eq!(
+        fs::read(dir.path().join("main.md")).unwrap(),
+        b"previous output"
+    );
+    success(&build(dir.path(), &[".", "--manifest", "other.json"]));
+    assert_eq!(
+        fs::read(dir.path().join("main.md")).unwrap(),
+        b"previous manifest\n"
+    );
 }
 
 #[test]

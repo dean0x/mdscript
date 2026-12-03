@@ -95,7 +95,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         };
         for &kind in kinds {
             if let Some(out) = resolve(kind)? {
-                check_output_target(manifest, &out)?;
+                manifest.output_key(&out)?;
             }
         }
         let allow = config
@@ -147,17 +147,13 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     let cache_reads = NetRun::take_cache_reads(net.as_ref())?;
     let mut inputs = compile_inputs(entry, &compiled.dependencies, &reads);
     if let (Some(manifest), Some(record)) = (&manifest, &record) {
-        let extra_reads = record
-            .files
-            .iter()
-            .chain(&cache_reads)
-            .chain(&run.net.tls_roots);
+        let extra_reads = record.files().chain(&cache_reads).chain(&run.net.tls_roots);
         manifest.check_distinct(
             extra_reads.map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
         )?;
         inputs = inputs
-            .with_files(record.files.clone())
+            .with_files(record.files().cloned().collect())
             .with_files(run.net.tls_roots.clone());
     }
     let inputs = inputs.with_files(cache_reads);
@@ -211,16 +207,6 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     }
 }
 
-fn check_output_target(manifest: &ManifestTarget, out: &WriteTarget) -> Result<()> {
-    let map = out.sibling(map_path_for);
-    manifest.check_distinct(
-        [out.path.as_path(), map.path.as_path()],
-        "manifest path conflicts with an output file",
-    )?;
-    manifest.file_key(&out.path, "output is outside the manifest base")?;
-    Ok(())
-}
-
 struct Artifacts {
     output: Option<WriteTarget>,
     content: String,
@@ -260,8 +246,7 @@ impl Artifacts {
         )?;
         let mut outputs = Vec::with_capacity(2);
         let key = if let Some(out) = &self.output {
-            check_output_target(&manifest, out)?;
-            let key = manifest.file_key(&out.path, "output is outside the manifest base")?;
+            let key = manifest.output_key(out)?;
             outputs.push(out.path.clone());
             let map_key = self
                 .sidecar

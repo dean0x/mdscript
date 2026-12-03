@@ -7,10 +7,13 @@ use std::sync::Arc;
 use mds::{MdsError, Request, Response};
 
 use super::manifest::{
-    hash_bytes, relativize, DigestRecord, OutputRecord, RelativePath, RemoteRecord, Sha256,
-    Unrecorded, VariableRecord, Variant,
+    check_output_size, hash_bytes, relativize, DigestRecord, ManifestTarget, OutputRecord,
+    RelativePath, RemoteRecord, Sha256, Unrecorded, VariableRecord, Variant,
 };
+use super::source_map::map_path_for;
 use super::vars::{RuntimeVars, VarSource};
+use crate::output::WriteTarget;
+use crate::write::Inputs;
 
 pub(crate) struct CompileCapture {
     pub(super) log: Arc<mds::ReadLog>,
@@ -40,7 +43,7 @@ impl CompileCapture {
         base: &Path,
         vars_file: Option<&Path>,
     ) -> Result<CompileRecord, MdsError> {
-        let mut files = Vec::new();
+        let mut files = BTreeMap::new();
         let mut inputs = BTreeMap::new();
         let mut outside = 0;
         if let Some(stdin) = self.stdin {
@@ -62,7 +65,7 @@ impl CompileCapture {
                     RelativePath::Outside => outside += 1,
                 }
             }
-            files.push(path);
+            files.insert(path, Sha256(digest));
         }
         let envelope: BTreeSet<_> = bound
             .iter()
@@ -168,13 +171,17 @@ fn hash_headers(headers: &[(String, Vec<u8>)]) -> Sha256 {
 }
 
 pub(super) struct CompileRecord {
-    pub(super) files: Vec<PathBuf>,
+    files: BTreeMap<PathBuf, Sha256>,
     inputs: BTreeMap<String, Sha256>,
     outside: usize,
     remote: Vec<RemoteRecord>,
 }
 
 impl CompileRecord {
+    pub(super) fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.keys()
+    }
+
     pub(super) fn artifact(&self, entry: &str, content: &str) -> OutputRecord {
         OutputRecord {
             bytes: content.len() as u64,
@@ -184,6 +191,112 @@ impl CompileRecord {
             remote: self.remote.clone(),
             sha256: Sha256(hash_bytes(content.as_bytes())),
         }
+    }
+}
+
+/// Collect records for a directory run without retaining compiled output text.
+pub(super) struct DirectoryRecord {
+    pub(super) target: ManifestTarget,
+    pub(super) vars_file: Option<PathBuf>,
+    variant: Variant,
+    digests: BTreeMap<PathBuf, Sha256>,
+    protected: BTreeSet<PathBuf>,
+}
+
+impl DirectoryRecord {
+    pub(super) fn new(
+        target: ManifestTarget,
+        vars: &RuntimeVars,
+        allow: &[String],
+        reads: &[PathBuf],
+    ) -> Self {
+        let vars_file = vars
+            .manifest
+            .as_ref()
+            .and_then(|vars| vars.file.as_ref())
+            .map(|file| file.path.clone());
+        let protected = reads.iter().chain(vars_file.iter()).cloned().collect();
+        Self {
+            target,
+            vars_file,
+            variant: variables(vars, allow),
+            digests: BTreeMap::new(),
+            protected,
+        }
+    }
+
+    pub(super) fn finish_compile(
+        &mut self,
+        capture: CompileCapture,
+        bound: &[mds::RemoteInput],
+    ) -> Result<CompileRecord, MdsError> {
+        let record = capture.finish(bound, &self.target.base, self.vars_file.as_deref())?;
+        self.target.check_distinct(
+            record.files().map(PathBuf::as_path),
+            "manifest path conflicts with a file this compile reads",
+        )?;
+        for (path, digest) in &record.files {
+            match self.digests.get(path) {
+                Some(known) if known != digest => {
+                    return Err(MdsError::Io {
+                        message: "a file changed between directory compiles".into(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    self.digests.insert(path.clone(), *digest);
+                }
+            }
+        }
+        Ok(record)
+    }
+
+    pub(super) fn artifacts(
+        &mut self,
+        record: &CompileRecord,
+        file: &Path,
+        target: &WriteTarget,
+        content: &str,
+        sidecar: Option<&str>,
+        cache_reads: &[PathBuf],
+    ) -> Result<(), MdsError> {
+        self.target.check_distinct(
+            cache_reads.iter().map(PathBuf::as_path),
+            "manifest path conflicts with a file this compile reads",
+        )?;
+        check_output_size(content.len() as u64)?;
+        let key = self.target.output_key(target)?;
+        let entry = self
+            .target
+            .file_key(file, "entry is outside the manifest base")?;
+        if let Some(json) = sidecar {
+            check_output_size(json.len() as u64)?;
+            let map = target.sibling(map_path_for);
+            let map_key = self
+                .target
+                .file_key(&map.path, "source map is outside the manifest base")?;
+            self.protected.insert(map.path);
+            self.variant
+                .outputs
+                .insert(map_key, record.artifact(&entry, json));
+        }
+        self.protected.insert(target.path.clone());
+        self.protected.extend(cache_reads.iter().cloned());
+        self.variant
+            .outputs
+            .insert(key, record.artifact(&entry, content));
+        Ok(())
+    }
+
+    pub(super) fn write(mut self, quiet: bool) -> Result<(), MdsError> {
+        self.target
+            .manifest
+            .variants
+            .insert("default".into(), self.variant);
+        self.target.write(
+            &Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
+            quiet,
+        )
     }
 }
 
