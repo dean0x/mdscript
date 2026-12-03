@@ -3713,7 +3713,19 @@ See `canonical_manifest_matches_golden_bytes` and
 | `variants.default` | `outputs`, `variables` and, if the build uses `--vars`, `vars_file`. | `canonical_manifest_matches_golden_bytes`, `hidden_vars_have_no_value_or_hash_unless_named_in_config` |
 | `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
 | `inputs` | Relative paths and raw file hashes for each output's compile. The stdin key is `stdin`. Each input outside the base only adds to `inputs_outside_base`. | `config_route_records_each_file_read_and_the_config`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `an_input_outside_the_manifest_base_is_counted_only` |
-| `remote` | HTTP answer records with the declared URL `template`, `method`, `status` and `body` hash. For an envelope, `headers` records the headers that the envelope keeps. A cache replay of the same answer gives the same record. | `remote_records_keep_templates_and_match_cache_replay` |
+| `remote` | HTTP answer records with the declared URL `template`, `method`, `status` and `body` hash. A cache replay of the same answer gives the same record. | `remote_records_keep_templates_and_match_cache_replay` |
+
+For each output, the manifest has one HTTP answer record per request ID. It adds
+`headers` only to a record whose answer supplies an envelope. The hash uses the headers
+that the envelope keeps.
+If body and envelope entries use the same request, its record has `headers`.
+See `remote_records_keep_templates_and_match_cache_replay`.
+If a GET and a HEAD use the same URL, a body-only GET does not get the HEAD envelope's
+header hash. See `only_the_envelope_method_records_headers_for_one_url`.
+After a cross-origin redirect, only the answer that supplies the envelope gets `headers`.
+See `only_the_final_answer_records_headers_after_a_cross_origin_redirect`.
+The join uses request IDs in memory only. See `one_response_binds_a_body_entry_and_an_envelope_entry`
+and `remote_records_keep_templates_and_match_cache_replay`.
 
 File keys are relative to the base and use `/` on all platforms. See
 `relative_paths_use_components_and_forward_slashes` and

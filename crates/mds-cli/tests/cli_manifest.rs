@@ -632,6 +632,98 @@ fn remote_records_keep_templates_and_match_cache_replay() {
 }
 
 #[test]
+fn only_the_envelope_method_records_headers_for_one_url() {
+    let server = Server::plain(|request| {
+        let body = if request.starts_with("HEAD ") {
+            ""
+        } else {
+            r#"{"n":7}"#
+        };
+        Some(answer("200 OK", "X-Label: sample\r\n", body))
+    });
+    let url = http_url(&server, "/same");
+    let source = format!("---\ndata:\n  a: {{url: '{url}'}}\n  b: {{url: '{url}', method: HEAD, envelope: true}}\n---\n{{{{a.n}}}} {{{{b.status}}}}\n");
+    let dir = project(&[("main.mds", &source)]);
+    let out = build(
+        dir.path(),
+        &[
+            "main.mds",
+            "--manifest",
+            REPORT,
+            "--allow-net",
+            &http_item(&server),
+        ],
+    );
+    success(&out);
+    assert_eq!(server.stop().connections, 2);
+    let report = manifest(dir.path());
+    let remote = report["variants"]["default"]["outputs"]["main.md"]["remote"]
+        .as_array()
+        .unwrap();
+    assert_eq!(remote.len(), 2);
+    assert!(remote.iter().all(|record| record["template"] == url));
+    let get = remote
+        .iter()
+        .find(|record| record["method"] == "GET")
+        .unwrap();
+    let head = remote
+        .iter()
+        .find(|record| record["method"] == "HEAD")
+        .unwrap();
+    assert!(get.get("headers").is_none(), "GET must have no header hash");
+    assert!(head["headers"].as_str().unwrap().starts_with("sha256-"));
+}
+
+#[test]
+fn only_the_final_answer_records_headers_after_a_cross_origin_redirect() {
+    let target = Server::plain(|_| Some(answer("200 OK", "X-Label: target\r\n", r#"{"n":7}"#)));
+    let location = http_url(&target, "/to");
+    let start = Server::plain(move |_| {
+        Some(answer(
+            "302 Found",
+            &format!("Location: {location}\r\n"),
+            "",
+        ))
+    });
+    let url = http_url(&start, "/from");
+    let source =
+        format!("---\ndata:\n  a: {{url: '{url}', envelope: true}}\n---\n{{{{a.status}}}}\n");
+    let dir = project(&[("main.mds", &source)]);
+    let allow = format!("{},{}", http_item(&start), http_item(&target));
+    let out = build(
+        dir.path(),
+        &["main.mds", "--manifest", REPORT, "--allow-net", &allow],
+    );
+    success(&out);
+    assert_eq!(start.stop().connections, 1);
+    assert_eq!(target.stop().connections, 1);
+    let report = manifest(dir.path());
+    let remote = report["variants"]["default"]["outputs"]["main.md"]["remote"]
+        .as_array()
+        .unwrap();
+    assert_eq!(remote.len(), 2);
+    assert!(remote.iter().all(|record| record["template"] == url));
+    let hop = remote
+        .iter()
+        .find(|record| record["status"] == 302)
+        .unwrap();
+    let final_answer = remote
+        .iter()
+        .find(|record| record["status"] == 200)
+        .unwrap();
+    assert!(
+        final_answer["headers"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("sha256-")),
+        "the final answer must have a header hash"
+    );
+    assert!(
+        hop.get("headers").is_none(),
+        "redirect must have no header hash"
+    );
+}
+
+#[test]
 fn refuses_dash_and_a_config_only_path_for_stdout() {
     let dir = project(&[
         ("main.mds", SOURCE),
