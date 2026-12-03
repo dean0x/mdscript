@@ -579,11 +579,15 @@ fn build_mds_json_output_dir() {
         String::from_utf8_lossy(&output.stderr)
     );
     let md_path = dir.path().join("out").join("hello.md");
-    assert!(md_path.exists(), "hello.md should be in out/ per mds.json");
-    let content = std::fs::read_to_string(&md_path).unwrap();
-    assert!(
-        content.contains("Hello World!"),
-        "mds.json output should contain compiled content, got: {content}"
+    assert_eq!(
+        std::fs::read(&md_path).unwrap(),
+        b"---\nname: World\n---\nHello World!\n"
+    );
+    // The plain build writes only the expected Markdown output.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("out")).unwrap().count(),
+        1
     );
 }
 

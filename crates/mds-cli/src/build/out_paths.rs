@@ -170,6 +170,7 @@ pub(crate) fn resolve_output_path_for_kind(
         config,
         dir,
         shown_dir,
+        ..
     }) = config
     {
         if let Some(ref output_dir) = config.build.output_dir {
@@ -438,6 +439,7 @@ mod tests {
             },
             dir: PathBuf::from("/project"),
             shown_dir: PathBuf::from(shown_dir),
+            bytes: Vec::new(),
         })
     }
 

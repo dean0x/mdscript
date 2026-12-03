@@ -8,6 +8,9 @@ mod config;
 mod directory;
 mod entry;
 mod flags;
+// S7 uses the model and S9 uses the canonical writer.
+#[allow(dead_code)]
+mod manifest;
 mod net;
 mod out_paths;
 mod single;

@@ -137,6 +137,31 @@ pub(crate) struct BuildConfig {
     /// Embed source text in the source map (equivalent to `--embed-sources`).
     #[serde(default)]
     pub(crate) embed_sources: bool,
+    #[serde(default)]
+    pub(crate) manifest: Option<ManifestConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestConfig {
+    pub(crate) path: String,
+    #[serde(default, deserialize_with = "deserialize_record_values")]
+    // S7 uses the allow list to select values for the manifest.
+    #[allow(dead_code)]
+    pub(crate) record_values: Vec<String>,
+}
+
+fn deserialize_record_values<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let names = Vec::<String>::deserialize(deserializer)?;
+    if names.len() > 256 || names.iter().any(|name| name.len() > 128) {
+        return Err(serde::de::Error::custom(
+            "build.manifest.record_values allows at most 256 names of at most 128 bytes each",
+        ));
+    }
+    Ok(names)
 }
 
 /// Forward-compatibility scaffolding for `mds fmt` configuration.
@@ -181,9 +206,18 @@ pub(crate) struct ProjectConfig {
     /// The same directory as the start path leads to it — `.`, `sub/..`, one `..` per
     /// step up: the only form a message names it, or a path below it, by (#265, #390).
     pub(crate) shown_dir: PathBuf,
+    /// Exact bytes from the bounded read of `mds.json`.
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl ProjectConfig {
+    /// Hash the exact config bytes. S7 calls this once per manifest run.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(super) fn manifest_digest(&self) -> super::manifest::Sha256 {
+        super::manifest::Sha256(super::manifest::hash_bytes(&self.bytes))
+    }
+
     /// `mds.json` itself, as a message names it: `./mds.json`, `sub/../mds.json`.
     pub(crate) fn shown_file(&self) -> PathBuf {
         self.shown_dir.join("mds.json")
@@ -268,13 +302,13 @@ pub(crate) fn load_config(start: &Path) -> Result<Option<ProjectConfig>> {
     if bytes.len() as u64 > MAX_CONFIG_SIZE {
         return Err(too_large(bytes.len() as u64));
     }
-    let raw = String::from_utf8(bytes).map_err(|e| {
+    let raw = std::str::from_utf8(&bytes).map_err(|e| {
         miette::miette!(
             "invalid UTF-8 in {shown}: {}",
-            crate::output::safe_inline(&e)
+            crate::output::safe_inline(e)
         )
     })?;
-    let config: MdsConfig = serde_json::from_str(&raw).map_err(|e| {
+    let config: MdsConfig = serde_json::from_str(raw).map_err(|e| {
         miette::miette!(
             "invalid mds.json at {shown}: {}",
             crate::output::safe_inline(&e)
@@ -289,19 +323,30 @@ pub(crate) fn load_config(start: &Path) -> Result<Option<ProjectConfig>> {
     // (every input mode) and `fmt` directory mode. `check` does not load
     // mds.json.
     if let Some(output_dir) = &config.build.output_dir {
-        let typed = std::ffi::OsStr::new(output_dir);
-        crate::output::reject_forbidden_output_path("mds.json build.output_dir", typed)?;
-        crate::output::reject_forbidden_resolved_output_path(
-            "mds.json build.output_dir",
-            &current.join(output_dir),
-            typed,
-        )?;
+        reject_forbidden_config_path("mds.json build.output_dir", output_dir, &current)?;
+    }
+    if let Some(manifest) = &config.build.manifest {
+        const LABEL: &str = "mds.json build.manifest.path";
+        reject_forbidden_config_path(LABEL, &manifest.path, &current)?;
+        crate::output::reject_config_path_escape(LABEL, &manifest.path)?;
     }
     Ok(Some(ProjectConfig {
         config,
         dir: current,
         shown_dir,
+        bytes,
     }))
+}
+
+fn reject_forbidden_config_path(label: &str, typed: &str, config_dir: &Path) -> Result<()> {
+    let path = Path::new(typed);
+    crate::output::reject_forbidden_output_path(label, path.as_os_str())?;
+    crate::output::reject_forbidden_resolved_output_path(
+        label,
+        &config_dir.join(path),
+        path.as_os_str(),
+    )?;
+    Ok(())
 }
 
 /// The directory [`load_config`] finds `mds.json` in for `start`, without reading it:
@@ -357,6 +402,94 @@ fn nearest_config(source: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_manifest_config(value: serde_json::Value) -> Result<Option<ProjectConfig>> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({"build": {"manifest": value}});
+        std::fs::write(dir.path().join("mds.json"), config.to_string()).unwrap();
+        load_config(dir.path())
+    }
+
+    #[test]
+    fn manifest_digest_uses_the_bytes_that_the_loader_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mds.json");
+        let raw = b"{\r\n  \"build\": {}\r\n}\r\n";
+        std::fs::write(&path, raw).unwrap();
+        let config = load_config(dir.path()).unwrap().unwrap();
+        std::fs::write(&path, b"{}\n").unwrap();
+        assert_eq!(config.bytes, raw);
+        assert_eq!(
+            config.manifest_digest().0,
+            super::super::manifest::hash_bytes(raw)
+        );
+    }
+
+    #[test]
+    fn manifest_config_rejects_unknown_fields_and_invalid_types() {
+        for value in [
+            serde_json::json!({"path": "lock.json", "unexpected": true}),
+            serde_json::json!({"record_values": []}),
+            serde_json::json!({"path": 0}),
+            serde_json::json!({"path": "lock.json", "record_values": [0]}),
+        ] {
+            assert!(
+                load_manifest_config(value).is_err(),
+                "invalid manifest config must fail"
+            );
+        }
+        assert!(load_manifest_config(serde_json::json!({"path": "lock.json"})).is_ok());
+    }
+
+    #[test]
+    fn manifest_config_caps_the_count_and_byte_length_of_names() {
+        let name = "é".repeat(64);
+        let value = |names| serde_json::json!({"path": "lock.json", "record_values": names});
+        assert!(load_manifest_config(value(vec![name.clone(); 256])).is_ok());
+        assert!(load_manifest_config(value(vec![name; 257])).is_err());
+        assert!(load_manifest_config(value(vec!["é".repeat(65)])).is_err());
+    }
+
+    #[test]
+    fn manifest_config_rejects_forbidden_or_outside_typed_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let absolute = root.path().join("lock.json");
+        let forbidden = format!("lock{}.json", char::from(0x1b));
+        for path in [
+            absolute.to_str().unwrap(),
+            "nested/../lock.json",
+            &forbidden,
+        ] {
+            let value = serde_json::json!({"path": path});
+            let err = load_manifest_config(value)
+                .err()
+                .expect("manifest path must fail");
+            assert!(matches!(
+                err.downcast_ref::<mds::MdsError>(),
+                Some(mds::MdsError::Io { .. })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_config_rejects_a_forbidden_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(format!("target{}", char::from(0x1b)));
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("linked")).unwrap();
+        std::fs::write(
+            dir.path().join("mds.json"),
+            r#"{"build":{"manifest":{"path":"linked/lock.json"}}}"#,
+        )
+        .unwrap();
+        let err = load_config(dir.path())
+            .err()
+            .expect("resolved manifest path must fail");
+        assert!(err.to_string().contains(
+            "mds.json build.manifest.path resolved path contains forbidden character U+001B"
+        ));
+    }
 
     // ── T5: malformed fmt config fails config loading ─────────────────────────
 

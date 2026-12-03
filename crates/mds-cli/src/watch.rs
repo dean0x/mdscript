@@ -6933,6 +6933,7 @@ mod tests {
             },
             dir: PathBuf::from("/project"),
             shown_dir: PathBuf::from("."),
+            bytes: Vec::new(),
         })
     }
 
@@ -12401,6 +12402,7 @@ mod tests {
             },
             dir: dir.clone(),
             shown_dir: base.path().to_path_buf(),
+            bytes: Vec::new(),
         };
         let dist = config(Some("dist"));
         std::fs::create_dir(dir.join("dist")).unwrap();
