@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mds build --manifest <PATH>` writes a JSON record of the build inputs and output
+  hashes for file, stdin, and directory builds. Use the hashes to detect changes,
+  not to prove origin. See the [build manifest specification](spec.md#712-build-manifest)
+  and the `file_routes_record_exact_output_and_raw_entry_bytes`,
+  `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, and
+  `directory_records_exact_artifacts_and_each_sources_inputs` tests in
+  [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
+
 ## [0.9.0] — 2026-12-01
 
 ### Added

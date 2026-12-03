@@ -114,6 +114,25 @@ fn config_route_records_each_file_read_and_the_config() {
 }
 
 #[test]
+fn an_input_outside_the_manifest_base_is_counted_only() {
+    let dir = project(&[(".mdsroot", ""), ("data.json", r#"{"name":"reader"}"#)]);
+    let source = "---\ndata:\n  cfg: ../data.json\n---\nHello {{cfg.name}}\n";
+    let sub = dir.path().join("src");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("main.mds"), source).unwrap();
+
+    success(&build(dir.path(), &["src/main.mds", "--manifest", REPORT]));
+    assert_eq!(fs::read(sub.join("main.md")).unwrap(), b"Hello reader\n");
+    let report = manifest(dir.path());
+    let artifact = &report["variants"]["default"]["outputs"]["main.md"];
+    assert_eq!(
+        artifact["inputs"],
+        serde_json::json!({"main.mds": sri(source.as_bytes())})
+    );
+    assert_eq!(artifact["inputs_outside_base"], 1);
+}
+
+#[test]
 fn stdout_and_stdin_record_exact_bytes_and_stdin_data_reads() {
     let source = "---\ndata:\n  cfg: ./data.json\n---\nHello {{cfg.name}}\n";
     let dir = project(&[("main.mds", source), ("data.json", r#"{"name":"reader"}"#)]);
@@ -394,8 +413,10 @@ fn hidden_vars_have_no_value_or_hash_unless_named_in_config() {
                 REPORT,
                 "--vars",
                 "vars.json",
-                "--set-string",
+                "--set",
                 &format!("from_set={value}"),
+                "--set-string",
+                &format!("from_string={value}"),
             ],
         )
     };
@@ -424,6 +445,7 @@ fn hidden_vars_have_no_value_or_hash_unless_named_in_config() {
     let report = manifest(dir.path());
     let variant = &report["variants"]["default"];
     assert_eq!(variant["variables"]["from_set"], "unrecorded");
+    assert_eq!(variant["variables"]["from_string"], "unrecorded");
     assert_eq!(variant["variables"]["from_file"], "unrecorded");
     assert_eq!(variant["vars_file"], "unrecorded");
     success(&build_with("changed"));
@@ -434,7 +456,7 @@ fn hidden_vars_have_no_value_or_hash_unless_named_in_config() {
 
     fs::write(
         dir.path().join("mds.json"),
-        r#"{"build":{"manifest":{"path":"unused.json","record_values":["from_set","from_file"]}}}"#,
+        r#"{"build":{"manifest":{"path":"unused.json","record_values":["from_set","from_string","from_file"]}}}"#,
     )
     .unwrap();
     success(&build_with(SET));
@@ -443,6 +465,10 @@ fn hidden_vars_have_no_value_or_hash_unless_named_in_config() {
     assert!(
         variant["variables"]["from_set"]["value"] == SET,
         "allow list must record the flag value"
+    );
+    assert!(
+        variant["variables"]["from_string"]["value"] == SET,
+        "allow list must record the string flag value"
     );
     assert!(
         variant["variables"]["from_file"]["value"] == FILE,
@@ -702,7 +728,7 @@ fn remote_digests_hide_secret_requests_and_answers() {
         Some(answer("200 OK", &headers, r#"{"n":7}"#))
     });
     let origin = format!("https://127.0.0.1:{}", server.port);
-    let source = format!("---\ndata:\n  a:\n    url: '{origin}/secret'\n    headers:\n      Authorization: {{secret: TOKEN, prefix: 'Bearer '}}\n  b: {{url: '{origin}/echo'}}\n  c: {{url: '{origin}/plain'}}\n---\n{{{{a.n}}}} {{{{b.n}}}} {{{{c.n}}}}\n");
+    let source = format!("---\ndata:\n  a:\n    url: '{origin}/secret'\n    envelope: true\n    headers:\n      Authorization: {{secret: TOKEN, prefix: 'Bearer '}}\n  b: {{url: '{origin}/echo'}}\n  c: {{url: '{origin}/plain'}}\n---\n{{{{a.status}}}} {{{{b.n}}}} {{{{c.n}}}}\n");
     let dir = project(&[("main.mds", &source), ("ca.pem", &pki.ca_pem)]);
     let result = command(
         dir.path(),
@@ -744,6 +770,9 @@ fn remote_digests_hide_secret_requests_and_answers() {
             .find(|entry| entry["template"] == key)
             .expect("record must exist");
         assert!(entry["body"] == expected, "unexpected body record");
+        if suffix == "/secret" {
+            assert!(entry["headers"] == "unrecorded", "unexpected header record");
+        }
     }
     assert_eq!(server.stop().connections, 3);
 }
