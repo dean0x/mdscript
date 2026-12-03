@@ -1769,8 +1769,21 @@ pub fn compile_str_with_deps_opts(
     runtime_vars: Option<HashMap<String, Value>>,
     opts: CompileOptions,
 ) -> Result<CompileResult, MdsError> {
+    compile_str_native_fs(NativeFs::new(), source, base_dir, runtime_vars, opts)
+}
+
+/// Compile a string as in [`compile_str_with_deps_opts`], with a caller-supplied
+/// filesystem for its file reads.
+#[must_use = "the compiled output, warnings, and dependencies should be used"]
+pub fn compile_str_native_fs(
+    fs: NativeFs,
+    source: &str,
+    base_dir: Option<&Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    opts: CompileOptions,
+) -> Result<CompileResult, MdsError> {
     let dir = resolve_base_dir(base_dir)?;
-    let mut cache = ModuleCache::compiling(Box::new(NativeFs::new()));
+    let mut cache = ModuleCache::compiling(Box::new(fs));
     compile_str_in(&mut cache, source, &dir, runtime_vars, opts)
 }
 
@@ -1789,8 +1802,31 @@ pub fn compile_step_str(
     ctx: &FetchContext,
     state: &FetchState,
 ) -> Result<Step, MdsError> {
+    compile_step_str_native_fs(
+        NativeFs::new(),
+        source,
+        base_dir,
+        runtime_vars,
+        opts,
+        ctx,
+        state,
+    )
+}
+
+/// Compile one string step as in [`compile_step_str`], with a caller-supplied
+/// filesystem for its file reads.
+#[must_use = "a step either completes the compile or needs requests"]
+pub fn compile_step_str_native_fs(
+    fs: NativeFs,
+    source: &str,
+    base_dir: Option<&Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    opts: CompileOptions,
+    ctx: &FetchContext,
+    state: &FetchState,
+) -> Result<Step, MdsError> {
     let dir = resolve_base_dir(base_dir)?;
-    let mut cache = ModuleCache::stepping(Box::new(NativeFs::new()), ctx.start(state));
+    let mut cache = ModuleCache::stepping(Box::new(fs), ctx.start(state));
     let result = compile_str_in(&mut cache, source, &dir, runtime_vars, opts)?;
     finish_step(&mut cache, result)
 }
