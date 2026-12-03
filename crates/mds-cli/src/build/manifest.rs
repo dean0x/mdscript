@@ -2,7 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+
+use super::admit::{file_identity, resolve_dir_as_created};
+use super::config::ProjectConfig;
+use crate::output::WriteTarget;
+use crate::write::{write_compiled, Inputs};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use mds::MdsError;
@@ -20,6 +25,120 @@ pub(super) mod limits {
 }
 
 pub(super) const MANIFEST_VERSION: u32 = 1;
+
+/// Destination and canonical base of an opted-in run.
+pub(super) struct ManifestTarget {
+    pub(super) target: WriteTarget,
+    pub(super) base: PathBuf,
+    pub(super) manifest: Manifest,
+}
+
+impl ManifestTarget {
+    pub(super) fn for_single(
+        path: Option<&Path>,
+        config: Option<&ProjectConfig>,
+        entry: Option<&Path>,
+        to_stream: bool,
+    ) -> miette::Result<Option<Self>> {
+        let config_path = config.and_then(|c| {
+            c.config
+                .build
+                .manifest
+                .as_ref()
+                .map(|m| WriteTarget::below(&c.dir, &c.shown_dir, Path::new(&m.path)))
+        });
+        let target = match (path, config_path) {
+            (Some(path), _) => WriteTarget::as_typed(path.to_path_buf()),
+            (None, Some(_)) if to_stream => {
+                return Err(MdsError::invalid_options(
+                    "use --manifest <path> when the output is stdout",
+                )
+                .into());
+            }
+            (None, Some(target)) => target,
+            (None, None) => return Ok(None),
+        };
+        let (base, base_kind) = match (config, entry) {
+            (Some(config), _) => (config.dir.clone(), RunBase::Config),
+            (None, Some(path)) => (
+                resolve_dir_as_created(mds::effective_parent(path))
+                    .ok_or_else(|| io("cannot resolve the manifest base"))?,
+                RunBase::Entry,
+            ),
+            (None, None) => (
+                resolve_dir_as_created(Path::new("."))
+                    .ok_or_else(|| io("cannot resolve the manifest base"))?,
+                RunBase::Cwd,
+            ),
+        };
+        let mode = if entry.is_some() {
+            RunMode::File
+        } else {
+            RunMode::Stdin
+        };
+        let mut manifest = Manifest::new(Run {
+            base: base_kind,
+            mode,
+            variants: false,
+        });
+        manifest.config = config.map(|config| ConfigRecord {
+            path: "mds.json".into(),
+            sha256: config.manifest_digest(),
+        });
+        Ok(Some(Self {
+            target,
+            base,
+            manifest,
+        }))
+    }
+
+    pub(super) fn check_distinct<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        conflict: &'static str,
+    ) -> Result<(), MdsError> {
+        let manifest = identity(&self.target.path)?;
+        for path in paths {
+            if identity(path)? == manifest {
+                return Err(io(conflict));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn file_key(&self, path: &Path, outside: &'static str) -> Result<String, MdsError> {
+        match relativize(&identity(path)?, &self.base) {
+            RelativePath::Key(key) => {
+                check_relative_key(&key)?;
+                Ok(key)
+            }
+            RelativePath::Outside => Err(io(outside)),
+        }
+    }
+
+    pub(super) fn write(self, inputs: &Inputs, quiet: bool) -> Result<(), MdsError> {
+        let bytes = canonical_bytes(&self.manifest)?;
+        let json = std::str::from_utf8(&bytes).map_err(|_| MdsError::Internal)?;
+        write_compiled(&self.target, json, inputs)?;
+        if !quiet {
+            crate::output::ewriteln!(
+                "Manifest written to {}",
+                crate::output::safe_path(&self.target.shown)
+            );
+        }
+        Ok(())
+    }
+}
+
+fn identity(path: &Path) -> Result<PathBuf, MdsError> {
+    file_identity(path).ok_or_else(|| io("cannot resolve a file path for the manifest"))
+}
+
+fn io(message: &'static str) -> MdsError {
+    MdsError::Io {
+        message: message.into(),
+    }
+}
 
 // Field order is the wire order. Put the format version first and sort other fields by name.
 #[derive(Serialize)]
@@ -61,6 +180,7 @@ pub(super) struct Run {
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunBase {
     Config,
+    #[allow(dead_code)] // Used by the directory route.
     Directory,
     Entry,
     Cwd,
@@ -69,6 +189,7 @@ pub(super) enum RunBase {
 #[derive(Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunMode {
+    #[allow(dead_code)] // Used by the directory route.
     Directory,
     File,
     Stdin,
@@ -92,7 +213,7 @@ pub(super) struct OutputRecord {
     pub(super) sha256: Sha256,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct RemoteRecord {
     pub(super) body: DigestRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,7 +228,7 @@ fn serialize_method<S: Serializer>(method: &mds::Method, s: S) -> Result<S::Ok, 
     s.serialize_str(method.as_str())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
 pub(super) enum DigestRecord {
     Digest(Sha256),
@@ -124,13 +245,13 @@ pub(super) enum VariableRecord {
     Hidden(Unrecorded),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Unrecorded {
     Unrecorded,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Sha256(pub(super) [u8; 32]);
 
 impl Serialize for Sha256 {
@@ -261,7 +382,7 @@ fn check_limit(actual: usize, max: usize, label: &str) -> Result<(), MdsError> {
     Ok(())
 }
 
-// S7 also checks the exact emitted bytes before an output write.
+// Check the exact emitted bytes before an output write.
 #[must_use = "oversized output must be refused"]
 pub(super) fn check_output_size(bytes: u64) -> Result<(), MdsError> {
     if bytes > limits::MAX_RECORDED_OUTPUT_BYTES {
