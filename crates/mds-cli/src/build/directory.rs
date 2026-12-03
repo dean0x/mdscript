@@ -6,13 +6,16 @@ use miette::Result;
 
 #[cfg(doc)]
 use super::config::compile_inputs;
-use super::config::{load_config, run_reads, source_inputs};
+use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
+use super::manifest::ManifestTarget;
 use super::net::NetRun;
+use super::out_paths::OutputKind;
+use super::record::{CompileRecord, DirectoryRecord};
 use super::single::BuildRun;
 use super::source_map::{apply_source_map_file_label, embed_map_in_content, write_sidecar_map};
-use super::vars::RuntimeVars;
-use super::{run_build_directory, CompileOutput};
+use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
+use super::{build_runtime_vars, emit_duplicate_var_warnings, run_build_directory, CompileOutput};
 use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
     stale_output, OutputBase, RootPaths, WalkResult,
@@ -21,7 +24,7 @@ use crate::write::{write_compiled, write_compiled_and_look, Beside};
 
 pub(super) fn build_directory_mode(
     input: PathBuf,
-    resolved: RuntimeVars,
+    args: RuntimeVarArgs,
     run: BuildRun,
 ) -> Result<()> {
     let BuildRun {
@@ -33,7 +36,7 @@ pub(super) fn build_directory_mode(
         no_source_map,
         inline,
         flag_embed_sources,
-        net,
+        net: net_flags,
     } = run;
     // Reject -o/--output in directory mode: output goes to files, not a single destination.
     if output.is_some() {
@@ -44,19 +47,16 @@ pub(super) fn build_directory_mode(
     }
     // #413: the one directory-argument check every directory-mode subcommand makes
     // (a symlink, the filesystem root, a forbidden character — all `mds::io`).
-    crate::input::resolve_directory_argument(&input).map_err(miette::Error::from)?;
-
+    let canonical_dir = crate::input::resolve_directory_argument(&input)?;
     let dir_config = load_config(&input)?;
-    if manifest.is_some()
-        || dir_config
-            .as_ref()
-            .is_some_and(|c| c.config.build.manifest.is_some())
-    {
-        return Err(mds::MdsError::invalid_options(
-            "manifest builds currently require a single source",
-        )
-        .into());
-    }
+    let target =
+        ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir);
+    let vars = if target.is_some() {
+        build_runtime_vars_for_manifest(args)?
+    } else {
+        build_runtime_vars(args)?
+    };
+    emit_duplicate_var_warnings(&vars, quiet);
     let flags = effective_build_flags(
         dir_config.as_ref(),
         flag_source_map,
@@ -64,21 +64,51 @@ pub(super) fn build_directory_mode(
         flag_embed_sources,
     );
     warn_build_flags(&flags, false, quiet);
-    // One network grant for the whole run: its request count covers every file. The run
-    // compiles more than one template, so it is a repeated build: an effect method needs
-    // the separate grant, and the one driver sends an unchanged effect request once.
-    let net = NetRun::from_flags(&net, dir_config.as_ref(), true)?;
-
-    let write = WriteFlags {
+    let mut setup = setup_walk(
+        &input,
+        canonical_dir,
+        out_dir.as_ref(),
+        vars.vars_file.as_deref(),
+        &dir_config,
+    )?;
+    let manifest = target
+        .map(|target| {
+            let config = dir_config.as_ref();
+            let allow = config
+                .and_then(|c| c.config.build.manifest.as_ref())
+                .map_or(&[][..], |m| m.record_values.as_slice());
+            if let Some(path) = config.and_then(|c| c.file().canonicalize().ok()) {
+                setup.reads.push(path);
+            }
+            setup.reads.extend(net_flags.tls_roots.iter().cloned());
+            let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads);
+            if let Some(path) = &manifest.vars_file {
+                setup.reads.push(path.clone());
+            }
+            manifest.target.check_distinct(
+                setup.reads.iter().map(PathBuf::as_path),
+                "manifest path conflicts with an input file",
+            )?;
+            check_manifest_paths(&manifest.target, &input, &setup)?;
+            setup.reads.push(manifest.target.target.path.clone());
+            Ok::<_, mds::MdsError>(manifest)
+        })
+        .transpose()?;
+    // One grant covers every source. The run needs the repeated-effect grant, and
+    // the shared driver sends an unchanged effect request once.
+    let net = NetRun::from_flags(&net_flags, dir_config.as_ref(), true)?;
+    let writer = DirectoryWriter {
         quiet,
         source_map: flags.use_source_map,
         inline,
+        empty_count: 0,
+        manifest,
     };
     let failed = run_build_directory(
         &input,
-        out_dir,
-        resolved,
-        write,
+        &setup,
+        vars.vars,
+        writer,
         flags.use_embed_sources,
         net.as_ref(),
     );
@@ -111,23 +141,19 @@ pub(super) struct DirectoryWalk {
 /// (exit 2) mirror only the first two — they iterate every file including partials,
 /// so a partials-only tree is real work for them, not "nothing to do".
 /// `mds watch <dir>` deliberately does NOT error on any of the three.
-pub(super) fn setup_walk(
+fn setup_walk(
     dir: &Path,
+    canonical_dir: PathBuf,
     out_dir: Option<&PathBuf>,
     vars_file: Option<&Path>,
+    config: &Option<ProjectConfig>,
 ) -> Result<DirectoryWalk> {
     const MAX_DEPTH: usize = 64;
 
-    // Load project config from the directory root.
-    let config = load_config(dir)?;
     let reads = run_reads(vars_file, config.as_ref());
     // The out-dir's canonical form keeps the starts_with checks reliable; its shown form
     // is the out-dir as typed (#390).
-    let output_base = resolve_output_base(out_dir, &config)?;
-
-    // Keep the canonical directory for output exclusion and the walk-time entry pins.
-    let canonical_dir =
-        crate::input::resolve_directory_argument(dir).map_err(miette::Error::from)?;
+    let output_base = resolve_output_base(out_dir, config)?;
 
     // Exclude the out-dir from collection when it is nested inside the source root.
     let exclude_prefix: Option<PathBuf> = match &output_base {
@@ -186,14 +212,43 @@ pub(super) fn setup_walk(
     })
 }
 
-pub(super) struct WriteFlags {
+fn check_manifest_paths(
+    manifest: &ManifestTarget,
+    dir: &Path,
+    setup: &DirectoryWalk,
+) -> Result<(), mds::MdsError> {
+    manifest.check_distinct(
+        setup.walk.files.iter().map(PathBuf::as_path),
+        "manifest path conflicts with an input file",
+    )?;
+    for file in &setup.walk.files {
+        if !crate::output::is_partial(file) {
+            // Both kinds can be written or probed as stale siblings.
+            for kind in [OutputKind::Markdown, OutputKind::Messages] {
+                let target = output_path_for(
+                    file,
+                    RootPaths::as_typed(dir),
+                    &setup.output_base,
+                    kind.extension(),
+                );
+                manifest.output_key(&target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct DirectoryWriter {
     pub(super) quiet: bool,
     pub(super) source_map: bool,
-    pub(super) inline: bool,
+    inline: bool,
+    pub(super) empty_count: usize,
+    pub(super) manifest: Option<DirectoryRecord>,
 }
 
 pub(super) enum WriteOutcome {
     Built,
+    BuiltWithStaleError,
     Failed,
 }
 
@@ -244,18 +299,19 @@ pub(super) fn write_file(
     file: &Path,
     dir: &Path,
     setup: &DirectoryWalk,
-    flags: &WriteFlags,
-    empty_count: &mut usize,
+    writer: &mut DirectoryWriter,
     cache_reads: Vec<PathBuf>,
+    record: Option<&CompileRecord>,
 ) -> WriteOutcome {
-    let WriteFlags {
+    let DirectoryWriter {
         quiet,
         source_map,
         inline,
-    } = *flags;
+        ..
+    } = *writer;
     let output_base = &setup.output_base;
     let ext = compiled.kind.extension();
-    let inputs = source_inputs(file, &compiled.dependencies, &setup.reads).with_files(cache_reads);
+    let mut inputs = source_inputs(file, &compiled.dependencies, &setup.reads);
     let target = output_path_for(file, RootPaths::as_typed(dir), output_base, ext);
 
     if let Some(ref mut sm) = compiled.source_map {
@@ -268,35 +324,59 @@ pub(super) fn write_file(
         compiled.content
     };
 
-    let wrote_empty = final_content.is_empty();
-
+    let sidecar = if source_map && !inline {
+        compiled.source_map.as_ref().map(mds::SourceMap::to_json)
+    } else {
+        None
+    };
     let stale =
         matches!(output_base, OutputBase::Dir { .. }).then(|| stale_output(&target, compiled.kind));
+    if let Some((manifest, record)) = writer.manifest.as_mut().zip(record) {
+        let admitted = manifest.target.check_distinct(
+            stale.iter().map(|target| target.path.as_path()),
+            "manifest path conflicts with an output file",
+        );
+        let recorded = admitted.and_then(|()| {
+            manifest.artifacts(
+                record,
+                file,
+                &target,
+                &final_content,
+                sidecar.as_deref(),
+                &cache_reads,
+            )
+        });
+        if let Err(e) = recorded {
+            crate::output::eprint_file_failure(e.into());
+            return WriteOutcome::Failed;
+        }
+        inputs = inputs.with_files(record.files().cloned().collect());
+    }
+    let inputs = inputs.with_files(cache_reads);
     let written = match &stale {
         Some(stale) => write_compiled_and_look(&target, &final_content, &inputs, stale).map(Some),
         None => write_compiled(&target, &final_content, &inputs).map(|()| None),
     };
     match written {
         Ok(beside) => {
-            if wrote_empty {
-                *empty_count += 1;
+            if final_content.is_empty() {
+                writer.empty_count += 1;
             }
             if !quiet {
                 crate::output::ewriteln!("Compiled to {}", crate::output::safe_path(&target.shown));
             }
 
-            if source_map && !inline {
-                if let Some(ref sm) = compiled.source_map {
-                    if let Err(e) = write_sidecar_map(&target, &sm.to_json(), &inputs, quiet) {
-                        crate::output::eprint_io_failure(e);
-                        return WriteOutcome::Failed;
-                    }
+            if let Some(json) = sidecar {
+                if let Err(e) = write_sidecar_map(&target, &json, &inputs, quiet) {
+                    crate::output::eprint_io_failure(e);
+                    return WriteOutcome::Failed;
                 }
             }
 
             if beside == Some(Beside::Something) {
                 if let Err(e) = probe_and_remove_stale(&target, compiled.kind, quiet) {
                     crate::output::eprint_io_failure(e);
+                    return WriteOutcome::BuiltWithStaleError;
                 }
             }
             WriteOutcome::Built

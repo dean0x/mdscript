@@ -40,14 +40,7 @@ impl ManifestTarget {
         entry: Option<&Path>,
         to_stream: bool,
     ) -> miette::Result<Option<Self>> {
-        let config_path = config.and_then(|c| {
-            c.config
-                .build
-                .manifest
-                .as_ref()
-                .map(|m| WriteTarget::below(&c.dir, &c.shown_dir, Path::new(&m.path)))
-        });
-        let target = match (path, config_path) {
+        let target = match (path, Self::config_target(config)) {
             (Some(path), _) => WriteTarget::as_typed(path.to_path_buf()),
             (None, Some(_)) if to_stream => {
                 return Err(MdsError::invalid_options(
@@ -76,6 +69,43 @@ impl ManifestTarget {
         } else {
             RunMode::Stdin
         };
+        Ok(Some(Self::new(target, base, base_kind, mode, config)))
+    }
+
+    pub(super) fn for_directory(
+        path: Option<&Path>,
+        config: Option<&ProjectConfig>,
+        canonical_dir: &Path,
+    ) -> Option<Self> {
+        let target = path
+            .map(|p| WriteTarget::as_typed(p.to_path_buf()))
+            .or_else(|| Self::config_target(config))?;
+        let (base, base_kind) = config.map_or_else(
+            || (canonical_dir.to_path_buf(), RunBase::Directory),
+            |config| (config.dir.clone(), RunBase::Config),
+        );
+        Some(Self::new(
+            target,
+            base,
+            base_kind,
+            RunMode::Directory,
+            config,
+        ))
+    }
+
+    fn config_target(config: Option<&ProjectConfig>) -> Option<WriteTarget> {
+        let c = config?;
+        let m = c.config.build.manifest.as_ref()?;
+        Some(WriteTarget::below(&c.dir, &c.shown_dir, Path::new(&m.path)))
+    }
+
+    fn new(
+        target: WriteTarget,
+        base: PathBuf,
+        base_kind: RunBase,
+        mode: RunMode,
+        config: Option<&ProjectConfig>,
+    ) -> Self {
         let mut manifest = Manifest::new(Run {
             base: base_kind,
             mode,
@@ -85,11 +115,20 @@ impl ManifestTarget {
             path: "mds.json".into(),
             sha256: config.manifest_digest(),
         });
-        Ok(Some(Self {
+        Self {
             target,
             base,
             manifest,
-        }))
+        }
+    }
+
+    pub(super) fn output_key(&self, out: &WriteTarget) -> Result<String, MdsError> {
+        let map = out.sibling(super::source_map::map_path_for);
+        self.check_distinct(
+            [out.path.as_path(), map.path.as_path()],
+            "manifest path conflicts with an output file",
+        )?;
+        self.file_key(&out.path, "output is outside the manifest base")
     }
 
     pub(super) fn check_distinct<'a>(
@@ -180,7 +219,6 @@ pub(super) struct Run {
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunBase {
     Config,
-    #[allow(dead_code)] // Used by the directory route.
     Directory,
     Entry,
     Cwd,
@@ -189,7 +227,6 @@ pub(super) enum RunBase {
 #[derive(Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunMode {
-    #[allow(dead_code)] // Used by the directory route.
     Directory,
     File,
     Stdin,
