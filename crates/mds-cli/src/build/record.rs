@@ -23,7 +23,7 @@ pub(crate) struct CompileCapture {
 }
 
 struct Answer {
-    origin: String,
+    id: mds::RequestId,
     record: RemoteRecord,
     headers: DigestRecord,
 }
@@ -74,17 +74,16 @@ impl CompileCapture {
             }
             files.insert(path, Sha256(digest));
         }
-        let envelope: BTreeSet<_> = bound
+        let envelope_ids: BTreeSet<_> = bound
             .iter()
-            .filter(|input| input.envelope)
-            .map(|input| (input.template.as_str(), input.origin.as_str()))
+            .filter_map(|input| input.envelope_request_id)
             .collect();
         let mut remote: Vec<_> = self
             .answers
             .into_iter()
             .map(|answer| {
                 let mut record = answer.record;
-                if envelope.contains(&(record.template.as_str(), answer.origin.as_str())) {
+                if envelope_ids.contains(&answer.id) {
                     record.headers = Some(answer.headers);
                 }
                 record
@@ -133,7 +132,7 @@ pub(super) fn observer(
                     .any(|header| matches!(header.value(), mds::HeaderValue::Secret { .. }));
                 let hide = secret_header || holds_secret;
                 capture.answers.push(Answer {
-                    origin: request.url().origin().to_string(),
+                    id: request.id(),
                     record: RemoteRecord {
                         body: if hide {
                             DigestRecord::Hidden(Unrecorded::Unrecorded)

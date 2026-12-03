@@ -3193,12 +3193,12 @@ fn step_api_exists() {
     };
     let _: &[mds::RemoteInput] = &result.remote_inputs;
     for input in &result.remote_inputs {
-        let _: (&str, &str, &str, &str, bool) = (
+        let _: (&str, &str, &str, &str, Option<mds::RequestId>) = (
             &input.module,
             &input.entry,
             &input.template,
             &input.origin,
-            input.envelope,
+            input.envelope_request_id,
         );
     }
 }
