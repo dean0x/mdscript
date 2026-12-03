@@ -34,6 +34,18 @@ fn cacheable_for(method: Method, rule: CacheRule) -> bool {
     }
 }
 
+/// Check the raw body and the names and values of the headers the envelope keeps.
+pub(crate) fn answer_holds_secret(policy: &NetworkPolicy, response: &Response) -> bool {
+    let Response::Http { headers, body, .. } = response else {
+        return false;
+    };
+    policy.holds_secret_value(body)
+        || headers.iter().any(|(name, value)| {
+            envelope_keeps_header(name)
+                && (policy.holds_secret_value(name.as_bytes()) || policy.holds_secret_value(value))
+        })
+}
+
 /// Give the store only a successful answer whose kept bytes hold no host secret.
 pub(crate) fn store_answer(
     store: &dyn ResponseStore,
@@ -56,20 +68,15 @@ pub(crate) fn store_answer(
                 .split(|&byte| byte == b',')
                 .any(|part| part.trim_ascii().eq_ignore_ascii_case(b"no-store"))
     });
-    if no_store || policy.holds_secret_value(body) {
+    if no_store || answer_holds_secret(policy, response) {
         return;
     }
     let kept = headers
         .iter()
         .filter(|(name, _)| envelope_keeps_header(name))
-        .map(|header @ (name, value)| {
-            (!policy.holds_secret_value(name.as_bytes()) && !policy.holds_secret_value(value))
-                .then(|| header.clone())
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(kept) = kept {
-        store.store(request, &Response::http(*status, kept, body.clone()));
-    }
+        .cloned()
+        .collect();
+    store.store(request, &Response::http(*status, kept, body.clone()));
 }
 
 #[cfg(test)]
