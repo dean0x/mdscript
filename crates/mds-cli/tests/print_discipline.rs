@@ -682,6 +682,12 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     (
+        "build/manifest.rs",
+        "relativize",
+        1,
+        "Converts only path components below the manifest base. The writer checks each relative key.",
+    ),
+    (
         "output.rs",
         "safe_path",
         1,
