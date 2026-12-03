@@ -27,6 +27,7 @@ pub(super) fn build_directory_mode(
     let BuildRun {
         output,
         out_dir,
+        manifest,
         quiet,
         flag_source_map,
         no_source_map,
@@ -46,6 +47,16 @@ pub(super) fn build_directory_mode(
     crate::input::resolve_directory_argument(&input).map_err(miette::Error::from)?;
 
     let dir_config = load_config(&input)?;
+    if manifest.is_some()
+        || dir_config
+            .as_ref()
+            .is_some_and(|c| c.config.build.manifest.is_some())
+    {
+        return Err(mds::MdsError::invalid_options(
+            "manifest builds currently require a single source",
+        )
+        .into());
+    }
     let flags = effective_build_flags(
         dir_config.as_ref(),
         flag_source_map,
@@ -276,7 +287,7 @@ pub(super) fn write_file(
 
             if source_map && !inline {
                 if let Some(ref sm) = compiled.source_map {
-                    if let Err(e) = write_sidecar_map(&target, sm, &inputs, quiet) {
+                    if let Err(e) = write_sidecar_map(&target, &sm.to_json(), &inputs, quiet) {
                         crate::output::eprint_io_failure(e);
                         return WriteOutcome::Failed;
                     }

@@ -146,8 +146,6 @@ pub(crate) struct BuildConfig {
 pub(crate) struct ManifestConfig {
     pub(crate) path: String,
     #[serde(default, deserialize_with = "deserialize_record_values")]
-    // S7 uses the allow list to select values for the manifest.
-    #[allow(dead_code)]
     pub(crate) record_values: Vec<String>,
 }
 
@@ -211,8 +209,7 @@ pub(crate) struct ProjectConfig {
 }
 
 impl ProjectConfig {
-    /// Hash the exact config bytes. S7 calls this once per manifest run.
-    #[allow(dead_code)]
+    /// Hash the exact config bytes once per manifest run.
     #[must_use]
     pub(super) fn manifest_digest(&self) -> super::manifest::Sha256 {
         super::manifest::Sha256(super::manifest::hash_bytes(&self.bytes))

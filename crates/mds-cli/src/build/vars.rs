@@ -135,8 +135,7 @@ pub(crate) struct RuntimeVars {
     /// The `--vars` file path as passed on the command line, for warning messages
     /// (#326). `None` when no `--vars` file was given.
     pub(crate) vars_file: Option<PathBuf>,
-    // S7 uses provenance only for a manifest run.
-    #[allow(dead_code)]
+    // Only a manifest run keeps provenance.
     pub(super) manifest: Option<ManifestVars>,
 }
 
@@ -150,15 +149,12 @@ pub(super) enum VarSource {
     Variant,
 }
 
-// S7 reads these records to decide which values and digests it can emit.
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(super) struct ManifestVars {
     pub(super) sources: BTreeMap<String, VarSource>,
     pub(super) file: Option<VarsFileRead>,
 }
 
-#[allow(dead_code)] // S7 checks these original keys before it uses the digest.
 #[derive(Debug)]
 pub(super) struct VarsFileRead {
     pub(super) keys: BTreeSet<String>,
@@ -166,7 +162,6 @@ pub(super) struct VarsFileRead {
     pub(super) path: PathBuf,
 }
 
-#[allow(dead_code)] // S7 selects the digest route for a manifest run.
 pub(super) fn build_runtime_vars_for_manifest(args: RuntimeVarArgs) -> Result<RuntimeVars> {
     let log = mds::ReadLog::with_digest(super::manifest::hash_bytes);
     build_runtime_vars_into(args, VarsLog::Digests(&log))

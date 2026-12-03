@@ -323,6 +323,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("cache.rs", 4),
     ("directory.rs", 4),
     ("flags.rs", 2),
+    ("manifest.rs", 1),
     ("out_paths.rs", 1),
     ("source_map.rs", 6),
     ("stdio.rs", 1),
@@ -682,7 +683,7 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     (
-        "build/manifest.rs",
+        "manifest.rs",
         "relativize",
         1,
         "Converts only path components below the manifest base. The writer checks each relative key.",
@@ -917,17 +918,19 @@ const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
         "build.rs",
         "crate::output::safe_inline(&e)",
         1,
-        "Escaped, and none names a path: a `FromUtf8Error` reading `mds.json` (a byte \
-         count and an offset), a `serde_json` error parsing it (a message, a line and a \
-         column), and one serializing `messages` output (fixed text).",
+        "An escaped `serde_json` error from serializing `messages` output.",
+    ),
+    (
+        "config.rs",
+        "crate::output::safe_inline(e)",
+        1,
+        "An escaped `Utf8Error` from reading `mds.json` (byte count and offset).",
     ),
     (
         "config.rs",
         "crate::output::safe_inline(&e)",
-        2,
-        "Escaped, and none names a path: a `FromUtf8Error` reading `mds.json` (a byte \
-         count and an offset), a `serde_json` error parsing it (a message, a line and a \
-         column), and one serializing `messages` output (fixed text).",
+        1,
+        "An escaped `serde_json` error from parsing `mds.json` (message, line and column).",
     ),
     (
         "config.rs",

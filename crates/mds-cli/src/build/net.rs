@@ -145,44 +145,71 @@ impl NetRun {
     }
 }
 
-/// Compile the native entry `input` with the filesystem that `fs` gives each compile.
-/// With `net`, step compiles send the requests of the URL entries; without it, the
-/// network stays off.
-pub(crate) fn compile_native(
+fn drive(
+    net: &NetRun,
+    step: impl FnMut(&mds::FetchContext, &mds::FetchState) -> Result<mds::Step, MdsError>,
+    observe: Option<impl FnMut(&mds::Request, &mds::Response, bool)>,
+) -> Result<CompileResult, MdsError> {
+    match observe {
+        Some(mut observe) => net.driver.drive_observed(step, &mut observe),
+        None => net.driver.drive(step),
+    }
+}
+
+/// Compile the native entry with the filesystem that `fs` gives each round.
+pub(super) fn compile_native(
     fs: impl Fn() -> Result<NativeFs, MdsError>,
     input: &Path,
     runtime_vars: Option<HashMap<String, Value>>,
     opts: CompileOptions,
     net: Option<&NetRun>,
+    observe: Option<impl FnMut(&mds::Request, &mds::Response, bool)>,
 ) -> Result<CompileResult, MdsError> {
     match net {
         None => mds::compile_native_fs(fs()?, input, runtime_vars, opts),
-        Some(net) => net.driver.drive(|ctx, state| {
-            mds::compile_step_native_fs(
-                fs()?,
-                input,
-                runtime_vars.clone(),
-                opts.clone(),
-                ctx,
-                state,
-            )
-        }),
+        Some(net) => drive(
+            net,
+            |ctx, state| {
+                mds::compile_step_native_fs(
+                    fs()?,
+                    input,
+                    runtime_vars.clone(),
+                    opts.clone(),
+                    ctx,
+                    state,
+                )
+            },
+            observe,
+        ),
     }
 }
 
-/// Compile `source` (stdin) with the working directory as its base, as
-/// [`compile_native`] compiles a file.
-pub(crate) fn compile_source_text(
+/// Compile stdin with the working directory as its base.
+pub(super) fn compile_source_text(
+    fs: impl Fn() -> NativeFs,
     source: &str,
     runtime_vars: Option<HashMap<String, Value>>,
     opts: CompileOptions,
     net: Option<&NetRun>,
+    observe: Option<impl FnMut(&mds::Request, &mds::Response, bool)>,
 ) -> Result<CompileResult, MdsError> {
     match net {
-        None => mds::compile_str_with_deps_opts(source, None, runtime_vars, opts),
-        Some(net) => net.driver.drive(|ctx, state| {
-            mds::compile_step_str(source, None, runtime_vars.clone(), opts.clone(), ctx, state)
-        }),
+        None => mds::compile_str_native_fs(fs(), source, None, runtime_vars, opts),
+        Some(net) => drive(
+            net,
+            |ctx, state| {
+                mds::compile_step_str_native_fs(
+                    fs(),
+                    source,
+                    None,
+                    runtime_vars.clone(),
+                    opts.clone(),
+                    ctx,
+                    state,
+                )
+            },
+            observe,
+        ),
     }
 }
 

@@ -1,0 +1,615 @@
+//! Test the manifest of a single-source build.
+
+mod common;
+#[allow(dead_code)] // Each integration target uses a subset of this shared harness.
+mod net_listener;
+
+use std::fs;
+use std::path::Path;
+use std::process::Output;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use net_listener::{
+    answer, cache_command, command, http_item, http_url, project, run_with_stdin, Server,
+};
+use serde_json::Value;
+
+const SOURCE: &str = "Hello\n";
+const REPORT: &str = "ship.json";
+
+fn build(dir: &Path, args: &[&str]) -> Output {
+    command(dir, &["build"]).args(args).output().unwrap()
+}
+
+fn success(out: &Output) {
+    assert!(out.status.success(), "build must succeed");
+}
+
+fn refused(out: &Output, message: &str) {
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(message),
+        "expected refusal"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+fn manifest(dir: &Path) -> Value {
+    serde_json::from_slice(&fs::read(dir.join(REPORT)).unwrap()).unwrap()
+}
+
+fn sri(bytes: &[u8]) -> String {
+    format!(
+        "sha256-{}",
+        STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, bytes))
+    )
+}
+
+fn assert_artifact(record: &Value, bytes: &[u8]) {
+    assert_eq!(record["sha256"], sri(bytes));
+    assert_eq!(record["bytes"], bytes.len());
+}
+
+#[test]
+fn plain_build_keeps_its_output_and_writes_no_manifest() {
+    let dir = project(&[("main.mds", SOURCE)]);
+    success(&build(dir.path(), &["main.mds"]));
+    assert_eq!(
+        fs::read(dir.path().join("main.md")).unwrap(),
+        SOURCE.as_bytes()
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn file_routes_record_exact_output_and_raw_entry_bytes() {
+    let dir = project(&[("main.mds", "Hello\r\n")]);
+    for (flags, key) in [
+        (&[][..], "main.md"),
+        (&["-o", "other.md"][..], "other.md"),
+        (&["--out-dir", "dist"][..], "dist/main.md"),
+    ] {
+        let out = build(
+            dir.path(),
+            &[&["main.mds", "--manifest", REPORT][..], flags].concat(),
+        );
+        success(&out);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Manifest written to ship.json"));
+        let report = manifest(dir.path());
+        assert_eq!(report["run"]["base"], "entry");
+        let artifact = &report["variants"]["default"]["outputs"][key];
+        assert_artifact(artifact, &fs::read(dir.path().join(key)).unwrap());
+        assert_eq!(artifact["entry"], "main.mds");
+        assert_eq!(artifact["inputs"]["main.mds"], sri(b"Hello\r\n"));
+        assert_ne!(artifact["inputs"]["main.mds"], sri(SOURCE.as_bytes()));
+    }
+}
+
+#[test]
+fn config_route_records_each_file_read_and_the_config() {
+    let files = [
+        ("mds.json", r#"{"build":{"output_dir":"dist","manifest":{"path":"ship.json"}}}"#),
+        ("main.mds", "@extends \"./base.mds\"\n"),
+        ("base.mds", "---\ndata:\n  cfg: ./data.json\nimports: [{path: ./lib.mds, as: l}, {path: ./_part.mds, as: p}]\n---\n@block body:\n{{cfg.name}} {{l.word()}}\n@include p\n@end\n"),
+        ("lib.mds", "@define word():\nLibrary\n@end\n"),
+        ("_part.mds", "Partial\n"),
+        ("data.json", r#"{"name":"Example"}"#),
+    ];
+    let dir = project(&files);
+    let out = build(dir.path(), &["main.mds", "--quiet"]);
+    success(&out);
+    assert!(out.stderr.is_empty());
+    let report = manifest(dir.path());
+    assert_eq!(report["run"]["base"], "config");
+    assert_eq!(report["config"]["path"], "mds.json");
+    assert_eq!(report["config"]["sha256"], sri(files[0].1.as_bytes()));
+    let artifact = &report["variants"]["default"]["outputs"]["dist/main.md"];
+    assert_artifact(
+        artifact,
+        &fs::read(dir.path().join("dist/main.md")).unwrap(),
+    );
+    for (key, text) in &files[1..] {
+        assert_eq!(artifact["inputs"][key], sri(text.as_bytes()), "{key}");
+    }
+}
+
+#[test]
+fn stdout_and_stdin_record_exact_bytes_and_stdin_data_reads() {
+    let source = "---\ndata:\n  cfg: ./data.json\n---\nHello {{cfg.name}}\n";
+    let dir = project(&[("main.mds", source), ("data.json", r#"{"name":"reader"}"#)]);
+    let out = build(dir.path(), &["main.mds", "-o", "-", "--manifest", REPORT]);
+    success(&out);
+    assert_artifact(
+        &manifest(dir.path())["variants"]["default"]["outputs"]["stdout"],
+        &out.stdout,
+    );
+    let out = run_with_stdin(
+        &mut command(dir.path(), &["build", "-", "--manifest", REPORT]),
+        source,
+    );
+    success(&out);
+    let report = manifest(dir.path());
+    let artifact = &report["variants"]["default"]["outputs"]["stdout"];
+    assert_eq!(report["run"]["base"], "cwd");
+    assert_eq!(report["run"]["mode"], "stdin");
+    assert_artifact(artifact, &out.stdout);
+    assert_eq!(artifact["inputs"]["stdin"], sri(source.as_bytes()));
+    assert_eq!(
+        artifact["inputs"]["data.json"],
+        sri(&fs::read(dir.path().join("data.json")).unwrap())
+    );
+}
+
+#[test]
+fn maps_and_messages_are_hashed_as_written() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("chat.mds", "@message user:\nHello\n@end\n"),
+    ]);
+    for (args, keys) in [
+        (
+            &["main.mds", "--source-map"][..],
+            &["main.md", "main.md.map"][..],
+        ),
+        (
+            &["main.mds", "--source-map", "--inline"][..],
+            &["main.md"][..],
+        ),
+        (&["chat.mds"][..], &["chat.json"][..]),
+    ] {
+        success(&build(
+            dir.path(),
+            &[args, &["--manifest", REPORT]].concat(),
+        ));
+        let report = manifest(dir.path());
+        let records = &report["variants"]["default"]["outputs"];
+        assert_eq!(records.as_object().unwrap().len(), keys.len());
+        for key in keys {
+            assert_artifact(&records[key], &fs::read(dir.path().join(key)).unwrap());
+        }
+    }
+}
+
+#[test]
+fn hidden_vars_have_no_value_or_hash_unless_named_in_config() {
+    const SET: &str = "manifest-var-plant-a";
+    const FILE: &str = "manifest-var-plant-b";
+    let vars = format!(r#"{{"from_file":"{FILE}"}}"#);
+    let dir = project(&[("main.mds", SOURCE), ("vars.json", &vars)]);
+    let build_with = |value: &str| {
+        build(
+            dir.path(),
+            &[
+                "main.mds",
+                "--manifest",
+                REPORT,
+                "--vars",
+                "vars.json",
+                "--set-string",
+                &format!("from_set={value}"),
+            ],
+        )
+    };
+    let out = build_with(SET);
+    let raw = fs::read_to_string(dir.path().join(REPORT)).expect("manifest must exist");
+    for bytes in [raw.as_bytes(), &out.stdout, &out.stderr] {
+        for marker in [SET, FILE] {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains(marker),
+                "a hidden value appeared"
+            );
+        }
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, vars.as_bytes());
+    let hex: String = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(!raw.contains(&hex), "a hidden file digest appeared");
+    assert!(
+        !raw.contains(&STANDARD.encode(digest)),
+        "a hidden file digest appeared"
+    );
+    success(&out);
+    let report = manifest(dir.path());
+    let variant = &report["variants"]["default"];
+    assert_eq!(variant["variables"]["from_set"], "unrecorded");
+    assert_eq!(variant["variables"]["from_file"], "unrecorded");
+    assert_eq!(variant["vars_file"], "unrecorded");
+    success(&build_with("changed"));
+    assert!(
+        raw.as_bytes() == fs::read(dir.path().join(REPORT)).unwrap(),
+        "a hidden var changed the manifest"
+    );
+
+    fs::write(
+        dir.path().join("mds.json"),
+        r#"{"build":{"manifest":{"path":"unused.json","record_values":["from_set","from_file"]}}}"#,
+    )
+    .unwrap();
+    success(&build_with(SET));
+    let report = manifest(dir.path());
+    let variant = &report["variants"]["default"];
+    assert!(
+        variant["variables"]["from_set"]["value"] == SET,
+        "allow list must record the flag value"
+    );
+    assert!(
+        variant["variables"]["from_file"]["value"] == FILE,
+        "allow list must record the file value"
+    );
+    let hash = sri(vars.as_bytes());
+    assert!(
+        variant["vars_file"] == hash,
+        "allow list must record the vars-file hash"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(REPORT))
+            .unwrap()
+            .matches(&hash)
+            .count(),
+        1
+    );
+    assert!(variant["outputs"]["main.md"]["inputs"]["vars.json"].is_null());
+}
+
+#[test]
+fn remote_records_keep_templates_and_match_cache_replay() {
+    let server = Server::plain(|_| {
+        Some(answer(
+            "200 OK",
+            "X-Label: first\r\nSet-Cookie: dropped\r\n",
+            r#"{"n":7}"#,
+        ))
+    });
+    let url = http_url(&server, "/u?q={{query}}");
+    let plain = http_url(&server, "/plain");
+    let source = format!("---\ndata:\n  a: {{url: '{url}', envelope: true, cache: forever}}\n  b: {{url: '{url}', cache: forever}}\n  c: {{url: '{plain}', cache: forever}}\n---\n{{{{a.status}}}} {{{{b.n}}}} {{{{c.n}}}}\n");
+    let dir = project(&[("main.mds", &source)]);
+    let run = |flags: &[&str]| {
+        cache_command(
+            dir.path(),
+            dir.path(),
+            &[
+                "build",
+                "main.mds",
+                "--manifest",
+                REPORT,
+                "--allow-net",
+                &http_item(&server),
+                "--cache",
+                "--set-string",
+                "query=expanded-query-plant",
+            ],
+        )
+        .args(flags)
+        .output()
+        .unwrap()
+    };
+    success(&run(&[]));
+    let bytes = fs::read(dir.path().join(REPORT)).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for omitted in [
+        "expanded-query-plant",
+        "request_id",
+        "cache_entry",
+        "timestamp",
+        &*dir.path().to_string_lossy(),
+    ] {
+        assert!(
+            !text.contains(omitted),
+            "manifest holds private or unstable text"
+        );
+    }
+    let report = manifest(dir.path());
+    let artifact = &report["variants"]["default"]["outputs"]["main.md"];
+    assert_eq!(artifact["entry"], "main.mds");
+    let remote = artifact["remote"].as_array().unwrap();
+    assert_eq!(remote.len(), 2);
+    let envelope = remote.iter().find(|r| r["template"] == url).unwrap();
+    assert_eq!(envelope["status"], 200);
+    assert_eq!(envelope["body"], sri(br#"{"n":7}"#));
+    let headers: Vec<u8> = [
+        "connection",
+        "close",
+        "content-length",
+        "7",
+        "x-label",
+        "first",
+    ]
+    .into_iter()
+    .flat_map(|text| {
+        (text.len() as u64)
+            .to_be_bytes()
+            .into_iter()
+            .chain(text.bytes())
+    })
+    .collect();
+    assert_eq!(envelope["headers"], sri(&headers));
+    let body = remote.iter().find(|r| r["template"] == plain).unwrap();
+    assert!(body["headers"].is_null());
+    assert_eq!(body["body"], sri(br#"{"n":7}"#));
+    success(&run(&["--offline"]));
+    assert_eq!(bytes, fs::read(dir.path().join(REPORT)).unwrap());
+    assert_eq!(server.stop().connections, 2);
+}
+
+#[test]
+fn refuses_dash_and_a_config_only_path_for_stdout() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", r#"{"build":{"manifest":{"path":"ship.json"}}}"#),
+    ]);
+    refused(
+        &build(dir.path(), &["main.mds", "--manifest", "-"]),
+        "--manifest requires a file path",
+    );
+    refused(
+        &build(dir.path(), &["main.mds", "-o", "-"]),
+        "use --manifest",
+    );
+    assert!(!dir.path().join(REPORT).exists());
+    assert!(!dir.path().join("main.md").exists());
+}
+
+#[test]
+fn refuses_known_collisions_before_compile_and_preserves_files() {
+    let dir = project(&[
+        ("main.mds", "@invalid\n"),
+        ("main.md", "old output"),
+        (REPORT, "old manifest"),
+        ("vars.json", "{}"),
+        ("mds.json", "{}"),
+    ]);
+    for args in [
+        &["--manifest", "main.md"][..],
+        &["--manifest", "main.md.map", "--source-map"][..],
+        &["--manifest", REPORT, "-o", REPORT][..],
+        &["--manifest", "main.mds"][..],
+        &["--manifest", "vars.json", "--vars", "vars.json"][..],
+        &["--manifest", "mds.json"][..],
+    ] {
+        refused(
+            &build(dir.path(), &[&["main.mds"][..], args].concat()),
+            "manifest path conflicts",
+        );
+    }
+    assert_eq!(fs::read(dir.path().join("main.md")).unwrap(), b"old output");
+    assert_eq!(fs::read(dir.path().join(REPORT)).unwrap(), b"old manifest");
+}
+
+#[test]
+fn refuses_forbidden_and_non_relative_config_paths_before_write() {
+    let dir = project(&[("main.mds", SOURCE)]);
+    let bad_name = format!("ship{}report.json", char::from_u32(0x202e).unwrap());
+    refused(
+        &build(dir.path(), &["main.mds", "--manifest", &bad_name]),
+        "forbidden",
+    );
+    let absolute = dir.path().join(REPORT);
+    for name in ["../ship.json", absolute.to_str().unwrap()] {
+        let config = serde_json::json!({"build":{"manifest":{"path":name}}});
+        fs::write(dir.path().join("mds.json"), config.to_string()).unwrap();
+        refused(&build(dir.path(), &["main.mds"]), "build.manifest.path");
+    }
+    assert!(!dir.path().join("main.md").exists());
+}
+
+#[test]
+fn refuses_output_outside_the_base() {
+    let dir = project(&[("main.mds", SOURCE)]);
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("out.md");
+    refused(
+        &build(
+            dir.path(),
+            &[
+                "main.mds",
+                "--manifest",
+                REPORT,
+                "-o",
+                file.to_str().unwrap(),
+            ],
+        ),
+        "output is outside the manifest base",
+    );
+    assert!(!dir.path().join(REPORT).exists());
+    assert!(!file.exists());
+}
+
+#[test]
+fn refuses_a_manifest_read_as_data_before_an_output_write() {
+    let dir = project(&[
+        (
+            "main.mds",
+            "---\ndata:\n  report: ./ship.json\n---\n{{report.name}}\n",
+        ),
+        (REPORT, r#"{"name":"old manifest"}"#),
+        ("main.md", "old output"),
+    ]);
+    refused(
+        &build(dir.path(), &["main.mds", "--manifest", REPORT]),
+        "manifest path conflicts with a file this compile reads",
+    );
+    assert_eq!(fs::read(dir.path().join("main.md")).unwrap(), b"old output");
+    assert_eq!(
+        fs::read(dir.path().join(REPORT)).unwrap(),
+        br#"{"name":"old manifest"}"#
+    );
+    success(&build(
+        dir.path(),
+        &["main.mds", "--manifest", "other.json"],
+    ));
+}
+
+#[test]
+fn the_next_manifest_replaces_the_previous_output_records() {
+    let dir = project(&[("first.mds", SOURCE), ("second.mds", SOURCE)]);
+    success(&build(dir.path(), &["first.mds", "--manifest", REPORT]));
+    fs::remove_file(dir.path().join("first.mds")).unwrap();
+    success(&build(dir.path(), &["second.mds", "--manifest", REPORT]));
+    let report = manifest(dir.path());
+    let records = &report["variants"]["default"]["outputs"];
+    assert_eq!(records.as_object().unwrap().len(), 1);
+    assert_eq!(records["second.md"]["entry"], "second.mds");
+}
+
+#[test]
+fn a_file_change_between_compile_rounds_refuses_the_manifest() {
+    let dir = project(&[]);
+    let entry = dir.path().join("main.mds");
+    let changed = entry.clone();
+    let server = Server::plain(move |_| {
+        let mut source = fs::read_to_string(&changed).unwrap();
+        source.push_str("Changed\n");
+        fs::write(&changed, source).unwrap();
+        Some(answer("200 OK", "", r#"{"n":7}"#))
+    });
+    let source = net_listener::entry_module(&http_url(&server, "/answer"));
+    let args = ["main.mds", "--allow-net", &http_item(&server)];
+    fs::write(&entry, &source).unwrap();
+    let result = build(dir.path(), &[&args[..], &["--manifest", REPORT]].concat());
+    refused(&result, "a file changed between reads");
+    assert!(!dir.path().join(REPORT).exists());
+    assert!(!dir.path().join("main.md").exists());
+    assert_eq!(server.connections(), 1);
+    fs::write(&entry, source).unwrap();
+    success(&build(dir.path(), &args));
+    assert_eq!(server.stop().connections, 2);
+}
+
+#[test]
+fn remote_digests_hide_secret_requests_and_answers() {
+    use net_listener::{assert_no_secret, pki, SECRET, SECRET_VAR};
+
+    let pki = pki();
+    let server = Server::tls(&pki, |request| {
+        let headers = if request.starts_with("GET /echo ") {
+            format!("X-Label: {SECRET}\r\n")
+        } else {
+            String::new()
+        };
+        Some(answer("200 OK", &headers, r#"{"n":7}"#))
+    });
+    let origin = format!("https://127.0.0.1:{}", server.port);
+    let source = format!("---\ndata:\n  a:\n    url: '{origin}/secret'\n    headers:\n      Authorization: {{secret: TOKEN, prefix: 'Bearer '}}\n  b: {{url: '{origin}/echo'}}\n  c: {{url: '{origin}/plain'}}\n---\n{{{{a.n}}}} {{{{b.n}}}} {{{{c.n}}}}\n");
+    let dir = project(&[("main.mds", &source), ("ca.pem", &pki.ca_pem)]);
+    let result = command(
+        dir.path(),
+        &[
+            "build",
+            "main.mds",
+            "--manifest",
+            REPORT,
+            "--allow-net",
+            &origin,
+            "--tls-root",
+            "ca.pem",
+            "--secret",
+            &format!("TOKEN=env:{SECRET_VAR}@{origin}"),
+        ],
+    )
+    .env(SECRET_VAR, SECRET)
+    .output()
+    .unwrap();
+    assert_no_secret(&result);
+    success(&result);
+    let raw = fs::read_to_string(dir.path().join(REPORT)).expect("manifest must exist");
+    assert!(
+        !raw.contains(SECRET),
+        "manifest must not show the secret value"
+    );
+    let report = manifest(dir.path());
+    let remote = report["variants"]["default"]["outputs"]["main.md"]["remote"]
+        .as_array()
+        .unwrap();
+    for (suffix, expected) in [
+        ("/secret", "unrecorded".to_owned()),
+        ("/echo", "unrecorded".into()),
+        ("/plain", sri(br#"{"n":7}"#)),
+    ] {
+        let key = format!("{origin}{suffix}");
+        let entry = remote
+            .iter()
+            .find(|entry| entry["template"] == key)
+            .expect("record must exist");
+        assert!(entry["body"] == expected, "unexpected body record");
+    }
+    assert_eq!(server.stop().connections, 3);
+}
+
+#[test]
+fn a_resolved_forbidden_manifest_path_refuses_the_build() {
+    let dir = project(&[("main.mds", SOURCE)]);
+    let hostile = format!("folder{}name", char::from_u32(0x202e).unwrap());
+    fs::create_dir(dir.path().join(&hostile)).unwrap();
+    if !common::make_symlink(Path::new(&hostile), &dir.path().join("alias")) {
+        return;
+    }
+    let shown = format!("alias{}ship.json", std::path::MAIN_SEPARATOR);
+    let result = command(dir.path(), &["build", "main.mds", "--manifest", &shown])
+        .output()
+        .unwrap();
+    refused(&result, "forbidden");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(net_listener::squash(&stderr).contains(&format!("\"{shown}\"")));
+    assert!(!stderr.contains(&hostile));
+    assert!(!dir.path().join("main.md").exists());
+}
+
+#[test]
+fn a_closed_stdout_keeps_the_previous_manifest() {
+    let dir = project(&[("main.mds", SOURCE), (REPORT, "previous manifest")]);
+    let result = command(
+        dir.path(),
+        &["build", "main.mds", "-o", "-", "--manifest", REPORT],
+    )
+    .stdout(common::closed_pipe())
+    .output()
+    .unwrap();
+    success(&result);
+    assert_eq!(
+        fs::read(dir.path().join(REPORT)).unwrap(),
+        b"previous manifest"
+    );
+}
+
+#[test]
+fn final_messages_bytes_over_the_cap_are_not_written() {
+    let source = format!("@message user:\n{}\n@end\n", "{{chunk}}".repeat(26));
+    let vars = serde_json::json!({"chunk": "\"".repeat(1024 * 1024)}).to_string();
+    let dir = project(&[
+        ("chat.mds", &source),
+        ("vars.json", &vars),
+        (REPORT, "previous manifest"),
+    ]);
+    success(&build(dir.path(), &["chat.mds", "--vars", "vars.json"]));
+    let output = dir.path().join("chat.json");
+    assert!(fs::metadata(&output).unwrap().len() > 52_428_800);
+    fs::remove_file(&output).unwrap();
+    let result = build(
+        dir.path(),
+        &["chat.mds", "--vars", "vars.json", "--manifest", REPORT],
+    );
+    assert_eq!(result.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("manifest output exceeds maximum size")
+    );
+    assert!(!output.exists());
+    assert_eq!(
+        fs::read(dir.path().join(REPORT)).unwrap(),
+        b"previous manifest"
+    );
+}
+
+#[test]
+fn stdin_without_a_manifest_flag_stays_plain() {
+    let dir = project(&[]);
+    let out = run_with_stdin(&mut command(dir.path(), &["build", "-"]), SOURCE);
+    success(&out);
+    assert_eq!(out.stdout, SOURCE.as_bytes());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let out = build(dir.path(), &["-", "--manifest"]);
+    refused(&out, "a value is required");
+}

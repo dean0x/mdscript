@@ -8,11 +8,10 @@ mod config;
 mod directory;
 mod entry;
 mod flags;
-// S7 uses the model and S9 uses the canonical writer.
-#[allow(dead_code)]
 mod manifest;
 mod net;
 mod out_paths;
+pub(crate) mod record;
 mod single;
 mod source_map;
 mod stdio;
@@ -147,6 +146,7 @@ pub(crate) struct CompileOutput {
     pub(crate) dependencies: Vec<String>,
     /// Source map if `opts.source_map` was `true` and the compilation produced one.
     pub(crate) source_map: Option<mds::SourceMap>,
+    remote_inputs: Vec<mds::RemoteInput>,
 }
 
 /// Serialize `CompiledOutput` to the CLI wire format.
@@ -198,27 +198,30 @@ pub(crate) fn compile_to_content(
     quiet: bool,
     opts: mds::CompileOptions,
     net: Option<&NetRun>,
+    mut capture: Option<&mut record::CompileCapture>,
 ) -> Result<CompileOutput> {
+    let log = capture.as_ref().map(|capture| capture.log.clone());
+    let fs = || match &log {
+        Some(log) => mds::NativeFs::new().with_read_log(log.clone()),
+        None => mds::NativeFs::new(),
+    };
     if input == Path::new("-") {
-        // Stdin: compile from source string with the working directory as base_dir
-        // (`None` — see `read_stdin`). read_stdin enforces MAX_FILE_SIZE (PF-004).
         let source = read_stdin()?;
-        // AD-211-1 / AD-211-5: a string-source compile labels its errors `<source>`
-        // (resolver's SOURCE_LABEL). Relabel to the uniform CLI sentinel here, at the
-        // boundary that knows the input was stdin.
-        let result = net::compile_source_text(&source, runtime_vars, opts, net)
-            .map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.stdin = Some(manifest::Sha256(manifest::hash_bytes(source.as_bytes())));
+        }
+        let result = net::compile_source_text(
+            fs,
+            &source,
+            runtime_vars,
+            opts,
+            net,
+            record::observer(capture),
+        )
+        .map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
         return compiled_content(result, quiet);
     }
-    // File path: the resolver enforces MAX_FILE_SIZE and check_symlink (PF-004).
-    compile_pinned_to_content(
-        || Ok(mds::NativeFs::new()),
-        input,
-        runtime_vars,
-        quiet,
-        opts,
-        net,
-    )
+    compile_pinned_to_content(|| Ok(fs()), input, runtime_vars, quiet, opts, net, capture)
 }
 
 /// Compile a native entry with the filesystem and entry pin that `fs` gives each
@@ -230,9 +233,17 @@ fn compile_pinned_to_content(
     quiet: bool,
     opts: mds::CompileOptions,
     net: Option<&NetRun>,
+    capture: Option<&mut record::CompileCapture>,
 ) -> Result<CompileOutput> {
-    let result =
-        net::compile_native(fs, input, runtime_vars, opts, net).map_err(miette::Error::from)?;
+    let result = net::compile_native(
+        fs,
+        input,
+        runtime_vars,
+        opts,
+        net,
+        record::observer(capture),
+    )
+    .map_err(miette::Error::from)?;
     compiled_content(result, quiet)
 }
 
@@ -272,6 +283,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
         kind,
         dependencies: result.dependencies,
         source_map,
+        remote_inputs: result.remote_inputs,
     })
 }
 
@@ -282,6 +294,7 @@ pub(crate) struct BuildArgs {
     /// `-o/--output` as given; [`reject_forbidden_output_flags`] turns it into text.
     pub(crate) output: Option<OsString>,
     pub(crate) out_dir: Option<PathBuf>,
+    pub(crate) manifest: Option<PathBuf>,
     pub(crate) vars: Option<PathBuf>,
     pub(crate) set_vars: Vec<(String, String)>,
     pub(crate) set_string_vars: Vec<(String, String)>,
@@ -304,6 +317,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         input,
         output,
         out_dir,
+        manifest,
         vars,
         set_vars,
         set_string_vars,
@@ -315,13 +329,13 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         net,
     } = args;
     // #265, #390: refuse a hostile output location before anything is read or compiled.
-    let output = reject_forbidden_output_flags(output.as_deref(), out_dir.as_deref())?;
-    let resolved = build_runtime_vars(RuntimeVarArgs {
+    let output =
+        reject_forbidden_output_flags(output.as_deref(), out_dir.as_deref(), manifest.as_deref())?;
+    let vars = RuntimeVarArgs {
         vars,
         set_vars,
         set_string_vars,
-    })?;
-    emit_duplicate_var_warnings(&resolved, quiet);
+    };
 
     // Resolve the input: explicit path, or auto-detect from cwd.
     // When auto-detected, print a "Building {path}" banner so users know which file was selected.
@@ -333,6 +347,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let run = single::BuildRun {
         output,
         out_dir,
+        manifest,
         quiet,
         flag_source_map,
         no_source_map,
@@ -343,14 +358,12 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
 
     // Directory mode: compile every non-partial .mds file in the tree.
     if input != Path::new("-") && input.is_dir() {
+        let resolved = build_runtime_vars(vars)?;
+        emit_duplicate_var_warnings(&resolved, quiet);
         return directory::build_directory_mode(input, resolved, run);
     }
 
-    if input == Path::new("-") {
-        return single::run_build_stdin(input, resolved, &run);
-    }
-
-    single::run_build_file(input, resolved, &run)
+    single::run_build_single(input, vars, &run)
 }
 
 /// Compile every non-partial `.mds` file under `dir`, streaming one at a time
@@ -423,7 +436,7 @@ fn run_build_directory(
         let compiled = crate::output::catch_compile(
             file,
             AssertUnwindSafe(|| {
-                compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net)
+                compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net, None)
             }),
         );
         NetRun::finish_cache_compile(net, compiled.as_ref());

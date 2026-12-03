@@ -45,7 +45,7 @@ impl<'a> EntryPaths<'a> {
 /// in one that exists. A name that does not exist yet, or is a symlink, is kept as it
 /// stands: the symlink itself is the directory entry a write would replace, not the
 /// file it points to.
-fn file_identity(path: &Path) -> Option<PathBuf> {
+pub(super) fn file_identity(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?;
     let file = resolve_dir_as_created(effective_parent(path))?.join(name);
     let is_link = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink());

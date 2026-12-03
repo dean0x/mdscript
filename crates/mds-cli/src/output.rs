@@ -3040,6 +3040,7 @@ mod tests {
             true,
             mds::CompileOptions::default(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(compiled.kind, OutputKind::Messages, "{source:?}");
