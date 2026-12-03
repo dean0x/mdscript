@@ -253,10 +253,7 @@ fn directory_config_records_vars_once_and_omits_the_vars_file_from_inputs() {
     let vars = r#"{"name":"directory-unrecorded-control"}"#;
     let dir = project(&[
         ("mds.json", config),
-        (
-            "main.mds",
-            "---\ndata:\n  cfg: ./vars.json\n---\nHello {{cfg.name}}\n",
-        ),
+        ("main.mds", "Hello {{name}}\n"),
         ("vars.json", vars),
     ]);
     let out = build(dir.path(), &[".", "--vars", "vars.json", "--quiet"]);
@@ -283,6 +280,20 @@ fn directory_config_records_vars_once_and_omits_the_vars_file_from_inputs() {
     assert_artifact(record, &bytes);
     assert_eq!(record["inputs"].as_object().unwrap().len(), 1);
     assert!(record["inputs"]["main.mds"].is_string());
+}
+
+#[test]
+fn directory_manifest_refuses_duplicate_output_keys() {
+    let dir = project(&[("a.b.mds", "First\n"), ("a.mds", "Second\n")]);
+    success(&build(dir.path(), &["."]));
+    let output = dir.path().join("a.md");
+    assert_eq!(fs::read(&output).unwrap(), b"Second\n");
+
+    let out = build(dir.path(), &[".", "--manifest", REPORT]);
+    refused(&out, "directory manifest has a duplicate output key");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+    assert!(!dir.path().join(REPORT).exists());
+    assert_eq!(fs::read(output).unwrap(), b"First\n");
 }
 
 #[test]
@@ -396,6 +407,56 @@ fn directory_refuses_a_manifest_that_a_source_reads() {
         fs::read(dir.path().join("main.md")).unwrap(),
         b"previous manifest\n"
     );
+}
+
+#[test]
+fn manifest_refuses_the_config_as_a_vars_file() {
+    let dir = project(&[("main.mds", SOURCE), ("mds.json", "{\"build\":{}}")]);
+    for route in ["main.mds", "."] {
+        let args = [route, "--vars", "./mds.json", "--quiet"];
+        let output = dir.path().join("main.md");
+        success(&build(dir.path(), &args));
+        assert_eq!(fs::read(&output).unwrap(), SOURCE.as_bytes());
+        fs::remove_file(&output).unwrap();
+
+        let out = build(dir.path(), &[&args[..], &["--manifest", REPORT]].concat());
+        refused(
+            &out,
+            "the vars file cannot also be mds.json in a manifest build",
+        );
+        assert!(!output.exists());
+        assert!(!dir.path().join(REPORT).exists());
+    }
+}
+
+#[test]
+fn manifest_refuses_the_vars_file_as_a_compile_input() {
+    let dir = project(&[
+        (
+            "main.mds",
+            "---\ndata:\n  cfg: ./vars.json\n---\n{{cfg.n}}\n",
+        ),
+        ("vars.json", r#"{"n":17}"#),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"ship.json","record_values":["n"]}}}"#,
+        ),
+    ]);
+    let output = dir.path().join("main.md");
+    for route in ["main.mds", "."] {
+        fs::write(&output, "previous output").unwrap();
+        let out = build(dir.path(), &[route, "--vars", "./vars.json", "--quiet"]);
+        refused(
+            &out,
+            "the vars file cannot also be a compile input in a manifest build",
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"previous output");
+        assert!(!dir.path().join(REPORT).exists());
+    }
+
+    fs::remove_file(dir.path().join("mds.json")).unwrap();
+    success(&build(dir.path(), &["main.mds", "--vars", "vars.json"]));
+    assert_eq!(fs::read(output).unwrap(), b"17\n");
 }
 
 #[test]

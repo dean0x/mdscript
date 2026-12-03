@@ -136,13 +136,7 @@ impl ManifestTarget {
         paths: impl IntoIterator<Item = &'a Path>,
         conflict: &'static str,
     ) -> Result<(), MdsError> {
-        let manifest = identity(&self.target.path)?;
-        for path in paths {
-            if identity(path)? == manifest {
-                return Err(io(conflict));
-            }
-        }
-        Ok(())
+        check_distinct(&self.target.path, paths, conflict)
     }
 
     pub(super) fn file_key(&self, path: &Path, outside: &'static str) -> Result<String, MdsError> {
@@ -167,6 +161,39 @@ impl ManifestTarget {
         }
         Ok(())
     }
+}
+
+pub(super) fn check_vars_config(
+    vars_file: Option<&Path>,
+    config: Option<&ProjectConfig>,
+) -> Result<(), MdsError> {
+    if let (Some(vars_file), Some(config)) = (vars_file, config) {
+        // The config read follows its final symlink, unlike a write target.
+        let config = config
+            .file()
+            .canonicalize()
+            .map_err(|_| io("cannot resolve the config for the manifest"))?;
+        check_distinct(
+            vars_file,
+            [config.as_path()],
+            "the vars file cannot also be mds.json in a manifest build",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_distinct<'a>(
+    path: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+    conflict: &'static str,
+) -> Result<(), MdsError> {
+    let expected = identity(path)?;
+    for path in paths {
+        if identity(path)? == expected {
+            return Err(io(conflict));
+        }
+    }
+    Ok(())
 }
 
 fn identity(path: &Path) -> Result<PathBuf, MdsError> {
@@ -373,7 +400,7 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
     for (name, variant) in &manifest.variants {
         check_key_bytes(name)?;
         output_count = output_count.saturating_add(variant.outputs.len());
-        check_limit(output_count, limits::MAX_OUTPUTS, "manifest output count")?;
+        check_output_count(output_count)?;
         for name in variant.variables.keys() {
             check_key_bytes(name)?;
         }
@@ -381,16 +408,7 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
             check_relative_key(path)?;
             check_relative_key(&out.entry)?;
             check_output_size(out.bytes)?;
-            check_limit(
-                out.inputs.len(),
-                limits::MAX_INPUTS_PER_OUTPUT,
-                "manifest input count per output",
-            )?;
-            check_limit(
-                out.remote.len(),
-                limits::MAX_REMOTE_PER_OUTPUT,
-                "manifest remote count per output",
-            )?;
+            check_per_output_counts(out.inputs.len(), out.remote.len())?;
             for path in out.inputs.keys() {
                 check_relative_key(path)?;
             }
@@ -404,6 +422,36 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
         }
     }
     Ok(())
+}
+
+// A directory manifest count failure keeps the resource diagnostic but exits 2.
+#[derive(Debug, miette::Diagnostic)]
+#[diagnostic(transparent)]
+pub(super) struct CountLimit(pub(super) MdsError);
+
+impl std::fmt::Display for CountLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for CountLimit {}
+
+pub(super) fn check_output_count(count: usize) -> Result<(), MdsError> {
+    check_limit(count, limits::MAX_OUTPUTS, "manifest output count")
+}
+
+pub(super) fn check_per_output_counts(inputs: usize, remote: usize) -> Result<(), MdsError> {
+    check_limit(
+        inputs,
+        limits::MAX_INPUTS_PER_OUTPUT,
+        "manifest input count per output",
+    )?;
+    check_limit(
+        remote,
+        limits::MAX_REMOTE_PER_OUTPUT,
+        "manifest remote count per output",
+    )
 }
 
 fn check_key_bytes(key: &str) -> Result<(), MdsError> {

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use mds::{MdsError, Request, Response};
 
 use super::manifest::{
-    check_output_size, hash_bytes, relativize, DigestRecord, ManifestTarget, OutputRecord,
-    RelativePath, RemoteRecord, Sha256, Unrecorded, VariableRecord, Variant,
+    check_distinct, check_output_count, check_output_size, check_per_output_counts, hash_bytes,
+    relativize, CountLimit, DigestRecord, ManifestTarget, OutputRecord, RelativePath, RemoteRecord,
+    Sha256, Unrecorded, VariableRecord, Variant,
 };
 use super::source_map::map_path_for;
 use super::vars::{RuntimeVars, VarSource};
@@ -50,20 +51,26 @@ impl CompileCapture {
             inputs.insert("stdin".into(), stdin);
         }
         let base = mds::display_native_path(base);
-        for (path, digest) in self.log.digests() {
+        let reads = self.log.digests();
+        if let Some(vars_file) = vars_file {
+            check_distinct(
+                vars_file,
+                reads.iter().map(|(path, _)| Path::new(path)),
+                "the vars file cannot also be a compile input in a manifest build",
+            )?;
+        }
+        for (path, digest) in reads {
             let Some(digest) = digest else {
                 return Err(MdsError::Io {
                     message: "a file changed between reads during the manifest compile".into(),
                 });
             };
             let path = PathBuf::from(path);
-            if Some(path.as_path()) != vars_file {
-                match relativize(&path, &base) {
-                    RelativePath::Key(key) => {
-                        inputs.insert(key, Sha256(digest));
-                    }
-                    RelativePath::Outside => outside += 1,
+            match relativize(&path, &base) {
+                RelativePath::Key(key) => {
+                    inputs.insert(key, Sha256(digest));
                 }
+                RelativePath::Outside => outside += 1,
             }
             files.insert(path, Sha256(digest));
         }
@@ -226,7 +233,7 @@ impl DirectoryRecord {
     }
 
     pub(super) fn finish_compile(
-        &mut self,
+        &self,
         capture: CompileCapture,
         bound: &[mds::RemoteInput],
     ) -> Result<CompileRecord, MdsError> {
@@ -236,16 +243,10 @@ impl DirectoryRecord {
             "manifest path conflicts with a file this compile reads",
         )?;
         for (path, digest) in &record.files {
-            match self.digests.get(path) {
-                Some(known) if known != digest => {
-                    return Err(MdsError::Io {
-                        message: "a file changed between directory compiles".into(),
-                    });
-                }
-                Some(_) => {}
-                None => {
-                    self.digests.insert(path.clone(), *digest);
-                }
+            if self.digests.get(path).is_some_and(|known| known != digest) {
+                return Err(MdsError::Io {
+                    message: "a file changed between directory compiles".into(),
+                });
             }
         }
         Ok(record)
@@ -259,22 +260,39 @@ impl DirectoryRecord {
         content: &str,
         sidecar: Option<&str>,
         cache_reads: &[PathBuf],
-    ) -> Result<(), MdsError> {
+    ) -> miette::Result<()> {
         self.target.check_distinct(
             cache_reads.iter().map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
         )?;
         check_output_size(content.len() as u64)?;
         let key = self.target.output_key(target)?;
+        self.check_new_output_key(&key)?;
         let entry = self
             .target
             .file_key(file, "entry is outside the manifest base")?;
-        if let Some(json) = sidecar {
-            check_output_size(json.len() as u64)?;
-            let map = target.sibling(map_path_for);
-            let map_key = self
-                .target
-                .file_key(&map.path, "source map is outside the manifest base")?;
+        let map = sidecar
+            .map(|json| {
+                check_output_size(json.len() as u64)?;
+                let map = target.sibling(map_path_for);
+                let map_key = self
+                    .target
+                    .file_key(&map.path, "source map is outside the manifest base")?;
+                self.check_new_output_key(&map_key)?;
+                if map_key == key {
+                    return Err(duplicate_output_key());
+                }
+                Ok((map, map_key, json))
+            })
+            .transpose()?;
+        check_output_count(self.variant.outputs.len() + 1 + usize::from(map.is_some()))
+            .map_err(CountLimit)?;
+        check_per_output_counts(record.inputs.len(), record.remote.len()).map_err(CountLimit)?;
+
+        for (path, digest) in &record.files {
+            self.digests.entry(path.clone()).or_insert(*digest);
+        }
+        if let Some((map, map_key, json)) = map {
             self.protected.insert(map.path);
             self.variant
                 .outputs
@@ -288,6 +306,13 @@ impl DirectoryRecord {
         Ok(())
     }
 
+    fn check_new_output_key(&self, key: &str) -> Result<(), MdsError> {
+        if self.variant.outputs.contains_key(key) {
+            return Err(duplicate_output_key());
+        }
+        Ok(())
+    }
+
     pub(super) fn write(mut self, quiet: bool) -> Result<(), MdsError> {
         self.target
             .manifest
@@ -297,6 +322,12 @@ impl DirectoryRecord {
             &Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
             quiet,
         )
+    }
+}
+
+fn duplicate_output_key() -> MdsError {
+    MdsError::Io {
+        message: "directory manifest has a duplicate output key".into(),
     }
 }
 
@@ -326,4 +357,102 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Variant {
         }
     });
     variant
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::manifest::limits;
+    use super::*;
+
+    fn directory_record(base: &Path) -> DirectoryRecord {
+        DirectoryRecord {
+            target: ManifestTarget::for_directory(Some(&base.join("ship.json")), None, base)
+                .unwrap(),
+            vars_file: None,
+            variant: Variant::default(),
+            digests: BTreeMap::new(),
+            protected: BTreeSet::new(),
+        }
+    }
+
+    fn compile_record() -> CompileRecord {
+        CompileRecord {
+            files: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            outside: 0,
+            remote: Vec::new(),
+        }
+    }
+
+    fn record_artifacts(
+        dir: &mut DirectoryRecord,
+        record: &CompileRecord,
+        sidecar: Option<&str>,
+    ) -> miette::Result<()> {
+        let file = dir.target.base.join("new.mds");
+        let target = WriteTarget::as_typed(file.with_extension("md"));
+        dir.artifacts(record, &file, &target, "output", sidecar, &[])
+    }
+
+    fn assert_count_error(result: miette::Result<()>, label: &str) {
+        let err = result.expect_err("the count limit must refuse the record");
+        assert_eq!(err.code().unwrap().to_string(), "mds::resource_limit");
+        assert!(err.to_string().contains(label));
+        assert_eq!(crate::build::exit_code(&err), 2);
+    }
+
+    #[test]
+    fn directory_record_stops_at_the_output_count_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let record = compile_record();
+        for n in 0..limits::MAX_OUTPUTS - 1 {
+            dir.variant
+                .outputs
+                .insert(format!("{n}.md"), record.artifact("old.mds", "old"));
+        }
+        assert_count_error(
+            record_artifacts(&mut dir, &record, Some("map")),
+            "output count",
+        );
+        assert_eq!(dir.variant.outputs.len(), limits::MAX_OUTPUTS - 1);
+        record_artifacts(&mut dir, &record, None).unwrap();
+        assert_eq!(dir.variant.outputs.len(), limits::MAX_OUTPUTS);
+    }
+
+    #[test]
+    fn directory_record_refuses_an_output_over_the_input_count_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut record = compile_record();
+        for n in 0..limits::MAX_INPUTS_PER_OUTPUT {
+            record.inputs.insert(format!("{n}.mds"), Sha256([0; 32]));
+        }
+        record.inputs.insert("extra.mds".into(), Sha256([0; 32]));
+        assert_count_error(record_artifacts(&mut dir, &record, None), "input count");
+        assert!(dir.variant.outputs.is_empty());
+        record.inputs.remove("extra.mds");
+        record_artifacts(&mut dir, &record, None).unwrap();
+    }
+
+    #[test]
+    fn directory_record_refuses_an_output_over_the_remote_count_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut record = compile_record();
+        record.remote = vec![
+            RemoteRecord {
+                body: DigestRecord::Hidden(Unrecorded::Unrecorded),
+                headers: None,
+                method: mds::Method::Get,
+                status: 200,
+                template: "https://example.test".into(),
+            };
+            limits::MAX_REMOTE_PER_OUTPUT + 1
+        ];
+        assert_count_error(record_artifacts(&mut dir, &record, None), "remote count");
+        assert!(dir.variant.outputs.is_empty());
+        record.remote.pop();
+        record_artifacts(&mut dir, &record, None).unwrap();
+    }
 }

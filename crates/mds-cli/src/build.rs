@@ -53,10 +53,12 @@ pub(crate) use vars::{
 /// - 3: resource limit exceeded (output too large, too many iterations)
 /// - 101: internal compiler error
 ///
-/// Errors created via `miette::miette!()` do NOT downcast to `MdsError`
-/// and correctly fall through to exit code 1. Only `MdsError` values converted via
-/// `.map_err(miette::Error::from)` are categorized.
+/// A directory manifest count failure also exits 2.
+/// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
+    if err.downcast_ref::<manifest::CountLimit>().is_some() {
+        return 2;
+    }
     // AD-211-5: `StdinRelabeledError` is a render-only wrapper around an `MdsError`.
     // It must be unwrapped here or wrapping an error to fix its DISPLAY label would
     // silently change its EXIT CODE (a wrapped FileNotFound would fall through to 1
@@ -451,7 +453,7 @@ fn run_build_directory(
         )
         .map(|compiled| {
             let record = capture
-                .zip(writer.manifest.as_mut())
+                .zip(writer.manifest.as_ref())
                 .map(|(capture, manifest)| {
                     let bound = compiled
                         .as_ref()
