@@ -470,6 +470,7 @@ fn one_request_of_two_modules_is_needed_once() {
         entry: entry.into(),
         template: "https://a.example/shared".into(),
         origin: "https://a.example".into(),
+        envelope: false,
     };
     assert_eq!(remote, [input("main.mds", "a"), input("lib.mds", "b")]);
 }
@@ -1317,17 +1318,41 @@ fn a_head_envelope_has_a_null_body() {
 /// its own shape: the memo keeps the envelope flag next to the request ID.
 #[test]
 fn one_response_binds_a_body_entry_and_an_envelope_entry() {
-    let main = "---\ndata:\n  a: https://a.example/x\n  b: {url: 'https://a.example/x', envelope: true}\n---\n{{a.n}} {{b.status}} {{b.body.n}}\n";
-    let net = policy(&["a.example"]);
-    let requests = need(run_step(
-        &[("main.mds", main)],
-        &Runtime::new(),
-        &net,
-        &Responses::new(),
-    ));
+    let main = "---\ndata:\n  a: https://a.example/x\n  b: {url: 'https://a.example/x', envelope: true}\n---\n{{a.n}} {{b.status}} {{b.headers.x_rate_limit}} {{b.body.n}}\n";
+    let ctx = crate::FetchContext::new(policy(&["a.example"]), RunKey::from_bytes([7; 32]));
+    let step = |state: &FetchState| {
+        let fs = VirtualFs::new([("main.mds".into(), main.into())].into());
+        crate::compile_step_virtual_fs(fs, "main.mds", None, Default::default(), &ctx, state)
+            .unwrap()
+    };
+    let start = FetchState::new();
+    let crate::Step::Need(requests) = step(&start) else {
+        panic!("expected requests");
+    };
     assert_eq!(urls(&requests), ["https://a.example/x"]);
-    let text = run_answered(main, &net, answered(200, &[], r#"{"n": 3}"#)).unwrap();
-    assert!(text.ends_with("3 200 3\n"), "{text:?}");
+    let response = answered(200, &[("X-Rate-Limit", "7")], r#"{"n": 3}"#);
+    let state = start.with_response(requests[0].id(), response).unwrap();
+    let crate::Step::Done(result) = step(&state) else {
+        panic!("expected a finished compile");
+    };
+    let shapes: Vec<_> = result
+        .remote_inputs
+        .iter()
+        .map(|input| (input.entry.as_str(), input.envelope))
+        .collect();
+    assert_eq!(shapes, [("a", false), ("b", true)]);
+
+    let expected = serde_json::json!([
+        {"module": "main.mds", "entry": "a", "template": "https://a.example/x", "origin": "https://a.example"},
+        {"module": "main.mds", "entry": "b", "template": "https://a.example/x", "origin": "https://a.example"}
+    ]);
+    assert_eq!(
+        serde_json::to_value(&result.remote_inputs).unwrap(),
+        expected
+    );
+    let json = result.to_canonical_json();
+    assert_eq!(json["remoteInputs"], expected);
+    assert!(json["output"].as_str().unwrap().ends_with("3 200 7 3\n"));
 }
 
 /// A host secret value in a header of the envelope fails the response check, and the

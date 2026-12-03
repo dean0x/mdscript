@@ -211,6 +211,10 @@ pub struct RemoteInput {
     pub template: String,
     /// The origin of the URL as declared.
     pub origin: String,
+    /// True if the entry binds the response envelope instead of just the body.
+    /// This field is not part of the serialized form.
+    #[serde(skip)]
+    pub envelope: bool,
 }
 
 /// The network grant of one run of step compiles: the policy and the per-run key.
@@ -1133,6 +1137,7 @@ fn bind_value(
         entry: node.entry.name.clone(),
         template: template.to_owned(),
         origin,
+        envelope: shape.envelope,
     });
     Ok(Bound::Value(value))
 }
