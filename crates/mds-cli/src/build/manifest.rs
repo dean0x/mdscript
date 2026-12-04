@@ -424,19 +424,6 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
     Ok(())
 }
 
-// A directory manifest count failure keeps the resource diagnostic but exits 2.
-#[derive(Debug, miette::Diagnostic)]
-#[diagnostic(transparent)]
-pub(super) struct CountLimit(pub(super) MdsError);
-
-impl std::fmt::Display for CountLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for CountLimit {}
-
 pub(super) fn check_output_count(count: usize) -> Result<(), MdsError> {
     check_limit(count, limits::MAX_OUTPUTS, "manifest output count")
 }
@@ -844,10 +831,10 @@ mod tests {
     fn writer_rejects_size_after_escape_expansion() {
         let marker = char::from(0x85).to_string();
         let too_large = marker.repeat(limits::MAX_FILE_SIZE as usize / 6);
-        assert!(matches!(
-            canonical_bytes(&with_value(mds::Value::String(too_large))),
-            Err(MdsError::ResourceLimit { .. })
-        ));
+        let err = canonical_bytes(&with_value(mds::Value::String(too_large)))
+            .expect_err("reject a manifest over the byte limit");
+        assert!(matches!(err, MdsError::ResourceLimit { .. }));
+        assert_eq!(crate::build::exit_code(&miette::Report::new(err)), 3);
     }
 
     #[test]
