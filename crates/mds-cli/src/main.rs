@@ -62,6 +62,9 @@ enum Commands {
         /// Mutually exclusive with -o/--output.
         #[arg(long = "out-dir", conflicts_with = "output")]
         out_dir: Option<PathBuf>,
+        /// Write a manifest of the build to this file.
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
         /// JSON file with runtime variable overrides (a repeated key warns; the last value wins)
         #[arg(long)]
         vars: Option<PathBuf>,
@@ -619,6 +622,7 @@ fn run(cli: Cli) -> Result<()> {
             input,
             output,
             out_dir,
+            manifest,
             vars,
             set_vars,
             set_string_vars,
@@ -641,6 +645,7 @@ fn run(cli: Cli) -> Result<()> {
             input,
             output,
             out_dir,
+            manifest,
             vars,
             set_vars,
             set_string_vars,

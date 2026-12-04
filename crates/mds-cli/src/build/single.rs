@@ -5,23 +5,26 @@ use std::path::{Path, PathBuf};
 use miette::Result;
 
 use super::admit::{admit_output, EntryPaths};
-use super::config::{compile_inputs, load_config, run_reads, ProjectConfig};
+use super::config::{compile_inputs, load_config, run_reads};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::net::{compile_source_text, NetFlags, NetRun};
-use super::out_paths::{resolve_output_path_for_kind, warn_output_extension_mismatch};
+use super::manifest::{check_output_size, check_vars_config, ManifestTarget, Variant};
+use super::net::{NetFlags, NetRun};
+use super::out_paths::{resolve_output_path_for_kind, warn_output_extension_mismatch, OutputKind};
+use super::record::{variables, CompileCapture, CompileRecord};
 use super::source_map::{
-    apply_source_map_file_label, compute_source_map_base, embed_map_in_content, file_name_of,
-    map_path_for, verify_then_delete_map, write_sidecar_map, write_stdout_ladder,
+    apply_source_map_file_label, check_stdout_sidecar, compute_source_map_base,
+    embed_map_in_content, file_name_of, map_path_for, verify_then_delete_map, write_sidecar_map,
 };
-use super::stdio::{read_stdin, write_output};
-use super::vars::RuntimeVars;
-use super::{compile_to_content, compiled_content};
-use crate::output::WriteTarget;
+use super::stdio::write_output;
+use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
+use super::{build_runtime_vars, compile_to_content, emit_duplicate_var_warnings};
+use crate::output::{StdoutOutcome, WriteTarget};
 use crate::write::Inputs;
 
 pub(super) struct BuildRun {
     pub(super) output: Option<String>,
     pub(super) out_dir: Option<PathBuf>,
+    pub(super) manifest: Option<PathBuf>,
     pub(super) quiet: bool,
     pub(super) flag_source_map: bool,
     pub(super) no_source_map: bool,
@@ -30,224 +33,259 @@ pub(super) struct BuildRun {
     pub(super) net: NetFlags,
 }
 
-// ── Stdin path ───────────────────────────────────────────────────────────────
-
-pub(super) fn run_build_stdin(input: PathBuf, vars: RuntimeVars, run: &BuildRun) -> Result<()> {
-    let BuildRun {
-        ref output,
-        ref out_dir,
-        quiet,
-        flag_source_map,
-        no_source_map,
-        inline,
-        flag_embed_sources,
-        ref net,
-    } = *run;
-    let flags = effective_build_flags(None, flag_source_map, no_source_map, flag_embed_sources);
-    warn_build_flags(&flags, inline, quiet);
-
-    let source_map_base = flags
-        .use_source_map
-        .then(|| compute_source_map_base(Path::new("-"), output, out_dir, &None))
-        .transpose()?;
-    let opts = mds::CompileOptions::default()
-        .with_source_map(flags.use_source_map)
-        .with_include_sources_content(flags.use_embed_sources)
-        .with_source_map_base(source_map_base);
-
-    // Stdin has no project config, so only the flags grant the network.
-    let net = NetRun::from_flags(net, None, false)?;
-    let source = read_stdin()?;
-    // AD-211-1 / AD-211-5: same stdin relabel as `compile_to_content`; `None` is the
-    // working directory, shown as "." (see `read_stdin`).
-    let compiled = compile_source_text(&source, vars.vars, opts, net.as_ref())
-        .map_err(|e| crate::output::relabel_stdin_error(&e, &source))
-        .and_then(|result| compiled_content(result, quiet));
-    NetRun::finish_cache_compile(net.as_ref(), Ok(&compiled));
-    NetRun::print_cache_notes(net.as_ref(), quiet);
-    let compiled = compiled?;
-    let inputs = compile_inputs(
-        None,
-        &compiled.dependencies,
-        &run_reads(vars.vars_file.as_deref(), None),
-    )
-    .with_files(NetRun::take_cache_reads(net.as_ref())?);
-
-    // Stdin: no project config; output path follows -o flag or defaults to stdout.
-    // There is no entry file to refuse (#425), so the `-o` warning is printed now.
-    let output_path = resolve_output_path_for_kind(
-        Some(EntryPaths::as_typed(&input)),
-        output,
-        out_dir,
-        &None,
-        compiled.kind,
+pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &BuildRun) -> Result<()> {
+    let stdin = input == Path::new("-");
+    let entry = (!stdin).then_some(input.as_path());
+    // Stdin has no project config. Its imports resolve from the current directory.
+    let config = entry.map(load_config).transpose()?.flatten();
+    let manifest = ManifestTarget::for_single(
+        run.manifest.as_deref(),
+        config.as_ref(),
+        entry,
+        run.output.as_deref() == Some("-"),
     )?;
-    warn_output_extension_mismatch(output, compiled.kind, quiet);
-    finish_stdin_output(
-        run,
-        flags.use_source_map,
-        compiled.source_map,
-        compiled.content,
-        output_path,
-        inputs,
-    )
-}
-
-fn finish_stdin_output(
-    run: &BuildRun,
-    use_source_map: bool,
-    mut source_map: Option<mds::SourceMap>,
-    content: String,
-    output_path: Option<WriteTarget>,
-    inputs: Inputs,
-) -> Result<()> {
-    let BuildRun { quiet, inline, .. } = *run;
-    if let Some(ref mut sm) = source_map {
-        // Set `file` field and relabel source entry for stdin builds (AC-FUNC-12).
-        apply_source_map_file_label(sm, output_path.as_ref().map(|t| t.path.as_path()), true);
-    }
-
-    if !use_source_map {
-        return write_output(output_path.as_ref(), &content, &inputs, quiet, true);
-    }
-    if inline {
-        let final_content = embed_map_in_content(content, source_map.as_ref());
-        return write_output(output_path.as_ref(), &final_content, &inputs, quiet, true);
-    }
-
-    let Some(out) = &output_path else {
-        // Stdin has no config. Only the explicit flag can request a map.
-        return write_stdout_ladder(source_map.is_some(), true, None, content, &inputs, quiet);
+    let mut vars = if manifest.is_some() {
+        build_runtime_vars_for_manifest(args)?
+    } else {
+        build_runtime_vars(args)?
     };
-    // Write the output first, with the same bytes as a build without a map.
-    write_output(Some(out), &content, &inputs, quiet, true)?;
-    if let Some(ref sm) = source_map {
-        write_sidecar_map(out, sm, &inputs, quiet)?;
+    emit_duplicate_var_warnings(&vars, run.quiet);
+    let mut reads = run_reads(vars.vars_file.as_deref(), config.as_ref());
+    if manifest.is_some() {
+        if let Some(config) = &config {
+            if let Ok(path) = config.file().canonicalize() {
+                reads.push(path);
+            }
+        }
     }
-    Ok(())
-}
+    let vars_file = vars
+        .manifest
+        .as_ref()
+        .and_then(|vars| vars.file.as_ref())
+        .map(|f| f.path.as_path());
+    if let Some(vars_file) = vars_file {
+        reads.push(vars_file.to_path_buf());
+    }
+    let resolve = |kind| {
+        resolve_output_path_for_kind(
+            Some(EntryPaths::as_typed(&input)),
+            &run.output,
+            &run.out_dir,
+            &config,
+            kind,
+        )
+    };
+    let mut variant = Variant::default();
+    let mut capture = manifest.as_ref().map(|_| CompileCapture::new());
+    if let Some(manifest) = &manifest {
+        check_vars_config(vars_file, config.as_ref())?;
+        manifest.check_distinct(
+            entry.into_iter().chain(reads.iter().map(PathBuf::as_path)),
+            "manifest path conflicts with an input file",
+        )?;
+        // The compile determines the output kind. Admit both possible destinations
+        // before it can send a request. A .map is either written or checked for cleanup.
+        manifest.check_distinct(
+            run.net.tls_roots.iter().map(PathBuf::as_path),
+            "manifest path conflicts with a trust root file",
+        )?;
+        let kinds = if run.output.is_some() {
+            &[OutputKind::Markdown][..]
+        } else {
+            &[OutputKind::Markdown, OutputKind::Messages][..]
+        };
+        for &kind in kinds {
+            if let Some(out) = resolve(kind)? {
+                manifest.output_key(&out)?;
+            }
+        }
+        let allow = config
+            .as_ref()
+            .and_then(|c| c.config.build.manifest.as_ref())
+            .map_or(&[][..], |m| m.record_values.as_slice());
+        variant = variables(&vars, allow);
+    }
 
-// ── File input path ──────────────────────────────────────────────────────────
-
-pub(super) fn run_build_file(input: PathBuf, vars: RuntimeVars, run: &BuildRun) -> Result<()> {
-    let BuildRun {
-        ref output,
-        ref out_dir,
-        quiet,
-        flag_source_map,
-        no_source_map,
-        inline,
-        flag_embed_sources,
-        ref net,
-    } = *run;
-    let config = load_config(&input)?;
     let flags = effective_build_flags(
         config.as_ref(),
-        flag_source_map,
-        no_source_map,
-        flag_embed_sources,
+        run.flag_source_map,
+        run.no_source_map,
+        run.flag_embed_sources,
     );
-    warn_build_flags(&flags, inline, quiet);
-
+    warn_build_flags(&flags, run.inline, run.quiet);
     let source_map_base = flags
         .use_source_map
-        .then(|| compute_source_map_base(&input, output, out_dir, &config))
+        .then(|| compute_source_map_base(&input, &run.output, &run.out_dir, &config))
         .transpose()?;
     let opts = mds::CompileOptions::default()
         .with_source_map(flags.use_source_map)
         .with_include_sources_content(flags.use_embed_sources)
         .with_source_map_base(source_map_base);
-
-    let net = NetRun::from_flags(net, config.as_ref(), false)?;
-    let compiled = compile_to_content(&input, vars.vars, quiet, opts, net.as_ref());
+    let net = NetRun::from_flags(&run.net, config.as_ref(), false)?;
+    let compiled = compile_to_content(
+        &input,
+        vars.vars.take(),
+        run.quiet,
+        opts,
+        net.as_ref(),
+        capture.as_mut(),
+    );
+    let compiled = (|| {
+        let record = match (capture, &manifest) {
+            (Some(capture), Some(manifest)) => {
+                let bound = compiled
+                    .as_ref()
+                    .map_or(&[][..], |result| result.remote_inputs.as_slice());
+                Some(capture.finish(bound, &manifest.base, vars_file)?)
+            }
+            _ => None,
+        };
+        Ok((compiled?, record))
+    })();
     NetRun::finish_cache_compile(net.as_ref(), Ok(&compiled));
-    NetRun::print_cache_notes(net.as_ref(), quiet);
-    let compiled = compiled?;
-    let inputs = compile_inputs(
-        Some(&input),
-        &compiled.dependencies,
-        &run_reads(vars.vars_file.as_deref(), config.as_ref()),
-    )
-    .with_files(NetRun::take_cache_reads(net.as_ref())?);
-    // `mds build` holds only the typed path: the output is resolved from it, and
-    // `admit_output` canonicalizes both sides itself.
-    let entry = EntryPaths::as_typed(&input);
-    let output_path =
-        resolve_output_path_for_kind(Some(entry), output, out_dir, &config, compiled.kind)?;
-    // #425: nothing — output or sidecar map — is written once the output is the entry,
-    // and no warning announces that write.
-    let written_path = output_path.as_ref().map(|t| t.path.as_path());
-    admit_output(written_path, entry, output, compiled.kind, quiet).map_err(miette::Error::from)?;
-
-    let mut source_map = compiled.source_map;
-    if let Some(ref mut sm) = source_map {
-        apply_source_map_file_label(sm, written_path, false);
+    NetRun::print_cache_notes(net.as_ref(), run.quiet);
+    let (compiled, record) = compiled?;
+    let cache_reads = NetRun::take_cache_reads(net.as_ref())?;
+    let mut inputs = compile_inputs(entry, &compiled.dependencies, &reads);
+    if let (Some(manifest), Some(record)) = (&manifest, &record) {
+        let extra_reads = record.files().chain(&cache_reads).chain(&run.net.tls_roots);
+        manifest.check_distinct(
+            extra_reads.map(PathBuf::as_path),
+            "manifest path conflicts with a file this compile reads",
+        )?;
+        inputs = inputs
+            .with_files(record.files().cloned().collect())
+            .with_files(run.net.tls_roots.clone());
     }
-
-    write_file_output(
-        run,
-        flags.use_source_map,
-        config.as_ref(),
-        output_path,
-        inputs,
-        compiled.content,
-        source_map,
-    )
-}
-
-fn write_file_output(
-    run: &BuildRun,
-    use_source_map: bool,
-    config: Option<&ProjectConfig>,
-    output_path: Option<WriteTarget>,
-    inputs: Inputs,
-    content: String,
-    source_map: Option<mds::SourceMap>,
-) -> Result<()> {
-    let BuildRun {
-        quiet,
-        flag_source_map,
-        inline,
-        ..
-    } = *run;
-    if use_source_map {
-        if inline {
-            // Inline: embed carrier into the output, then write (ADR-002 not applicable:
-            // inline mode intentionally modifies the output file).
-            let final_content = embed_map_in_content(content, source_map.as_ref());
-            write_output(output_path.as_ref(), &final_content, &inputs, quiet, true)?;
-
-            // Stale sidecar reconciliation: if there is an existing .map file from
-            // a prior sidecar build, remove it (AC-FUNC-10).
-            if let Some(ref out) = output_path {
-                verify_then_delete_map(&out.sibling(map_path_for), &file_name_of(out), quiet)?;
-            }
+    let inputs = inputs.with_files(cache_reads);
+    let output = resolve(compiled.kind)?;
+    let written_path = output.as_ref().map(|t| t.path.as_path());
+    if let Some(entry) = entry {
+        admit_output(
+            written_path,
+            EntryPaths::as_typed(entry),
+            &run.output,
+            compiled.kind,
+            run.quiet,
+        )?;
+    } else {
+        warn_output_extension_mismatch(&run.output, compiled.kind, run.quiet);
+    }
+    let mut source_map = compiled.source_map;
+    if let Some(sm) = source_map.as_mut() {
+        apply_source_map_file_label(sm, written_path, stdin);
+    }
+    let content = if flags.use_source_map && run.inline {
+        embed_map_in_content(compiled.content, source_map.as_ref())
+    } else {
+        compiled.content
+    };
+    let sidecar = if flags.use_source_map && !run.inline {
+        if output.is_some() {
+            source_map.as_ref().map(mds::SourceMap::to_json)
         } else {
-            let Some(out) = &output_path else {
-                return write_stdout_ladder(
-                    source_map.is_some(),
-                    flag_source_map,
-                    config,
-                    content,
-                    &inputs,
-                    quiet,
-                );
-            };
-            // Write the output first, with the same bytes as a build without a map.
-            write_output(Some(out), &content, &inputs, quiet, true)?;
-            if let Some(ref sm) = source_map {
-                write_sidecar_map(out, sm, &inputs, quiet)?;
-            }
+            check_stdout_sidecar(
+                source_map.is_some(),
+                run.flag_source_map,
+                config.as_ref(),
+                run.quiet,
+            )?;
+            None
         }
     } else {
-        write_output(output_path.as_ref(), &content, &inputs, quiet, true)?;
+        None
+    };
+    let artifact = Artifacts {
+        output,
+        content,
+        sidecar,
+        remove_stale_map: !stdin && (!flags.use_source_map || run.inline),
+    };
+    if let (Some(manifest), Some(record)) = (manifest, record) {
+        artifact.write_recorded(manifest, &record, entry, variant, &inputs, run.quiet)
+    } else {
+        artifact.write(&inputs, run.quiet)
+    }
+}
 
-        // No-source-map build: if a stale sidecar exists from a prior source-map build,
-        // remove it (AC-FUNC-10).
-        if let Some(ref out) = output_path {
-            verify_then_delete_map(&out.sibling(map_path_for), &file_name_of(out), quiet)?;
+struct Artifacts {
+    output: Option<WriteTarget>,
+    content: String,
+    sidecar: Option<String>,
+    remove_stale_map: bool,
+}
+
+impl Artifacts {
+    fn write(&self, inputs: &Inputs, quiet: bool) -> Result<()> {
+        write_output(self.output.as_ref(), &self.content, inputs, quiet, true)?;
+        if let Some(out) = &self.output {
+            if let Some(json) = &self.sidecar {
+                write_sidecar_map(out, json, inputs, quiet)?;
+            } else if self.remove_stale_map {
+                verify_then_delete_map(&out.sibling(map_path_for), &file_name_of(out), quiet)?;
+            }
         }
+        Ok(())
     }
 
-    Ok(())
+    fn write_recorded(
+        self,
+        mut manifest: ManifestTarget,
+        record: &CompileRecord,
+        entry: Option<&Path>,
+        mut variant: Variant,
+        inputs: &Inputs,
+        quiet: bool,
+    ) -> Result<()> {
+        check_output_size(self.content.len() as u64)?;
+        if let Some(sidecar) = &self.sidecar {
+            check_output_size(sidecar.len() as u64)?;
+        }
+        let entry = entry.map_or_else(
+            || Ok("stdin".into()),
+            |path| manifest.file_key(path, "entry is outside the manifest base"),
+        )?;
+        let mut outputs = Vec::with_capacity(2);
+        let key = if let Some(out) = &self.output {
+            let key = manifest.output_key(out)?;
+            outputs.push(out.path.clone());
+            let map_key = self
+                .sidecar
+                .as_ref()
+                .map(|_| {
+                    let map = out.sibling(map_path_for);
+                    let key =
+                        manifest.file_key(&map.path, "source map is outside the manifest base")?;
+                    outputs.push(map.path);
+                    Ok::<_, mds::MdsError>(key)
+                })
+                .transpose()?;
+            self.write(
+                &inputs
+                    .clone()
+                    .with_files(vec![manifest.target.path.clone()]),
+                quiet,
+            )?;
+            if let Some((map_key, sidecar)) = map_key.zip(self.sidecar) {
+                variant
+                    .outputs
+                    .insert(map_key, record.artifact(&entry, &sidecar));
+            }
+            key
+        } else {
+            let outcome = crate::output::write_stdout(self.content.as_bytes());
+            let written = matches!(outcome, StdoutOutcome::Written);
+            outcome.into_batch_result()?;
+            if !written {
+                return Ok(());
+            }
+            "stdout".into()
+        };
+        variant
+            .outputs
+            .insert(key, record.artifact(&entry, &self.content));
+        manifest.manifest.variants.insert("default".into(), variant);
+        manifest.write(&inputs.clone().with_files(outputs), quiet)?;
+        Ok(())
+    }
 }

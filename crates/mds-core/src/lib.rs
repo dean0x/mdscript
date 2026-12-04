@@ -1769,8 +1769,21 @@ pub fn compile_str_with_deps_opts(
     runtime_vars: Option<HashMap<String, Value>>,
     opts: CompileOptions,
 ) -> Result<CompileResult, MdsError> {
+    compile_str_native_fs(NativeFs::new(), source, base_dir, runtime_vars, opts)
+}
+
+/// Compile a string as in [`compile_str_with_deps_opts`], with a caller-supplied
+/// filesystem for its file reads.
+#[must_use = "the compiled output, warnings, and dependencies should be used"]
+pub fn compile_str_native_fs(
+    fs: NativeFs,
+    source: &str,
+    base_dir: Option<&Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    opts: CompileOptions,
+) -> Result<CompileResult, MdsError> {
     let dir = resolve_base_dir(base_dir)?;
-    let mut cache = ModuleCache::compiling(Box::new(NativeFs::new()));
+    let mut cache = ModuleCache::compiling(Box::new(fs));
     compile_str_in(&mut cache, source, &dir, runtime_vars, opts)
 }
 
@@ -1789,8 +1802,31 @@ pub fn compile_step_str(
     ctx: &FetchContext,
     state: &FetchState,
 ) -> Result<Step, MdsError> {
+    compile_step_str_native_fs(
+        NativeFs::new(),
+        source,
+        base_dir,
+        runtime_vars,
+        opts,
+        ctx,
+        state,
+    )
+}
+
+/// Compile one string step as in [`compile_step_str`], with a caller-supplied
+/// filesystem for its file reads.
+#[must_use = "a step either completes the compile or needs requests"]
+pub fn compile_step_str_native_fs(
+    fs: NativeFs,
+    source: &str,
+    base_dir: Option<&Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    opts: CompileOptions,
+    ctx: &FetchContext,
+    state: &FetchState,
+) -> Result<Step, MdsError> {
     let dir = resolve_base_dir(base_dir)?;
-    let mut cache = ModuleCache::stepping(Box::new(NativeFs::new()), ctx.start(state));
+    let mut cache = ModuleCache::stepping(Box::new(fs), ctx.start(state));
     let result = compile_str_in(&mut cache, source, &dir, runtime_vars, opts)?;
     finish_step(&mut cache, result)
 }
@@ -2718,10 +2754,10 @@ pub fn load_vars_file_reporting_duplicates(path: &Path) -> Result<VarsLoad, MdsE
     load_vars_file_into(path, None)
 }
 
-/// [`load_vars_file_reporting_duplicates`], and record the file's byte count in `log`
-/// ([`ReadLog`]) when its bytes are read — also when the load then fails on them, as it
-/// does on an empty file, which holds no JSON object. The key is the file's canonical
-/// path, spelled as [`ReadLog::sizes`] spells a key.
+/// [`load_vars_file_reporting_duplicates`], and record the file's byte count and any
+/// enabled digest in `log` ([`ReadLog`]). The log gets the bytes even if the load then
+/// fails, as it does on an empty file. The key is the file's canonical path, spelled
+/// as [`ReadLog::sizes`] spells a key.
 ///
 /// # Errors
 ///
@@ -2737,7 +2773,7 @@ fn load_vars_file_into(path: &Path, log: Option<&ReadLog>) -> Result<VarsLoad, M
     let key = file.key().map(str::to_owned);
     let read = file.read(MAX_FILE_SIZE)?;
     if let (Some(log), Some(key), fs::Capped::Bytes(bytes)) = (log, &key, &read) {
-        log.record(key, bytes.len() as u64);
+        log.record(key, bytes);
     }
     let bytes = match read {
         fs::Capped::Bytes(bytes) if bytes.len() as u64 <= MAX_FILE_SIZE => bytes,

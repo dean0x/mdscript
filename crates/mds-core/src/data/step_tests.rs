@@ -470,6 +470,7 @@ fn one_request_of_two_modules_is_needed_once() {
         entry: entry.into(),
         template: "https://a.example/shared".into(),
         origin: "https://a.example".into(),
+        envelope_request_id: None,
     };
     assert_eq!(remote, [input("main.mds", "a"), input("lib.mds", "b")]);
 }
@@ -1317,17 +1318,78 @@ fn a_head_envelope_has_a_null_body() {
 /// its own shape: the memo keeps the envelope flag next to the request ID.
 #[test]
 fn one_response_binds_a_body_entry_and_an_envelope_entry() {
-    let main = "---\ndata:\n  a: https://a.example/x\n  b: {url: 'https://a.example/x', envelope: true}\n---\n{{a.n}} {{b.status}} {{b.body.n}}\n";
-    let net = policy(&["a.example"]);
-    let requests = need(run_step(
-        &[("main.mds", main)],
-        &Runtime::new(),
-        &net,
-        &Responses::new(),
-    ));
+    let main = "---\ndata:\n  a: https://a.example/x\n  b: {url: 'https://a.example/x', envelope: true}\n---\n{{a.n}} {{b.status}} {{b.headers.x_rate_limit}} {{b.body.n}}\n";
+    let ctx = crate::FetchContext::new(policy(&["a.example"]), RunKey::from_bytes([7; 32]));
+    let step = |state: &FetchState| {
+        let fs = VirtualFs::new([("main.mds".into(), main.into())].into());
+        crate::compile_step_virtual_fs(fs, "main.mds", None, Default::default(), &ctx, state)
+            .unwrap()
+    };
+    let start = FetchState::new();
+    let crate::Step::Need(requests) = step(&start) else {
+        panic!("expected requests");
+    };
     assert_eq!(urls(&requests), ["https://a.example/x"]);
-    let text = run_answered(main, &net, answered(200, &[], r#"{"n": 3}"#)).unwrap();
-    assert!(text.ends_with("3 200 3\n"), "{text:?}");
+    let response = answered(200, &[("X-Rate-Limit", "7")], r#"{"n": 3}"#);
+    let state = start.with_response(requests[0].id(), response).unwrap();
+    let crate::Step::Done(result) = step(&state) else {
+        panic!("expected a finished compile");
+    };
+    let [body, envelope] = result.remote_inputs.as_slice() else {
+        panic!("expected two bound entries");
+    };
+    let id = requests[0].id();
+    assert_eq!(body.entry, "a");
+    assert!(body.envelope_request_id.is_none());
+    assert_eq!(envelope.entry, "b");
+    assert!(
+        envelope.envelope_request_id == Some(id),
+        "wrong envelope request"
+    );
+    assert!(
+        !format!("{result:?}").contains(&id.as_hex()),
+        "debug output must not show the envelope request ID"
+    );
+
+    let expected = serde_json::json!([
+        {"module": "main.mds", "entry": "a", "template": "https://a.example/x", "origin": "https://a.example"},
+        {"module": "main.mds", "entry": "b", "template": "https://a.example/x", "origin": "https://a.example"}
+    ]);
+    assert_eq!(
+        serde_json::to_value(&result.remote_inputs).unwrap(),
+        expected
+    );
+    let json = result.to_canonical_json();
+    assert_eq!(json["remoteInputs"], expected);
+    assert!(json["output"].as_str().unwrap().ends_with("3 200 7 3\n"));
+}
+
+#[test]
+fn a_reused_redirect_envelope_keeps_the_final_request_id() {
+    let main = "---\ndata:\n  a: {url: 'https://a.example/from', envelope: true}\n  b: {url: 'https://a.example/from', envelope: true}\n---\n{{a.status}} {{b.status}}\n";
+    let files = [("main.mds", main)];
+    let net = policy(&["a.example", "b.example"]);
+    let mut responses = Responses::new();
+    let run = |responses: &Responses| run_step(&files, &Runtime::new(), &net, responses);
+    let first = need(run(&responses));
+    assert_eq!(urls(&first), ["https://a.example/from"]);
+    responses.insert(first[0].id(), moved("https://b.example/to"));
+    let final_request = need(run(&responses));
+    assert_eq!(urls(&final_request), ["https://b.example/to"]);
+    let id = final_request[0].id();
+    responses.insert(id, ok("null"));
+
+    let Ok((text, Outcome::Done(remote))) = run(&responses) else {
+        panic!("expected a finished compile");
+    };
+    assert!(text.ends_with("200 200\n"));
+    assert_eq!(remote.len(), 2);
+    assert!(
+        remote
+            .iter()
+            .all(|input| input.envelope_request_id == Some(id)),
+        "both envelopes must name the final request"
+    );
 }
 
 /// A host secret value in a header of the envelope fails the response check, and the

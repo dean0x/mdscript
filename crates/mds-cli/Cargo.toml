@@ -29,6 +29,7 @@ startup-race-probe = []
 debug-panics = []
 
 [dependencies]
+base64 = "=0.23.1"
 mds = { package = "mds-core", path = "../mds-core", version = "0.9.0" }
 # The sender of URL data entries for `mds build --allow-net`.
 mds-fetch = { path = "../mds-fetch", version = "0.9.0" }

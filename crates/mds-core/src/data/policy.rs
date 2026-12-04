@@ -666,8 +666,8 @@ impl NetworkPolicy {
         Ok(&secret.value)
     }
 
-    /// Check raw bytes for an exact host secret value before a host stores a response.
-    /// Use this check only for the store. It returns neither a secret value nor its name.
+    /// Check raw response bytes for an exact host secret value before a host records
+    /// a response or its digest. This gives neither a secret value nor its name.
     #[must_use]
     pub fn holds_secret_value(&self, bytes: &[u8]) -> bool {
         // The lossy view preserves each exact match because secret values are ASCII.

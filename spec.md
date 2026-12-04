@@ -2745,6 +2745,18 @@ that is not valid UTF-8, a relative output location with no working directory to
 resolve it against, and a working directory that auto-detection cannot list, are `mds::io`
 (exit 2) instead (#390).
 
+Manifest errors in `mds build` use the existing codes (§7.12):
+
+- `mds::invalid_options`: `--manifest -` or a config-only manifest path with `-o -`.
+  See `refuses_dash_and_a_config_only_path_for_stdout`.
+- `mds::io`: a refused path, a file conflict or different hashes for the same input file.
+  See `refuses_forbidden_and_non_relative_config_paths_before_write`,
+  `refuses_a_manifest_read_as_data_before_an_output_write` and
+  `directory_refuses_different_source_digests_for_one_input`.
+- `mds::resource_limit`: a manifest size or count limit, or a recorded output size limit.
+  See `writer_rejects_size_after_escape_expansion`, `manifest_count_limit_exits_with_code_3`,
+  and `final_messages_bytes_over_the_cap_are_not_written`.
+
 **Streams and I/O failures on the CLI (#157).** Under `mds build`, `mds check`,
 `mds fmt`, `mds init` and `mds lint`, and for clap's own help, version and usage output:
 
@@ -2870,7 +2882,7 @@ by the bindings and do not exist in `mds-core`.
 
 | Command | Purpose |
 |---------|---------|
-| `mds build [FILE\|DIR]` | Compile an `.mds` template (or a directory of templates) |
+| `mds build [FILE\|DIR]` | Compile a template or directory. Use `--manifest` to record the build (§7.12). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
@@ -2894,6 +2906,9 @@ mds build template.mds --source-map        # Generate a source-map sidecar (.md.
 echo "Hello {{name}}!" | mds build -         # Compile from stdin → stdout
 mds build src/                             # Compile every non-partial .mds in the tree (next to source)
 mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dist/a/b.md (or .json)
+mds build template.mds --manifest ship.json
+mds build . --out-dir dist --manifest ship.json
+mds build template.mds -o - --manifest ship.json
 ```
 
 **Directory mode** (`mds build <dir>`):
@@ -2918,6 +2933,7 @@ mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dis
 |--------|-------------|
 | `-o, --output <PATH>` | Output file path, or `-` for stdout. Mutually exclusive with `--out-dir`. Rejected for directory input. Warns if the extension contradicts the template kind — once the write is certain, so not for an output refused as the entry file itself (#425). A path carrying a forbidden path character (§4.6) is refused before any input is read (`mds::io`, exit 2). A relative path is resolved against the working directory, so when that cannot be determined — deleted while the shell is still in it, say — it is refused before any input is read (`mds::io`, exit 2, `cannot determine current directory: <reason>`, #390); so is `-o -` with `--source-map --inline`, whose map's `sources` are relative to the working directory. A value that is not valid UTF-8 is refused before any input is read, as `--out-dir` is (`mds::io`, exit 2, `-o/--output is not valid UTF-8: "<value>"`, #390). |
 | `--out-dir <DIR>` | Output directory. Mirrors subtree (dir mode) or writes `<stem>.<ext>` inside it (file mode). Created if absent, when the output is written — never for an output refused as the entry file itself (#425). A path carrying a forbidden path character (§4.6) is refused before any input is read (`mds::io`, exit 2), as is a path that is not valid UTF-8 (`--out-dir is not valid UTF-8: "<value>"`, #390) and a relative path when the working directory cannot be determined (`cannot determine current directory: <reason>`, #390) — never resolved against `.` instead. |
+| `--manifest <PATH>` | Write the build manifest (§7.12). The flag sets the destination instead of `build.manifest.path`. Use a file path, not `-`. For stdin or `-o -`, use the flag to request a manifest. See `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached`, `refuses_dash_and_a_config_only_path_for_stdout`, and `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`. |
 | `--vars <FILE>` | JSON file with runtime variable overrides. A key repeated at any depth warns with its dotted/bracketed path (e.g. `x.a`, `x[2].a`); the last value wins. |
 | `--set KEY=VALUE` | Set a single variable. Repeatable. Values are coerced to boolean, number, null, or array when possible. Repeating a key emits a warning; the last value wins. |
 | `--set-string KEY=VALUE` | Set a single variable as a **string**, bypassing type coercion. Repeatable. Use when the value must remain a string (e.g. a numeric-looking ID). Repeating a key emits a warning; the last value wins. |
@@ -3514,6 +3530,7 @@ Place `mds.json` in the repository root or any ancestor directory of the input f
 | `build.output_dir` | string | Relative path to output directory, below the directory that contains `mds.json`. Must be a relative path — an absolute one, a root or a drive, is refused (#160) — and must not contain `..` components or a forbidden path character (#265); each is refused with `mds::io`, exit 2. The value is the repository's, not a path the user typed, so its directories are not followed through a symlink: one that is a symlink is refused when an output is written below it (§7.2). |
 | `build.source_map` | bool | Enable source-map generation for all builds (equivalent to `--source-map`). Ignored for messages-mode templates. Default: `false`. |
 | `build.embed_sources` | bool | Embed source file contents in `sourcesContent[]` (equivalent to `--embed-sources`). Has no effect when `build.source_map` is `false`. Default: `false`. |
+| `build.manifest` | object | Write a manifest for `mds build` (§7.12). Set `path` to a relative file path below `mds.json`. Do not use `..` or forbidden path characters. A stdin build does not read `mds.json`, so it ignores `build.manifest.path`. Use `--manifest <PATH>` for stdin. See `stdin_without_a_manifest_flag_stays_plain`. Optional `record_values` lists up to 256 variable names. Each name has a limit of 128 bytes. The object rejects unknown fields. See `config_route_records_each_file_read_and_the_config`, `manifest_config_rejects_unknown_fields_and_invalid_types`, `manifest_config_caps_the_count_and_byte_length_of_names`, and `refuses_forbidden_and_non_relative_config_paths_before_write`. |
 | `lint.rules` | object | Per-rule severity overrides for `mds lint`. Keys are rule names; values are `"off"`, `"info"`, `"warn"`, or `"error"`. Any other value fails config loading (exit 1; under `mds lint` an `mds::io` error, exit 2, §5), naming the rule and the value as the bindings name a `rules` value — `lint.rules["<name>"]: unknown severity "<value>"; expected "off", "info", "warn", or "error"`, or `lint.rules["<name>"] must be a severity string, got <type>` for a value that is not a string — each WIRE-escaped (§7.5). An unknown rule name emits a warning naming it and listing the rules this build recognises, the config still loads, and lint continues — the unknown rule is not enforced (forward compat: a config naming a rule added in a newer release warns instead of failing on an older binary). Under `mds lint`, the warning goes to stderr, names `mds.json` as the run reached it (`warning: in ./mds.json: …`, `sub/../mds.json`, as a config error names it) and is suppressed by `--quiet`; `mds build`, `mds watch` and directory-mode `mds fmt` also read this file but do not emit the unknown-rule warning, and `mds check` does not read it. On the `lint` API surfaces it is returned in `lint_warnings`. |
 | `fmt.sort_frontmatter_keys` | bool | **Reserved — accepted, currently inert.** The key is parsed and type-checked (a non-boolean value is a hard config-load error, like any other field) so that `{"fmt": {"sort_frontmatter_keys": true}}` is valid today, but it drives no formatting behaviour in this version: `mds fmt` does not sort frontmatter keys and there is no matching CLI flag. Frontmatter key sorting is deferred to a future version; when it ships, this key will control it without a breaking `mds.json` schema change. Default: `true`. Pinned by `fmt_config_valid_section_loads_cleanly` and `fmt_config_malformed_bool_field_fails_loading` in `crates/mds-cli/src/build/config.rs`. |
 | `network.allow` | array of strings | A narrower allow list for `mds build --allow-net` (§7.2). Each item has the grammar of `--allow-net` and is parsed when the config loads; a refused item fails config loading (exit 1, `network.allow[<index>]: <reason>`). Each item must permit no request that the `--allow-net` list refuses; else `mds build` fails with `mds::invalid_options`, exit 2, before the compile starts (`./mds.json network.allow[<index>]: the item permits a request that the --allow-net list refuses`). Default: the `--allow-net` list. |
@@ -3545,6 +3562,7 @@ A data file that does not parse is `mds::yaml` (exit 1, `tooling_reads_no_data_f
 A network flag of `mds build`, or a `network` key of `mds.json`, that the policy refuses is `mds::invalid_options`, exit 2 (§7.2, §7.8).
 An output refused over a data file that the run reads is `mds::io`, exit 2 (§7.2, `build_never_writes_over_a_data_file_it_reads`).
 A cache setup error, a cache read refusal or an offline miss is `mds::io`, exit 2 (§4.12).
+For build manifest errors and tests, see §5 "Error Codes" and §7.12.
 For `mds cache clear`, see §7.11.
 
 A closed stdout or stderr pipe never changes any of these codes (§5 "Streams and I/O failures").
@@ -3585,6 +3603,7 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds build` | `Compiled to` under `mds.json` `build.output_dir` | below `mds.json` as reached: `./dist/page.md`, `src/../dist/sub/deep.md`, `src/sub/../../dist/deep.md` | `a_config_output_dir_is_named_through_the_directory_mds_json_was_reached_by` |
 | `mds build` | `Source map written to` | as its output is named, with `.map`: `./x.md.map`, `out/sub/page.md.map`, `./dist/page.md.map` | `source_map_lines_under_an_out_dir_name_the_out_dir_as_typed`, `a_config_output_dir_names_the_map_written_and_the_stale_map_removed`, `no_listed_build_check_or_lint_run_names_the_working_directory` |
 | `mds build` | `Removed stale map` | as its output is named, with `.map`: `./dist/page.md.map` | `a_config_output_dir_names_the_map_written_and_the_stale_map_removed` |
+| `mds build` | `Manifest written to <path>` | The flag path as typed, or the configured path below `mds.json` as reached: `src/../ship.json`. The line goes to stderr. `--quiet` suppresses it. | `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached` |
 | `mds build` | `cannot write <path>` for an output whose directory cannot be created | as its `Compiled to` would name the output: `out/sub/page.md`, `./dist/page.md` | `an_output_directory_that_cannot_be_created_is_named_as_its_output_is` |
 | `mds build` | `warning: source_map in <mds.json> has no effect …` | `mds.json` as reached: `./mds.json`, `src/../mds.json` | `the_config_source_map_warning_names_mds_json_as_reached` |
 | `mds build` | the `[<file>:<line>:<column>]` header of a compile error's source frame | the source's path relative to the project root (§5): `sub/err_test.mds` | `r3_error_frame_names_root_relative_path_for_subdir_file` |
@@ -3654,6 +3673,107 @@ Tests in `crates/mds-cli/tests/cli_cache.rs`: `clear_removes_entries_but_keeps_t
 Tests in `crates/mds-cli/tests/broken_pipe.rs`:
 `cache_clear_with_stdout_closed_exits_0_and_removes_the_entry` and
 `cache_clear_with_stderr_closed_exits_0_and_removes_the_entry`.
+
+### 7.12 Build manifest
+
+Use `mds build --manifest <PATH>` or set `build.manifest.path` in `mds.json` (§7.8).
+A stdin build does not read `mds.json`, so it ignores `build.manifest.path`.
+Use `--manifest <PATH>` for stdin. See `stdin_without_a_manifest_flag_stays_plain`.
+If neither applies, the build writes no manifest. See `plain_build_keeps_its_output_and_writes_no_manifest`.
+`mds watch` does not write a manifest. See `watch_writes_no_manifest_with_a_configured_path`.
+
+Use the manifest to detect changes in recorded bytes. It does not prove their origin.
+Each manifest write replaces the file as a whole. If a source fails to compile, the build
+keeps the prior manifest. A directory build can still write outputs for sources that succeed.
+If stdout closes before `mds` can write its output, `mds` keeps the prior manifest.
+See `the_next_manifest_replaces_the_previous_output_records`,
+`directory_writes_other_outputs_and_keeps_the_previous_manifest_on_failure`, and
+`a_closed_stdout_keeps_the_previous_manifest`.
+
+**Path rules.** The manifest path cannot also name an output or a file the build reads.
+This rule also applies to a file that `--tls-root` names.
+An output path must be below the manifest base. `mds` refuses forbidden characters (§4.6)
+in the typed or resolved manifest path. These refusals exit 2. See
+`refuses_known_collisions_before_compile_and_preserves_files`,
+`refuses_a_manifest_at_a_tls_root_path`,
+`refuses_a_manifest_read_as_data_before_an_output_write`, `refuses_output_outside_the_base`,
+`refuses_forbidden_and_non_relative_config_paths_before_write`, and
+`a_resolved_forbidden_manifest_path_refuses_the_build`.
+If two directory outputs have the same manifest key, `mds` refuses the second output.
+The build reports `mds::io` (exit 2) and writes no manifest.
+See `directory_manifest_refuses_duplicate_output_keys`.
+
+**Format.** The file contains UTF-8 JSON with two-space indents and a final LF.
+`manifest_version` comes first and has value `1`. Other object keys use byte order.
+The format uses JSON escapes for forbidden path characters in string values.
+See `canonical_manifest_matches_golden_bytes` and
+`canonical_values_escape_forbidden_characters_and_sort_objects`.
+
+| Field | Contents | Test |
+|---|---|---|
+| `mds_version` | Version of `mds` that wrote the file. | `canonical_manifest_matches_golden_bytes` |
+| `config` | If a config applies, its `path` (`mds.json`) and `sha256`. | `config_route_records_each_file_read_and_the_config` |
+| `run` | `mode` is `file`, `directory` or `stdin`. `base` is `config` if a config applies. Otherwise it is `entry` (source folder), `directory` (directory argument) or `cwd` (stdin). `variants` is `false`. | `canonical_manifest_matches_golden_bytes`, `config_route_records_each_file_read_and_the_config`, `file_routes_record_exact_output_and_raw_entry_bytes`, `directory_records_exact_artifacts_and_each_sources_inputs`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads` |
+| `variants.default` | `outputs`, `variables` and, if the build uses `--vars`, `vars_file`. | `canonical_manifest_matches_golden_bytes`, `hidden_vars_have_no_value_or_hash_unless_named_in_config` |
+| `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
+| `inputs` | Relative paths and raw file hashes for each output's compile. The stdin key is `stdin`. Each input outside the base only adds to `inputs_outside_base`. | `config_route_records_each_file_read_and_the_config`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `an_input_outside_the_manifest_base_is_counted_only` |
+| `remote` | HTTP answer records with the declared URL `template`, `method`, `status` and `body` hash. A cache replay of the same answer gives the same record. | `remote_records_keep_templates_and_match_cache_replay` |
+
+For each output, the manifest has one HTTP answer record per request ID. It adds
+`headers` only to a record whose answer supplies an envelope. The hash uses the headers
+that the envelope keeps.
+If body and envelope entries use the same request, its record has `headers`.
+See `remote_records_keep_templates_and_match_cache_replay`.
+If a GET and a HEAD use the same URL, a body-only GET does not get the HEAD envelope's
+header hash. See `only_the_envelope_method_records_headers_for_one_url`.
+After a cross-origin redirect, only the answer that supplies the envelope gets `headers`.
+See `only_the_final_answer_records_headers_after_a_cross_origin_redirect`.
+The join uses request IDs in memory only. See `one_response_binds_a_body_entry_and_an_envelope_entry`
+and `remote_records_keep_templates_and_match_cache_replay`.
+
+File keys are relative to the base and use `/` on all platforms. See
+`relative_paths_use_components_and_forward_slashes` and
+`directory_records_exact_artifacts_and_each_sources_inputs`.
+Hashes use `sha256-` plus the standard Base64 form of the SHA-256 digest. The output
+hash uses the exact bytes that `mds` emits. The file input hash uses the exact bytes
+that `mds` reads. CRLF and LF give different input hashes. For consistent Git checkouts,
+add `*.mds text eol=lf` to `.gitattributes`. See
+`canonical_manifest_matches_golden_bytes` and `file_routes_record_exact_output_and_raw_entry_bytes`.
+
+**Values.** `variables` records runtime variable names. If `record_values` names a
+variable, its record is `{"value": ...}`. Otherwise its record is `"unrecorded"`, with
+no hash. `vars_file` gives a hash only if `record_values` names every key in that file.
+Otherwise `vars_file` is `"unrecorded"`. The vars file has no entry in `inputs`.
+If the vars file resolves to `mds.json`, `mds` exits 2 before the compile.
+If a compile reads the vars file, `mds` exits 2 and writes no output from that compile.
+Neither refusal writes a manifest. The rules also apply if `record_values` names every key.
+See `manifest_refuses_the_config_as_a_vars_file` and
+`manifest_refuses_the_vars_file_as_a_compile_input`.
+
+The `body` and any `headers` hash use `"unrecorded"` for a request with a secret header or
+an answer with a host secret value. See `hidden_vars_have_no_value_or_hash_unless_named_in_config`,
+`directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`, and
+`remote_digests_hide_secret_requests_and_answers`.
+
+**Size limits.** The manifest file has a 10 MiB limit after JSON escaping. Each
+recorded output has a 50 MiB limit on its final bytes, including an inline map or
+messages JSON. These limits give `mds::resource_limit` (exit 3). See
+`writer_rejects_size_after_escape_expansion`, `recorded_output_cap_is_the_core_output_cap`,
+and `final_messages_bytes_over_the_cap_are_not_written`.
+
+**Directory count limits.** A directory manifest can have up to 100,000 output records.
+Each output can have up to 10,000 input records and 512 remote records.
+`mds` checks these limits before it adds the output and any sidecar to the manifest.
+If a count exceeds its limit, `mds` reports `mds::resource_limit` (exit 3) and writes no manifest.
+See `directory_record_stops_at_the_output_count_limit`,
+`directory_record_refuses_an_output_over_the_input_count_limit`, and
+`directory_record_refuses_an_output_over_the_remote_count_limit`.
+See `manifest_count_limit_exits_with_code_3` for the exit code.
+
+The CLI integration tests are in `crates/mds-cli/tests/cli_manifest.rs` and
+`crates/mds-cli/tests/cli_watch.rs`. The format unit tests are in
+`crates/mds-cli/src/build/manifest.rs`. The count unit tests are in
+`crates/mds-cli/src/build/record.rs`. The exit code test is in `crates/mds-cli/src/build.rs`.
 
 ---
 

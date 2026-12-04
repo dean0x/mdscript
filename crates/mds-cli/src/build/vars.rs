@@ -1,6 +1,6 @@
 //! Runtime variables from CLI flags and vars files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mds::MdsError;
@@ -81,15 +81,15 @@ pub(crate) struct RuntimeVarArgs {
 /// refuses it at startup (#157). With a `log`, the file's byte count is recorded in it
 /// ([`mds::load_vars_file_logged`]).
 fn load_optional_vars_file(
-    path: Option<PathBuf>,
+    path: Option<&Path>,
     log: Option<&mds::ReadLog>,
 ) -> Result<Option<mds::VarsLoad>> {
     path.map(|p| {
         match log {
-            Some(log) => mds::load_vars_file_logged(&p, log),
-            None => mds::load_vars_file_reporting_duplicates(&p),
+            Some(log) => mds::load_vars_file_logged(p, log),
+            None => mds::load_vars_file_reporting_duplicates(p),
         }
-        .map_err(|e| miette::Error::from(vars_file_error(&p, e)))
+        .map_err(|e| miette::Error::from(vars_file_error(p, e)))
     })
     .transpose()
 }
@@ -135,6 +135,56 @@ pub(crate) struct RuntimeVars {
     /// The `--vars` file path as passed on the command line, for warning messages
     /// (#326). `None` when no `--vars` file was given.
     pub(crate) vars_file: Option<PathBuf>,
+    // Only a manifest run keeps provenance.
+    pub(super) manifest: Option<ManifestVars>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VarSource {
+    File,
+    Set,
+    SetString,
+    // S22 merges values from a variant.
+    #[allow(dead_code)]
+    Variant,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ManifestVars {
+    pub(super) sources: BTreeMap<String, VarSource>,
+    pub(super) file: Option<VarsFileRead>,
+}
+
+#[derive(Debug)]
+pub(super) struct VarsFileRead {
+    pub(super) keys: BTreeSet<String>,
+    pub(super) digest: [u8; 32],
+    pub(super) path: PathBuf,
+}
+
+pub(super) fn build_runtime_vars_for_manifest(args: RuntimeVarArgs) -> Result<RuntimeVars> {
+    let log = mds::ReadLog::with_digest(super::manifest::hash_bytes);
+    build_runtime_vars_into(args, VarsLog::Digests(&log))
+}
+
+fn record_vars_file(
+    vars: &HashMap<String, mds::Value>,
+    log: &mds::ReadLog,
+) -> Result<VarsFileRead> {
+    let mut reads = log.digests();
+    if reads.len() == 1 {
+        if let Some((path, Some(digest))) = reads.pop() {
+            return Ok(VarsFileRead {
+                keys: vars.keys().cloned().collect(),
+                digest,
+                path: PathBuf::from(path),
+            });
+        }
+    }
+    Err(MdsError::Io {
+        message: "cannot record the vars file read for the manifest".into(),
+    }
+    .into())
 }
 
 /// Collect keys that appear more than once in `pairs`, in first-occurrence order,
@@ -160,7 +210,7 @@ fn duplicate_keys(pairs: &[(String, String)]) -> Vec<String> {
 /// are allowed; the last value wins, and the caller is responsible for warning via
 /// [`emit_duplicate_var_warnings`].
 pub(crate) fn build_runtime_vars(args: RuntimeVarArgs) -> Result<RuntimeVars> {
-    build_runtime_vars_into(args, None)
+    build_runtime_vars_into(args, VarsLog::Plain)
 }
 
 /// [`build_runtime_vars`], and record the `--vars` file's byte count in `log`
@@ -170,13 +220,16 @@ pub(crate) fn build_runtime_vars_logged(
     args: RuntimeVarArgs,
     log: &mds::ReadLog,
 ) -> Result<RuntimeVars> {
-    build_runtime_vars_into(args, Some(log))
+    build_runtime_vars_into(args, VarsLog::Sizes(log))
 }
 
-fn build_runtime_vars_into(
-    args: RuntimeVarArgs,
-    log: Option<&mds::ReadLog>,
-) -> Result<RuntimeVars> {
+enum VarsLog<'a> {
+    Plain,
+    Sizes(&'a mds::ReadLog),
+    Digests(&'a mds::ReadLog),
+}
+
+fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result<RuntimeVars> {
     let RuntimeVarArgs {
         vars,
         set_vars,
@@ -204,9 +257,11 @@ fn build_runtime_vars_into(
     let duplicate_set_keys = duplicate_keys(&set_vars);
     let duplicate_set_string_keys = duplicate_keys(&set_string_vars);
 
-    // Clone the path BEFORE load_optional_vars_file(vars, log) moves it (#326).
-    let vars_file = vars.clone();
-    let loaded = load_optional_vars_file(vars, log)?;
+    let log = match logging {
+        VarsLog::Plain => None,
+        VarsLog::Sizes(log) | VarsLog::Digests(log) => Some(log),
+    };
+    let loaded = load_optional_vars_file(vars.as_deref(), log)?;
     let (mut runtime_vars, duplicate_vars_file_keys, duplicate_vars_file_keys_omitted) =
         match loaded {
             Some(mds::VarsLoad {
@@ -217,12 +272,33 @@ fn build_runtime_vars_into(
             }) => (Some(vars), duplicate_keys, duplicate_keys_omitted),
             None => (None, Vec::new(), 0),
         };
+    let mut manifest = match logging {
+        VarsLog::Digests(log) => {
+            let file = runtime_vars
+                .as_ref()
+                .map(|vars| record_vars_file(vars, log))
+                .transpose()?;
+            let sources = file
+                .iter()
+                .flat_map(|read| read.keys.iter())
+                .map(|key| (key.clone(), VarSource::File))
+                .collect();
+            Some(ManifestVars { sources, file })
+        }
+        _ => None,
+    };
     for (key, val) in set_vars {
+        if let Some(record) = &mut manifest {
+            record.sources.insert(key.clone(), VarSource::Set);
+        }
         runtime_vars
             .get_or_insert_with(HashMap::new)
             .insert(key, parse_cli_value(val));
     }
     for (key, val) in set_string_vars {
+        if let Some(record) = &mut manifest {
+            record.sources.insert(key.clone(), VarSource::SetString);
+        }
         runtime_vars
             .get_or_insert_with(HashMap::new)
             .insert(key, mds::Value::String(val));
@@ -233,7 +309,8 @@ fn build_runtime_vars_into(
         duplicate_set_string_keys,
         duplicate_vars_file_keys,
         duplicate_vars_file_keys_omitted,
-        vars_file,
+        vars_file: vars,
+        manifest,
     })
 }
 
@@ -305,6 +382,38 @@ pub(crate) fn emit_duplicate_var_warnings(resolved: &RuntimeVars, quiet: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_vars_keep_file_keys_after_flag_overrides_and_hash_the_read_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vars.json");
+        let raw = b"{\r\n\"file\": 1, \"set\": 2, \"text\": 3\r\n}\r\n";
+        std::fs::write(&path, raw).unwrap();
+        let args = || RuntimeVarArgs {
+            vars: Some(path.clone()),
+            set_vars: vec![("set".into(), "42".into())],
+            set_string_vars: vec![("text".into(), "007".into())],
+        };
+        assert!(build_runtime_vars(args()).unwrap().manifest.is_none());
+        let resolved = build_runtime_vars_for_manifest(args()).unwrap();
+        let read = resolved
+            .manifest
+            .expect("manifest provenance must be recorded");
+        assert_eq!(read.sources["file"], VarSource::File);
+        assert_eq!(read.sources["set"], VarSource::Set);
+        assert_eq!(read.sources["text"], VarSource::SetString);
+        assert_eq!(
+            read.file.as_ref().unwrap().keys,
+            ["file".to_owned(), "set".to_owned(), "text".to_owned()].into()
+        );
+        assert_eq!(
+            read.file.unwrap().digest,
+            super::super::manifest::hash_bytes(raw)
+        );
+        let values = resolved.vars.unwrap();
+        assert_eq!(values["set"], mds::Value::Number(42.0));
+        assert_eq!(values["text"], mds::Value::String("007".into()));
+    }
 
     #[test]
     fn parse_cli_value_nan_is_string() {

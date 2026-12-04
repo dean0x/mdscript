@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use super::config::ProjectConfig;
 #[cfg(doc)]
 use super::out_paths::resolve_output_path_for_kind;
-use super::stdio::write_output;
 use crate::output::WriteTarget;
 use crate::write::{write_compiled, Inputs, NotRemoved, Removal};
 use mds::{effective_parent, MdsError, SourceMap, STRING_SOURCE_MAP_LABEL};
@@ -108,14 +107,14 @@ pub(super) fn embed_map_in_content(content: String, map: Option<&SourceMap>) -> 
 /// Write a source map beside the compiled output.
 pub(super) fn write_sidecar_map(
     out: &WriteTarget,
-    sm: &SourceMap,
+    json: &str,
     inputs: &Inputs,
     quiet: bool,
 ) -> Result<(), MdsError> {
     let map = out.sibling(map_path_for);
     // Write the sidecar's `file`, `sources` and `sourcesContent` verbatim (spec §7.5).
     // Consumers need the exact paths for file references. Escape the status line only.
-    write_compiled(&map, &sm.to_json(), inputs)?;
+    write_compiled(&map, json, inputs)?;
     if !quiet {
         crate::output::ewriteln!(
             "Source map written to {}",
@@ -125,13 +124,11 @@ pub(super) fn write_sidecar_map(
     Ok(())
 }
 
-/// Resolve a sidecar request when the destination is stdout.
-pub(super) fn write_stdout_ladder(
+/// Check a sidecar request when the destination is stdout.
+pub(super) fn check_stdout_sidecar(
     map_present: bool,
     flag_source_map: bool,
     cfg: Option<&ProjectConfig>,
-    content: String,
-    inputs: &Inputs,
     quiet: bool,
 ) -> Result<()> {
     if map_present {
@@ -155,7 +152,7 @@ pub(super) fn write_stdout_ladder(
             );
         }
     }
-    write_output(None, &content, inputs, quiet, true)
+    Ok(())
 }
 
 /// Compute the directory to use as `source_map_base` in [`mds::CompileOptions`].

@@ -202,7 +202,7 @@ impl TransportFailure {
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`CompileResult::remote_inputs`].
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RemoteInput {
     /// The project-relative label of the declaring module.
     pub module: String,
@@ -211,6 +211,21 @@ pub struct RemoteInput {
     pub template: String,
     /// The origin of the URL as declared.
     pub origin: String,
+    /// The ID of the final request whose answer supplies the envelope, if any.
+    /// This field stays in memory and does not appear in debug or serialized output.
+    #[serde(skip)]
+    pub envelope_request_id: Option<RequestId>,
+}
+
+impl fmt::Debug for RemoteInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteInput")
+            .field("module", &self.module)
+            .field("entry", &self.entry)
+            .field("template", &self.template)
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The network grant of one run of step compiles: the policy and the per-run key.
@@ -368,11 +383,16 @@ pub(crate) struct StepCtx {
     needed: IndexMap<RequestId, Request>,
     /// The IDs of the responses that this compile used.
     consumed: HashSet<RequestId>,
-    /// The value of each request of a bound chain, for the other entries of the compile,
-    /// with the envelope flag of the entry: the request ID does not hold the flag, and
-    /// one response gives a body value and an envelope value of two shapes.
-    memo: HashMap<(RequestId, bool), Arc<Value>>,
+    /// The final binding for each request of a bound chain. The envelope flag stays in
+    /// the key because one request can bind a body and an envelope of different shapes.
+    memo: HashMap<(RequestId, bool), MemoValue>,
     remote: Vec<RemoteInput>,
+}
+
+#[derive(Clone)]
+struct MemoValue {
+    value: Arc<Value>,
+    envelope_request_id: Option<RequestId>,
 }
 
 /// The result of a step compile.
@@ -913,8 +933,7 @@ fn follow(
         let id = request.id();
         chain[hop] = Some(id);
         if let Some(value) = ctx.memo.get(&(id, shape.envelope)) {
-            let value = Arc::clone(value);
-            return bind_value(value, &chain[..=hop], shape, node, &label, ctx, mem);
+            return bind_value(value.clone(), &chain[..=hop], node, &label, ctx, mem);
         }
         if let Some(needed) = ctx.needed.get_mut(&id) {
             needed.merge_cache(request.cache());
@@ -998,15 +1017,11 @@ fn follow(
             Part::Buffers,
             Some(size_of::<Value>() + 2 * size_of::<usize>()),
         )?;
-        return bind_value(
-            Arc::new(value),
-            &chain[..=hop],
-            shape,
-            node,
-            &label,
-            ctx,
-            mem,
-        );
+        let binding = MemoValue {
+            value: Arc::new(value),
+            envelope_request_id: shape.envelope.then_some(id),
+        };
+        return bind_value(binding, &chain[..=hop], node, &label, ctx, mem);
     }
     // The hop check refuses the hop past `MAX_REDIRECTS`, so the loop always returns.
     Err(MdsError::internal())
@@ -1100,21 +1115,21 @@ fn new_request(
 /// Bind `value` for the entry of `node`: keep it for each request ID of the chain and
 /// add the remote input of the entry.
 fn bind_value(
-    value: Arc<Value>,
+    binding: MemoValue,
     chain: &[Option<RequestId>],
-    shape: Shape,
     node: Node<'_>,
     label: &RequestLabel<'_>,
     ctx: &mut StepCtx,
     mem: &mut MemBudget,
 ) -> Result<Bound, MdsError> {
+    let envelope = binding.envelope_request_id.is_some();
     for id in chain.iter().flatten() {
-        if let Entry::Vacant(slot) = ctx.memo.entry((*id, shape.envelope)) {
+        if let Entry::Vacant(slot) = ctx.memo.entry((*id, envelope)) {
             mem.charge(
                 Part::Buffers,
-                Some(2 * size_of::<((RequestId, bool), Arc<Value>, usize)>()),
+                Some(2 * size_of::<((RequestId, bool), MemoValue, usize)>()),
             )?;
-            slot.insert(Arc::clone(&value));
+            slot.insert(binding.clone());
         }
     }
     let template = label.template;
@@ -1133,8 +1148,9 @@ fn bind_value(
         entry: node.entry.name.clone(),
         template: template.to_owned(),
         origin,
+        envelope_request_id: binding.envelope_request_id,
     });
-    Ok(Bound::Value(value))
+    Ok(Bound::Value(binding.value))
 }
 
 /// The name of the first host secret whose value is in `value`, in a string or in an
