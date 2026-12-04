@@ -1038,11 +1038,19 @@ fn final_messages_bytes_over_the_cap_are_not_written() {
 
 #[test]
 fn stdin_without_a_manifest_flag_stays_plain() {
-    let dir = project(&[]);
+    let dir = project(&[
+        ("mds.json", r#"{"build":{"manifest":{"path":"m.json"}}}"#),
+        ("main.mds", SOURCE),
+    ]);
+    let manifest_path = dir.path().join("m.json");
     let out = run_with_stdin(&mut command(dir.path(), &["build", "-"]), SOURCE);
     success(&out);
     assert_eq!(out.stdout, SOURCE.as_bytes());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(!manifest_path.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     let out = build(dir.path(), &["-", "--manifest"]);
     refused(&out, "a value is required");
+
+    success(&build(dir.path(), &["main.mds"]));
+    assert!(manifest_path.is_file());
 }
