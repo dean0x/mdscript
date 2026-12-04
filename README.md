@@ -287,8 +287,10 @@ hash identifies the bytes for any eval runner. See
 [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
 
 Set `build.manifest.path` in `mds.json` to select a default destination. See
-`config_route_records_each_file_read_and_the_config`. For a directory build, use
-`mds build . --out-dir dist --manifest ship.json`. See
+`config_route_records_each_file_read_and_the_config`.
+A stdin build does not read `mds.json`, so it ignores `build.manifest.path`.
+Use `--manifest <PATH>` for stdin. See `stdin_without_a_manifest_flag_stays_plain`.
+For a directory build, use `mds build . --out-dir dist --manifest ship.json`. See
 `directory_records_exact_artifacts_and_each_sources_inputs`.
 
 Add `*.mds text eol=lf` to `.gitattributes` for consistent Git checkouts. The
