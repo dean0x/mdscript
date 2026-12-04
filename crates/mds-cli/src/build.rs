@@ -544,6 +544,14 @@ mod tests {
     }
 
     #[test]
+    fn manifest_count_limit_exits_with_code_2() {
+        let err = manifest::check_output_count(manifest::limits::MAX_OUTPUTS + 1)
+            .expect_err("reject a manifest output count above the limit");
+        let report = miette::Report::new(manifest::CountLimit(err));
+        assert_eq!(exit_code(&report), 2);
+    }
+
+    #[test]
     fn exit_code_maps_internal_failures_to_101() {
         let error = MdsError::Internal;
         for report in [
