@@ -768,6 +768,48 @@ fn refuses_known_collisions_before_compile_and_preserves_files() {
 }
 
 #[test]
+fn refuses_a_manifest_at_a_tls_root_path() {
+    use net_listener::{assert_no_secret, pki, SECRET};
+
+    let root = format!("# {SECRET}\n{}", pki().ca_pem);
+    for (input, conflict) in [
+        ("main.mds", "manifest path conflicts with a trust root file"),
+        (".", "manifest path conflicts with an input file"),
+    ] {
+        let dir = project(&[("main.mds", SOURCE), ("ca.pem", &root)]);
+        let run = |path| {
+            build(
+                dir.path(),
+                &[
+                    input,
+                    "--allow-net",
+                    "https://example.invalid",
+                    "--tls-root",
+                    "ca.pem",
+                    "--manifest",
+                    path,
+                ],
+            )
+        };
+
+        let result = run("ca.pem");
+        assert_no_secret(&result);
+        refused(&result, conflict);
+        assert!(
+            fs::read(dir.path().join("ca.pem")).unwrap() == root.as_bytes(),
+            "TLS root bytes must not change"
+        );
+        assert!(!dir.path().join(REPORT).exists());
+        assert!(!dir.path().join("main.md").exists());
+
+        let control = run(REPORT);
+        assert_no_secret(&control);
+        success(&control);
+        assert!(dir.path().join(REPORT).is_file());
+    }
+}
+
+#[test]
 fn refuses_forbidden_and_non_relative_config_paths_before_write() {
     let dir = project(&[("main.mds", SOURCE)]);
     let bad_name = format!("ship{}report.json", char::from_u32(0x202e).unwrap());
