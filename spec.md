@@ -2753,8 +2753,9 @@ Manifest errors in `mds build` use the existing codes (§7.12):
   See `refuses_forbidden_and_non_relative_config_paths_before_write`,
   `refuses_a_manifest_read_as_data_before_an_output_write` and
   `directory_refuses_different_source_digests_for_one_input`.
-- `mds::resource_limit`: a manifest size limit or a recorded output size limit.
-  See `writer_rejects_size_after_escape_expansion` and `final_messages_bytes_over_the_cap_are_not_written`.
+- `mds::resource_limit`: a manifest size or count limit, or a recorded output size limit.
+  See `writer_rejects_size_after_escape_expansion`, `manifest_count_limit_exits_with_code_3`,
+  and `final_messages_bytes_over_the_cap_are_not_written`.
 
 **Streams and I/O failures on the CLI (#157).** Under `mds build`, `mds check`,
 `mds fmt`, `mds init` and `mds lint`, and for clap's own help, version and usage output:
@@ -3763,11 +3764,11 @@ and `final_messages_bytes_over_the_cap_are_not_written`.
 **Directory count limits.** A directory manifest can have up to 100,000 output records.
 Each output can have up to 10,000 input records and 512 remote records.
 `mds` checks these limits before it adds the output and any sidecar to the manifest.
-If a count exceeds its limit, `mds` reports `mds::resource_limit` (exit 2) and writes no manifest.
+If a count exceeds its limit, `mds` reports `mds::resource_limit` (exit 3) and writes no manifest.
 See `directory_record_stops_at_the_output_count_limit`,
 `directory_record_refuses_an_output_over_the_input_count_limit`, and
 `directory_record_refuses_an_output_over_the_remote_count_limit`.
-See `manifest_count_limit_exits_with_code_2` for the exit code.
+See `manifest_count_limit_exits_with_code_3` for the exit code.
 
 The CLI integration tests are in `crates/mds-cli/tests/cli_manifest.rs` and
 `crates/mds-cli/tests/cli_watch.rs`. The format unit tests are in

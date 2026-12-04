@@ -8,8 +8,8 @@ use mds::{MdsError, Request, Response};
 
 use super::manifest::{
     check_distinct, check_output_count, check_output_size, check_per_output_counts, hash_bytes,
-    relativize, CountLimit, DigestRecord, ManifestTarget, OutputRecord, RelativePath, RemoteRecord,
-    Sha256, Unrecorded, VariableRecord, Variant,
+    relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath, RemoteRecord, Sha256,
+    Unrecorded, VariableRecord, Variant,
 };
 use super::source_map::map_path_for;
 use super::vars::{RuntimeVars, VarSource};
@@ -284,9 +284,8 @@ impl DirectoryRecord {
                 Ok((map, map_key, json))
             })
             .transpose()?;
-        check_output_count(self.variant.outputs.len() + 1 + usize::from(map.is_some()))
-            .map_err(CountLimit)?;
-        check_per_output_counts(record.inputs.len(), record.remote.len()).map_err(CountLimit)?;
+        check_output_count(self.variant.outputs.len() + 1 + usize::from(map.is_some()))?;
+        check_per_output_counts(record.inputs.len(), record.remote.len())?;
 
         for (path, digest) in &record.files {
             self.digests.entry(path.clone()).or_insert(*digest);
@@ -397,7 +396,7 @@ mod tests {
         let err = result.expect_err("the count limit must refuse the record");
         assert_eq!(err.code().unwrap().to_string(), "mds::resource_limit");
         assert!(err.to_string().contains(label));
-        assert_eq!(crate::build::exit_code(&err), 2);
+        assert_eq!(crate::build::exit_code(&err), 3);
     }
 
     #[test]

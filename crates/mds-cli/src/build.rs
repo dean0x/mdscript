@@ -53,12 +53,8 @@ pub(crate) use vars::{
 /// - 3: resource limit exceeded (output too large, too many iterations)
 /// - 101: internal compiler error
 ///
-/// A directory manifest count failure also exits 2.
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
-    if err.downcast_ref::<manifest::CountLimit>().is_some() {
-        return 2;
-    }
     // AD-211-5: `StdinRelabeledError` is a render-only wrapper around an `MdsError`.
     // It must be unwrapped here or wrapping an error to fix its DISPLAY label would
     // silently change its EXIT CODE (a wrapped FileNotFound would fall through to 1
@@ -544,11 +540,10 @@ mod tests {
     }
 
     #[test]
-    fn manifest_count_limit_exits_with_code_2() {
+    fn manifest_count_limit_exits_with_code_3() {
         let err = manifest::check_output_count(manifest::limits::MAX_OUTPUTS + 1)
             .expect_err("reject a manifest output count above the limit");
-        let report = miette::Report::new(manifest::CountLimit(err));
-        assert_eq!(exit_code(&report), 2);
+        assert_eq!(exit_code(&miette::Report::new(err)), 3);
     }
 
     #[test]
