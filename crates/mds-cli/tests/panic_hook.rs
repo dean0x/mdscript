@@ -2061,13 +2061,23 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
     let defined = |file: &str, item: &str| {
         plant_in(&sources, file, |text| text.push_str(&format!("\n{item}\n")))
     };
+    let pinned_call = concat!(
+        "compile_pinned_to_content(\n",
+        "                    fs,\n",
+        "                    file,\n",
+        "                    runtime_vars.clone(),\n",
+        "                    quiet,\n",
+        "                    opts,\n",
+        "                    net,\n",
+        "                    capture.as_mut(),\n",
+        "                )",
+    );
     let plants = [
         (
             replaced(
                 "build.rs",
-                "compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net)",
-                "{ fail_count += 1; compile_pinned_to_content(fs, file, \
-                 runtime_vars.clone(), quiet, opts, net) }",
+                pinned_call,
+                &format!("fail_count += 1;\n                {pinned_call}"),
             ),
             "more than one call",
             "a state change beside the compile",
@@ -2093,8 +2103,8 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
         (
             replaced(
                 "build.rs",
-                "compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, opts, net)",
-                "compile_pinned_to_content(fs, file, runtime_vars.clone(), quiet, &mut opts, net)",
+                pinned_call,
+                &pinned_call.replacen("opts,", "&mut opts,", 1),
             ),
             "changes state",
             "a mutable borrow",
