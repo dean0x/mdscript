@@ -3676,9 +3676,8 @@ Tests in `crates/mds-cli/tests/broken_pipe.rs`:
 ### 7.12 Build manifest
 
 Use `mds build --manifest <PATH>` or set `build.manifest.path` in `mds.json` (§7.8).
-If neither applies, the build writes no manifest. `mds watch` does not write a manifest.
-See `plain_build_keeps_its_output_and_writes_no_manifest` and
-`watch_startup_names_an_out_dir_and_a_config_output_dir_as_build_does`.
+If neither applies, the build writes no manifest. See `plain_build_keeps_its_output_and_writes_no_manifest`.
+`mds watch` does not write a manifest. See `watch_writes_no_manifest_with_a_configured_path`.
 
 Use the manifest to detect changes in recorded bytes. It does not prove their origin.
 Each manifest write replaces the file as a whole. If a source fails to compile, the build
@@ -3766,11 +3765,12 @@ If a count exceeds its limit, `mds` reports `mds::resource_limit` (exit 2) and w
 See `directory_record_stops_at_the_output_count_limit`,
 `directory_record_refuses_an_output_over_the_input_count_limit`, and
 `directory_record_refuses_an_output_over_the_remote_count_limit`.
+See `manifest_count_limit_exits_with_code_2` for the exit code.
 
 The CLI integration tests are in `crates/mds-cli/tests/cli_manifest.rs` and
-`crates/mds-cli/tests/path_labels.rs`. The format unit tests are in
+`crates/mds-cli/tests/cli_watch.rs`. The format unit tests are in
 `crates/mds-cli/src/build/manifest.rs`. The count unit tests are in
-`crates/mds-cli/src/build/record.rs`.
+`crates/mds-cli/src/build/record.rs`. The exit code test is in `crates/mds-cli/src/build.rs`.
 
 ---
 
