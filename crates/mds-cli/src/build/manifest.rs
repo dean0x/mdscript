@@ -513,8 +513,14 @@ macro_rules! pretty {
 
 impl Formatter for CanonicalJson {
     pretty!(
-        begin_array(), end_array(), begin_array_value(first: bool), end_array_value(),
-        begin_object(), end_object(), begin_object_key(first: bool), begin_object_value(),
+        begin_array(),
+        end_array(),
+        begin_array_value(first: bool),
+        end_array_value(),
+        begin_object(),
+        end_object(),
+        begin_object_key(first: bool),
+        begin_object_value(),
         end_object_value(),
     );
 
