@@ -3689,9 +3689,11 @@ See `the_next_manifest_replaces_the_previous_output_records`,
 `a_closed_stdout_keeps_the_previous_manifest`.
 
 **Path rules.** The manifest path cannot also name an output or a file the build reads.
+This rule also applies to a file that `--tls-root` names.
 An output path must be below the manifest base. `mds` refuses forbidden characters (§4.6)
 in the typed or resolved manifest path. These refusals exit 2. See
 `refuses_known_collisions_before_compile_and_preserves_files`,
+`refuses_a_manifest_at_a_tls_root_path`,
 `refuses_a_manifest_read_as_data_before_an_output_write`, `refuses_output_outside_the_base`,
 `refuses_forbidden_and_non_relative_config_paths_before_write`, and
 `a_resolved_forbidden_manifest_path_refuses_the_build`.
