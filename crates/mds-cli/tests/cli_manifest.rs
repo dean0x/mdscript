@@ -371,6 +371,24 @@ fn directory_keeps_the_previous_manifest_when_it_cannot_read_a_stale_output() {
 }
 
 #[test]
+fn directory_manifest_records_long_in_base_paths() {
+    let dir = project(&[]);
+    let prefix = format!("{}/{}", "a".repeat(140), "b".repeat(140));
+    let key = format!("{prefix}/data.json");
+    let data = r#"{"name":"Long"}"#;
+    let source = format!("---\ndata:\n  cfg: ./{key}\n---\n{{{{cfg.name}}}}\n");
+    fs::create_dir_all(dir.path().join(prefix)).unwrap();
+    fs::write(dir.path().join(&key), data).unwrap();
+    fs::write(dir.path().join("main.mds"), &source).unwrap();
+
+    success(&build(dir.path(), &[".", "--manifest", REPORT]));
+    let report = manifest(dir.path());
+    let output = &report["variants"]["default"]["outputs"]["main.md"];
+    assert_eq!(output["inputs"][&key], sri(data.as_bytes()));
+    assert_eq!(output["inputs_outside_base"], 0);
+}
+
+#[test]
 fn directory_manifest_size_limit_stops_the_run_and_keeps_the_report() {
     let dir = project(&[("first.mds", SOURCE)]);
     let args = [".", "--manifest", REPORT, "--source-map", "--quiet"];

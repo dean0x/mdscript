@@ -64,12 +64,18 @@ fn the_digest_uses_the_raw_bytes_the_compile_read() {
     mds::compile_native_fs(fs, &entry, None, CompileOptions::default()).unwrap();
     std::fs::write(&entry, b"First\nSecond\n").unwrap();
 
-    let sizes = log.sizes();
-    assert_eq!(sizes.len(), 1);
-    assert_eq!(sizes[0].1, source.len() as u64);
+    let canonical = entry.canonicalize().unwrap();
+    let shown = mds::display_native_path(&canonical);
+    assert_eq!(
+        log.sizes(),
+        [(shown.to_str().unwrap().to_owned(), source.len() as u64)]
+    );
     assert_eq!(
         log.digests(),
-        [(sizes[0].0.clone(), Some(fixture_digest(source)))]
+        [(
+            canonical.to_str().unwrap().to_owned(),
+            Some(fixture_digest(source))
+        )]
     );
 }
 
@@ -84,18 +90,18 @@ fn a_different_read_of_the_same_key_stays_marked_changed() {
 
     assert_eq!(fs.read(&key).unwrap(), "One\n");
     assert_eq!(fs.read(&key).unwrap(), "One\n");
-    let shown = log.sizes()[0].0.clone();
     assert_eq!(
         log.digests(),
-        [(shown.clone(), Some(fixture_digest(b"One\n")))]
+        [(key.clone(), Some(fixture_digest(b"One\n")))]
     );
 
     for bytes in ["Two\n", "One\n", ""] {
         std::fs::write(&entry, bytes).unwrap();
         assert_eq!(fs.read(&key).unwrap(), bytes);
-        assert_eq!(log.digests(), [(shown.clone(), None)]);
+        assert_eq!(log.digests(), [(key.clone(), None)]);
     }
-    assert_eq!(log.sizes(), [(shown, 0)]);
+    let shown = mds::display_native_path(Path::new(&key));
+    assert_eq!(log.sizes(), [(shown.to_str().unwrap().to_owned(), 0)]);
 }
 
 #[test]
@@ -255,10 +261,12 @@ fn a_logged_vars_load_records_the_digest_of_the_file_it_loaded() {
 
     mds::load_vars_file_logged(&vars, &log).unwrap();
 
-    let sizes = log.sizes();
-    assert_eq!(sizes.len(), 1);
+    let canonical = vars.canonicalize().unwrap();
     assert_eq!(
         log.digests(),
-        [(sizes[0].0.clone(), Some(fixture_digest(source)))]
+        [(
+            canonical.to_str().unwrap().to_owned(),
+            Some(fixture_digest(source))
+        )]
     );
 }

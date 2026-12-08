@@ -52,7 +52,6 @@ impl CompileCapture {
         if let Some(stdin) = self.stdin {
             inputs.insert("stdin".into(), stdin);
         }
-        let base = mds::display_native_path(base);
         let reads = self.log.digests();
         if let Some(vars_file) = vars_file {
             check_distinct(
@@ -68,7 +67,7 @@ impl CompileCapture {
                 });
             };
             let path = PathBuf::from(path);
-            match relativize(&path, &base) {
+            match relativize(&path, base) {
                 RelativePath::Key(key) => {
                     inputs.insert(key, Sha256(digest));
                 }

@@ -2756,8 +2756,8 @@ pub fn load_vars_file_reporting_duplicates(path: &Path) -> Result<VarsLoad, MdsE
 
 /// [`load_vars_file_reporting_duplicates`], and record the file's byte count and any
 /// enabled digest in `log` ([`ReadLog`]). The log gets the bytes even if the load then
-/// fails, as it does on an empty file. The key is the file's canonical path, spelled
-/// as [`ReadLog::sizes`] spells a key.
+/// fails, as it does on an empty file. [`ReadLog::digests`] gives the canonical path.
+/// [`ReadLog::sizes`] gives the path in its display form.
 ///
 /// # Errors
 ///

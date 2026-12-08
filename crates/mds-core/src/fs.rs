@@ -1306,7 +1306,8 @@ impl ReadLog {
         }
     }
 
-    /// Each file read and its digest, in no set order, with keys as in [`Self::sizes`].
+    /// Each file read and its digest, in no set order. Each key is the canonical
+    /// path, with its verbatim prefix on Windows. Use this form for path comparisons.
     /// A key stays at `None` after two reads of that key give different digests.
     /// A log made without [`Self::with_digest`] returns an empty list.
     #[must_use]
@@ -1319,7 +1320,7 @@ impl ReadLog {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|(key, &digest)| (crate::user_visible_key(key), digest))
+            .map(|(key, &digest)| (key.clone(), digest))
             .collect()
     }
 
