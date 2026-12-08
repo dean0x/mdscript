@@ -317,6 +317,47 @@ fn directory_writes_other_outputs_and_keeps_the_previous_manifest_on_failure() {
 }
 
 #[test]
+fn directory_manifest_size_limit_stops_the_run_and_keeps_the_report() {
+    let dir = project(&[("first.mds", SOURCE)]);
+    let args = [".", "--manifest", REPORT, "--source-map", "--quiet"];
+    success(&build(dir.path(), &args));
+    let report = dir.path().join(REPORT);
+    let previous = fs::read(&report).unwrap();
+
+    let prefix = [
+        "a".repeat(220),
+        "b".repeat(220),
+        "c".repeat(220),
+        "d".repeat(220),
+    ]
+    .join("/");
+    fs::create_dir_all(dir.path().join(&prefix)).unwrap();
+    let mut source = String::from("---\ndata:\n");
+    for n in 0..64 {
+        let path = format!("{prefix}/input{n}.json");
+        fs::write(dir.path().join(&path), "{}").unwrap();
+        source.push_str(&format!("  data{n}: ./{path}\n"));
+    }
+    source.push_str("---\nHello\n");
+    for n in 0..96 {
+        fs::write(dir.path().join(format!("input{n:02}.mds")), &source).unwrap();
+    }
+    fs::write(dir.path().join("last.mds"), SOURCE).unwrap();
+
+    let out = build(dir.path(), &args);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mds::resource_limit"));
+    assert!(stderr.contains("manifest exceeds maximum size"));
+    assert!(dir.path().join("input00.md.map").is_file());
+    assert!(
+        !dir.path().join("last.md").exists(),
+        "the run must stop at the limit"
+    );
+    assert_eq!(fs::read(report).unwrap(), previous);
+}
+
+#[test]
 fn directory_refuses_different_source_digests_for_one_input() {
     let entry = "---\ndata:\n  cfg: ./data.json\n---\n{{cfg.n}}\n";
     let dir = project(&[
@@ -720,6 +761,115 @@ fn only_the_final_answer_records_headers_after_a_cross_origin_redirect() {
     assert!(
         hop.get("headers").is_none(),
         "redirect must have no header hash"
+    );
+}
+
+#[test]
+fn remote_digests_stay_unrecorded_after_a_cross_origin_redirect() {
+    assert_redirect_records_unrecorded(false);
+}
+
+#[test]
+fn shared_remote_answer_stays_unrecorded_after_a_cross_origin_redirect() {
+    assert_redirect_records_unrecorded(true);
+}
+
+fn assert_redirect_records_unrecorded(shared: bool) {
+    use net_listener::{assert_no_secret, pki, SECRET, SECRET_VAR};
+
+    let pki = pki();
+    let target = Server::tls(&pki, |_| {
+        Some(answer("200 OK", "X-Label: target\r\n", r#"{"n":7}"#))
+    });
+    let target_origin = format!("https://127.0.0.1:{}", target.port);
+    let location = format!("{target_origin}/to");
+    let start = Server::tls(&pki, move |_| {
+        Some(answer(
+            "302 Found",
+            &format!("Location: {location}\r\n"),
+            "",
+        ))
+    });
+    let origin = format!("https://127.0.0.1:{}", start.port);
+    let url = format!("{origin}/from");
+    let direct = if shared {
+        format!("  direct: {{url: '{target_origin}/to', envelope: true}}\n")
+    } else {
+        String::new()
+    };
+    let source = format!("---\ndata:\n{direct}  redirected:\n    url: '{url}'\n    envelope: true\n    headers:\n      Authorization: {{secret: TOKEN, prefix: 'Bearer '}}\n---\n{{{{redirected.status}}}}\n");
+    let dir = project(&[("main.mds", &source), ("ca.pem", &pki.ca_pem)]);
+    let out = command(
+        dir.path(),
+        &[
+            "build",
+            "main.mds",
+            "--manifest",
+            REPORT,
+            "--allow-net",
+            &format!("{origin},{target_origin}"),
+            "--tls-root",
+            "ca.pem",
+            "--secret",
+            &format!("TOKEN=env:{SECRET_VAR}@{origin}"),
+        ],
+    )
+    .env(SECRET_VAR, SECRET)
+    .output()
+    .unwrap();
+    assert_no_secret(&out);
+    success(&out);
+    let raw = fs::read_to_string(dir.path().join(REPORT)).expect("manifest must exist");
+    assert!(!raw.contains(SECRET), "manifest must omit the bound value");
+    let start = start.stop();
+    let target = target.stop();
+    assert_eq!(start.requests.len(), 1);
+    assert_eq!(target.requests.len(), 1);
+    assert!(
+        start.requests[0].contains(SECRET),
+        "the first request must carry the bound value"
+    );
+    assert!(
+        !target.requests[0].contains(SECRET),
+        "the next origin must not receive the bound value"
+    );
+
+    let report = manifest(dir.path());
+    let remote = report["variants"]["default"]["outputs"]["main.md"]["remote"]
+        .as_array()
+        .unwrap();
+    assert_eq!(remote.len(), 2);
+    assert!(remote.iter().all(|record| record["method"] == "GET"));
+    let hop = remote
+        .iter()
+        .find(|record| record["status"] == 302)
+        .unwrap();
+    assert!(hop["template"] == url, "unexpected redirect template");
+    assert!(
+        hop["body"] == "unrecorded",
+        "unexpected redirect body record"
+    );
+    assert!(
+        hop.get("headers").is_none(),
+        "unexpected redirect header record"
+    );
+    let answer = remote
+        .iter()
+        .find(|record| record["status"] == 200)
+        .unwrap();
+    let expected = if shared {
+        format!("{target_origin}/to")
+    } else {
+        url
+    };
+    assert!(answer["template"] == expected, "unexpected final template");
+    assert!(
+        answer["body"] == "unrecorded",
+        "unexpected final body record"
+    );
+    assert!(
+        answer["headers"] == "unrecorded",
+        "unexpected final header record"
     );
 }
 

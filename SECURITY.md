@@ -429,8 +429,10 @@ This rule also applies if `record_values` names every key. See
 `manifest_refuses_the_config_as_a_vars_file` and `manifest_refuses_the_vars_file_as_a_compile_input`.
 
 For a request with a secret header or an answer with a host secret value, the body hash is `unrecorded`.
-See `hidden_vars_have_no_value_or_hash_unless_named_in_config` and
-`remote_digests_hide_secret_requests_and_answers`.
+The body and any envelope header hashes stay `unrecorded` after a redirect from such a request.
+See `remote_digests_hide_secret_requests_and_answers`,
+`remote_digests_stay_unrecorded_after_a_cross_origin_redirect`, and
+`shared_remote_answer_stays_unrecorded_after_a_cross_origin_redirect`.
 
 These tests are in [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
 See the [manifest specification](spec.md#712-build-manifest) for the format.

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mds::{MdsError, Request, Response};
 
 use super::manifest::{
-    check_distinct, check_output_count, check_output_size, check_per_output_counts, hash_bytes,
+    check_distinct, check_output_count, check_output_size, hash_bytes, limits, output_size_floor,
     relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath, RemoteRecord, Sha256,
     Unrecorded, VariableRecord, Variant,
 };
@@ -20,6 +20,7 @@ pub(crate) struct CompileCapture {
     pub(super) log: Arc<mds::ReadLog>,
     pub(super) stdin: Option<Sha256>,
     answers: Vec<Answer>,
+    hidden_methods: BTreeSet<&'static str>,
 }
 
 struct Answer {
@@ -34,6 +35,7 @@ impl CompileCapture {
             log: Arc::new(mds::ReadLog::with_digest(hash_bytes)),
             stdin: None,
             answers: Vec::new(),
+            hidden_methods: BTreeSet::new(),
         }
     }
 
@@ -83,8 +85,16 @@ impl CompileCapture {
             .into_iter()
             .map(|answer| {
                 let mut record = answer.record;
+                let hide = self.hidden_methods.contains(record.method.as_str());
+                if hide {
+                    record.body = DigestRecord::Hidden(Unrecorded::Unrecorded);
+                }
                 if envelope_ids.contains(&answer.id) {
-                    record.headers = Some(answer.headers);
+                    record.headers = Some(if hide {
+                        DigestRecord::Hidden(Unrecorded::Unrecorded)
+                    } else {
+                        answer.headers
+                    });
                 }
                 record
             })
@@ -130,6 +140,12 @@ pub(super) fn observer(
                     .headers()
                     .iter()
                     .any(|header| matches!(header.value(), mds::HeaderValue::Secret { .. }));
+                // A redirect can share a request ID with a direct entry under a different
+                // template. Use the method for the whole compile so that shared answers
+                // get the same markers. A redirect preserves the method.
+                if secret_header && !request.method().is_effect() && (300..400).contains(status) {
+                    capture.hidden_methods.insert(request.method().as_str());
+                }
                 let hide = secret_header || holds_secret;
                 capture.answers.push(Answer {
                     id: request.id(),
@@ -205,8 +221,20 @@ pub(super) struct DirectoryRecord {
     pub(super) target: ManifestTarget,
     pub(super) vars_file: Option<PathBuf>,
     variant: Variant,
+    encoded_size_floor: usize,
     digests: BTreeMap<PathBuf, Sha256>,
     protected: BTreeSet<PathBuf>,
+}
+
+pub(super) enum ArtifactError {
+    File(MdsError),
+    SizeLimit,
+}
+
+impl From<MdsError> for ArtifactError {
+    fn from(error: MdsError) -> Self {
+        Self::File(error)
+    }
 }
 
 impl DirectoryRecord {
@@ -226,6 +254,7 @@ impl DirectoryRecord {
             target,
             vars_file,
             variant: variables(vars, allow),
+            encoded_size_floor: 0,
             digests: BTreeMap::new(),
             protected,
         }
@@ -259,7 +288,7 @@ impl DirectoryRecord {
         content: &str,
         sidecar: Option<&str>,
         cache_reads: &[PathBuf],
-    ) -> miette::Result<()> {
+    ) -> Result<(), ArtifactError> {
         self.target.check_distinct(
             cache_reads.iter().map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
@@ -284,8 +313,12 @@ impl DirectoryRecord {
                 Ok((map, map_key, json))
             })
             .transpose()?;
-        check_output_count(self.variant.outputs.len() + 1 + usize::from(map.is_some()))?;
-        check_per_output_counts(record.inputs.len(), record.remote.len())?;
+        let copies = 1 + usize::from(map.is_some());
+        check_output_count(self.variant.outputs.len() + copies)?;
+        let per_output = output_size_floor(&entry, &record.inputs, &record.remote)?;
+        let added =
+            per_output * copies + key.len() + map.as_ref().map_or(0, |(_, key, _)| key.len());
+        self.encoded_size_floor = next_size_floor(self.encoded_size_floor, added)?;
 
         for (path, digest) in &record.files {
             self.digests.entry(path.clone()).or_insert(*digest);
@@ -321,6 +354,14 @@ impl DirectoryRecord {
             quiet,
         )
     }
+}
+
+fn next_size_floor(current: usize, added: usize) -> Result<usize, ArtifactError> {
+    let next = current.saturating_add(added);
+    if next > limits::MAX_FILE_SIZE as usize {
+        return Err(ArtifactError::SizeLimit);
+    }
+    Ok(next)
 }
 
 fn duplicate_output_key() -> MdsError {
@@ -359,7 +400,7 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Variant {
 
 #[cfg(test)]
 mod tests {
-    use super::super::manifest::limits;
+    use super::super::manifest::size_error;
     use super::*;
 
     fn directory_record(base: &Path) -> DirectoryRecord {
@@ -369,6 +410,7 @@ mod tests {
                 .unwrap(),
             vars_file: None,
             variant: Variant::default(),
+            encoded_size_floor: 0,
             digests: BTreeMap::new(),
             protected: BTreeSet::new(),
         }
@@ -391,10 +433,14 @@ mod tests {
         let file = dir.target.base.join("new.mds");
         let target = WriteTarget::as_typed(file.with_extension("md"));
         dir.artifacts(record, &file, &target, "output", sidecar, &[])
+            .map_err(|error| match error {
+                ArtifactError::File(error) => error.into(),
+                ArtifactError::SizeLimit => size_error().into(),
+            })
     }
 
-    fn assert_count_error(result: miette::Result<()>, label: &str) {
-        let err = result.expect_err("the count limit must refuse the record");
+    fn assert_limit_error(result: miette::Result<()>, label: &str) {
+        let err = result.expect_err("the limit must refuse the record");
         assert_eq!(err.code().unwrap().to_string(), "mds::resource_limit");
         assert!(err.to_string().contains(label));
         assert_eq!(crate::build::exit_code(&err), 3);
@@ -410,7 +456,7 @@ mod tests {
                 .outputs
                 .insert(format!("{n}.md"), record.artifact("old.mds", "old"));
         }
-        assert_count_error(
+        assert_limit_error(
             record_artifacts(&mut dir, &record, Some("map")),
             "output count",
         );
@@ -428,9 +474,84 @@ mod tests {
             record.inputs.insert(format!("{n}.mds"), Sha256([0; 32]));
         }
         record.inputs.insert("extra.mds".into(), Sha256([0; 32]));
-        assert_count_error(record_artifacts(&mut dir, &record, None), "input count");
+        assert_limit_error(record_artifacts(&mut dir, &record, None), "input count");
         assert!(dir.variant.outputs.is_empty());
         record.inputs.remove("extra.mds");
+        record_artifacts(&mut dir, &record, None).unwrap();
+    }
+
+    #[test]
+    fn directory_size_floor_accepts_the_limit_but_not_one_more_byte() {
+        let cap = limits::MAX_FILE_SIZE as usize;
+        assert!(matches!(next_size_floor(cap - 1, 1), Ok(total) if total == cap));
+        assert!(matches!(
+            next_size_floor(cap, 1),
+            Err(ArtifactError::SizeLimit)
+        ));
+    }
+
+    #[test]
+    fn directory_record_refuses_a_batch_that_exceeds_the_size_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut record = compile_record();
+        for n in 0..1_300 {
+            let key = format!("{n:04}{}", "a".repeat(limits::MAX_KEY_BYTES - 4));
+            record.inputs.insert(key, Sha256([0; 32]));
+        }
+        record
+            .files
+            .insert(tmp.path().join("new.mds"), Sha256([0; 32]));
+
+        assert_limit_error(
+            record_artifacts(&mut dir, &record, Some("map")),
+            "manifest exceeds maximum size",
+        );
+        assert!(dir.variant.outputs.is_empty());
+        assert!(dir.digests.is_empty());
+        assert!(dir.protected.is_empty());
+        record_artifacts(&mut dir, &record, None).unwrap();
+        assert_eq!(dir.variant.outputs.len(), 1);
+    }
+
+    #[test]
+    fn directory_record_checks_input_key_bytes_before_insert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut record = compile_record();
+        record
+            .inputs
+            .insert("a".repeat(limits::MAX_KEY_BYTES + 1), Sha256([0; 32]));
+        assert_limit_error(
+            record_artifacts(&mut dir, &record, None),
+            "manifest key bytes",
+        );
+        assert!(dir.variant.outputs.is_empty());
+        record.inputs.clear();
+        record
+            .inputs
+            .insert("a".repeat(limits::MAX_KEY_BYTES), Sha256([0; 32]));
+        record_artifacts(&mut dir, &record, None).unwrap();
+    }
+
+    #[test]
+    fn directory_record_checks_template_bytes_before_insert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut record = compile_record();
+        record.remote.push(RemoteRecord {
+            body: DigestRecord::Hidden(Unrecorded::Unrecorded),
+            headers: None,
+            method: mds::Method::Get,
+            status: 200,
+            template: "a".repeat(limits::MAX_TEMPLATE_BYTES + 1),
+        });
+        assert_limit_error(
+            record_artifacts(&mut dir, &record, None),
+            "manifest template bytes",
+        );
+        assert!(dir.variant.outputs.is_empty());
+        record.remote[0].template.pop();
         record_artifacts(&mut dir, &record, None).unwrap();
     }
 
@@ -449,7 +570,7 @@ mod tests {
             };
             limits::MAX_REMOTE_PER_OUTPUT + 1
         ];
-        assert_count_error(record_artifacts(&mut dir, &record, None), "remote count");
+        assert_limit_error(record_artifacts(&mut dir, &record, None), "remote count");
         assert!(dir.variant.outputs.is_empty());
         record.remote.pop();
         record_artifacts(&mut dir, &record, None).unwrap();

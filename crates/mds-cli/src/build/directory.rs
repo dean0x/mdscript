@@ -8,10 +8,10 @@ use miette::Result;
 use super::config::compile_inputs;
 use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::manifest::{check_vars_config, manifest_config_path, ManifestTarget};
+use super::manifest::{check_vars_config, manifest_config_path, size_error, ManifestTarget};
 use super::net::NetRun;
 use super::out_paths::OutputKind;
-use super::record::{CompileRecord, DirectoryRecord};
+use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
 use super::single::BuildRun;
 use super::source_map::{apply_source_map_file_label, embed_map_in_content, write_sidecar_map};
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
@@ -250,6 +250,7 @@ pub(super) enum WriteOutcome {
     Built,
     BuiltWithStaleError,
     Failed,
+    Stop(mds::MdsError),
 }
 
 /// Write a successful directory compile and report its outcome.
@@ -346,9 +347,13 @@ pub(super) fn write_file(
                 &cache_reads,
             )
         })();
-        if let Err(e) = recorded {
-            crate::output::eprint_file_failure(e);
-            return WriteOutcome::Failed;
+        match recorded {
+            Ok(()) => {}
+            Err(ArtifactError::File(error)) => {
+                crate::output::eprint_file_failure(error.into());
+                return WriteOutcome::Failed;
+            }
+            Err(ArtifactError::SizeLimit) => return WriteOutcome::Stop(size_error()),
         }
         inputs = inputs.with_files(record.files().cloned().collect());
     }

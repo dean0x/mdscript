@@ -478,6 +478,7 @@ fn run_build_directory(
                         stale_error = true;
                     }
                     WriteOutcome::Failed => fail_count += 1,
+                    WriteOutcome::Stop(error) => return Err(error.into()),
                 }
             }
             Ok(Err(e)) => {

@@ -3760,9 +3760,11 @@ See `manifest_refuses_the_config_as_a_vars_file` and
 `manifest_refuses_the_vars_file_as_a_compile_input`.
 
 The `body` and any `headers` hash use `"unrecorded"` for a request with a secret header or
-an answer with a host secret value. See `hidden_vars_have_no_value_or_hash_unless_named_in_config`,
-`directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`, and
-`remote_digests_hide_secret_requests_and_answers`.
+an answer with a host secret value. If a GET or HEAD request with such a header gets a 3xx answer,
+hashes for that method use `"unrecorded"` for the full compile. This includes a shared answer
+after a redirect. See `remote_digests_hide_secret_requests_and_answers`,
+`remote_digests_stay_unrecorded_after_a_cross_origin_redirect`, and
+`shared_remote_answer_stays_unrecorded_after_a_cross_origin_redirect`.
 
 **Size limits.** The manifest file has a 10 MiB limit after JSON escaping. Each
 recorded output has a 50 MiB limit on its final bytes, including an inline map or
@@ -3770,18 +3772,26 @@ messages JSON. These limits give `mds::resource_limit` (exit 3). See
 `writer_rejects_size_after_escape_expansion`, `recorded_output_cap_is_the_core_output_cap`,
 and `final_messages_bytes_over_the_cap_are_not_written`.
 
-**Directory count limits.** A directory manifest can have up to 100,000 output records.
-Each output can have up to 10,000 input records and 512 remote records.
+**Directory record limits.** The count ceiling is 100,000 output records, independent of the 10 MiB limit.
+The size limit can apply at a lower count. Each output has a separate ceiling of 10,000 inputs and 512 remote records.
+Each input key has a 4,096-byte limit. Each URL template has an 8,192-byte limit.
 `mds` checks these limits before it adds the output and any sidecar to the manifest.
-If a count exceeds its limit, `mds` reports `mds::resource_limit` (exit 3) and writes no manifest.
+If a count or byte limit fails, `mds` reports `mds::resource_limit` (exit 3) and writes no manifest.
 See `directory_record_stops_at_the_output_count_limit`,
-`directory_record_refuses_an_output_over_the_input_count_limit`, and
-`directory_record_refuses_an_output_over_the_remote_count_limit`.
-See `manifest_count_limit_exits_with_code_3` for the exit code.
+`directory_record_refuses_an_output_over_the_input_count_limit`,
+`directory_record_refuses_an_output_over_the_remote_count_limit`,
+`directory_record_checks_input_key_bytes_before_insert`, and
+`directory_record_checks_template_bytes_before_insert`.
+
+Before `mds` adds the output and any sidecar, it checks a lower bound on the manifest size.
+If this bound exceeds 10 MiB, `mds` stops the run and leaves any prior manifest unchanged.
+The final file size check still includes JSON escapes and white space.
+See `directory_record_refuses_a_batch_that_exceeds_the_size_budget` and
+`directory_manifest_size_limit_stops_the_run_and_keeps_the_report`.
 
 The CLI integration tests are in `crates/mds-cli/tests/cli_manifest.rs` and
 `crates/mds-cli/tests/cli_watch.rs`. The format unit tests are in
-`crates/mds-cli/src/build/manifest.rs`. The count unit tests are in
+`crates/mds-cli/src/build/manifest.rs`. The record limit tests are in
 `crates/mds-cli/src/build/record.rs`. The exit code test is in `crates/mds-cli/src/build.rs`.
 
 ---

@@ -495,11 +495,7 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
                 check_relative_key(path)?;
             }
             for remote in &out.remote {
-                check_limit(
-                    remote.template.len(),
-                    limits::MAX_TEMPLATE_BYTES,
-                    "manifest template bytes",
-                )?;
+                check_template_bytes(&remote.template)?;
             }
         }
     }
@@ -527,6 +523,44 @@ fn check_key_bytes(key: &str) -> Result<(), MdsError> {
     check_limit(key.len(), limits::MAX_KEY_BYTES, "manifest key bytes")
 }
 
+fn check_template_bytes(template: &str) -> Result<(), MdsError> {
+    check_limit(
+        template.len(),
+        limits::MAX_TEMPLATE_BYTES,
+        "manifest template bytes",
+    )
+}
+
+/// Minimum bytes per output, including the outer key's quotes and colon.
+/// The caller adds the key text. Omit separators, whitespace and escape expansion.
+#[must_use = "check the record size before adding it to the manifest"]
+pub(super) fn output_size_floor(
+    entry: &str,
+    inputs: &BTreeMap<String, Sha256>,
+    remote: &[RemoteRecord],
+) -> Result<usize, MdsError> {
+    const DIGEST_BYTES: usize = "sha256-".len() + 44;
+    const OUTPUT_FRAME: usize =
+        r#""":{"bytes":0,"entry":"","inputs":{},"inputs_outside_base":0,"remote":[],"sha256":""}"#
+            .len();
+    const INPUT_FRAME: usize = 5 + DIGEST_BYTES; // Two pairs of quotes and a colon.
+    const REMOTE_FRAME: usize =
+        r#"{"body":"unrecorded","method":"","status":0,"template":""}"#.len();
+
+    // Bound both sums before they run. Each string has a byte limit as well.
+    check_per_output_counts(inputs.len(), remote.len())?;
+    let mut size = OUTPUT_FRAME + DIGEST_BYTES + entry.len();
+    for key in inputs.keys() {
+        check_key_bytes(key)?;
+        size += INPUT_FRAME + key.len();
+    }
+    for item in remote {
+        check_template_bytes(&item.template)?;
+        size += REMOTE_FRAME + item.method.as_str().len() + item.template.len();
+    }
+    Ok(size)
+}
+
 fn check_limit(actual: usize, max: usize, label: &str) -> Result<(), MdsError> {
     if actual > max {
         return Err(MdsError::ResourceLimit {
@@ -550,7 +584,7 @@ pub(super) fn check_output_size(bytes: u64) -> Result<(), MdsError> {
     Ok(())
 }
 
-fn size_error() -> MdsError {
+pub(super) fn size_error() -> MdsError {
     MdsError::ResourceLimit {
         message: format!(
             "manifest exceeds maximum size of {} bytes",
