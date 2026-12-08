@@ -3699,6 +3699,15 @@ in the typed or resolved manifest path. These refusals exit 2. See
 `refuses_a_manifest_read_as_data_before_an_output_write`, `refuses_output_outside_the_base`,
 `refuses_forbidden_and_non_relative_config_paths_before_write`, and
 `a_resolved_forbidden_manifest_path_refuses_the_build`.
+
+For a destination from `build.manifest.path`, use a relative path with no `..` or `.git` component.
+End the file name in `.json`. The `.git` and `.json` checks do not distinguish ASCII letter case.
+If the file exists, `mds` replaces it only if it fits the manifest size limit and has the MDS manifest format.
+These refusals report `mds::io` and exit 2. These rules do not apply to a path from `--manifest`.
+See `config_manifest_accepts_only_json_names`, `config_manifest_refuses_git_components`,
+`config_manifest_keeps_unrelated_json`, `config_manifest_keeps_an_oversized_report`,
+`config_manifest_creates_and_replaces_a_report`, and `typed_manifest_accepts_a_non_json_name_and_replaces_a_file`.
+
 If two directory outputs have the same manifest key, `mds` refuses the second output.
 The build reports `mds::io` (exit 2) and writes no manifest.
 See `directory_manifest_refuses_duplicate_output_keys`.

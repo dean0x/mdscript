@@ -365,6 +365,7 @@ mod tests {
     fn directory_record(base: &Path) -> DirectoryRecord {
         DirectoryRecord {
             target: ManifestTarget::for_directory(Some(&base.join("ship.json")), None, base)
+                .unwrap()
                 .unwrap(),
             vars_file: None,
             variant: Variant::default(),

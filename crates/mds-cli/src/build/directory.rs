@@ -8,7 +8,7 @@ use miette::Result;
 use super::config::compile_inputs;
 use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::manifest::{check_vars_config, ManifestTarget};
+use super::manifest::{check_vars_config, manifest_config_path, ManifestTarget};
 use super::net::NetRun;
 use super::out_paths::OutputKind;
 use super::record::{CompileRecord, DirectoryRecord};
@@ -50,7 +50,7 @@ pub(super) fn build_directory_mode(
     let canonical_dir = crate::input::resolve_directory_argument(&input)?;
     let dir_config = load_config(&input)?;
     let target =
-        ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir);
+        ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir)?;
     let vars = if target.is_some() {
         build_runtime_vars_for_manifest(args)?
     } else {
@@ -77,12 +77,11 @@ pub(super) fn build_directory_mode(
             let allow = config
                 .and_then(|c| c.config.build.manifest.as_ref())
                 .map_or(&[][..], |m| m.record_values.as_slice());
-            if let Some(path) = config.and_then(|c| c.file().canonicalize().ok()) {
-                setup.reads.push(path);
-            }
+            let config_file = manifest_config_path(config)?;
+            setup.reads.extend(config_file.iter().cloned());
             setup.reads.extend(net_flags.tls_roots.iter().cloned());
             let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads);
-            check_vars_config(manifest.vars_file.as_deref(), config)?;
+            check_vars_config(manifest.vars_file.as_deref(), config_file.as_deref())?;
             if let Some(path) = &manifest.vars_file {
                 setup.reads.push(path.clone());
             }

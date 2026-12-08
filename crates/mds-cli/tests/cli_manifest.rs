@@ -827,6 +827,173 @@ fn refuses_forbidden_and_non_relative_config_paths_before_write() {
 }
 
 #[test]
+fn config_manifest_keeps_unrelated_json() {
+    let json = r#"{"name":"example","manifest_version":1}"#;
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"package.json"}}}"#,
+        ),
+        ("package.json", json),
+    ]);
+    let out = build(dir.path(), &["main.mds"]);
+    refused(
+        &out,
+        "the configured manifest target is not a prior MDS manifest",
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+    assert_eq!(
+        fs::read(dir.path().join("package.json")).unwrap(),
+        json.as_bytes()
+    );
+}
+
+#[test]
+fn config_manifest_accepts_only_json_names() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", r#"{"build":{"manifest":{"path":"ship.txt"}}}"#),
+    ]);
+    let out = build(dir.path(), &["main.mds"]);
+    refused(&out, "build.manifest.path must end in .json");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+    assert!(!dir.path().join("ship.txt").exists());
+}
+
+#[test]
+fn config_manifest_refuses_git_components() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"sub/.GiT/ship.JSON"}}}"#,
+        ),
+    ]);
+    let out = build(dir.path(), &["."]);
+    refused(
+        &out,
+        "build.manifest.path must not contain a .git component",
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+    assert!(!dir.path().join("sub").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn config_manifest_preserves_the_bytes_and_mode_of_an_excluded_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":".git/hooks/pre-push"}}}"#,
+        ),
+    ]);
+    let file = dir.path().join(".git/hooks/pre-push");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"fixture\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+
+    let out = build(dir.path(), &["main.mds"]);
+    refused(
+        &out,
+        "build.manifest.path must not contain a .git component",
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+    assert_eq!(fs::read(&file).unwrap(), b"fixture\n");
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode(), mode);
+}
+
+#[test]
+fn config_manifest_keeps_an_oversized_report() {
+    use std::io::{self, Read as _};
+
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", r#"{"build":{"manifest":{"path":"ship.json"}}}"#),
+    ]);
+    success(&build(dir.path(), &["main.mds"]));
+    let path = dir.path().join(REPORT);
+    let mut report = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    io::copy(&mut io::repeat(b' ').take(mds::MAX_FILE_SIZE), &mut report).unwrap();
+    let size = report.metadata().unwrap().len();
+    drop(report);
+
+    refused(
+        &build(dir.path(), &["."]),
+        "the configured manifest target is not a prior MDS manifest",
+    );
+    assert_eq!(fs::metadata(path).unwrap().len(), size);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_build_keeps_the_file_a_config_link_names() {
+    let config = "{}";
+    let dir = project(&[("main.mds", SOURCE), ("settings.json", config)]);
+    std::os::unix::fs::symlink("settings.json", dir.path().join("mds.json")).unwrap();
+    for input in ["main.mds", "."] {
+        refused(
+            &build(dir.path(), &[input, "--manifest", "settings.json"]),
+            "manifest path conflicts with an input file",
+        );
+        assert_eq!(fs::read(dir.path().join("settings.json")).unwrap(), b"{}");
+        assert!(!dir.path().join("main.md").exists());
+    }
+}
+
+#[test]
+fn config_manifest_creates_and_replaces_a_report() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", r#"{"build":{"manifest":{"path":"ship.json"}}}"#),
+    ]);
+    success(&build(dir.path(), &["main.mds"]));
+    let output = |report: Value| report["variants"]["default"]["outputs"]["main.md"].clone();
+    let old = output(manifest(dir.path()));
+    assert_artifact(&old, SOURCE.as_bytes());
+
+    fs::write(dir.path().join("main.mds"), "Changed\n").unwrap();
+    success(&build(dir.path(), &["."]));
+    let new = output(manifest(dir.path()));
+    assert_artifact(&new, b"Changed\n");
+}
+
+#[test]
+fn config_manifest_accepts_uppercase_json_in_a_new_folder() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"reports/ship.JSON"}}}"#,
+        ),
+    ]);
+    success(&build(dir.path(), &["main.mds"]));
+    let bytes = fs::read(dir.path().join("reports/ship.JSON")).unwrap();
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report["manifest_version"], 1);
+}
+
+#[test]
+fn typed_manifest_accepts_a_non_json_name_and_replaces_a_file() {
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", r#"{"build":{"manifest":{"path":"ship.txt"}}}"#),
+        ("ship.txt", "old text"),
+    ]);
+    success(&build(dir.path(), &["main.mds", "--manifest", "ship.txt"]));
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("ship.txt")).unwrap()).unwrap();
+    assert_artifact(
+        &report["variants"]["default"]["outputs"]["main.md"],
+        SOURCE.as_bytes(),
+    );
+}
+
+#[test]
 fn refuses_output_outside_the_base() {
     let dir = project(&[("main.mds", SOURCE)]);
     let outside = tempfile::tempdir().unwrap();

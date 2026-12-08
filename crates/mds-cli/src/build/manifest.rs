@@ -7,11 +7,11 @@ use std::path::{Component, Path, PathBuf};
 use super::admit::{file_identity, resolve_dir_as_created};
 use super::config::ProjectConfig;
 use crate::output::WriteTarget;
-use crate::write::{write_compiled, Inputs};
+use crate::write::{write_compiled, write_proven_output, Inputs};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use mds::MdsError;
-use serde::{ser::Error, Serialize, Serializer};
+use serde::{de::IgnoredAny, ser::Error, Deserialize, Serialize, Serializer};
 use serde_json::ser::{CharEscape, Formatter, PrettyFormatter};
 
 pub(super) mod limits {
@@ -31,6 +31,7 @@ pub(super) struct ManifestTarget {
     pub(super) target: WriteTarget,
     pub(super) base: PathBuf,
     pub(super) manifest: Manifest,
+    from_config: bool,
 }
 
 impl ManifestTarget {
@@ -40,16 +41,8 @@ impl ManifestTarget {
         entry: Option<&Path>,
         to_stream: bool,
     ) -> miette::Result<Option<Self>> {
-        let target = match (path, Self::config_target(config)) {
-            (Some(path), _) => WriteTarget::as_typed(path.to_path_buf()),
-            (None, Some(_)) if to_stream => {
-                return Err(MdsError::invalid_options(
-                    "use --manifest <path> when the output is stdout",
-                )
-                .into());
-            }
-            (None, Some(target)) => target,
-            (None, None) => return Ok(None),
+        let Some(target) = Self::select_target(path, config, to_stream)? else {
+            return Ok(None);
         };
         let (base, base_kind) = match (config, entry) {
             (Some(config), _) => (config.dir.clone(), RunBase::Config),
@@ -76,31 +69,51 @@ impl ManifestTarget {
         path: Option<&Path>,
         config: Option<&ProjectConfig>,
         canonical_dir: &Path,
-    ) -> Option<Self> {
-        let target = path
-            .map(|p| WriteTarget::as_typed(p.to_path_buf()))
-            .or_else(|| Self::config_target(config))?;
+    ) -> Result<Option<Self>, MdsError> {
+        let Some(target) = Self::select_target(path, config, false)? else {
+            return Ok(None);
+        };
         let (base, base_kind) = config.map_or_else(
             || (canonical_dir.to_path_buf(), RunBase::Directory),
             |config| (config.dir.clone(), RunBase::Config),
         );
-        Some(Self::new(
+        Ok(Some(Self::new(
             target,
             base,
             base_kind,
             RunMode::Directory,
             config,
-        ))
+        )))
     }
 
-    fn config_target(config: Option<&ProjectConfig>) -> Option<WriteTarget> {
-        let c = config?;
-        let m = c.config.build.manifest.as_ref()?;
-        Some(WriteTarget::below(&c.dir, &c.shown_dir, Path::new(&m.path)))
+    fn select_target(
+        path: Option<&Path>,
+        config: Option<&ProjectConfig>,
+        to_stream: bool,
+    ) -> Result<Option<(WriteTarget, bool)>, MdsError> {
+        if let Some(path) = path {
+            return Ok(Some((WriteTarget::as_typed(path.to_path_buf()), false)));
+        }
+        let Some((config, manifest)) =
+            config.and_then(|c| c.config.build.manifest.as_ref().map(|m| (c, m)))
+        else {
+            return Ok(None);
+        };
+        if to_stream {
+            return Err(MdsError::invalid_options(
+                "use --manifest <path> when the output is stdout",
+            ));
+        }
+        let path = Path::new(&manifest.path);
+        check_config_manifest_name(path)?;
+        Ok(Some((
+            WriteTarget::below(&config.dir, &config.shown_dir, path),
+            true,
+        )))
     }
 
     fn new(
-        target: WriteTarget,
+        (target, from_config): (WriteTarget, bool),
         base: PathBuf,
         base_kind: RunBase,
         mode: RunMode,
@@ -119,6 +132,7 @@ impl ManifestTarget {
             target,
             base,
             manifest,
+            from_config,
         }
     }
 
@@ -152,7 +166,17 @@ impl ManifestTarget {
     pub(super) fn write(self, inputs: &Inputs, quiet: bool) -> Result<(), MdsError> {
         let bytes = canonical_bytes(&self.manifest)?;
         let json = std::str::from_utf8(&bytes).map_err(|_| MdsError::Internal)?;
-        write_compiled(&self.target, json, inputs)?;
+        if self.from_config {
+            write_proven_output(
+                &self.target,
+                json,
+                inputs,
+                limits::MAX_FILE_SIZE,
+                is_prior_manifest,
+            )?;
+        } else {
+            write_compiled(&self.target, json, inputs)?;
+        }
         if !quiet {
             crate::output::ewriteln!(
                 "Manifest written to {}",
@@ -163,23 +187,81 @@ impl ManifestTarget {
     }
 }
 
+fn check_config_manifest_name(path: &Path) -> Result<(), MdsError> {
+    if path.components().any(|part| match part {
+        Component::Normal(name) => name
+            .as_encoded_bytes()
+            .split_first_chunk::<4>()
+            .is_some_and(|(head, tail)| {
+                head.eq_ignore_ascii_case(b".git")
+                    && (tail.is_empty()
+                        || cfg!(windows) && tail.iter().all(|b| matches!(b, b'.' | b' ')))
+            }),
+        _ => false,
+    }) {
+        return Err(io("build.manifest.path must not contain a .git component"));
+    }
+    if !path.file_name().is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes
+            .last_chunk::<5>()
+            .is_some_and(|end| end.eq_ignore_ascii_case(b".json"))
+    }) {
+        return Err(io("build.manifest.path must end in .json"));
+    }
+    Ok(())
+}
+
+// The config read follows its final symlink, unlike a write target.
+pub(super) fn manifest_config_path(
+    config: Option<&ProjectConfig>,
+) -> Result<Option<PathBuf>, MdsError> {
+    config
+        .map(|config| {
+            config
+                .file()
+                .canonicalize()
+                .map_err(|_| io("cannot resolve the config for the manifest"))
+        })
+        .transpose()
+}
+
 pub(super) fn check_vars_config(
     vars_file: Option<&Path>,
-    config: Option<&ProjectConfig>,
+    config_file: Option<&Path>,
 ) -> Result<(), MdsError> {
-    if let (Some(vars_file), Some(config)) = (vars_file, config) {
-        // The config read follows its final symlink, unlike a write target.
-        let config = config
-            .file()
-            .canonicalize()
-            .map_err(|_| io("cannot resolve the config for the manifest"))?;
+    if let (Some(vars_file), Some(config_file)) = (vars_file, config_file) {
         check_distinct(
             vars_file,
-            [config.as_path()],
+            [config_file],
             "the vars file cannot also be mds.json in a manifest build",
         )?;
     }
     Ok(())
+}
+
+// Read only the fields that identify this format. Do not retain record data.
+#[derive(Deserialize)]
+struct PriorManifest<'a> {
+    manifest_version: u32,
+    #[serde(rename = "mds_version")]
+    _mds_version: &'a str,
+    #[serde(rename = "run")]
+    _run: Run,
+    #[serde(rename = "variants")]
+    _variants: PriorVariants,
+}
+
+#[derive(Deserialize)]
+struct PriorVariants {
+    #[serde(rename = "default")]
+    _default: IgnoredAny,
+}
+
+fn is_prior_manifest(bytes: &[u8]) -> bool {
+    bytes.trim_ascii_start().first() == Some(&b'{')
+        && serde_json::from_slice::<PriorManifest<'_>>(bytes)
+            .is_ok_and(|manifest| manifest.manifest_version == MANIFEST_VERSION)
 }
 
 pub(super) fn check_distinct<'a>(
@@ -235,14 +317,14 @@ pub(super) struct ConfigRecord {
     pub(super) sha256: Sha256,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Run {
     pub(super) base: RunBase,
     pub(super) mode: RunMode,
     pub(super) variants: bool,
 }
 
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunBase {
     Config,
@@ -251,7 +333,7 @@ pub(super) enum RunBase {
     Cwd,
 }
 
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunMode {
     Directory,
@@ -611,6 +693,21 @@ pub(super) fn check_relative_key(key: &str) -> Result<(), MdsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_build_refuses_a_config_it_cannot_resolve_without_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("main.mds");
+        let file = dir.path().join("mds.json");
+        std::fs::write(&file, "{}").unwrap();
+        let config = super::super::config::load_config(&entry).unwrap().unwrap();
+        std::fs::remove_file(&file).unwrap();
+
+        let error = manifest_config_path(Some(&config)).unwrap_err();
+        assert!(
+            matches!(error, MdsError::Io { message } if message == "cannot resolve the config for the manifest")
+        );
+    }
 
     fn manifest() -> Manifest {
         Manifest::new(Run {

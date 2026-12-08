@@ -404,6 +404,12 @@ place each check runs, and the tests that pin them — in `spec.md` §4.6
 
 ### Build manifest
 
+A path from `build.manifest.path` must end in `.json` and must not contain a `.git` component.
+These checks do not distinguish ASCII letter case. If the file exists, `mds` replaces it only
+if it fits the manifest size limit and has the MDS manifest format. These rules do not apply
+when `--manifest` sets the destination. See `config_manifest_creates_and_replaces_a_report`,
+`config_manifest_keeps_unrelated_json`, and `config_manifest_preserves_the_bytes_and_mode_of_an_excluded_file`.
+
 The manifest detects changes in recorded bytes. It does not prove their origin.
 The output hash describes the bytes that `mds` emits. A public manifest can make a
 value in a private output easier to guess. Keep the manifest private if the output
