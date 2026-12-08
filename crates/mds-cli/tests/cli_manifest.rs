@@ -283,6 +283,23 @@ fn directory_config_records_vars_once_and_omits_the_vars_file_from_inputs() {
 }
 
 #[test]
+fn directory_config_records_a_named_variable_in_clear() {
+    const VALUE: &str = "directory-recorded-control";
+    let config = r#"{"build":{"manifest":{"path":"ship.json","record_values":["name"]}}}"#;
+    let vars = format!(r#"{{"name":"{VALUE}"}}"#);
+    let dir = project(&[
+        ("mds.json", config),
+        ("main.mds", "Hello {{name}}\n"),
+        ("vars.json", &vars),
+    ]);
+    success(&build(dir.path(), &[".", "--vars", "vars.json", "--quiet"]));
+    assert!(
+        manifest(dir.path())["variants"]["default"]["variables"]["name"]["value"] == VALUE,
+        "the directory manifest must record the named value"
+    );
+}
+
+#[test]
 fn directory_manifest_refuses_duplicate_output_keys() {
     let dir = project(&[("a.b.mds", "First\n"), ("a.mds", "Second\n")]);
     success(&build(dir.path(), &["."]));
@@ -314,6 +331,43 @@ fn directory_writes_other_outputs_and_keeps_the_previous_manifest_on_failure() {
         assert_eq!(fs::read(&path).ok().as_deref(), previous.map(str::as_bytes));
         fs::remove_file(dir.path().join("c.md")).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_keeps_the_previous_manifest_when_it_cannot_read_a_stale_output() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = project(&[("x.mds", "First\n")]);
+    let args = [".", "--out-dir", "out", "--manifest", REPORT];
+    success(&build(dir.path(), &args));
+    let report = dir.path().join(REPORT);
+    let previous = fs::read(&report).unwrap();
+    let stale = dir.path().join("out/x.json");
+    fs::write(
+        &stale,
+        "[\n  {\n    \"role\": \"user\",\n    \"content\": \"Hi\"\n  }\n]\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("x.mds"), SOURCE).unwrap();
+
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&stale).is_ok() {
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        eprintln!("skipped: out/x.json is readable at mode 0o000 (running as root?)");
+        return;
+    }
+    refused(&build(dir.path(), &args), "cannot read stale output");
+    assert_eq!(
+        fs::read(dir.path().join("out/x.md")).unwrap(),
+        SOURCE.as_bytes()
+    );
+    assert_eq!(fs::read(&report).unwrap(), previous);
+
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+    success(&build(dir.path(), &args));
+    assert!(!stale.exists());
+    assert_ne!(fs::read(&report).unwrap(), previous);
 }
 
 #[test]
@@ -393,6 +447,47 @@ fn directory_refuses_different_source_digests_for_one_input() {
         assert_eq!(outputs[key]["inputs"]["data.json"], sri(br#"{"n":2}"#));
     }
     assert_eq!(outputs["b.md"]["remote"][0]["body"], sri(br#"{"n":7}"#));
+}
+
+#[test]
+fn directory_refuses_output_outside_the_manifest_base() {
+    let dir = project(&[("main.mds", SOURCE)]);
+    let outside = tempfile::tempdir().unwrap();
+    let dest = outside.path().join("dist");
+    refused(
+        &build(
+            dir.path(),
+            &[
+                ".",
+                "--out-dir",
+                dest.to_str().unwrap(),
+                "--manifest",
+                REPORT,
+            ],
+        ),
+        "output is outside the manifest base",
+    );
+    assert!(!dest.exists());
+    assert!(!dir.path().join(REPORT).exists());
+}
+
+#[test]
+fn directory_refuses_a_manifest_at_a_markdown_outputs_json_sibling() {
+    let dir = project(&[("a.mds", SOURCE), ("main.mds", SOURCE)]);
+    let dist = dir.path().join("dist");
+    fs::create_dir(&dist).unwrap();
+    let previous = dist.join("main.json");
+    fs::write(&previous, "previous manifest").unwrap();
+    refused(
+        &build(
+            dir.path(),
+            &[".", "--out-dir", "dist", "--manifest", "dist/main.json"],
+        ),
+        "manifest path conflicts with an output file",
+    );
+    assert!(!dist.join("a.md").exists());
+    assert!(!dist.join("main.md").exists());
+    assert_eq!(fs::read(previous).unwrap(), b"previous manifest");
 }
 
 #[test]
@@ -592,6 +687,82 @@ fn hidden_vars_have_no_value_or_hash_unless_named_in_config() {
 }
 
 #[test]
+fn a_partial_record_values_list_hides_the_vars_file_hash() {
+    const HIDDEN: &str = "manifest-var-plant-c";
+    let config = r#"{"build":{"manifest":{"path":"ship.json","record_values":["shown"]}}}"#;
+    let vars = format!(r#"{{"shown":"v1","hidden":"{HIDDEN}"}}"#);
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", config),
+        ("vars.json", &vars),
+    ]);
+    let out = build(dir.path(), &["main.mds", "--vars", "vars.json"]);
+    let text = fs::read_to_string(dir.path().join(REPORT)).expect("manifest must exist");
+    for bytes in [text.as_bytes(), &out.stdout, &out.stderr] {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains(HIDDEN),
+            "the unnamed file value must stay hidden"
+        );
+    }
+    success(&out);
+    let report: Value = serde_json::from_str(&text).expect("manifest must be JSON");
+    let variant = &report["variants"]["default"];
+    assert!(
+        variant["vars_file"] == "unrecorded",
+        "a partial list must hide the vars-file hash"
+    );
+    assert!(
+        variant["variables"]["shown"]["value"] == "v1",
+        "the named file value must appear"
+    );
+    assert!(
+        variant["variables"]["hidden"] == "unrecorded",
+        "the unnamed file variable must be unrecorded"
+    );
+}
+
+#[test]
+fn an_unnamed_set_variable_does_not_hide_the_vars_file_hash() {
+    const HIDDEN: &str = "manifest-var-plant-d";
+    let config =
+        r#"{"build":{"manifest":{"path":"ship.json","record_values":["first","second"]}}}"#;
+    let vars = r#"{"first":"v1","second":"v2"}"#;
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("mds.json", config),
+        ("vars.json", vars),
+    ]);
+    let out = build(
+        dir.path(),
+        &[
+            "main.mds",
+            "--vars",
+            "vars.json",
+            "--set",
+            &format!("extra={HIDDEN}"),
+        ],
+    );
+    let text = fs::read_to_string(dir.path().join(REPORT)).expect("manifest must exist");
+    for bytes in [text.as_bytes(), &out.stdout, &out.stderr] {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains(HIDDEN),
+            "the unnamed flag value must stay hidden"
+        );
+    }
+    success(&out);
+    let report: Value = serde_json::from_str(&text).expect("manifest must be JSON");
+    let variant = &report["variants"]["default"];
+    assert!(
+        variant["vars_file"] == sri(vars.as_bytes()),
+        "only vars-file keys control the file hash"
+    );
+    assert!(
+        variant["variables"]["extra"] == "unrecorded",
+        "the flag variable must be unrecorded"
+    );
+}
+
+#[test]
 fn remote_records_keep_templates_and_match_cache_replay() {
     let server = Server::plain(|_| {
         Some(answer(
@@ -624,21 +795,55 @@ fn remote_records_keep_templates_and_match_cache_replay() {
         .output()
         .unwrap()
     };
-    success(&run(&[]));
-    let bytes = fs::read(dir.path().join(REPORT)).unwrap();
-    let text = std::str::from_utf8(&bytes).unwrap();
+    let first = run(&[]);
+    let bytes = fs::read(dir.path().join(REPORT)).expect("manifest must exist");
+    for captured in [&bytes, &first.stdout, &first.stderr] {
+        assert!(
+            !String::from_utf8_lossy(captured).contains("expanded-query-plant"),
+            "the expanded query must stay hidden"
+        );
+    }
+    success(&first);
+    let text = std::str::from_utf8(&bytes).expect("manifest must be UTF-8");
+    let encoded_path = serde_json::to_string(dir.path()).expect("path must serialize as JSON");
     for omitted in [
-        "expanded-query-plant",
         "request_id",
         "cache_entry",
         "timestamp",
-        &*dir.path().to_string_lossy(),
+        dir.path().to_str().expect("project path must be UTF-8"),
+        &encoded_path[1..encoded_path.len() - 1],
     ] {
         assert!(
             !text.contains(omitted),
             "manifest holds private or unstable text"
         );
     }
+    let cache_home = dir.path();
+    #[cfg(target_os = "macos")]
+    let cache_home = cache_home.join("Library/Caches");
+    let cache_dir = cache_home.join("mds");
+    let mut cache_entries = 0;
+    for (index, entry) in fs::read_dir(cache_dir)
+        .expect("cache folder must exist")
+        .take(17)
+        .enumerate()
+    {
+        assert!(index < 16, "unexpected cache fixture size");
+        let entry = entry.expect("cache entry must be readable");
+        let name = entry.file_name();
+        let name = name.to_str().expect("cache name must be UTF-8");
+        if entry
+            .file_type()
+            .expect("cache file type must be readable")
+            .is_file()
+            && name.len() == 64
+            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            cache_entries += 1;
+            assert!(!text.contains(name), "manifest must omit cache entry names");
+        }
+    }
+    assert!(cache_entries > 0, "cache fixture must contain an entry");
     let report = manifest(dir.path());
     let artifact = &report["variants"]["default"]["outputs"]["main.md"];
     assert_eq!(artifact["entry"], "main.mds");
@@ -668,7 +873,10 @@ fn remote_records_keep_templates_and_match_cache_replay() {
     assert!(body["headers"].is_null());
     assert_eq!(body["body"], sri(br#"{"n":7}"#));
     success(&run(&["--offline"]));
-    assert_eq!(bytes, fs::read(dir.path().join(REPORT)).unwrap());
+    assert!(
+        bytes == fs::read(dir.path().join(REPORT)).unwrap(),
+        "cache replay must keep the exact manifest bytes"
+    );
     assert_eq!(server.stop().connections, 2);
 }
 
@@ -1327,6 +1535,15 @@ fn a_closed_stdout_keeps_the_previous_manifest() {
 
 #[test]
 fn final_messages_bytes_over_the_cap_are_not_written() {
+    assert_final_messages_bytes_over_the_cap_are_not_written("chat.mds");
+}
+
+#[test]
+fn directory_final_messages_bytes_over_the_cap_are_not_written() {
+    assert_final_messages_bytes_over_the_cap_are_not_written(".");
+}
+
+fn assert_final_messages_bytes_over_the_cap_are_not_written(input: &str) {
     let source = format!("@message user:\n{}\n@end\n", "{{chunk}}".repeat(26));
     let vars = serde_json::json!({"chunk": "\"".repeat(1024 * 1024)}).to_string();
     let dir = project(&[
@@ -1334,13 +1551,16 @@ fn final_messages_bytes_over_the_cap_are_not_written() {
         ("vars.json", &vars),
         (REPORT, "previous manifest"),
     ]);
-    success(&build(dir.path(), &["chat.mds", "--vars", "vars.json"]));
+    success(&build(dir.path(), &[input, "--vars", "vars.json"]));
     let output = dir.path().join("chat.json");
-    assert!(fs::metadata(&output).unwrap().len() > 52_428_800);
+    assert!(
+        fs::metadata(&output).unwrap().len() > 52_428_800,
+        "the control must write JSON over the cap"
+    );
     fs::remove_file(&output).unwrap();
     let result = build(
         dir.path(),
-        &["chat.mds", "--vars", "vars.json", "--manifest", REPORT],
+        &[input, "--vars", "vars.json", "--manifest", REPORT],
     );
     assert_eq!(result.status.code(), Some(3));
     assert!(
