@@ -72,6 +72,12 @@ enum Commands {
         /// Report an approximate token count for each output on stderr.
         #[arg(long)]
         tokens: bool,
+        /// Build a named variant from mds.json (repeatable).
+        #[arg(long = "variant", value_name = "NAME", conflicts_with = "all_variants")]
+        variant_names: Vec<String>,
+        /// Build every variant from mds.json.
+        #[arg(long)]
+        all_variants: bool,
         /// JSON file with runtime variable overrides (a repeated key warns; the last value wins)
         #[arg(long)]
         vars: Option<PathBuf>,
@@ -634,6 +640,8 @@ fn run(cli: Cli) -> Result<()> {
             manifest,
             locked,
             tokens,
+            variant_names,
+            all_variants,
             vars,
             set_vars,
             set_string_vars,
@@ -659,6 +667,8 @@ fn run(cli: Cli) -> Result<()> {
             manifest,
             locked,
             tokens,
+            variant_names,
+            all_variants,
             vars,
             set_vars,
             set_string_vars,

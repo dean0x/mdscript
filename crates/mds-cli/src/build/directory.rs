@@ -11,7 +11,7 @@ use super::flags::{effective_build_flags, warn_build_flags};
 use super::lock::LockCheck;
 use super::manifest::{check_vars_config, manifest_config_path, size_error, ManifestTarget};
 use super::net::NetRun;
-use super::out_paths::OutputKind;
+use super::out_paths::{variant_output_base, OutputKind};
 use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
 use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
@@ -29,6 +29,60 @@ pub(super) fn build_directory_mode(
     args: RuntimeVarArgs,
     run: BuildRun,
 ) -> Result<()> {
+    if let Some(selection) = &run.variants {
+        let canonical_dir = crate::input::resolve_directory_argument(&input)?;
+        let config = load_config(&input)?;
+        let selected = selection.resolve(&run, config.as_ref())?;
+        if run.output.is_some() {
+            return Err(mds::MdsError::invalid_options(
+                "build directory mode does not support -o/--output; use --out-dir",
+            )
+            .into());
+        }
+        let setup = setup_walk(
+            &input,
+            canonical_dir,
+            run.out_dir.as_ref(),
+            args.vars.as_deref(),
+            &config,
+            false,
+        )?;
+        let flags = effective_build_flags(
+            config.as_ref(),
+            run.flag_source_map,
+            run.no_source_map,
+            run.flag_embed_sources,
+        );
+        warn_build_flags(&flags, false, run.quiet);
+        return super::run_variants(selected, args, &run, config.as_ref(), |name, vars, net| {
+            let base = variant_output_base(
+                &setup.output_base,
+                super::EntryPaths {
+                    canonical: &setup.canonical_dir,
+                    typed: &input,
+                },
+                name,
+            );
+            let writer = DirectoryWriter {
+                output_base: &base,
+                quiet: run.quiet,
+                source_map: flags.use_source_map,
+                inline: run.inline,
+                tokens: TokenCheck::for_build(run.tokens, config.as_ref()),
+                empty_count: 0,
+                manifest: None,
+                lock: None,
+            };
+            run_build_directory(
+                &input,
+                &setup,
+                vars.vars,
+                writer,
+                flags.use_embed_sources,
+                net,
+            )
+        });
+    }
     let BuildRun {
         output,
         out_dir,
@@ -41,6 +95,7 @@ pub(super) fn build_directory_mode(
         inline,
         flag_embed_sources,
         net: net_flags,
+        variants: _,
     } = run;
     // Reject -o/--output in directory mode: output goes to files, not a single destination.
     if output.is_some() {
@@ -104,6 +159,7 @@ pub(super) fn build_directory_mode(
     // the shared driver sends an unchanged effect request once.
     let net = NetRun::from_flags(&net_flags, dir_config.as_ref(), true, locked)?;
     let writer = DirectoryWriter {
+        output_base: &setup.output_base,
         quiet,
         source_map: flags.use_source_map,
         inline,
@@ -165,10 +221,17 @@ fn setup_walk(
     // is the out-dir as typed (#390).
     let output_base = resolve_output_base(out_dir, config)?;
 
-    // Exclude the out-dir from collection when it is nested inside the source root.
-    let exclude_prefix: Option<PathBuf> = match &output_base {
-        OutputBase::Dir { canonical: d, .. } if d.starts_with(&canonical_dir) => Some(d.clone()),
-        _ => None,
+    // Compare the resolved paths, then use the same path prefix as the walk.
+    let exclude_prefix = match &output_base {
+        OutputBase::Dir { canonical, .. } => canonical
+            .canonicalize()
+            .as_deref()
+            .unwrap_or(canonical)
+            .strip_prefix(&canonical_dir)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| dir.join(relative)),
+        OutputBase::NextToSource => None,
     };
 
     let walk = collect_mds_files_detailed(dir, MAX_DEPTH, exclude_prefix.as_deref());
@@ -249,7 +312,8 @@ fn check_manifest_paths(
     Ok(())
 }
 
-pub(super) struct DirectoryWriter {
+pub(super) struct DirectoryWriter<'a> {
+    pub(super) output_base: &'a OutputBase,
     pub(super) quiet: bool,
     pub(super) source_map: bool,
     inline: bool,
@@ -259,7 +323,7 @@ pub(super) struct DirectoryWriter {
     pub(super) lock: Option<LockCheck>,
 }
 
-impl DirectoryWriter {
+impl DirectoryWriter<'_> {
     pub(super) fn prepare_file(
         &self,
         compiled: CompileOutput,
@@ -338,7 +402,7 @@ pub(super) fn write_file(
     file: &Path,
     target: WriteTarget,
     setup: &DirectoryWalk,
-    writer: &mut DirectoryWriter,
+    writer: &mut DirectoryWriter<'_>,
     cache_reads: Vec<PathBuf>,
     record: Option<&CompileRecord>,
 ) -> WriteOutcome {
@@ -348,7 +412,7 @@ pub(super) fn write_file(
         inline,
         ..
     } = *writer;
-    let output_base = &setup.output_base;
+    let output_base = writer.output_base;
     let CheckedOutput { compiled, budget } = checked;
     let mut inputs = source_inputs(file, &compiled.dependencies, &setup.reads);
     let final_content = compiled.content;

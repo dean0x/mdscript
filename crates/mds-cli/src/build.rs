@@ -352,6 +352,8 @@ pub(crate) struct BuildArgs {
     pub(crate) manifest: Option<PathBuf>,
     pub(crate) locked: bool,
     pub(crate) tokens: bool,
+    pub(crate) variant_names: Vec<String>,
+    pub(crate) all_variants: bool,
     pub(crate) vars: Option<PathBuf>,
     pub(crate) set_vars: Vec<(String, String)>,
     pub(crate) set_string_vars: Vec<(String, String)>,
@@ -377,6 +379,8 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         manifest,
         locked,
         tokens,
+        variant_names,
+        all_variants,
         vars,
         set_vars,
         set_string_vars,
@@ -406,7 +410,23 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         crate::output::ewriteln!("Building {}", crate::output::safe_path(&input));
     }
 
+    let variants = if all_variants {
+        Some(VariantSelection::All)
+    } else if variant_names.is_empty() {
+        None
+    } else {
+        Some(VariantSelection::Named(variant_names))
+    };
+    if variants.is_some() {
+        if input == Path::new("-") {
+            return Err(MdsError::invalid_options("variant builds do not support stdin").into());
+        }
+        if manifest.is_some() || locked {
+            return Err(variant_manifest_error().into());
+        }
+    }
     let run = single::BuildRun {
+        variants,
         output,
         out_dir,
         manifest,
@@ -426,6 +446,107 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     }
 
     single::run_build_single(input, vars, &run)
+}
+
+enum VariantSelection {
+    Named(Vec<String>),
+    All,
+}
+
+type SelectedVariants<'a> = Vec<(&'a str, &'a config::VariantConfig)>;
+
+fn variant_manifest_error() -> MdsError {
+    MdsError::invalid_options("variant builds do not support manifests or --locked")
+}
+
+impl VariantSelection {
+    fn resolve<'a>(
+        &self,
+        run: &single::BuildRun,
+        config: Option<&'a ProjectConfig>,
+    ) -> Result<SelectedVariants<'a>> {
+        if config.is_some_and(|c| c.config.build.manifest.is_some()) {
+            return Err(variant_manifest_error().into());
+        }
+        let variants = config.map(|c| &c.config.variants);
+        let selected = match self {
+            Self::All => variants
+                .into_iter()
+                .flatten()
+                .map(|(name, variant)| (name.as_str(), variant))
+                .collect::<Vec<_>>(),
+            Self::Named(names) => {
+                if names.len() > config::MAX_VARIANTS {
+                    return Err(MdsError::invalid_options("select at most 32 variants").into());
+                }
+                let mut selected = Vec::with_capacity(names.len());
+                let mut seen = std::collections::HashSet::with_capacity(names.len());
+                for name in names {
+                    let (name, variant) = variants
+                        .and_then(|variants| variants.get_key_value(name))
+                        .ok_or_else(|| {
+                            MdsError::invalid_options(&format!(
+                                "unknown variant '{}'",
+                                crate::output::safe_inline(name)
+                            ))
+                        })?;
+                    if seen.insert(name) {
+                        selected.push((name.as_str(), variant));
+                    }
+                }
+                selected
+            }
+        };
+        if selected.is_empty() {
+            return Err(MdsError::invalid_options("no variants are defined in mds.json").into());
+        }
+        if selected.len() > 1 {
+            if run.output.is_some() {
+                return Err(MdsError::invalid_options(
+                    "multiple variants do not support -o/--output",
+                )
+                .into());
+            }
+            if run.out_dir.is_none() && config.is_none_or(|c| c.config.build.output_dir.is_none()) {
+                return Err(MdsError::invalid_options(
+                    "multiple variants require --out-dir or build.output_dir",
+                )
+                .into());
+            }
+        }
+        Ok(selected)
+    }
+}
+
+fn run_variants(
+    selected: SelectedVariants<'_>,
+    args: RuntimeVarArgs,
+    run: &single::BuildRun,
+    config: Option<&ProjectConfig>,
+    mut build: impl FnMut(&str, vars::RuntimeVars, Option<&NetRun>) -> Result<i32>,
+) -> Result<()> {
+    use crate::output::{eprint_error, higher_ranked_exit_code};
+
+    let vars = vars::build_runtime_vars_for_variants(args)?;
+    emit_duplicate_var_warnings(&vars, run.quiet);
+    let net = NetRun::from_flags(&run.net, config, true, false)?;
+    let mut verdict = 0;
+    for (name, variant) in selected {
+        let code = match build(name, vars.with_variant(&variant.vars)?, net.as_ref()) {
+            Ok(code) => code,
+            Err(error) => {
+                let code = exit_code(&error);
+                eprint_error(error);
+                code
+            }
+        };
+        verdict = higher_ranked_exit_code(verdict, code);
+    }
+    NetRun::print_cache_notes(net.as_ref(), run.quiet);
+    if verdict != 0 {
+        crate::output::exit(verdict);
+    }
+    Ok(())
 }
 
 /// Compile every non-partial `.mds` file under `dir`, streaming one at a time
@@ -460,7 +581,7 @@ fn run_build_directory(
     dir: &Path,
     setup: &directory::DirectoryWalk,
     runtime_vars: Option<HashMap<String, mds::Value>>,
-    mut writer: directory::DirectoryWriter,
+    mut writer: directory::DirectoryWriter<'_>,
     embed_sources: bool,
     net: Option<&NetRun>,
 ) -> Result<i32> {
@@ -480,7 +601,7 @@ fn run_build_directory(
         if is_partial(file) {
             continue;
         }
-        let base_no_ext = output_base_no_ext(file, dir, &setup.output_base);
+        let base_no_ext = output_base_no_ext(file, dir, writer.output_base);
         let opts = mds::CompileOptions::default()
             .with_source_map(writer.source_map)
             .with_include_sources_content(embed_sources)
@@ -524,7 +645,7 @@ fn run_build_directory(
                     manifest.finish_compile(capture, bound)
                 })
                 .transpose()?;
-            let (checked, target) = writer.prepare_file(compiled?, file, dir, &setup.output_base);
+            let (checked, target) = writer.prepare_file(compiled?, file, dir, writer.output_base);
             Ok((checked, target, record))
         });
         NetRun::finish_cache_compile(net, compiled.as_ref(), |(checked, _, _)| &checked.budget);

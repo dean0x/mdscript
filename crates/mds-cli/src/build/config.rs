@@ -1,6 +1,6 @@
 //! Project configuration and compile input paths.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,116 @@ pub(crate) struct MdsConfig {
     /// allow-item grammar fail config loading, for every command that loads `mds.json`.
     #[serde(default)]
     pub(crate) network: Option<NetworkConfig>,
+    #[serde(default, deserialize_with = "deserialize_variants")]
+    pub(crate) variants: BTreeMap<String, VariantConfig>,
+}
+
+pub(super) const MAX_VARIANTS: usize = 32;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VariantConfig {
+    #[serde(deserialize_with = "deserialize_variant_vars")]
+    pub(super) vars: HashMap<String, mds::Value>,
+}
+
+fn deserialize_variant_vars<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, mds::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    mds::parse_json_vars(value)
+        .map_err(|_| serde::de::Error::custom("variant vars must be an object of MDS values"))
+}
+
+fn deserialize_variants<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, VariantConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{value::MapAccessDeserializer, DeserializeSeed, Error, MapAccess, Visitor};
+
+    struct VariantObject;
+
+    impl<'de> DeserializeSeed<'de> for VariantObject {
+        type Value = VariantConfig;
+
+        fn deserialize<V: serde::Deserializer<'de>>(self, d: V) -> Result<Self::Value, V::Error> {
+            d.deserialize_map(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for VariantObject {
+        type Value = VariantConfig;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a variant object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            VariantConfig::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    struct VariantsVisitor;
+
+    impl<'de> Visitor<'de> for VariantsVisitor {
+        type Value = BTreeMap<String, VariantConfig>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of variant names to variant objects")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut variants = BTreeMap::new();
+            for _ in 0..MAX_VARIANTS {
+                let Some(name) = map.next_key::<String>()? else {
+                    return Ok(variants);
+                };
+                if !valid_variant_name(&name) {
+                    return Err(Error::custom(format!(
+                        "invalid variant name '{}'",
+                        crate::output::safe_inline(&name)
+                    )));
+                }
+                if variants.contains_key(&name) {
+                    return Err(Error::custom(format!("duplicate variant name '{name}'")));
+                }
+                let variant = map.next_value_seed(VariantObject).map_err(|_| {
+                    Error::custom(
+                        "each variant must be an object with a vars object and no other fields",
+                    )
+                })?;
+                variants.insert(name, variant);
+            }
+            if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(Error::custom("mds.json supports at most 32 variants"));
+            }
+            Ok(variants)
+        }
+    }
+
+    deserializer
+        .deserialize_map(VariantsVisitor)
+        .map_err(|e| Error::custom(format_args!("{VARIANTS_CONFIG_ERROR} {e}")))
+}
+
+const VARIANTS_CONFIG_ERROR: &str = "invalid variants config:";
+
+fn valid_variant_name(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', ..])
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        && !matches!(name, "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            name.as_bytes(),
+            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+        )
 }
 
 /// mds.json `network` section. Each key can only narrow the flags of `mds build`.
@@ -328,10 +438,15 @@ pub(crate) fn load_config(start: &Path) -> Result<Option<ProjectConfig>> {
         if e.is_data() && e.to_string().starts_with(TOKEN_BUDGET_ERROR) {
             return mds::MdsError::invalid_options(TOKEN_BUDGET_ERROR).into();
         }
-        miette::miette!(
+        let invalid_variants = e.is_data() && e.to_string().starts_with(VARIANTS_CONFIG_ERROR);
+        let message = format!(
             "invalid mds.json at {shown}: {}",
             crate::output::safe_inline(&e)
-        )
+        );
+        if invalid_variants {
+            return mds::MdsError::invalid_options(&message).into();
+        }
+        miette::miette!(message)
     })?;
     // #265: a `build.output_dir` carrying a forbidden path character — as
     // written, or in the form it resolves to under the config directory (a
@@ -426,6 +541,78 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mds.json"), raw).unwrap();
         load_config(dir.path())
+    }
+
+    #[test]
+    fn variants_config_refuses_invalid_names_and_caps_the_count() {
+        for name in [
+            "UPPER",
+            "a.b",
+            "a/b",
+            "a\\b",
+            "..",
+            "-dash",
+            "_first",
+            "con",
+            "prn",
+            "com1",
+            "lpt9",
+            "",
+            &"a".repeat(65),
+        ] {
+            let raw = serde_json::json!({"variants": {name: {"vars": {}}}});
+            let error = load_budget_config(&raw.to_string())
+                .err()
+                .expect("invalid variants config must fail");
+            assert_eq!(super::super::exit_code(&error), 2, "{name:?}");
+            assert!(error.to_string().contains("invalid variant name"));
+        }
+        let variants = |count| {
+            let mut variants = serde_json::Map::new();
+            for index in 0..count {
+                variants.insert(
+                    format!("a-{}_{}", "b".repeat(58), index),
+                    serde_json::json!({"vars": {}}),
+                );
+            }
+            serde_json::json!({"variants": variants}).to_string()
+        };
+        assert!(load_budget_config(&variants(32)).is_ok());
+        let error = load_budget_config(&variants(33))
+            .err()
+            .expect("invalid variants config must fail");
+        assert_eq!(super::super::exit_code(&error), 2);
+        assert!(error.to_string().contains("at most 32 variants"));
+    }
+
+    #[test]
+    fn variants_config_requires_strict_variant_objects_and_object_vars() {
+        for raw in [
+            r#"{"variants":{"a":{"vars":{},"varz":{}}}}"#,
+            r#"{"variants":{"a":{"vars":null}}}"#,
+            r#"{"variants":{"a":{"vars":[]}}}"#,
+            r#"{"variants":{"a":[{}]}}"#,
+            r#"{"variants":{"a":{"vars":{},"vars":{}}}}"#,
+            r#"{"variants":{"a":{"vars":{}},"a":{"vars":{}}}}"#,
+            r#"{"variants":{"a":{}}}"#,
+        ] {
+            assert_eq!(
+                super::super::exit_code(
+                    &load_budget_config(raw)
+                        .err()
+                        .expect("invalid variants config must fail")
+                ),
+                2
+            );
+        }
+        assert!(
+            load_budget_config(r#"{"build":{"source_map":true}}"#)
+                .unwrap()
+                .unwrap()
+                .config
+                .build
+                .source_map
+        );
     }
 
     #[test]

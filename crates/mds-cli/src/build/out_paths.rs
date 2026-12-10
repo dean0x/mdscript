@@ -203,6 +203,29 @@ pub(crate) fn resolve_output_path_for_kind(
     }
 }
 
+/// Add a validated variant name below the same write anchor as the base.
+pub(super) fn variant_output_base(
+    base: &crate::output::OutputBase,
+    fallback: EntryPaths<'_>,
+    name: &str,
+) -> crate::output::OutputBase {
+    use crate::output::OutputBase;
+
+    let (canonical, shown, below_anchor) = match base {
+        OutputBase::Dir {
+            canonical,
+            shown,
+            below_anchor,
+        } => (canonical.as_path(), shown.as_path(), *below_anchor),
+        OutputBase::NextToSource => (fallback.canonical, fallback.typed, 0),
+    };
+    OutputBase::Dir {
+        canonical: canonical.join(name),
+        shown: shown.join(name),
+        below_anchor: below_anchor + 1,
+    }
+}
+
 /// Warn when an explicit `-o <path>`'s extension contradicts the compiled `kind`
 /// (AC-FUNC-11): the output is still written to the path as given. The warning
 /// announces that write, so it is emitted only once the write is certain — by
