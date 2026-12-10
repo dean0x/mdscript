@@ -23,6 +23,9 @@ pub(super) mod limits {
     pub(in crate::build) const MAX_KEY_BYTES: usize = 4_096;
     pub(in crate::build) const MAX_TEMPLATE_BYTES: usize = 8_192;
     pub(in crate::build) const MAX_RECORDED_OUTPUT_BYTES: u64 = 52_428_800;
+    // The vars pre-pass permits depth 64 below each root member. A recorded
+    // value is four levels below `variants`: variant, variables, name, value.
+    pub(in crate::build) const MAX_RECORDED_VALUE_DEPTH: usize = 64 - 4;
 }
 
 pub(super) const MANIFEST_VERSION: u32 = 1;
@@ -441,18 +444,13 @@ pub(super) fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn serialize_value<S: Serializer>(value: &mds::Value, s: S) -> Result<S::Ok, S::Error> {
-    ValueRef(value, 0).serialize(s)
+    ValueRef(value).serialize(s)
 }
 
-struct ValueRef<'a>(&'a mds::Value, usize);
+struct ValueRef<'a>(&'a mds::Value);
 
 impl Serialize for ValueRef<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        // Match the JSON reader's depth bound; leave room for the manifest fields.
-        if self.1 >= 120 {
-            return Err(S::Error::custom("manifest value is too deeply nested"));
-        }
-        let depth = self.1 + 1;
         match self.0 {
             mds::Value::Null => s.serialize_unit(),
             mds::Value::Boolean(value) => s.serialize_bool(*value),
@@ -468,10 +466,10 @@ impl Serialize for ValueRef<'_> {
                     s.serialize_f64(*value)
                 }
             }
-            mds::Value::Array(values) => s.collect_seq(values.iter().map(|v| Self(v, depth))),
+            mds::Value::Array(values) => s.collect_seq(values.iter().map(Self)),
             mds::Value::Object(values) => values
                 .iter()
-                .map(|(key, value)| (key, Self(value, depth)))
+                .map(|(key, value)| (key, Self(value)))
                 .collect::<BTreeMap<_, _>>()
                 .serialize(s),
             _ => Err(S::Error::custom("unsupported manifest value")),
@@ -510,8 +508,11 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
         check_key_bytes(name)?;
         output_count = output_count.saturating_add(variant.outputs.len());
         check_output_count(output_count)?;
-        for name in variant.variables.keys() {
+        for (name, record) in &variant.variables {
             check_key_bytes(name)?;
+            if let VariableRecord::Recorded { value } = record {
+                check_value_depth(value, 0)?;
+            }
         }
         for (path, out) in &variant.outputs {
             check_relative_key(path)?;
@@ -527,6 +528,23 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
         }
     }
     Ok(())
+}
+
+fn check_value_depth(value: &mds::Value, depth: usize) -> Result<(), MdsError> {
+    check_limit(
+        depth,
+        limits::MAX_RECORDED_VALUE_DEPTH,
+        "manifest value depth",
+    )?;
+    match value {
+        mds::Value::Array(values) => values
+            .iter()
+            .try_for_each(|child| check_value_depth(child, depth + 1)),
+        mds::Value::Object(values) => values
+            .values()
+            .try_for_each(|child| check_value_depth(child, depth + 1)),
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn check_output_count(count: usize) -> Result<(), MdsError> {

@@ -389,6 +389,38 @@ mod tests {
         assert!(load(bytes).is_ok(), "the reader must accept writer bytes");
     }
 
+    fn with_nested_arrays(depth: usize) -> Manifest {
+        let mut manifest = Manifest::new(file_run());
+        let value = (0..depth).fold(mds::Value::Null, |child, _| mds::Value::Array(vec![child]));
+        let mut variant = Variant::default();
+        variant
+            .variables
+            .insert("nested".into(), VariableRecord::Recorded { value });
+        manifest.variants.insert("default".into(), variant);
+        manifest
+    }
+
+    #[test]
+    fn deepest_recorded_value_round_trips() {
+        let bytes = canonical_bytes(&with_nested_arrays(60)).unwrap();
+        let parsed = load(&bytes).expect("reader accepts the writer's depth limit");
+        assert!(canonical_bytes(&parsed).is_ok_and(|restored| restored == bytes));
+    }
+
+    #[test]
+    fn writer_refuses_a_recorded_value_one_over_the_depth_limit() {
+        let result = canonical_bytes(&with_nested_arrays(61));
+        assert!(
+            matches!(result, Err(MdsError::ResourceLimit { .. })),
+            "expected a resource limit"
+        );
+
+        let mut doc = fixture();
+        let value = (0..61).fold(Json::Null, |child, _| Json::Array(vec![child]));
+        doc["variants"]["default"]["variables"]["nested"] = json!({"value": value});
+        assert_refusal(load_json(&doc), "root: invalid JSON object");
+    }
+
     #[test]
     fn refuses_missing_manifest_with_escaped_path() {
         let dir = tempdir().unwrap();
