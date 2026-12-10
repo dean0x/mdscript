@@ -477,11 +477,12 @@ pub(crate) enum ExitPolicy {
 const IO_FAILURE_EXIT: i32 = 2;
 const RESOURCE_LIMIT_EXIT: i32 = 3;
 pub(crate) const LOCK_MISMATCH_EXIT: i32 = 4;
+pub(crate) const TOKEN_BUDGET_EXIT: i32 = 5;
 
 /// Exit codes in order from lowest to highest rank. Failures outrank findings.
 const EXIT_CODES_BY_RANK: [i32; 7] = [
     0,
-    5, // Reserved for a token budget breach.
+    TOKEN_BUDGET_EXIT,
     LOCK_MISMATCH_EXIT,
     1,
     IO_FAILURE_EXIT,
@@ -5384,7 +5385,15 @@ mod tests {
 
     #[test]
     fn each_pair_of_exit_codes_gives_the_higher_rank() {
-        let highest_first = [101, 3, 2, 1, 4, 5, 0];
+        let report = miette::Report::new(crate::build::TokenBudget);
+        let budget_exit = crate::build::exit_code(&report);
+        assert_eq!(budget_exit, 5);
+        assert_eq!(
+            report.code().map(|code| code.to_string()).as_deref(),
+            Some("mds::token_budget")
+        );
+
+        let highest_first = [101, 3, 2, 1, 4, budget_exit, 0];
         for (index, &higher) in highest_first.iter().enumerate() {
             for &lower in &highest_first[index..] {
                 assert_eq!(

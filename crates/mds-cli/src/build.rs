@@ -63,6 +63,24 @@ impl miette::Diagnostic for LockMismatch {
     }
 }
 
+/// The compiled output exceeds its token budget.
+#[derive(Debug)]
+pub(crate) struct TokenBudget;
+
+impl std::fmt::Display for TokenBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("output exceeds the token budget")
+    }
+}
+
+impl std::error::Error for TokenBudget {}
+
+impl miette::Diagnostic for TokenBudget {
+    fn code(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new("mds::token_budget"))
+    }
+}
+
 /// Map an error to a categorized exit code.
 ///
 /// Exit codes:
@@ -71,12 +89,16 @@ impl miette::Diagnostic for LockMismatch {
 /// - 2: I/O error, file-system error, denied network access or a network failure
 /// - 3: resource limit exceeded (output too large, too many iterations)
 /// - 4: lock mismatch
+/// - 5: token budget breach
 /// - 101: internal compiler error
 ///
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     if err.downcast_ref::<LockMismatch>().is_some() {
         return crate::output::LOCK_MISMATCH_EXIT;
+    }
+    if err.downcast_ref::<TokenBudget>().is_some() {
+        return crate::output::TOKEN_BUDGET_EXIT;
     }
 
     // AD-211-5: `StdinRelabeledError` is a render-only wrapper around an `MdsError`.
