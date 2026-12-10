@@ -323,6 +323,17 @@ fn recorded_decimal_values_round_trip_without_drift() {
 }
 
 #[test]
+fn recorded_decimal_parse_uses_shared_defaults() {
+    // The default parser rounds 90071992547409930 before it divides by ten.
+    // A single rounding of the exact midpoint gives 9007199254740992 instead.
+    let decoded: Value = serde_json::from_str("9007199254740993.0").unwrap();
+    assert_eq!(
+        decoded.as_f64().unwrap().to_bits(),
+        9_007_199_254_740_994.0_f64.to_bits()
+    );
+}
+
+#[test]
 fn version_only_drift_warns_and_succeeds() {
     let dir = project(&[("main.mds", "Hello\n")]);
     let path = dir.path();
