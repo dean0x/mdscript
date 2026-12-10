@@ -183,7 +183,13 @@ pub(super) struct VarsFileRead {
 
 pub(super) fn build_runtime_vars_for_manifest(args: RuntimeVarArgs) -> Result<RuntimeVars> {
     let log = mds::ReadLog::with_digest(super::manifest::hash_bytes);
-    build_runtime_vars_into(args, VarsLog::Digests(&log))
+    build_runtime_vars_into(
+        args,
+        VarsLog::Digests {
+            log: &log,
+            variant: false,
+        },
+    )
 }
 
 fn record_vars_file(
@@ -232,8 +238,22 @@ pub(crate) fn build_runtime_vars(args: RuntimeVarArgs) -> Result<RuntimeVars> {
     build_runtime_vars_into(args, VarsLog::Plain)
 }
 
-pub(super) fn build_runtime_vars_for_variants(args: RuntimeVarArgs) -> Result<RuntimeVars> {
-    build_runtime_vars_into(args, VarsLog::VariantSources)
+pub(super) fn build_runtime_vars_for_variants(
+    args: RuntimeVarArgs,
+    record: bool,
+) -> Result<RuntimeVars> {
+    if record {
+        let log = mds::ReadLog::with_digest(super::manifest::hash_bytes);
+        build_runtime_vars_into(
+            args,
+            VarsLog::Digests {
+                log: &log,
+                variant: true,
+            },
+        )
+    } else {
+        build_runtime_vars_into(args, VarsLog::VariantSources)
+    }
 }
 
 /// [`build_runtime_vars`], and record the `--vars` file's byte count in `log`
@@ -249,7 +269,10 @@ pub(crate) fn build_runtime_vars_logged(
 enum VarsLog<'a> {
     Plain,
     Sizes(&'a mds::ReadLog),
-    Digests(&'a mds::ReadLog),
+    Digests {
+        log: &'a mds::ReadLog,
+        variant: bool,
+    },
     VariantSources,
 }
 
@@ -270,7 +293,11 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
     // Struct-literal construction; the key is sanitized at serialize/render time,
     // not here (ADR-008 — one-place sanitization).
     for (key, _) in &set_string_vars {
-        if !matches!(logging, VarsLog::VariantSources) && set_keys.contains(key.as_str()) {
+        if !matches!(
+            logging,
+            VarsLog::VariantSources | VarsLog::Digests { variant: true, .. }
+        ) && set_keys.contains(key.as_str())
+        {
             return Err(miette::Error::from(MdsError::VarConflict {
                 key: key.clone(),
             }));
@@ -283,7 +310,7 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
 
     let log = match logging {
         VarsLog::Plain | VarsLog::VariantSources => None,
-        VarsLog::Sizes(log) | VarsLog::Digests(log) => Some(log),
+        VarsLog::Sizes(log) | VarsLog::Digests { log, .. } => Some(log),
     };
     let loaded = load_optional_vars_file(vars.as_deref(), log)?;
     let (mut runtime_vars, duplicate_vars_file_keys, duplicate_vars_file_keys_omitted) =
@@ -297,7 +324,7 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
             None => (None, Vec::new(), 0),
         };
     let mut manifest = match logging {
-        VarsLog::Digests(log) => {
+        VarsLog::Digests { log, .. } => {
             let file = runtime_vars
                 .as_ref()
                 .map(|vars| record_vars_file(vars, log))

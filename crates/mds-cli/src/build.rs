@@ -417,13 +417,8 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     } else {
         Some(VariantSelection::Named(variant_names))
     };
-    if variants.is_some() {
-        if input == Path::new("-") {
-            return Err(MdsError::invalid_options("variant builds do not support stdin").into());
-        }
-        if manifest.is_some() || locked {
-            return Err(variant_manifest_error().into());
-        }
+    if variants.is_some() && input == Path::new("-") {
+        return Err(MdsError::invalid_options("variant builds do not support stdin").into());
     }
     let run = single::BuildRun {
         variants,
@@ -455,18 +450,21 @@ enum VariantSelection {
 
 type SelectedVariants<'a> = Vec<(&'a str, &'a config::VariantConfig)>;
 
-fn variant_manifest_error() -> MdsError {
-    MdsError::invalid_options("variant builds do not support manifests or --locked")
-}
-
 impl VariantSelection {
     fn resolve<'a>(
         &self,
         run: &single::BuildRun,
         config: Option<&'a ProjectConfig>,
     ) -> Result<SelectedVariants<'a>> {
-        if config.is_some_and(|c| c.config.build.manifest.is_some()) {
-            return Err(variant_manifest_error().into());
+        if matches!(self, Self::Named(_))
+            && (run.locked
+                || run.manifest.is_some()
+                || config.is_some_and(|c| c.config.build.manifest.is_some()))
+        {
+            return Err(MdsError::invalid_options(
+                "variant builds require --all-variants with a manifest or --locked",
+            )
+            .into());
         }
         let variants = config.map(|c| &c.config.variants);
         let selected = match self {
@@ -497,7 +495,8 @@ impl VariantSelection {
                 selected
             }
         };
-        if selected.is_empty() {
+        // A lock still compares the recorded set when the last variant is removed.
+        if selected.is_empty() && !run.locked {
             return Err(MdsError::invalid_options("no variants are defined in mds.json").into());
         }
         if selected.len() > 1 {
@@ -520,16 +519,14 @@ impl VariantSelection {
 
 fn run_variants(
     selected: SelectedVariants<'_>,
-    args: RuntimeVarArgs,
+    vars: vars::RuntimeVars,
     run: &single::BuildRun,
     config: Option<&ProjectConfig>,
     mut build: impl FnMut(&str, vars::RuntimeVars, Option<&NetRun>) -> Result<i32>,
-) -> Result<()> {
+) -> Result<i32> {
     use crate::output::{eprint_error, higher_ranked_exit_code};
 
-    let vars = vars::build_runtime_vars_for_variants(args)?;
-    emit_duplicate_var_warnings(&vars, run.quiet);
-    let net = NetRun::from_flags(&run.net, config, true, false)?;
+    let net = NetRun::from_flags(&run.net, config, true, run.locked)?;
     let mut verdict = 0;
     for (name, variant) in selected {
         let code = match build(name, vars.with_variant(&variant.vars)?, net.as_ref()) {
@@ -543,10 +540,7 @@ fn run_variants(
         verdict = higher_ranked_exit_code(verdict, code);
     }
     NetRun::print_cache_notes(net.as_ref(), run.quiet);
-    if verdict != 0 {
-        crate::output::exit(verdict);
-    }
-    Ok(())
+    Ok(verdict)
 }
 
 /// Compile every non-partial `.mds` file under `dir`, streaming one at a time
@@ -584,10 +578,9 @@ fn run_build_directory(
     mut writer: directory::DirectoryWriter<'_>,
     embed_sources: bool,
     net: Option<&NetRun>,
+    name: &str,
 ) -> Result<i32> {
-    use crate::output::{
-        higher_ranked_exit_code, is_partial, output_base_no_ext, LOCK_MISMATCH_EXIT,
-    };
+    use crate::output::{higher_ranked_exit_code, is_partial, output_base_no_ext};
     use directory::{write_file, WriteOutcome};
 
     let quiet = writer.quiet;
@@ -685,7 +678,7 @@ fn run_build_directory(
                     let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
                     lock.note_failed_entry(
                         &setup.canonical_dir.join(relative),
-                        &record.target.base,
+                        &record.target().base,
                     );
                 }
             }
@@ -703,17 +696,10 @@ fn run_build_directory(
     }
 
     if let Some(record) = writer.manifest {
-        if let Some(lock) = writer.lock {
-            let (target, _) = record.into_parts();
-            if let Some(mismatch) = lock.finish(&target.manifest)? {
-                if higher_ranked_exit_code(verdict, LOCK_MISMATCH_EXIT) == LOCK_MISMATCH_EXIT {
-                    return Err(mismatch.into());
-                }
-            }
-        } else if fail_count == 0 && !stale_error {
-            let (target, inputs) = record.into_parts();
-            target.write(&inputs, quiet)?;
-        }
+        record.finish(name);
+    }
+    if stale_error {
+        verdict = higher_ranked_exit_code(verdict, 2);
     }
     Ok(verdict)
 }

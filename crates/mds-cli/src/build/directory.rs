@@ -8,16 +8,18 @@ use miette::Result;
 use super::config::compile_inputs;
 use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::lock::LockCheck;
-use super::manifest::{check_vars_config, manifest_config_path, size_error, ManifestTarget};
+use super::lock::{LockCheck, VariantDisk};
+use super::manifest::{
+    check_vars_config, manifest_config_path, size_error, ManifestTarget, DEFAULT_VARIANT,
+};
 use super::net::NetRun;
 use super::out_paths::{variant_output_base, OutputKind};
-use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
+use super::record::{ArtifactError, CompileRecord, DirectoryRecord, RunRecord};
 use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
 use super::tokens::{CheckedOutput, TokenCheck};
-use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
-use super::{build_runtime_vars, emit_duplicate_var_warnings, run_build_directory, CompileOutput};
+use super::vars::{RuntimeVarArgs, RuntimeVars};
+use super::{run_build_directory, run_variants, CompileOutput};
 use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
     stale_output, OutputBase, RootPaths, WalkResult, WriteTarget,
@@ -29,32 +31,102 @@ pub(super) fn build_directory_mode(
     args: RuntimeVarArgs,
     run: BuildRun,
 ) -> Result<()> {
-    if let Some(selection) = &run.variants {
-        let canonical_dir = crate::input::resolve_directory_argument(&input)?;
-        let config = load_config(&input)?;
-        let selected = selection.resolve(&run, config.as_ref())?;
-        if run.output.is_some() {
-            return Err(mds::MdsError::invalid_options(
-                "build directory mode does not support -o/--output; use --out-dir",
-            )
-            .into());
-        }
-        let setup = setup_walk(
-            &input,
-            canonical_dir,
-            run.out_dir.as_ref(),
-            args.vars.as_deref(),
-            &config,
-            false,
+    if run.variants.is_none() && run.output.is_some() {
+        return Err(miette::miette!(
+            "build directory mode does not support -o/--output; \\
+             use --out-dir to specify an output directory"
+        ));
+    }
+    let canonical_dir = crate::input::resolve_directory_argument(&input)?;
+    let config = load_config(&input)?;
+    let selected = run
+        .variants
+        .as_ref()
+        .map(|selection| selection.resolve(&run, config.as_ref()))
+        .transpose()?;
+    if run.output.is_some() {
+        return Err(mds::MdsError::invalid_options(
+            "build directory mode does not support -o/--output; use --out-dir to specify an output directory",
+        ).into());
+    }
+    let target = ManifestTarget::for_directory(
+        run.manifest.as_deref(),
+        config.as_ref(),
+        &canonical_dir,
+        run.all_variants(),
+    )?;
+    let mut lock = LockCheck::load_if_locked(run.locked, target.as_ref())?;
+    let mut record = target.map(RunRecord::new);
+    let vars = run.load_vars(args, record.is_some())?;
+    let flags = effective_build_flags(
+        config.as_ref(),
+        run.flag_source_map,
+        run.no_source_map,
+        run.flag_embed_sources,
+    );
+    warn_build_flags(&flags, false, run.quiet);
+    let mut setup = setup_walk(
+        &input,
+        canonical_dir,
+        run.out_dir.as_ref(),
+        vars.vars_file.as_deref(),
+        &config,
+        run.locked,
+    )?;
+    if let Some(record) = &mut record {
+        let config_file = manifest_config_path(config.as_ref())?;
+        let vars_file = vars.manifest.as_ref().and_then(|vars| vars.file.as_ref());
+        check_vars_config(vars_file.map(|f| f.path.as_path()), config_file.as_deref())?;
+        setup.reads.extend(config_file);
+        setup.reads.extend(run.net.tls_roots.iter().cloned());
+        setup.reads.extend(vars_file.map(|f| f.path.clone()));
+        record.target.check_distinct(
+            setup
+                .reads
+                .iter()
+                .chain(&setup.walk.files)
+                .map(PathBuf::as_path),
+            "manifest path conflicts with an input file",
         )?;
-        let flags = effective_build_flags(
-            config.as_ref(),
-            run.flag_source_map,
-            run.no_source_map,
-            run.flag_embed_sources,
-        );
-        warn_build_flags(&flags, false, run.quiet);
-        return super::run_variants(selected, args, &run, config.as_ref(), |name, vars, net| {
+        record.protect(setup.reads.iter().cloned());
+        setup.reads.push(record.target.target.path.clone());
+    }
+
+    let allow = config
+        .as_ref()
+        .and_then(|c| c.config.build.manifest.as_ref())
+        .map_or(&[][..], |m| m.record_values.as_slice());
+    let mut build = |name: &str, base: &OutputBase, vars: RuntimeVars, net: Option<&NetRun>| {
+        let disk = lock.as_mut().map(|lock| lock.for_variant(name));
+        let manifest = record
+            .as_mut()
+            .map(|record| {
+                check_manifest_paths(&record.target, &input, &setup, base)?;
+                DirectoryRecord::new(record, &vars, allow)
+            })
+            .transpose()?;
+        let writer = DirectoryWriter {
+            output_base: base,
+            quiet: run.quiet,
+            source_map: flags.use_source_map,
+            inline: run.inline,
+            tokens: TokenCheck::for_build(run.tokens, config.as_ref()),
+            empty_count: 0,
+            manifest,
+            lock: disk,
+        };
+        run_build_directory(
+            &input,
+            &setup,
+            vars.vars,
+            writer,
+            flags.use_embed_sources,
+            net,
+            name,
+        )
+    };
+    let verdict = if let Some(selected) = selected {
+        run_variants(selected, vars, &run, config.as_ref(), |name, vars, net| {
             let base = variant_output_base(
                 &setup.output_base,
                 super::EntryPaths {
@@ -63,121 +135,20 @@ pub(super) fn build_directory_mode(
                 },
                 name,
             );
-            let writer = DirectoryWriter {
-                output_base: &base,
-                quiet: run.quiet,
-                source_map: flags.use_source_map,
-                inline: run.inline,
-                tokens: TokenCheck::for_build(run.tokens, config.as_ref()),
-                empty_count: 0,
-                manifest: None,
-                lock: None,
-            };
-            run_build_directory(
-                &input,
-                &setup,
-                vars.vars,
-                writer,
-                flags.use_embed_sources,
-                net,
-            )
-        });
-    }
-    let BuildRun {
-        output,
-        out_dir,
-        manifest,
-        locked,
-        tokens,
-        quiet,
-        flag_source_map,
-        no_source_map,
-        inline,
-        flag_embed_sources,
-        net: net_flags,
-        variants: _,
-    } = run;
-    // Reject -o/--output in directory mode: output goes to files, not a single destination.
-    if output.is_some() {
-        return Err(miette::miette!(
-            "build directory mode does not support -o/--output; \
-             use --out-dir to specify an output directory"
-        ));
-    }
-    // #413: the one directory-argument check every directory-mode subcommand makes
-    // (a symlink, the filesystem root, a forbidden character — all `mds::io`).
-    let canonical_dir = crate::input::resolve_directory_argument(&input)?;
-    let dir_config = load_config(&input)?;
-    let target =
-        ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir)?;
-    let lock = LockCheck::load_if_locked(locked, target.as_ref())?;
-    let vars = if target.is_some() {
-        build_runtime_vars_for_manifest(args)?
+            build(name, &base, vars, net)
+        })?
     } else {
-        build_runtime_vars(args)?
+        // One grant covers every source. The shared driver sends an unchanged effect once.
+        let net = NetRun::from_flags(&run.net, config.as_ref(), true, run.locked)?;
+        let verdict = build(DEFAULT_VARIANT, &setup.output_base, vars, net.as_ref());
+        NetRun::print_cache_notes(net.as_ref(), run.quiet);
+        verdict?
     };
-    emit_duplicate_var_warnings(&vars, quiet);
-    let flags = effective_build_flags(
-        dir_config.as_ref(),
-        flag_source_map,
-        no_source_map,
-        flag_embed_sources,
-    );
-    warn_build_flags(&flags, false, quiet);
-    let mut setup = setup_walk(
-        &input,
-        canonical_dir,
-        out_dir.as_ref(),
-        vars.vars_file.as_deref(),
-        &dir_config,
-        locked,
-    )?;
-    let manifest = target
-        .map(|target| {
-            let config = dir_config.as_ref();
-            let allow = config
-                .and_then(|c| c.config.build.manifest.as_ref())
-                .map_or(&[][..], |m| m.record_values.as_slice());
-            let config_file = manifest_config_path(config)?;
-            setup.reads.extend(config_file.iter().cloned());
-            setup.reads.extend(net_flags.tls_roots.iter().cloned());
-            let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads)?;
-            check_vars_config(manifest.vars_file.as_deref(), config_file.as_deref())?;
-            if let Some(path) = &manifest.vars_file {
-                setup.reads.push(path.clone());
-            }
-            manifest.target.check_distinct(
-                setup.reads.iter().map(PathBuf::as_path),
-                "manifest path conflicts with an input file",
-            )?;
-            check_manifest_paths(&manifest.target, &input, &setup)?;
-            setup.reads.push(manifest.target.target.path.clone());
-            Ok::<_, mds::MdsError>(manifest)
-        })
-        .transpose()?;
-    // One grant covers every source. The run needs the repeated-effect grant, and
-    // the shared driver sends an unchanged effect request once.
-    let net = NetRun::from_flags(&net_flags, dir_config.as_ref(), true, locked)?;
-    let writer = DirectoryWriter {
-        output_base: &setup.output_base,
-        quiet,
-        source_map: flags.use_source_map,
-        inline,
-        tokens: TokenCheck::for_build(tokens, dir_config.as_ref()),
-        empty_count: 0,
-        manifest,
-        lock,
+    let verdict = if let Some(record) = record {
+        record.finish(lock, verdict, run.quiet)?
+    } else {
+        verdict
     };
-    let verdict = run_build_directory(
-        &input,
-        &setup,
-        vars.vars,
-        writer,
-        flags.use_embed_sources,
-        net.as_ref(),
-    );
-    NetRun::print_cache_notes(net.as_ref(), quiet);
-    let verdict = verdict?;
     if verdict != 0 {
         crate::output::exit(verdict);
     }
@@ -290,11 +261,8 @@ fn check_manifest_paths(
     manifest: &ManifestTarget,
     dir: &Path,
     setup: &DirectoryWalk,
+    output_base: &OutputBase,
 ) -> Result<(), mds::MdsError> {
-    manifest.check_distinct(
-        setup.walk.files.iter().map(PathBuf::as_path),
-        "manifest path conflicts with an input file",
-    )?;
     for file in &setup.walk.files {
         if !crate::output::is_partial(file) {
             // Both kinds can be written or probed as stale siblings.
@@ -302,7 +270,7 @@ fn check_manifest_paths(
                 let target = output_path_for(
                     file,
                     RootPaths::as_typed(dir),
-                    &setup.output_base,
+                    output_base,
                     kind.extension(),
                 );
                 manifest.output_key(&target)?;
@@ -319,8 +287,8 @@ pub(super) struct DirectoryWriter<'a> {
     inline: bool,
     tokens: TokenCheck,
     pub(super) empty_count: usize,
-    pub(super) manifest: Option<DirectoryRecord>,
-    pub(super) lock: Option<LockCheck>,
+    pub(super) manifest: Option<DirectoryRecord<'a>>,
+    pub(super) lock: Option<&'a mut VariantDisk>,
 }
 
 impl DirectoryWriter<'_> {
@@ -429,7 +397,7 @@ pub(super) fn write_file(
     }
     if let Some((manifest, record)) = recording {
         let recorded = (|| {
-            manifest.target.check_distinct(
+            manifest.target().check_distinct(
                 stale.iter().map(|target| target.path.as_path()),
                 "manifest path conflicts with an output file",
             )?;

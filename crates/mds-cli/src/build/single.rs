@@ -7,15 +7,16 @@ use miette::Result;
 use super::admit::{admit_output, EntryPaths};
 use super::config::{compile_inputs, load_config, run_reads, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::lock::LockCheck;
+use super::lock::{LockCheck, VariantDisk};
 use super::manifest::{
     check_output_size, check_vars_config, manifest_config_path, ManifestTarget, Variant,
+    DEFAULT_VARIANT,
 };
 use super::net::{NetFlags, NetRun};
 use super::out_paths::{
     resolve_output_path_for_kind, variant_output_base, warn_output_extension_mismatch, OutputKind,
 };
-use super::record::{variables, CompileCapture, CompileRecord};
+use super::record::{variables, CompileCapture, CompileRecord, RunRecord};
 use super::source_map::{
     check_stdout_sidecar, compute_source_map_base, file_name_of, map_path_for,
     verify_then_delete_map, write_sidecar_map,
@@ -24,12 +25,12 @@ use super::stdio::write_output;
 use super::tokens::TokenCheck;
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs, RuntimeVars};
 use super::{
-    build_runtime_vars, compile_to_content, emit_duplicate_var_warnings, exit_code, run_variants,
+    build_runtime_vars, compile_to_content, emit_duplicate_var_warnings, run_variants,
     VariantSelection,
 };
 use crate::output::{
-    eprint_error, higher_ranked_exit_code, resolve_output_base, OutputBase, StdoutOutcome,
-    WriteTarget,
+    eprint_error, resolve_output_base, OutputBase, StdoutOutcome, WriteTarget, PANIC_EXIT,
+    TOKEN_BUDGET_EXIT,
 };
 use crate::write::Inputs;
 
@@ -48,83 +49,122 @@ pub(super) struct BuildRun {
     pub(super) net: NetFlags,
 }
 
+impl BuildRun {
+    pub(super) fn all_variants(&self) -> bool {
+        matches!(self.variants, Some(VariantSelection::All))
+    }
+
+    pub(super) fn load_vars(&self, args: RuntimeVarArgs, record: bool) -> Result<RuntimeVars> {
+        let vars = if self.variants.is_some() {
+            super::vars::build_runtime_vars_for_variants(args, record)?
+        } else if record {
+            build_runtime_vars_for_manifest(args)?
+        } else {
+            build_runtime_vars(args)?
+        };
+        emit_duplicate_var_warnings(&vars, self.quiet);
+        Ok(vars)
+    }
+}
+
 pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &BuildRun) -> Result<()> {
-    let stdin = input == Path::new("-");
-    let entry = (!stdin).then_some(input.as_path());
+    let entry = (input != Path::new("-")).then_some(input.as_path());
     // Stdin has no project config. Its imports resolve from the current directory.
     let config = entry.map(load_config).transpose()?.flatten();
-    if let Some(selection) = &run.variants {
-        let selected = selection.resolve(run, config.as_ref())?;
+    let selected = run
+        .variants
+        .as_ref()
+        .map(|selection| selection.resolve(run, config.as_ref()))
+        .transpose()?;
+    let target = ManifestTarget::for_single(
+        run.manifest.as_deref(),
+        config.as_ref(),
+        entry,
+        run.output.as_deref() == Some("-"),
+        run.all_variants(),
+    )?;
+    let mut lock = LockCheck::load_if_locked(run.locked, target.as_ref())?;
+    let mut record = target.map(RunRecord::new);
+    let vars = run.load_vars(args, record.is_some())?;
+    let mut stdout_closed = false;
+    let mut build = |name: &str,
+                     vars,
+                     variant_base: Option<&OutputBase>,
+                     shared_net: Option<Option<&NetRun>>| {
+        let disk = lock.as_mut().map(|lock| lock.for_variant(name));
+        build_single(
+            &input,
+            run,
+            &config,
+            vars,
+            SinglePass {
+                name,
+                variant_base,
+                shared_net,
+                record: record.as_mut(),
+                disk,
+                stdout_closed: &mut stdout_closed,
+            },
+        )
+    };
+    let verdict = if let Some(selected) = selected {
         let base = if run.output.is_none() {
             resolve_output_base(run.out_dir.as_ref(), &config)?
         } else {
             OutputBase::NextToSource
         };
-        return run_variants(
-            selected,
-            args,
-            run,
-            config.as_ref(),
-            |name, mut vars, net| {
-                let parent = mds::effective_parent(&input);
-                let base = run
-                    .output
-                    .is_none()
-                    .then(|| variant_output_base(&base, EntryPaths::as_typed(parent), name));
-                build_single(
-                    &input,
-                    run,
-                    &config,
-                    SingleMode::Variant {
-                        vars: &mut vars,
-                        base: base.as_ref(),
-                        net,
-                    },
-                )?;
-                Ok(0)
-            },
-        );
+        run_variants(selected, vars, run, config.as_ref(), |name, vars, net| {
+            let parent = mds::effective_parent(&input);
+            let base = run
+                .output
+                .is_none()
+                .then(|| variant_output_base(&base, EntryPaths::as_typed(parent), name));
+            build(name, vars, base.as_ref(), Some(net))
+        })?
+    } else {
+        build(DEFAULT_VARIANT, vars, None, None)?
+    };
+    // Named lock runs still compare the variants that completed.
+    let verdict = if let Some(record) = record.filter(|_| {
+        !stdout_closed && (run.all_variants() || matches!(verdict, 0 | TOKEN_BUDGET_EXIT))
+    }) {
+        record.finish(lock, verdict, run.quiet)?
+    } else {
+        verdict
+    };
+    if verdict != 0 {
+        crate::output::exit(verdict);
     }
-    build_single(&input, run, &config, SingleMode::Plain(args))
+    Ok(())
 }
 
-enum SingleMode<'a> {
-    Plain(RuntimeVarArgs),
-    Variant {
-        vars: &'a mut RuntimeVars,
-        base: Option<&'a OutputBase>,
-        net: Option<&'a NetRun>,
-    },
+struct SinglePass<'a> {
+    name: &'a str,
+    variant_base: Option<&'a OutputBase>,
+    shared_net: Option<Option<&'a NetRun>>,
+    record: Option<&'a mut RunRecord>,
+    disk: Option<&'a mut VariantDisk>,
+    stdout_closed: &'a mut bool,
 }
 
 fn build_single(
     input: &Path,
     run: &BuildRun,
     config: &Option<ProjectConfig>,
-    mode: SingleMode<'_>,
-) -> Result<()> {
+    mut vars: RuntimeVars,
+    pass: SinglePass<'_>,
+) -> Result<i32> {
     let stdin = input == Path::new("-");
     let entry = (!stdin).then_some(input);
-    let mut plain_vars;
-    let (manifest, lock, vars, variant_base, shared_net) = match mode {
-        SingleMode::Plain(args) => {
-            let manifest = ManifestTarget::for_single(
-                run.manifest.as_deref(),
-                config.as_ref(),
-                entry,
-                run.output.as_deref() == Some("-"),
-            )?;
-            let lock = LockCheck::load_if_locked(run.locked, manifest.as_ref())?;
-            plain_vars = if manifest.is_some() {
-                build_runtime_vars_for_manifest(args)?
-            } else {
-                build_runtime_vars(args)?
-            };
-            emit_duplicate_var_warnings(&plain_vars, run.quiet);
-            (manifest, lock, &mut plain_vars, None, None)
-        }
-        SingleMode::Variant { vars, base, net } => (None, None, vars, base, Some(net)),
-    };
+    let SinglePass {
+        name,
+        variant_base,
+        shared_net,
+        record: run_record,
+        disk,
+        stdout_closed,
+    } = pass;
+    let manifest = run_record.as_ref().map(|record| &record.target);
     let mut reads = run_reads(vars.vars_file.as_deref(), config.as_ref());
     let vars_file = vars
         .manifest
@@ -162,7 +202,7 @@ fn build_single(
     };
     let mut variant = Variant::default();
     let mut capture = manifest.as_ref().map(|_| CompileCapture::new());
-    if let Some(manifest) = &manifest {
+    if let Some(manifest) = manifest {
         let config_file = manifest_config_path(config.as_ref())?;
         check_vars_config(vars_file, config_file.as_deref())?;
         reads.extend(config_file);
@@ -190,7 +230,7 @@ fn build_single(
             .as_ref()
             .and_then(|c| c.config.build.manifest.as_ref())
             .map_or(&[][..], |m| m.record_values.as_slice());
-        variant = variables(vars, allow)?;
+        variant = variables(&vars, allow)?;
     }
 
     let flags = effective_build_flags(
@@ -239,12 +279,14 @@ fn build_single(
     };
     let compiled = compiled.map(|compiled| {
         (|| {
-            let record = match (capture, &manifest) {
-                (Some(capture), Some(manifest)) => {
+            let record = match (capture, run_record.as_ref()) {
+                (Some(capture), Some(run_record)) => {
                     let bound = compiled
                         .as_ref()
                         .map_or(&[][..], |result| result.remote_inputs.as_slice());
-                    Some(capture.finish(bound, &manifest.base, vars_file)?)
+                    let record = capture.finish(bound, &run_record.target.base, vars_file)?;
+                    run_record.check_compile(&record)?;
+                    Some(record)
                 }
                 _ => None,
             };
@@ -265,17 +307,17 @@ fn build_single(
     }
     let cache_reads = NetRun::take_cache_reads(net);
     let Ok(compiled) = compiled else {
-        // The panic hook reported the failure and set the final exit code.
-        return Ok(());
+        // The panic hook reported the failure. Do not publish a manifest.
+        return Ok(PANIC_EXIT);
     };
     let (checked, output, record) = compiled?;
     let compiled = checked.compiled;
     let budget = checked.budget;
     let cache_reads = cache_reads?;
     let mut inputs = compile_inputs(entry, &compiled.dependencies, &reads);
-    if let (Some(manifest), Some(record)) = (&manifest, &record) {
-        let extra_reads = record.files().chain(&cache_reads).chain(&run.net.tls_roots);
-        manifest.check_distinct(
+    if let (Some(run_record), Some(record)) = (&run_record, &record) {
+        let extra_reads = cache_reads.iter().chain(&run.net.tls_roots);
+        run_record.target.check_distinct(
             extra_reads.map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
         )?;
@@ -283,7 +325,7 @@ fn build_single(
             .with_files(record.files().cloned().collect())
             .with_files(run.net.tls_roots.clone());
     }
-    let inputs = inputs.with_files(cache_reads);
+
     let written_path = output.as_ref().map(|t| t.path.as_path());
     if let Some(entry) = entry {
         admit_output(
@@ -318,36 +360,48 @@ fn build_single(
         sidecar,
         remove_stale_map: !stdin && (!flags.use_source_map || run.inline),
     };
-    match (lock, manifest, record) {
-        (Some(mut lock), Some(mut manifest), Some(record)) => {
-            for (key, target) in artifact.record(&mut manifest, &record, entry, variant)? {
-                lock.read_output(key, &target);
-            }
-            let Some(mismatch) = lock.finish(&manifest.manifest)? else {
-                return budget;
-            };
-            let mismatch = miette::Report::new(mismatch);
-            if let Err(breach) = budget {
-                let mismatch_code = exit_code(&mismatch);
-                let breach_code = exit_code(&breach);
-                if higher_ranked_exit_code(mismatch_code, breach_code) == breach_code {
-                    return Err(breach);
+    match (disk, run_record, record) {
+        (disk, Some(run_record), Some(record)) => {
+            let (variant, targets) =
+                artifact.record(&run_record.target, &record, entry, variant)?;
+            run_record
+                .target
+                .manifest
+                .variants
+                .insert(name.to_owned(), variant);
+            run_record.remember_compile(&record);
+            if let Some(disk) = disk {
+                for (key, target) in targets {
+                    disk.read_output(key, &target);
                 }
-                eprint_error(breach);
+                if let Err(breach) = budget {
+                    let code = super::exit_code(&breach);
+                    eprint_error(breach);
+                    return Ok(code);
+                }
+            } else {
+                budget?;
+                *stdout_closed = !artifact.write_recorded(
+                    &run_record.target,
+                    &inputs.with_files(cache_reads.clone()),
+                    run.quiet,
+                )?;
+                run_record.protect(
+                    reads
+                        .into_iter()
+                        .chain(cache_reads)
+                        .chain(run.net.tls_roots.iter().cloned()),
+                );
+                run_record.protect(targets.into_iter().map(|(_, target)| target.path));
             }
-            Err(mismatch)
-        }
-        (None, Some(mut manifest), Some(record)) => {
-            let targets = artifact.record(&mut manifest, &record, entry, variant)?;
-            budget?;
-            artifact.write_recorded(manifest, &inputs, targets, run.quiet)
         }
         (None, None, None) => {
             budget?;
-            artifact.write(&inputs, run.quiet)
+            artifact.write(&inputs.with_files(cache_reads), run.quiet)?;
         }
-        _ => Err(mds::MdsError::Internal.into()),
+        _ => return Err(mds::MdsError::Internal.into()),
     }
+    Ok(0)
 }
 
 struct Artifacts {
@@ -372,11 +426,11 @@ impl Artifacts {
 
     fn record(
         &self,
-        manifest: &mut ManifestTarget,
+        manifest: &ManifestTarget,
         record: &CompileRecord,
         entry: Option<&Path>,
         mut variant: Variant,
-    ) -> Result<Vec<(String, WriteTarget)>, mds::MdsError> {
+    ) -> Result<(Variant, Vec<(String, WriteTarget)>), mds::MdsError> {
         check_output_size(self.content.len() as u64)?;
         let entry = entry.map_or_else(
             || Ok("stdin".into()),
@@ -403,17 +457,15 @@ impl Artifacts {
         variant
             .outputs
             .insert(key, record.artifact(&entry, &self.content));
-        manifest.manifest.variants.insert("default".into(), variant);
-        Ok(targets)
+        Ok((variant, targets))
     }
 
     fn write_recorded(
         &self,
-        manifest: ManifestTarget,
+        manifest: &ManifestTarget,
         inputs: &Inputs,
-        targets: Vec<(String, WriteTarget)>,
         quiet: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.output.is_some() {
             self.write(
                 &inputs
@@ -421,16 +473,12 @@ impl Artifacts {
                     .with_files(vec![manifest.target.path.clone()]),
                 quiet,
             )?;
+            Ok(true)
         } else {
             let outcome = crate::output::write_stdout(self.content.as_bytes());
             let written = matches!(outcome, StdoutOutcome::Written);
             outcome.into_batch_result()?;
-            if !written {
-                return Ok(());
-            }
+            Ok(written)
         }
-        let paths = targets.into_iter().map(|(_, target)| target.path).collect();
-        manifest.write(&inputs.clone().with_files(paths), quiet)?;
-        Ok(())
     }
 }

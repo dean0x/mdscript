@@ -4,6 +4,7 @@ mod common;
 #[allow(dead_code)] // Each integration target uses a subset of this shared harness.
 mod net_listener;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use net_listener::{
     cache_command, cached_module, command, effect_module, http_item, http_url, project, squash,
     stderr_of, Server, RENDERED,
@@ -156,7 +157,7 @@ fn all_variants_needs_at_least_one_variant() {
 }
 
 #[test]
-fn variant_flags_refuse_manifest_and_lock_modes_before_any_compile() {
+fn named_variants_refuse_manifest_and_lock_modes_before_any_compile() {
     let config = CONFIG.replacen('{', r#"{"build":{"manifest":{"path":"lock.json"}},"#, 1);
     let dir = project(&[
         ("mds.json", CONFIG),
@@ -168,8 +169,8 @@ fn variant_flags_refuse_manifest_and_lock_modes_before_any_compile() {
             &["--variant", "first", "--manifest", "lock.json"][..],
             CONFIG,
         ),
-        (&["--all-variants", "--locked"][..], CONFIG),
-        (&["--all-variants"][..], config.as_str()),
+        (&["--variant", "first", "--locked"][..], config.as_str()),
+        (&["--variant", "first"][..], config.as_str()),
     ] {
         fs::write(dir.path().join("mds.json"), raw_config).unwrap();
         let mut args = vec!["build", "main.mds", "--out-dir", "dist"];
@@ -177,11 +178,368 @@ fn variant_flags_refuse_manifest_and_lock_modes_before_any_compile() {
         let out = run(dir.path(), &args);
         assert_code(&out, 2);
         assert!(squash(&stderr_of(&out)).contains(&squash(
-            "variant builds do not support manifests or --locked"
+            "variant builds require --all-variants with a manifest or --locked"
         )));
         assert_output(dir.path(), "lock.json", "old");
         assert!(!dir.path().join("dist").exists());
     }
+}
+
+fn manifest_bytes(dir: &Path) -> Vec<u8> {
+    fs::read(dir.join("lock.json")).unwrap()
+}
+
+#[test]
+fn all_variants_record_each_output_and_refresh_the_configured_manifest() {
+    let config = CONFIG.replacen('{', r#"{"build":{"manifest":{"path":"lock.json"}},"#, 1);
+    for (input, manifest_flags) in [
+        ("main.mds", &["--manifest", "lock.json"][..]),
+        (".", &[][..]),
+    ] {
+        let dir = project(&[("mds.json", &config), ("main.mds", TEMPLATE)]);
+        let mut args = vec!["build", input, "--all-variants", "--out-dir", "dist"];
+        args.extend_from_slice(manifest_flags);
+        assert_code(&run(dir.path(), &args), 0);
+        let bytes = manifest_bytes(dir.path());
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["manifest_version"], 1);
+        assert_eq!(doc["run"]["variants"], true);
+        assert_eq!(doc["variants"].as_object().unwrap().len(), 2);
+        for (name, content) in [("first", "one\n"), ("second", "two\n")] {
+            let key = format!("dist/{name}/main.md");
+            assert_output(dir.path(), &key, content);
+            assert_eq!(doc["variants"][name]["outputs"][&key]["entry"], "main.mds");
+        }
+        assert_code(&run(dir.path(), &args), 0);
+        assert_eq!(manifest_bytes(dir.path()), bytes);
+        args.push("--locked");
+        assert_code(&run(dir.path(), &args), 0);
+    }
+}
+
+#[test]
+fn a_flag_override_is_hidden_but_an_unoverridden_variant_value_is_clear() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let args = [
+        "build",
+        "main.mds",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+    ];
+    let marker = "variant-flag-privacy-control";
+    let out = command(dir.path(), &args)
+        .args(["--set", &format!("name={marker}")])
+        .output()
+        .unwrap();
+    assert!(
+        !stderr_of(&out).contains(marker),
+        "stderr must omit the flag value"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(marker),
+        "stdout must omit the flag value"
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let bytes = manifest_bytes(dir.path());
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains(marker),
+        "the manifest must omit the flag value"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        doc["variants"]["first"]["variables"]["name"] == "unrecorded",
+        "the overridden value must have the unrecorded marker"
+    );
+    let rendered = fs::read_to_string(dir.path().join("dist/first/main.md")).unwrap();
+    assert!(
+        rendered == format!("{marker}\n"),
+        "the flag value must reach the artifact"
+    );
+
+    assert_code(&run(dir.path(), &args), 0);
+    let doc: serde_json::Value = serde_json::from_slice(&manifest_bytes(dir.path())).unwrap();
+    assert_eq!(
+        doc["variants"]["first"]["variables"]["name"]["value"],
+        "one"
+    );
+}
+
+#[test]
+fn a_variant_override_does_not_allow_a_vars_file_hash() {
+    let vars = r#"{"name":"variant-file-privacy-control"}"#;
+    let dir = project(&[
+        ("mds.json", CONFIG),
+        ("main.mds", TEMPLATE),
+        ("vars.json", vars),
+    ]);
+    let args = [
+        "build",
+        ".",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+        "--vars",
+        "vars.json",
+    ];
+    let hash = format!(
+        "sha256-{}",
+        STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, vars.as_bytes()))
+    );
+    for (config, expected) in [
+        (CONFIG.to_owned(), "unrecorded"),
+        (
+            CONFIG.replacen(
+                '{',
+                r#"{"build":{"manifest":{"path":"lock.json","record_values":["name"]}},"#,
+                1,
+            ),
+            hash.as_str(),
+        ),
+    ] {
+        fs::write(dir.path().join("mds.json"), config).unwrap();
+        let out = run(dir.path(), &args);
+        for text in [&out.stderr, &out.stdout] {
+            assert!(
+                !String::from_utf8_lossy(text).contains("variant-file-privacy-control"),
+                "diagnostics must omit the file value"
+            );
+        }
+        assert_eq!(out.status.code(), Some(0));
+        let bytes = manifest_bytes(dir.path());
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("variant-file-privacy-control"),
+            "the manifest must omit the file value"
+        );
+        if expected == "unrecorded" {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(&hash),
+                "the manifest must omit the vars file hash"
+            );
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for name in ["first", "second"] {
+            let variant = &doc["variants"][name];
+            assert!(
+                variant["vars_file"] == expected,
+                "the vars file record must follow the allow list"
+            );
+            let output = &variant["outputs"][format!("dist/{name}/main.md")];
+            let inputs = output["inputs"].as_object().unwrap();
+            assert!(inputs.contains_key("main.mds"));
+            assert!(!inputs.contains_key("vars.json"));
+        }
+    }
+}
+
+#[test]
+fn a_variant_named_default_does_not_match_a_plain_lock_in_either_direction() {
+    let config = r#"{"variants":{"default":{"vars":{"name":"variant"}}}}"#;
+    let dir = project(&[("mds.json", config), ("main.mds", TEMPLATE)]);
+    let args = [
+        "build",
+        "main.mds",
+        "--manifest",
+        "lock.json",
+        "--set",
+        "name=plain",
+    ];
+    for (write_flags, lock_flags) in [
+        (&[][..], &["--all-variants"][..]),
+        (&["--all-variants"][..], &[][..]),
+    ] {
+        assert_code(
+            &command(dir.path(), &args)
+                .args(write_flags)
+                .output()
+                .unwrap(),
+            0,
+        );
+        let before = manifest_bytes(dir.path());
+        let doc: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let variants = doc["variants"].as_object().unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(variants.contains_key("default"));
+        assert_eq!(doc["run"]["variants"], !write_flags.is_empty());
+        let out = command(dir.path(), &args)
+            .arg("--locked")
+            .args(lock_flags)
+            .output()
+            .unwrap();
+        assert_code(&out, 2);
+        assert!(squash(&stderr_of(&out)).contains(&squash(
+            "run.variants: run shape does not match the current build"
+        )));
+        assert_eq!(manifest_bytes(dir.path()), before);
+    }
+}
+
+#[test]
+fn lock_reports_added_and_removed_variants_without_writes() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let args = [
+        "build",
+        ".",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+        "--source-map",
+    ];
+    assert_code(&run(dir.path(), &args), 0);
+    let before = manifest_bytes(dir.path());
+    let map = fs::read(dir.path().join("dist/second/main.md.map")).unwrap();
+    fs::write(dir.path().join("dist/first/main.md"), "changed\n").unwrap();
+    let config = CONFIG.replace("second", "third");
+    for (config, names) in [
+        (
+            &*config,
+            &[
+                "removed variant second",
+                "added variant third",
+                "dist/first/main.md",
+            ][..],
+        ),
+        (
+            "{}",
+            &["removed variant first", "removed variant second"][..],
+        ),
+    ] {
+        fs::write(dir.path().join("mds.json"), config).unwrap();
+        let out = command(dir.path(), &args).arg("--locked").output().unwrap();
+        assert_code(&out, 4);
+        let stderr = squash(&stderr_of(&out));
+        for name in names {
+            assert!(
+                stderr.contains(&squash(name)),
+                "expected lock difference: {name}"
+            );
+        }
+        assert_eq!(manifest_bytes(dir.path()), before);
+        assert_output(dir.path(), "dist/first/main.md", "changed\n");
+        assert_eq!(
+            fs::read(dir.path().join("dist/second/main.md.map")).unwrap(),
+            map
+        );
+        assert!(!dir.path().join("dist/third").exists());
+    }
+}
+
+#[test]
+fn a_failed_variant_cannot_replace_the_manifest_of_a_successful_run() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let args = [
+        "build",
+        "main.mds",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+    ];
+    assert_code(&run(dir.path(), &args), 0);
+    let before = manifest_bytes(dir.path());
+    fs::write(
+        dir.path().join("mds.json"),
+        CONFIG.replace(r#""name":"two""#, r#""other":"two""#),
+    )
+    .unwrap();
+    assert_code(&run(dir.path(), &args), 1);
+    assert_eq!(manifest_bytes(dir.path()), before);
+    assert_output(dir.path(), "dist/second/main.md", "two\n");
+}
+
+#[test]
+fn lock_refuses_a_recorded_variant_map_with_invalid_names_or_count() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let args = [
+        "build",
+        "main.mds",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+    ];
+    assert_code(&run(dir.path(), &args), 0);
+    let doc: serde_json::Value = serde_json::from_slice(&manifest_bytes(dir.path())).unwrap();
+    let variant = &doc["variants"]["first"];
+    let too_many: serde_json::Map<_, _> = (0..33)
+        .map(|n| (format!("variant-{n}"), variant.clone()))
+        .collect();
+    for (variants, message) in [
+        (serde_json::json!({}), "expected at least one variant"),
+        (
+            serde_json::json!({"invalid.name": variant}),
+            "invalid variant name",
+        ),
+        (
+            serde_json::Value::Object(too_many),
+            "exceeds the entry count limit",
+        ),
+    ] {
+        let mut changed = doc.clone();
+        changed["variants"] = variants;
+        fs::write(
+            dir.path().join("lock.json"),
+            serde_json::to_vec(&changed).unwrap(),
+        )
+        .unwrap();
+        let out = command(dir.path(), &args).arg("--locked").output().unwrap();
+        assert_code(&out, 2);
+        assert!(squash(&stderr_of(&out)).contains(&squash(message)));
+    }
+}
+
+#[test]
+fn lock_keeps_checks_for_a_successful_variant_if_another_fails() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let args = [
+        "build",
+        "main.mds",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+    ];
+    assert_code(&run(dir.path(), &args), 0);
+    let before = manifest_bytes(dir.path());
+    fs::write(
+        dir.path().join("mds.json"),
+        CONFIG.replace(r#""name":"two""#, r#""other":"two""#),
+    )
+    .unwrap();
+    fs::write(dir.path().join("dist/first/main.md"), "different\n").unwrap();
+    let out = command(dir.path(), &args).arg("--locked").output().unwrap();
+    assert_code(&out, 1);
+    let stderr = squash(&stderr_of(&out));
+    assert!(stderr.contains(&squash("output dist/first/main.md:")));
+    assert!(!stderr.contains(&squash("removed variant second")));
+    assert_eq!(manifest_bytes(dir.path()), before);
+    assert_output(dir.path(), "dist/first/main.md", "different\n");
+}
+
+#[test]
+fn manifest_cannot_replace_the_second_variants_output() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let args = ["build", ".", "--all-variants", "--out-dir", "dist"];
+    assert_code(&run(dir.path(), &args), 0);
+    let target = "dist/second/main.md";
+    let out = command(dir.path(), &args)
+        .args(["--manifest", target])
+        .output()
+        .unwrap();
+    assert_code(&out, 2);
+    assert!(
+        squash(&stderr_of(&out)).contains(&squash("manifest path conflicts with an output file"))
+    );
+    assert_output(dir.path(), target, "two\n");
 }
 
 #[test]

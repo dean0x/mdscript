@@ -8,9 +8,9 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::Value as Json;
 
 use super::manifest::{
-    canonical_bytes, check_key_bytes, check_relative_key, hash_bytes, limits, ConfigRecord,
-    DigestRecord, Manifest, ManifestTarget, OutputRecord, RemoteRecord, Run, Sha256, Unrecorded,
-    VariableRecord, Variant, MANIFEST_VERSION,
+    canonical_bytes, check_key_bytes, check_relative_key, check_variant_names, hash_bytes, limits,
+    ConfigRecord, DigestRecord, Manifest, ManifestTarget, OutputRecord, RemoteRecord, Run, Sha256,
+    Unrecorded, VariableRecord, Variant, MANIFEST_VERSION,
 };
 use crate::output::{safe_inline, safe_path, WriteTarget};
 use crate::write::{read_capped, CappedRead, PrivateIo};
@@ -63,12 +63,21 @@ pub(super) fn read_manifest(target: &WriteTarget, expected: &Run) -> Result<Mani
             ),
         });
     }
-    decode_manifest(doc, expected).map_err(fail)
+    let manifest = decode_manifest(doc, expected).map_err(&fail)?;
+    if manifest.variants.is_empty() {
+        return Err(fail(("variants", "expected at least one variant")));
+    }
+    Ok(manifest)
 }
 
 /// A lock check uses only targets supplied by the current build for disk reads.
 pub(super) struct LockCheck {
     recorded: Manifest,
+    variants: BTreeMap<String, VariantDisk>,
+}
+
+#[derive(Default)]
+pub(super) struct VariantDisk {
     disk: BTreeMap<String, Option<Sha256>>,
     failed_entries: BTreeSet<String>,
 }
@@ -86,11 +95,16 @@ impl LockCheck {
         let recorded = read_manifest(&target.target, &target.manifest.run)?;
         Ok(Some(Self {
             recorded,
-            disk: BTreeMap::new(),
-            failed_entries: BTreeSet::new(),
+            variants: BTreeMap::new(),
         }))
     }
 
+    pub(super) fn for_variant(&mut self, name: &str) -> &mut VariantDisk {
+        self.variants.entry(name.to_owned()).or_default()
+    }
+}
+
+impl VariantDisk {
     /// A failed source is still present. Its output kind and sidecars are unknown.
     pub(super) fn note_failed_entry(&mut self, canonical: &Path, base: &Path) {
         if let super::manifest::RelativePath::Key(key) =
@@ -118,7 +132,9 @@ impl LockCheck {
             message: format!("{}: {reason}", safe_path(&target.shown)),
         });
     }
+}
 
+impl LockCheck {
     pub(super) fn finish(
         &self,
         current: &Manifest,
@@ -150,9 +166,23 @@ impl LockCheck {
             ),
             _ => {}
         }
+        let empty = Variant::default();
         for (name, new) in &current.variants {
-            let old = self.recorded.variants.get(name).ok_or(MdsError::Internal)?;
-            diff.variant(old, new, self);
+            let old = self.recorded.variants.get(name).unwrap_or_else(|| {
+                diff.line("added variant", name, "recorded absent, current present");
+                &empty
+            });
+            diff.variant(
+                old,
+                new,
+                self.variants.get(name),
+                current.run.variants.then_some(name.as_str()),
+            );
+        }
+        for name in self.recorded.variants.keys() {
+            if !current.variants.contains_key(name) && !self.variants.contains_key(name) {
+                diff.line("removed variant", name, "recorded present, current absent");
+            }
         }
         if self.recorded.mds_version != current.mds_version {
             crate::output::ewriteln!(
@@ -187,10 +217,16 @@ impl Differences {
         );
     }
 
-    fn variant(&mut self, old: &Variant, new: &Variant, check: &LockCheck) {
+    fn variant(
+        &mut self,
+        old: &Variant,
+        new: &Variant,
+        check: Option<&VariantDisk>,
+        variant: Option<&str>,
+    ) {
         for (key, current) in &new.outputs {
             let recorded = old.outputs.get(key);
-            let on_disk = check.disk.get(key);
+            let on_disk = check.and_then(|check| check.disk.get(key));
             let disk_hash = on_disk.and_then(Option::as_ref);
             if on_disk == Some(&None) {
                 if let Some(recorded) = recorded {
@@ -220,20 +256,30 @@ impl Differences {
             }
         }
         for (key, record) in &old.outputs {
-            if !new.outputs.contains_key(key) && !check.failed_entries.contains(&record.entry) {
+            if !new.outputs.contains_key(key)
+                && !check.is_some_and(|check| check.failed_entries.contains(&record.entry))
+            {
                 self.line("removed output", key, "recorded present, current absent");
             }
         }
-        self.variables(old, new);
+        self.variables(old, new, variant);
     }
 
-    fn variables(&mut self, old: &Variant, new: &Variant) {
+    fn variables(&mut self, old: &Variant, new: &Variant, variant: Option<&str>) {
+        let scoped = |name: &str| match variant {
+            Some(variant) => format!("{variant}/{name}"),
+            None => name.to_owned(),
+        };
         for (name, record) in &new.variables {
             match old.variables.get(name) {
                 Some(previous) if previous != record => {
-                    self.line("variable", name, "recorded and current differ")
+                    self.line("variable", scoped(name), "recorded and current differ")
                 }
-                None => self.line("variable added", name, "recorded absent, current present"),
+                None => self.line(
+                    "variable added",
+                    scoped(name),
+                    "recorded absent, current present",
+                ),
                 _ => {}
             }
         }
@@ -242,10 +288,18 @@ impl Differences {
             .keys()
             .filter(|name| !new.variables.contains_key(*name))
         {
-            self.line("variable removed", name, "recorded present, current absent");
+            self.line(
+                "variable removed",
+                scoped(name),
+                "recorded present, current absent",
+            );
         }
         if old.vars_file != new.vars_file {
-            self.line("variable", "vars_file", "recorded and current differ");
+            self.line(
+                "variable",
+                scoped("vars_file"),
+                "recorded and current differ",
+            );
         }
     }
 
@@ -414,12 +468,12 @@ fn decode_manifest(doc: Json, expected: &Run) -> Checked<Manifest> {
             return Err((field, RUN_SHAPE));
         }
     }
+    check_variant_names(run.variants, &wire.variants)?;
     let mut manifest = Manifest::new(run);
     manifest.mds_version = wire.mds_version.into();
     manifest.config = wire.config.map(decode_config).transpose()?;
     let mut output_count = 0;
     for (name, variant) in wire.variants {
-        name_length(&name, "variants")?;
         let variant = decode_variant(variant, &mut output_count)?;
         manifest.variants.insert(name, variant);
     }

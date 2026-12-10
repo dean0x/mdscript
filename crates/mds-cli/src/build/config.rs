@@ -137,7 +137,7 @@ where
 
 const VARIANTS_CONFIG_ERROR: &str = "invalid variants config:";
 
-fn valid_variant_name(name: &str) -> bool {
+pub(super) fn valid_variant_name(name: &str) -> bool {
     matches!(name.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', ..])
         && name.len() <= 64
         && name
