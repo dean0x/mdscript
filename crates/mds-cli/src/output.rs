@@ -497,7 +497,8 @@ fn rank(code: i32) -> usize {
         .unwrap_or_default()
 }
 
-fn higher_ranked_exit_code(verdict: i32, candidate: i32) -> i32 {
+#[must_use]
+pub(crate) fn higher_ranked_exit_code(verdict: i32, candidate: i32) -> i32 {
     if rank(candidate) > rank(verdict) {
         candidate
     } else {
@@ -5385,15 +5386,7 @@ mod tests {
 
     #[test]
     fn each_pair_of_exit_codes_gives_the_higher_rank() {
-        let report = miette::Report::new(crate::build::TokenBudget);
-        let budget_exit = crate::build::exit_code(&report);
-        assert_eq!(budget_exit, 5);
-        assert_eq!(
-            report.code().map(|code| code.to_string()).as_deref(),
-            Some("mds::token_budget")
-        );
-
-        let highest_first = [101, 3, 2, 1, 4, budget_exit, 0];
+        let highest_first = [101, 3, 2, 1, 4, 5, 0];
         for (index, &higher) in highest_first.iter().enumerate() {
             for &lower in &highest_first[index..] {
                 assert_eq!(

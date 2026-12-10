@@ -19,9 +19,10 @@ use super::source_map::{
     embed_map_in_content, file_name_of, map_path_for, verify_then_delete_map, write_sidecar_map,
 };
 use super::stdio::write_output;
+use super::tokens::TokenCheck;
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
-use super::{build_runtime_vars, compile_to_content, emit_duplicate_var_warnings};
-use crate::output::{StdoutOutcome, WriteTarget};
+use super::{build_runtime_vars, compile_to_content, emit_duplicate_var_warnings, exit_code};
+use crate::output::{eprint_error, higher_ranked_exit_code, StdoutOutcome, WriteTarget};
 use crate::write::Inputs;
 
 pub(super) struct BuildRun {
@@ -29,6 +30,7 @@ pub(super) struct BuildRun {
     pub(super) out_dir: Option<PathBuf>,
     pub(super) manifest: Option<PathBuf>,
     pub(super) locked: bool,
+    pub(super) tokens: bool,
     pub(super) quiet: bool,
     pub(super) flag_source_map: bool,
     pub(super) no_source_map: bool,
@@ -201,19 +203,37 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         sidecar,
         remove_stale_map: !stdin && (!flags.use_source_map || run.inline),
     };
+    let budget = TokenCheck::for_build(run.tokens, config.as_ref())
+        .check_tokens(artifact.output.as_ref(), &artifact.content);
     match (lock, manifest, record) {
         (Some(mut lock), Some(mut manifest), Some(record)) => {
             for (key, target) in artifact.record(&mut manifest, &record, entry, variant)? {
                 lock.read_output(key, &target);
             }
-            lock.finish(&manifest.manifest)?
-                .map_or(Ok(()), |error| Err(error.into()))
+            let Some(mismatch) = lock.finish(&manifest.manifest)? else {
+                return budget.map_err(Into::into);
+            };
+            let mismatch = miette::Report::new(mismatch);
+            if let Err(breach) = budget {
+                let breach = miette::Report::new(breach);
+                let mismatch_code = exit_code(&mismatch);
+                let breach_code = exit_code(&breach);
+                if higher_ranked_exit_code(mismatch_code, breach_code) == breach_code {
+                    return Err(breach);
+                }
+                eprint_error(breach);
+            }
+            Err(mismatch)
         }
         (None, Some(mut manifest), Some(record)) => {
             let targets = artifact.record(&mut manifest, &record, entry, variant)?;
+            budget?;
             artifact.write_recorded(manifest, &inputs, targets, run.quiet)
         }
-        (None, None, None) => artifact.write(&inputs, run.quiet),
+        (None, None, None) => {
+            budget?;
+            artifact.write(&inputs, run.quiet)
+        }
         _ => Err(mds::MdsError::Internal.into()),
     }
 }

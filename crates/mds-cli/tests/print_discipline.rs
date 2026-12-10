@@ -328,6 +328,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("out_paths.rs", 1),
     ("source_map.rs", 6),
     ("stdio.rs", 1),
+    ("tokens.rs", 1),
     ("vars.rs", 4),
     ("fmt.rs", 11),
     ("lint.rs", 1),

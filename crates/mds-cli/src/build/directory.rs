@@ -15,6 +15,7 @@ use super::out_paths::OutputKind;
 use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
 use super::single::BuildRun;
 use super::source_map::{apply_source_map_file_label, embed_map_in_content, write_sidecar_map};
+use super::tokens::TokenCheck;
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
 use super::{build_runtime_vars, emit_duplicate_var_warnings, run_build_directory, CompileOutput};
 use crate::output::{
@@ -33,6 +34,7 @@ pub(super) fn build_directory_mode(
         out_dir,
         manifest,
         locked,
+        tokens,
         quiet,
         flag_source_map,
         no_source_map,
@@ -105,11 +107,12 @@ pub(super) fn build_directory_mode(
         quiet,
         source_map: flags.use_source_map,
         inline,
+        tokens: TokenCheck::for_build(tokens, dir_config.as_ref()),
         empty_count: 0,
         manifest,
         lock,
     };
-    let failed = run_build_directory(
+    let verdict = run_build_directory(
         &input,
         &setup,
         vars.vars,
@@ -118,8 +121,9 @@ pub(super) fn build_directory_mode(
         net.as_ref(),
     );
     NetRun::print_cache_notes(net.as_ref(), quiet);
-    if failed? > 0 {
-        crate::output::exit(1);
+    let verdict = verdict?;
+    if verdict != 0 {
+        crate::output::exit(verdict);
     }
     Ok(())
 }
@@ -249,6 +253,7 @@ pub(super) struct DirectoryWriter {
     pub(super) quiet: bool,
     pub(super) source_map: bool,
     inline: bool,
+    tokens: TokenCheck,
     pub(super) empty_count: usize,
     pub(super) manifest: Option<DirectoryRecord>,
     pub(super) lock: Option<LockCheck>,
@@ -257,6 +262,7 @@ pub(super) struct DirectoryWriter {
 pub(super) enum WriteOutcome {
     Built,
     BuiltWithStaleError,
+    BudgetBreach(super::TokenBudget),
     Failed,
     Stop(mds::MdsError),
 }
@@ -333,6 +339,7 @@ pub(super) fn write_file(
         compiled.content
     };
 
+    let budget = writer.tokens.check_tokens(Some(&target), &final_content);
     let sidecar = if source_map && !inline {
         compiled.source_map.as_ref().map(mds::SourceMap::to_json)
     } else {
@@ -366,7 +373,6 @@ pub(super) fn write_file(
                     if let Some(key) = map_key {
                         lock.read_output(key, &target.sibling(super::source_map::map_path_for));
                     }
-                    return WriteOutcome::Built;
                 }
             }
             Err(ArtifactError::File(error)) => {
@@ -376,6 +382,12 @@ pub(super) fn write_file(
             Err(ArtifactError::SizeLimit) => return WriteOutcome::Stop(size_error()),
         }
         inputs = inputs.with_files(record.files().cloned().collect());
+    }
+    if let Err(breach) = budget {
+        return WriteOutcome::BudgetBreach(breach);
+    }
+    if writer.lock.is_some() {
+        return WriteOutcome::Built;
     }
     let inputs = inputs.with_files(cache_reads);
     let written = match &stale {

@@ -141,7 +141,6 @@ pub(crate) struct BuildConfig {
     #[serde(default)]
     pub(crate) manifest: Option<ManifestConfig>,
     /// Maximum token estimate for each output, if set.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Step S18 reads this field"))]
     #[serde(default, deserialize_with = "deserialize_token_budget")]
     pub(crate) token_budget: Option<NonZeroU64>,
 }
