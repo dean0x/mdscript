@@ -491,32 +491,40 @@ fn run_build_directory(
         });
         NetRun::finish_cache_compile(net, compiled.as_ref());
         let cache_reads = NetRun::take_cache_reads(net)?;
-        match compiled {
-            Ok(Ok((compiled, record))) => {
-                match write_file(
-                    compiled,
-                    file,
-                    dir,
-                    setup,
-                    &mut writer,
-                    cache_reads,
-                    record.as_ref(),
-                ) {
-                    WriteOutcome::Built => ok_count += 1,
-                    WriteOutcome::BuiltWithStaleError => {
-                        ok_count += 1;
-                        stale_error = true;
-                    }
-                    WriteOutcome::Failed => fail_count += 1,
-                    WriteOutcome::Stop(error) => return Err(error.into()),
-                }
-            }
+        let outcome = match compiled {
+            Ok(Ok((compiled, record))) => write_file(
+                compiled,
+                file,
+                dir,
+                setup,
+                &mut writer,
+                cache_reads,
+                record.as_ref(),
+            ),
             Ok(Err(e)) => {
                 crate::output::eprint_file_failure(e);
-                fail_count += 1;
+                WriteOutcome::Failed
             }
             // The panic hook reported it, and the run will exit 101.
-            Err(crate::output::Panicked) => fail_count += 1,
+            Err(crate::output::Panicked) => WriteOutcome::Failed,
+        };
+        match outcome {
+            WriteOutcome::Built => ok_count += 1,
+            WriteOutcome::BuiltWithStaleError => {
+                ok_count += 1;
+                stale_error = true;
+            }
+            WriteOutcome::Failed => {
+                fail_count += 1;
+                if let Some((lock, record)) = writer.lock.as_mut().zip(writer.manifest.as_ref()) {
+                    let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
+                    lock.note_failed_entry(
+                        &setup.canonical_dir.join(relative),
+                        &record.target.base,
+                    );
+                }
+            }
+            WriteOutcome::Stop(error) => return Err(error.into()),
         }
     }
 
@@ -532,7 +540,7 @@ fn run_build_directory(
     if let Some(record) = writer.manifest {
         if let Some(lock) = writer.lock {
             let (target, _) = record.into_parts();
-            let mismatch = lock.finish(&target.manifest, fail_count == 0)?;
+            let mismatch = lock.finish(&target.manifest)?;
             if let Some(error) = mismatch.filter(|_| fail_count == 0) {
                 return Err(error.into());
             }

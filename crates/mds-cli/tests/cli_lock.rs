@@ -473,6 +473,24 @@ fn a_directory_output_read_failure_outranks_a_lock_difference() {
 }
 
 #[test]
+fn a_compile_failure_does_not_hide_an_unrelated_removed_output() {
+    let dir = project(&[("bad.mds", "Hello\n"), ("removed.mds", "Hello\n")]);
+    let path = dir.path();
+    build(path, ".", &[]);
+    fs::write(path.join("bad.mds"), "{{undefined_fixture}}\n").unwrap();
+    fs::remove_file(path.join("removed.mds")).unwrap();
+    let out = run(path, ".", &["--locked"]);
+    assert_code(&out, 1);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text
+        .lines()
+        .any(|s| s.starts_with("removed output removed.md:")));
+    assert!(!text
+        .lines()
+        .any(|s| s.starts_with("removed output bad.md:")));
+}
+
+#[test]
 fn added_output_is_checked_against_its_rebuilt_bytes() {
     let dir = project(&[("main.mds", "Hello\n")]);
     let path = dir.path();

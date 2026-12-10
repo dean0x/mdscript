@@ -1,6 +1,7 @@
 //! Read a lock manifest without following any path from its records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use mds::MdsError;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
@@ -69,6 +70,7 @@ pub(super) fn read_manifest(target: &WriteTarget, expected: &Run) -> Result<Mani
 pub(super) struct LockCheck {
     recorded: Manifest,
     disk: BTreeMap<String, Option<Sha256>>,
+    failed_entries: BTreeSet<String>,
 }
 
 impl LockCheck {
@@ -85,7 +87,17 @@ impl LockCheck {
         Ok(Some(Self {
             recorded,
             disk: BTreeMap::new(),
+            failed_entries: BTreeSet::new(),
         }))
+    }
+
+    /// A failed source is still present. Its output kind and sidecars are unknown.
+    pub(super) fn note_failed_entry(&mut self, canonical: &Path, base: &Path) {
+        if let super::manifest::RelativePath::Key(key) =
+            super::manifest::relativize(canonical, base)
+        {
+            self.failed_entries.insert(key);
+        }
     }
 
     /// Report an unreadable output but continue to check the other targets.
@@ -110,7 +122,6 @@ impl LockCheck {
     pub(super) fn finish(
         &self,
         current: &Manifest,
-        complete: bool,
     ) -> Result<Option<super::LockMismatch>, MdsError> {
         // Apply the same limits, including the encoded byte cap, as for a write.
         canonical_bytes(current)?;
@@ -138,7 +149,7 @@ impl LockCheck {
         }
         for (name, new) in &current.variants {
             let old = self.recorded.variants.get(name).ok_or(MdsError::Internal)?;
-            diff.variant(old, new, &self.disk, complete);
+            diff.variant(old, new, self);
         }
         if self.recorded.mds_version != current.mds_version {
             crate::output::ewriteln!(
@@ -173,16 +184,10 @@ impl Differences {
         );
     }
 
-    fn variant(
-        &mut self,
-        old: &Variant,
-        new: &Variant,
-        disk: &BTreeMap<String, Option<Sha256>>,
-        complete: bool,
-    ) {
+    fn variant(&mut self, old: &Variant, new: &Variant, check: &LockCheck) {
         for (key, current) in &new.outputs {
             let recorded = old.outputs.get(key);
-            let on_disk = disk.get(key);
+            let on_disk = check.disk.get(key);
             let disk_hash = on_disk.and_then(Option::as_ref);
             if on_disk == Some(&None) {
                 if let Some(recorded) = recorded {
@@ -211,15 +216,15 @@ impl Differences {
                 }
             }
         }
-        if complete {
-            for key in old
-                .outputs
-                .keys()
-                .filter(|key| !new.outputs.contains_key(*key))
-            {
+        for (key, record) in &old.outputs {
+            if !new.outputs.contains_key(key) && !check.failed_entries.contains(&record.entry) {
                 self.line("removed output", key, "recorded present, current absent");
             }
         }
+        self.variables(old, new);
+    }
+
+    fn variables(&mut self, old: &Variant, new: &Variant) {
         for (name, record) in &new.variables {
             match old.variables.get(name) {
                 Some(previous) if previous != record => {
@@ -273,8 +278,18 @@ impl Differences {
                 ),
             );
         }
-        for (path, digest) in &new.inputs {
-            match old.inputs.get(path) {
+        self.inputs(key, &old.inputs, &new.inputs);
+        self.remotes(key, &old.remote, &new.remote);
+    }
+
+    fn inputs(
+        &mut self,
+        key: &str,
+        old: &BTreeMap<String, Sha256>,
+        new: &BTreeMap<String, Sha256>,
+    ) {
+        for (path, digest) in new {
+            match old.get(path) {
                 Some(previous) if previous != digest => self.line(
                     "input",
                     format_args!("{key} / {path}"),
@@ -288,20 +303,19 @@ impl Differences {
                 _ => {}
             }
         }
-        for (path, digest) in old
-            .inputs
-            .iter()
-            .filter(|(path, _)| !new.inputs.contains_key(*path))
-        {
+        for (path, digest) in old.iter().filter(|(path, _)| !new.contains_key(*path)) {
             self.line(
                 "removed input",
                 format_args!("{key} / {path}"),
                 format_args!("recorded {digest}, current absent"),
             );
         }
-        for i in 0..old.remote.len().max(new.remote.len()) {
-            let recorded = old.remote.get(i);
-            let current = new.remote.get(i);
+    }
+
+    fn remotes(&mut self, key: &str, old: &[RemoteRecord], new: &[RemoteRecord]) {
+        for i in 0..old.len().max(new.len()) {
+            let recorded = old.get(i);
+            let current = new.get(i);
             if recorded != current {
                 self.line(
                     "remote",

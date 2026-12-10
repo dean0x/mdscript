@@ -3844,6 +3844,8 @@ See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`, `a_removed_outp
 
 The check lists differences on stderr by key: `output`, `output missing`, `input`, `remote`, and `variable`.
 The lines show hashes, counts or whether a record is present, as applicable. They identify added and removed records.
+If one source fails, the check still reports removed outputs of other sources.
+See `a_compile_failure_does_not_hide_an_unrelated_removed_output`.
 Variable lines name the variable or `vars_file` but show no values. An `unrecorded` value has no hash to compare.
 The list ends with one `help:` line (§7.10). See `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`,
 `live_remote_drift_is_reported_even_when_rendered_text_does_not_change`,

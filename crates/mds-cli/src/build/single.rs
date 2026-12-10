@@ -206,7 +206,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             for (key, target) in artifact.record(&mut manifest, &record, entry, variant)? {
                 lock.read_output(key, &target);
             }
-            lock.finish(&manifest.manifest, true)?
+            lock.finish(&manifest.manifest)?
                 .map_or(Ok(()), |error| Err(error.into()))
         }
         (None, Some(mut manifest), Some(record)) => {
