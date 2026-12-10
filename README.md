@@ -148,6 +148,7 @@ Build/Watch options:
 Build-only options:
   --manifest <PATH>           Write a build manifest to PATH, or read it with --locked.
   --locked                    Check the build against the manifest. See "Know what you ship".
+  --tokens                    Report an approximate token count for each output on stderr.
   --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
   --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
   --secret NAME=env:VAR@ORIGIN  A host secret for a header, sent to ORIGIN only (repeatable).
@@ -201,9 +202,13 @@ Exit codes:
       UTF-8), or invalid CLI argument (clap parse error)
   3   Resource limit exceeded (stdin over 10 MiB included; a directory run exits 3 when
       any of its files exceeds one)
+  4   `mds build --locked` found a difference from the manifest
+  5   An output of `mds build` is over `build.token_budget`
   101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
       while one file of a directory run or a watch session compiles fails that file alone:
       the run goes on, and `mds watch` keeps watching; both exit 101 when they end
+
+When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 4 > 5 > 0.
 ```
 
 A closed pipe never changes the exit code of `mds build`, `mds check`, `mds fmt`, `mds init` or
@@ -306,6 +311,23 @@ Add `*.mds text eol=lf` to `.gitattributes` for consistent Git checkouts. The
 file input hash distinguishes CRLF from LF. See
 `file_routes_record_exact_output_and_raw_entry_bytes` and the
 [manifest format and limits](spec.md#712-build-manifest).
+
+```bash
+mds build page.mds --tokens
+```
+
+`--tokens` prints an approximate count for each main output on stderr, even with `--quiet`.
+See `quiet_stdout_prints_only_the_output_and_reports_utf8_bytes_on_stderr` and
+`directory_reports_once_per_main_output_and_counts_serialized_messages` in
+[`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
+
+To set a budget for each main output, add `{"build":{"token_budget":2000}}` to `mds.json`.
+`mds watch` writes outputs over the budget and prints one warning after each such write.
+`--quiet` suppresses these warnings. Use `mds build` to enforce the budget.
+If an estimate exceeds the budget, `mds build` skips that output and its sidecar.
+It writes no manifest and exits 5 unless a higher-ranked error applies.
+See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`
+and the [budget rules](spec.md#78-mdsjson-project-config).
 
 ### Live preview with `mds watch`
 

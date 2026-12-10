@@ -83,6 +83,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -97,8 +98,8 @@ use mds::MdsError;
 use crate::build::{
     admit_output, auto_detect_mds_file, build_runtime_vars_logged, compile_inputs,
     compile_native_to_content, resolve_dir_as_created, resolve_output_path_for_kind, source_inputs,
-    write_output, CompileOutput, EntryPaths, OutputKind, ProjectConfig, RuntimeVarArgs,
-    RuntimeVars,
+    warn_over_budget, write_output, CompileOutput, EntryPaths, OutputKind, ProjectConfig,
+    RuntimeVarArgs, RuntimeVars,
 };
 use crate::output::{
     collect_mds_files, eprint_error, eprint_warning, is_partial, is_within_default_excluded_dir,
@@ -2493,11 +2494,19 @@ fn compile_and_write(
             quiet,
             true,
         ) {
-            OutputWrite::Written => CompileWriteOutcome::Written((
-                output_path,
-                graph_keys(&compiled.dependencies),
-                compiled.content,
-            )),
+            OutputWrite::Written => {
+                warn_over_budget(
+                    config.as_ref().and_then(|c| c.config.build.token_budget),
+                    output_path.as_ref(),
+                    &compiled.content,
+                    quiet,
+                );
+                CompileWriteOutcome::Written((
+                    output_path,
+                    graph_keys(&compiled.dependencies),
+                    compiled.content,
+                ))
+            }
             OutputWrite::Failed(failure) => CompileWriteOutcome::WriteFailed {
                 deps: graph_keys(&compiled.dependencies),
                 failure,
@@ -2530,6 +2539,7 @@ struct FileCompileCtx {
     reads: Vec<PathBuf>,
     static_set_vars: Vec<(String, String)>,
     static_set_string_vars: Vec<(String, String)>,
+    token_budget: Option<NonZeroU64>,
     quiet: bool,
 }
 
@@ -3037,6 +3047,12 @@ fn run_file_rebuild(
     match written {
         OutputWrite::Written => {
             warn_duplicates();
+            warn_over_budget(
+                ctx.token_budget,
+                output_path.as_ref(),
+                &compiled.content,
+                ctx.quiet,
+            );
             announce_recompiled(
                 shown_output(&output_path),
                 deps.len(),
@@ -3872,6 +3888,7 @@ mod file_startup {
             reads,
             static_set_vars,
             static_set_string_vars,
+            token_budget: config.as_ref().and_then(|c| c.config.build.token_budget),
             quiet,
         };
 
@@ -3980,6 +3997,8 @@ struct DirWatchState {
     /// The out-dir every output is written below, checked before each write; `None` when
     /// outputs go beside their sources.
     out_dir: Option<OutDirAnchor>,
+    /// The warning threshold for each output, from the config loaded at startup.
+    token_budget: Option<NonZeroU64>,
     /// The files every compile reads besides its source's own — the `--vars` file and the
     /// `mds.json` in force — which no output is written over (#425); each write adds the
     /// `mds.json` nearest its source ([`source_inputs`]).
@@ -4680,6 +4699,7 @@ fn compile_one_source(src: &Path, ctx: &mut BatchCtx<'_>, state: &mut DirWatchSt
         Ok(Rewritten::Written) => {}
     }
     ctx.vars.shown(quiet);
+    warn_over_budget(state.token_budget, Some(&out), &compiled.content, quiet);
     if let Some(anchor) = &mut state.out_dir {
         anchor.written();
     }
@@ -5373,7 +5393,7 @@ mod dir_startup {
 
     use crate::build::{
         build_runtime_vars, emit_duplicate_var_warnings, load_config, run_reads, source_inputs,
-        write_output, ProjectConfig, RuntimeVarArgs,
+        warn_over_budget, write_output, ProjectConfig, RuntimeVarArgs,
     };
     use crate::output::{
         collect_mds_files, eprint_warning, is_partial, notify_cause, output_path_for, safe_inline,
@@ -5682,6 +5702,7 @@ mod dir_startup {
             kept: HashMap::new(),
             // Recorded below, once the startup writes have made the out-dir.
             out_dir: None,
+            token_budget: config.as_ref().and_then(|c| c.config.build.token_budget),
             reads: run_reads(vars_path.as_deref(), config.as_ref()),
             external_dep_dirs: BTreeSet::new(),
             vars_file: vars_path.clone(),
@@ -5746,6 +5767,12 @@ mod dir_startup {
                         {
                             settle_startup_error(StartupInto::Dir(&mut state), Some(e), &key);
                         } else {
+                            warn_over_budget(
+                                state.token_budget,
+                                Some(&out),
+                                &compiled.content,
+                                quiet,
+                            );
                             state.wrote(&key, &out, compiled.content);
                         }
                     }
@@ -8426,6 +8453,7 @@ mod tests {
             outputs: HashMap::new(),
             kept: HashMap::new(),
             out_dir: None,
+            token_budget: None,
             reads: Vec::new(),
             external_dep_dirs: BTreeSet::new(),
             vars_file: None,
@@ -8469,6 +8497,7 @@ mod tests {
             outputs: HashMap::new(),
             kept: HashMap::new(),
             out_dir: None,
+            token_budget: None,
             reads: Vec::new(),
             external_dep_dirs: BTreeSet::new(),
             vars_file: None,
@@ -8535,6 +8564,7 @@ mod tests {
             outputs: HashMap::new(),
             kept: HashMap::new(),
             out_dir: None,
+            token_budget: None,
             reads: Vec::new(),
             external_dep_dirs: BTreeSet::new(),
             vars_file: None,
@@ -8707,6 +8737,7 @@ mod tests {
             outputs: HashMap::new(),
             kept: HashMap::new(),
             out_dir: None,
+            token_budget: None,
             reads: Vec::new(),
             external_dep_dirs: BTreeSet::new(),
             vars_file: None,
@@ -9162,6 +9193,7 @@ mod tests {
             outputs: HashMap::new(),
             kept: HashMap::new(),
             out_dir: None,
+            token_budget: None,
             reads: Vec::new(),
             external_dep_dirs: BTreeSet::new(),
             vars_file: None,
@@ -11272,6 +11304,7 @@ mod tests {
             reads: Vec::new(),
             static_set_vars: Vec::new(),
             static_set_string_vars: Vec::new(),
+            token_budget: None,
             quiet: true,
         };
         let mut watcher =
@@ -11323,6 +11356,7 @@ mod tests {
             reads: Vec::new(),
             static_set_vars: Vec::new(),
             static_set_string_vars: Vec::new(),
+            token_budget: None,
             quiet: true,
         }
     }

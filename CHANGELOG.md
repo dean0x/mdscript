@@ -19,6 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mds build --locked` checks a build and its outputs against the manifest without a file write.
   A difference gives exit 4. See `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`
   and `cached_lock_keeps_all_bytes_and_times` in [`cli_lock.rs`](crates/mds-cli/tests/cli_lock.rs).
+- `mds build --tokens` reports an approximate count for each main output on stderr.
+  See `quiet_stdout_prints_only_the_output_and_reports_utf8_bytes_on_stderr` and
+  `directory_reports_once_per_main_output_and_counts_serialized_messages` in
+  [`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
+- For file and directory builds, `mds build` checks the token estimate for each main output
+  against `build.token_budget`. `mds watch` writes outputs over the budget and prints one warning
+  after each such write, unless `--quiet` is set.
+  `mds build -` reads no project config, so it has no budget.
+  If an estimate exceeds the budget, the build skips that output and its sidecar.
+  The build writes no manifest. Other outputs in a directory build can succeed.
+  The breach gives exit 5 unless a higher-ranked error applies. A lock difference outranks it.
+  See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`,
+  `directory_budget_breach_leaves_other_outputs_but_no_manifest`, and
+  `locked_budget_breach_exits_five_unless_the_lock_differs` in
+  [`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
 
 ### Fixed
 

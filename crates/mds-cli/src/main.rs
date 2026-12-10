@@ -69,6 +69,9 @@ enum Commands {
         /// Requires --offline when used with --cache.
         #[arg(long, conflicts_with = "allow_methods")]
         locked: bool,
+        /// Report an approximate token count for each output on stderr.
+        #[arg(long)]
+        tokens: bool,
         /// JSON file with runtime variable overrides (a repeated key warns; the last value wins)
         #[arg(long)]
         vars: Option<PathBuf>,
@@ -630,6 +633,7 @@ fn run(cli: Cli) -> Result<()> {
             out_dir,
             manifest,
             locked,
+            tokens,
             vars,
             set_vars,
             set_string_vars,
@@ -654,6 +658,7 @@ fn run(cli: Cli) -> Result<()> {
             out_dir,
             manifest,
             locked,
+            tokens,
             vars,
             set_vars,
             set_string_vars,

@@ -1,6 +1,7 @@
 //! Project configuration and compile input paths.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crate::write::Inputs;
@@ -139,6 +140,23 @@ pub(crate) struct BuildConfig {
     pub(crate) embed_sources: bool,
     #[serde(default)]
     pub(crate) manifest: Option<ManifestConfig>,
+    /// Maximum token estimate for each output, if set.
+    #[serde(default, deserialize_with = "deserialize_token_budget")]
+    pub(crate) token_budget: Option<NonZeroU64>,
+}
+
+const TOKEN_BUDGET_ERROR: &str =
+    "build.token_budget must be an integer from 1 to 18446744073709551615";
+
+fn deserialize_token_budget<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<NonZeroU64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    NonZeroU64::deserialize(deserializer)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom(TOKEN_BUDGET_ERROR))
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,6 +324,10 @@ pub(crate) fn load_config(start: &Path) -> Result<Option<ProjectConfig>> {
         )
     })?;
     let config: MdsConfig = serde_json::from_str(raw).map_err(|e| {
+        // Serde adds a position to the fixed field error. Keep other config errors unchanged.
+        if e.is_data() && e.to_string().starts_with(TOKEN_BUDGET_ERROR) {
+            return mds::MdsError::invalid_options(TOKEN_BUDGET_ERROR).into();
+        }
         miette::miette!(
             "invalid mds.json at {shown}: {}",
             crate::output::safe_inline(&e)
@@ -399,6 +421,56 @@ fn nearest_config(source: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_budget_config(raw: &str) -> Result<Option<ProjectConfig>> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mds.json"), raw).unwrap();
+        load_config(dir.path())
+    }
+
+    #[test]
+    fn token_budget_config_refuses_invalid_values_with_exit_2() {
+        for value in [
+            "0",
+            "-1",
+            "1.0",
+            r#""not-a-budget""#,
+            "18446744073709551616",
+            "null",
+            &"9".repeat(310),
+        ] {
+            let raw = format!(r#"{{"build":{{"token_budget":{value}}}}}"#);
+            let err = load_budget_config(&raw)
+                .err()
+                .unwrap_or_else(|| panic!("invalid token budget {value} must fail"));
+            assert_eq!(super::super::exit_code(&err), 2, "{value}");
+            assert_eq!(
+                err.to_string(),
+                "invalid options: build.token_budget must be an integer from 1 to 18446744073709551615",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_budget_config_accepts_positive_integers_and_old_configs() {
+        for (raw, expected) in [
+            (r#"{}"#, None),
+            (r#"{"build":{"source_map":true,"unknown":true}}"#, None),
+            (r#"{"build":{"token_budget":1}}"#, Some(1)),
+            (
+                r#"{"build":{"token_budget":18446744073709551615}}"#,
+                Some(u64::MAX),
+            ),
+        ] {
+            let config = load_budget_config(raw).unwrap().unwrap();
+            assert_eq!(
+                config.config.build.token_budget.map(NonZeroU64::get),
+                expected,
+                "{raw}"
+            );
+        }
+    }
 
     fn load_manifest_config(value: serde_json::Value) -> Result<Option<ProjectConfig>> {
         let dir = tempfile::tempdir().unwrap();

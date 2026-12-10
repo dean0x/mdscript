@@ -15,13 +15,14 @@ use super::net::{NetFlags, NetRun};
 use super::out_paths::{resolve_output_path_for_kind, warn_output_extension_mismatch, OutputKind};
 use super::record::{variables, CompileCapture, CompileRecord};
 use super::source_map::{
-    apply_source_map_file_label, check_stdout_sidecar, compute_source_map_base,
-    embed_map_in_content, file_name_of, map_path_for, verify_then_delete_map, write_sidecar_map,
+    check_stdout_sidecar, compute_source_map_base, file_name_of, map_path_for,
+    verify_then_delete_map, write_sidecar_map,
 };
 use super::stdio::write_output;
+use super::tokens::TokenCheck;
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
-use super::{build_runtime_vars, compile_to_content, emit_duplicate_var_warnings};
-use crate::output::{StdoutOutcome, WriteTarget};
+use super::{build_runtime_vars, compile_to_content, emit_duplicate_var_warnings, exit_code};
+use crate::output::{eprint_error, higher_ranked_exit_code, StdoutOutcome, WriteTarget};
 use crate::write::Inputs;
 
 pub(super) struct BuildRun {
@@ -29,6 +30,7 @@ pub(super) struct BuildRun {
     pub(super) out_dir: Option<PathBuf>,
     pub(super) manifest: Option<PathBuf>,
     pub(super) locked: bool,
+    pub(super) tokens: bool,
     pub(super) quiet: bool,
     pub(super) flag_source_map: bool,
     pub(super) no_source_map: bool,
@@ -140,11 +142,23 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             }
             _ => None,
         };
-        Ok((compiled?, record))
+        let compiled = compiled?;
+        let output = resolve(compiled.kind)?;
+        let checked = TokenCheck::for_build(run.tokens, config.as_ref()).check_main_output(
+            compiled,
+            output.as_ref(),
+            stdin,
+            flags.use_source_map && run.inline,
+        );
+        Ok((checked, output, record))
     })();
-    NetRun::finish_cache_compile(net.as_ref(), Ok(&compiled));
+    NetRun::finish_cache_compile(net.as_ref(), Ok(&compiled), |(checked, _, _)| {
+        &checked.budget
+    });
     NetRun::print_cache_notes(net.as_ref(), run.quiet);
-    let (compiled, record) = compiled?;
+    let (checked, output, record) = compiled?;
+    let compiled = checked.compiled;
+    let budget = checked.budget;
     let cache_reads = NetRun::take_cache_reads(net.as_ref())?;
     let mut inputs = compile_inputs(entry, &compiled.dependencies, &reads);
     if let (Some(manifest), Some(record)) = (&manifest, &record) {
@@ -158,7 +172,6 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             .with_files(run.net.tls_roots.clone());
     }
     let inputs = inputs.with_files(cache_reads);
-    let output = resolve(compiled.kind)?;
     let written_path = output.as_ref().map(|t| t.path.as_path());
     if let Some(entry) = entry {
         admit_output(
@@ -171,15 +184,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     } else {
         warn_output_extension_mismatch(&run.output, compiled.kind, run.quiet);
     }
-    let mut source_map = compiled.source_map;
-    if let Some(sm) = source_map.as_mut() {
-        apply_source_map_file_label(sm, written_path, stdin);
-    }
-    let content = if flags.use_source_map && run.inline {
-        embed_map_in_content(compiled.content, source_map.as_ref())
-    } else {
-        compiled.content
-    };
+    let source_map = compiled.source_map;
     let sidecar = if flags.use_source_map && !run.inline {
         if output.is_some() {
             source_map.as_ref().map(mds::SourceMap::to_json)
@@ -197,7 +202,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     };
     let artifact = Artifacts {
         output,
-        content,
+        content: compiled.content,
         sidecar,
         remove_stale_map: !stdin && (!flags.use_source_map || run.inline),
     };
@@ -206,14 +211,29 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             for (key, target) in artifact.record(&mut manifest, &record, entry, variant)? {
                 lock.read_output(key, &target);
             }
-            lock.finish(&manifest.manifest)?
-                .map_or(Ok(()), |error| Err(error.into()))
+            let Some(mismatch) = lock.finish(&manifest.manifest)? else {
+                return budget;
+            };
+            let mismatch = miette::Report::new(mismatch);
+            if let Err(breach) = budget {
+                let mismatch_code = exit_code(&mismatch);
+                let breach_code = exit_code(&breach);
+                if higher_ranked_exit_code(mismatch_code, breach_code) == breach_code {
+                    return Err(breach);
+                }
+                eprint_error(breach);
+            }
+            Err(mismatch)
         }
         (None, Some(mut manifest), Some(record)) => {
             let targets = artifact.record(&mut manifest, &record, entry, variant)?;
+            budget?;
             artifact.write_recorded(manifest, &inputs, targets, run.quiet)
         }
-        (None, None, None) => artifact.write(&inputs, run.quiet),
+        (None, None, None) => {
+            budget?;
+            artifact.write(&inputs, run.quiet)
+        }
         _ => Err(mds::MdsError::Internal.into()),
     }
 }

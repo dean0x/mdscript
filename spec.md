@@ -1529,9 +1529,12 @@ no connection. The error is `mds::io`, exit 2:
 and use them in later compiles of the same run.
 
 **Stores.** At a successful compiler step (`Done`), the driver gives eligible responses
-to the CLI. The CLI holds them in memory until the compile call returns. It writes
-them only if that call succeeds. If the call returns an error or panics, the CLI discards
-them. A hit does not cause a write. The response must be a `2xx` answer for a request
+to the CLI. The CLI holds them in memory until the compile succeeds and the output meets its token budget (§7.8).
+If the compile fails or panics, or the output exceeds its budget, the CLI discards those entries.
+See `a_budget_breach_discards_only_the_failed_outputs_cache_entries` in `crates/mds-cli/tests/cli_tokens.rs`.
+If a single-file build cannot resolve the output route before the cache decision,
+it discards that file's held responses. A later output admission refusal does not undo a store.
+A hit does not cause a write. The response must be a `2xx` answer for a request
 with an active cache rule. The driver omits responses if any `Cache-Control` header has a
 `no-store` directive, in any letter case or among other directives. It also omits a
 response if its body or a retained header contains the exact value of a host secret.
@@ -2733,6 +2736,7 @@ and I/O failures are described below the table.
 | `mds::internal` | A lexer step that does not advance or a failed memory-counter check at the end of a compile (§5 "Compile memory budget"), or an evaluator read of a pending data entry, which the check calls never do (§4.12). Each gives `internal compiler error` with no help and no span. Also: a panic caught at a binding boundary, or a result that could not be serialised; the raw payload is attached as `detail` only under the off-by-default `debug-panics` feature (`SECURITY.md`). On the CLI, also the error `mds lint --format json` records for an input whose analysis panicked, with the fixed message `internal compiler error` and nothing of the panic (§5 "Panics on the CLI") | lexer (the progress check); resolver (the counter check); napi, WASM, Python; `mds lint` | 101 / 101 | all |
 | `mds::invalid_options` | Malformed or type-incorrect options: unknown keys, wrong types, `basePath` on file methods or on the WASM backend, source-map options on `check`, an empty `basePath`, a WASM `moduleAliases` entry that is not a normalized module key or names no module (`options.moduleAliases["<alias>"]: <reason>`). In the core, a step compile whose fetch state holds a response that the compile did not request (`invalid options: the fetch state holds a response that this compile did not request`), and a second response for one request ID in a fetch state (`invalid options: the fetch state already holds a response for this request`), fixed text with no source span (§4.12 "Step compiles"). In the bindings, a `network` option or a fetch state that the JSON forms refuse, and a bad `requests` or `deadlineMs` argument of the napi `send`; the message names the field, never a value or the run key (§4.12 "JSON forms of the step API", "Binding hosts"). In `mds build`, a network flag or a `network` key of `mds.json` that the policy refuses: an allow item, a `--secret` value, a `--tls-root` file that is not a PEM list of valid roots, or a `network` section that is wider than the flags (§7.2, §7.8). The message names the flag or the field, never a secret value | napi, WASM, Python, `@mdscript/mds`; resolver (step compile); CLI (`mds build`) | 2 / n/a | napi, WASM, Python, `@mdscript/mds`, Rust, CLI |
 | `mds::lock_mismatch` | The build or its outputs differ from the manifest (§7.12). See `lock_mismatch_has_a_diagnostic_code_and_exits_with_4`. | `mds build --locked` | 4 / n/a | CLI |
+| `mds::token_budget` | The output estimate exceeds `build.token_budget` (§7.8): `<output>: token estimate of <estimate> exceeds the budget of <budget>`. See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`. | `mds build` | 5 / n/a | CLI |
 | `mds::filename_collision` | `options.modules` already contains the entry `filename` | WASM (surfaced through `@mdscript/mds`) | n/a | WASM, `@mdscript/mds` |
 | `mds::invalid_backend_result` | The selected backend returned a result of an unexpected shape | `@mdscript/mds` | n/a | `@mdscript/mds` |
 
@@ -2926,7 +2930,7 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 - Output extension per file is intrinsic (`.md` or `.json`).
 - With `--out-dir <out>`, mirrors the source subtree under `<out>/`; without it, writes next to source. A source that is not under the build root (not reachable for a walked tree; defence in depth) is written flat as `<out>/<stem>.<ext>` with a warning naming both paths; the warning is not suppressed by `--quiet`.
 - `-o` is rejected for a directory input.
-- Continue-on-error: all compilable files are attempted; a summary (`N built, N failed`) is printed when any file fails or when `--quiet` is not passed. The run exits 1 when any file failed, 2 when a failure among them is in the exit-2 class of §7.9 — the I/O and file-system errors (`mds::io`, `mds::file_not_found`, `mds::not_mds`) — whether it is the file's own, such as a source that cannot be read, a path carrying a forbidden character or an `@import` of a file that does not exist, or its output's: an output or `.map` sidecar that could not be written, or an output directory that could not be created, and 3 when a file failed with a resource limit (`mds::resource_limit`), as that file alone exits 3, whatever else failed. Each is reported and counted as failed (§5 "Streams and I/O failures", #157). A file that fails with a template error is counted as failed and leaves the exit at 1. `mds check <dir>` and `mds fmt <dir>` follow the same rule, as does `mds lint <dir>` (§7.5). Under `--quiet`, the summary is suppressed on a fully-successful run and emitted when any file fails, so the non-zero exit is never unexplained.
+- Continue-on-error: `mds` tries all compilable files. It reports each failed file and counts it in the summary (`N built, N failed`). If all files succeed, `--quiet` suppresses the summary. A template error gives exit 1. An I/O or file-system error gives exit 2, from a source read or an output write, for example. A resource limit gives exit 3. A token budget breach gives exit 5. The highest rank wins (§7.9). See `directory_budget_breach_leaves_other_outputs_but_no_manifest` and `directory_template_error_outranks_a_budget_breach` in `crates/mds-cli/tests/cli_tokens.rs`. Directory runs of `mds check` and `mds fmt` use the same failure classes, except for the token budget. For `mds lint`, see §7.5.
 - A file whose path below the directory argument carries a forbidden path character (§4.6) — in its own name or in a subdirectory of the walk — is still collected, and fails on its own (`mds::io`, the name shown escaped) while its siblings are processed; `mds check`, `mds fmt`, `mds lint` and `mds watch` in directory mode do the same. `mds build`, `mds check`, `mds fmt` and `mds lint` then exit 2, and `mds watch` keeps running.
 - When the directory contains no `.mds` files at all, exits 1 with `no .mds files found in <dir>; nothing was built` on stderr — emitted even under `--quiet`, like the all-excluded diagnostic — so an empty tree cannot pass a CI gate silently. (Changed in v0.4.3; previously exited 0.) `mds watch <dir>` is unaffected: it starts on an empty tree and compiles files created later.
 - When the directory contains `.mds` files but every one of them is a `_`-prefixed partial, exits 1 with `<n> .mds file(s) found in <dir> but all are _-prefixed partials; nothing was built` on stderr — emitted even under `--quiet`, the same bypass as the two diagnostics above. (Changed in v0.4.3; previously `0 built, 0 failed`, exit 0.) `mds fmt <dir>` and `mds lint <dir>` are unaffected: they format and lint partials, so a partials-only tree is real work for them. `mds watch <dir>` is unaffected: it still starts.
@@ -2941,6 +2945,7 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 | `--out-dir <DIR>` | Output directory. Mirrors subtree (dir mode) or writes `<stem>.<ext>` inside it (file mode). Created if absent, when the output is written — never for an output refused as the entry file itself (#425). A path carrying a forbidden path character (§4.6) is refused before any input is read (`mds::io`, exit 2), as is a path that is not valid UTF-8 (`--out-dir is not valid UTF-8: "<value>"`, #390) and a relative path when the working directory cannot be determined (`cannot determine current directory: <reason>`, #390) — never resolved against `.` instead. |
 | `--manifest <PATH>` | Set the manifest path instead of `build.manifest.path` (§7.12). Write the manifest, or read it with `--locked`. Use a file path, not `-`. For stdin or `-o -`, use the flag to select a manifest. See `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached`, `refuses_dash_and_a_config_only_path_for_stdout`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, and `locked_reads_the_configured_manifest_unless_the_flag_sets_the_path`. |
 | `--locked` | Check the build and its outputs against the manifest (§7.12). Do not write build output, sidecars, the manifest or cache files. Do not use `--allow-methods`. If you use `--cache`, also use `--offline`. See `cached_lock_keeps_all_bytes_and_times`, `locked_stdout_compares_the_rebuild_without_writing_stdout`, and `lock_refuses_effect_methods_and_cache_without_offline`. |
+| `--tokens` | Report an approximate token count for each output on stderr. See **Token estimates** below. |
 | `--vars <FILE>` | JSON file with runtime variable overrides. A key repeated at any depth warns with its dotted/bracketed path (e.g. `x.a`, `x[2].a`); the last value wins. |
 | `--set KEY=VALUE` | Set a single variable. Repeatable. Values are coerced to boolean, number, null, or array when possible. Repeating a key emits a warning; the last value wins. |
 | `--set-string KEY=VALUE` | Set a single variable as a **string**, bypassing type coercion. Repeatable. Use when the value must remain a string (e.g. a numeric-looking ID). Repeating a key emits a warning; the last value wins. |
@@ -2966,6 +2971,19 @@ See `build_help_lists_the_cache_flags_and_an_example` and
 `cache_flags_require_their_grants_and_offline_conflicts_with_refresh` in
 `crates/mds-cli/tests/cli_net.rs`, and `tooling_refuses_each_cache_flag_after_a_valid_build`
 in `crates/mds-cli/tests/cli_cache.rs`.
+
+**Token estimates** (`--tokens`). For each compiled main output, `mds build` writes
+`Tokens: <output> ~N (approximate: UTF-8 bytes / 4)` to stderr, even with `--quiet`.
+For output to stdout, the report uses the label `stdout`. It adds nothing to stdout.
+The estimate divides the final main output's UTF-8 byte count by four and rounds up.
+This includes the serialized messages JSON or an inline source map, but not a separate `.map` sidecar.
+The estimate is not a model token count. For the budget, see §7.8.
+
+See `quiet_stdout_prints_only_the_output_and_reports_utf8_bytes_on_stderr`,
+`directory_reports_once_per_main_output_and_counts_serialized_messages`,
+`inline_map_counts_as_part_of_the_main_output`, and
+`budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`
+in `crates/mds-cli/tests/cli_tokens.rs`.
 
 **Network access** (`--allow-net`):
 
@@ -3538,6 +3556,7 @@ Place `mds.json` in the repository root or any ancestor directory of the input f
 | `build.source_map` | bool | Enable source-map generation for all builds (equivalent to `--source-map`). Ignored for messages-mode templates. Default: `false`. |
 | `build.embed_sources` | bool | Embed source file contents in `sourcesContent[]` (equivalent to `--embed-sources`). Has no effect when `build.source_map` is `false`. Default: `false`. |
 | `build.manifest` | object | Write a manifest for `mds build` (§7.12). Set `path` to a relative file path below `mds.json`. Do not use `..` or forbidden path characters. A stdin build does not read `mds.json`, so it ignores `build.manifest.path`. Use `--manifest <PATH>` for stdin. See `stdin_without_a_manifest_flag_stays_plain`. Optional `record_values` lists up to 256 variable names. Each name has a limit of 128 bytes. The object rejects unknown fields. See `config_route_records_each_file_read_and_the_config`, `manifest_config_rejects_unknown_fields_and_invalid_types`, `manifest_config_caps_the_count_and_byte_length_of_names`, and `refuses_forbidden_and_non_relative_config_paths_before_write`. |
+| `build.token_budget` | integer | Maximum token estimate for each main output of a file or directory build (§7.2). `mds watch` writes outputs over the budget and warns after each such write, unless `--quiet` is set. Use an integer from 1 to 18446744073709551615. If this key is absent, there is no budget. If `mds build`, `mds watch`, `mds lint`, or `mds fmt <dir>` loads an invalid value, it exits 2. See `token_budget_config_accepts_positive_integers_and_old_configs` and `token_budget_config_refuses_invalid_values_with_exit_2`. |
 | `lint.rules` | object | Per-rule severity overrides for `mds lint`. Keys are rule names; values are `"off"`, `"info"`, `"warn"`, or `"error"`. Any other value fails config loading (exit 1; under `mds lint` an `mds::io` error, exit 2, §5), naming the rule and the value as the bindings name a `rules` value — `lint.rules["<name>"]: unknown severity "<value>"; expected "off", "info", "warn", or "error"`, or `lint.rules["<name>"] must be a severity string, got <type>` for a value that is not a string — each WIRE-escaped (§7.5). An unknown rule name emits a warning naming it and listing the rules this build recognises, the config still loads, and lint continues — the unknown rule is not enforced (forward compat: a config naming a rule added in a newer release warns instead of failing on an older binary). Under `mds lint`, the warning goes to stderr, names `mds.json` as the run reached it (`warning: in ./mds.json: …`, `sub/../mds.json`, as a config error names it) and is suppressed by `--quiet`; `mds build`, `mds watch` and directory-mode `mds fmt` also read this file but do not emit the unknown-rule warning, and `mds check` does not read it. On the `lint` API surfaces it is returned in `lint_warnings`. |
 | `fmt.sort_frontmatter_keys` | bool | **Reserved — accepted, currently inert.** The key is parsed and type-checked (a non-boolean value is a hard config-load error, like any other field) so that `{"fmt": {"sort_frontmatter_keys": true}}` is valid today, but it drives no formatting behaviour in this version: `mds fmt` does not sort frontmatter keys and there is no matching CLI flag. Frontmatter key sorting is deferred to a future version; when it ships, this key will control it without a breaking `mds.json` schema change. Default: `true`. Pinned by `fmt_config_valid_section_loads_cleanly` and `fmt_config_malformed_bool_field_fails_loading` in `crates/mds-cli/src/build/config.rs`. |
 | `network.allow` | array of strings | A narrower allow list for `mds build --allow-net` (§7.2). Each item has the grammar of `--allow-net` and is parsed when the config loads; a refused item fails config loading (exit 1, `network.allow[<index>]: <reason>`). Each item must permit no request that the `--allow-net` list refuses; else `mds build` fails with `mds::invalid_options`, exit 2, before the compile starts (`./mds.json network.allow[<index>]: the item permits a request that the --allow-net list refuses`). Default: the `--allow-net` list. |
@@ -3549,6 +3568,33 @@ section has no key for the method grant, its separate grant or the strict origin
 the flags set them (§7.2). `mds watch`,
 `mds check`, `mds lint` and `mds fmt` send nothing, so the section has no effect on them.
 
+**Token budget.** `mds build` checks each main output's estimate before it writes that output.
+It checks the budget even without `--tokens`. An estimate equal to the budget passes.
+See `directory_budget_breach_leaves_other_outputs_but_no_manifest` in `crates/mds-cli/tests/cli_tokens.rs`.
+On a breach, the build writes neither the affected output nor its `.map` sidecar.
+The build leaves any prior manifest unchanged. A directory build continues with the other files.
+See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest` and
+`a_breach_preserves_the_configured_manifest_and_recorded_files` in `crates/mds-cli/tests/cli_tokens.rs`.
+
+Stdin has no project config, so `mds build -` can report an estimate but has no budget.
+See `stdin_reports_tokens_without_a_project_budget`.
+
+If no higher-ranked error applies, a breach gives exit 5 (§7.9).
+With `--locked`, the build still compares against the manifest. If it finds a difference, exit 4 outranks exit 5.
+See `locked_budget_breach_exits_five_unless_the_lock_differs`.
+
+`mds watch` uses the same estimate on the bytes it writes, in file and directory mode.
+After each write over the budget, it prints one line on stderr:
+`warning: <output>: token estimate of <estimate> exceeds the budget of <budget>`.
+`--quiet` suppresses the warning. A breach does not change the exit code.
+See `watch_file_mode_warns_once_per_output_over_budget`,
+`watch_directory_mode_warns_once_per_output_over_budget`, and
+`watch_quiet_suppresses_budget_warnings_in_both_modes` in `crates/mds-cli/tests/cli_watch.rs`.
+
+An unknown key in `build` gives no message. If you misspell `token_budget`, there is no budget.
+See `token_budget_config_accepts_positive_integers_and_old_configs` in `crates/mds-cli/src/build/config.rs`
+for the config check that accepts an unknown `build` key without a budget.
+
 Maximum config file size: 1 MiB (1,048,576 bytes).
 
 ### 7.9 Exit Codes
@@ -3558,18 +3604,20 @@ Maximum config file size: 1 MiB (1,048,576 bytes).
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | Template error (syntax, undefined variable, arity mismatch, recursion, etc.); in directory mode, also "nothing to process" (no `.mds` files, all under default-excluded directories, or — `build`/`check` only — nothing but `_`-prefixed partials), and a run in which files failed but none with an error of the `2` or `3` row below — template errors, say (§7.2 continue-on-error) |
+| `1` | Template error (syntax, undefined variable, arity mismatch, recursion, etc.); in directory mode, also "nothing to process" (no `.mds` files, all under default-excluded directories, or — `build`/`check` only — nothing but `_`-prefixed partials). See §7.2 for directory failures. |
 | `2` | I/O or file-system error (file not found, not an MDS file, I/O failure, a path that is not valid UTF-8, a path carrying a forbidden path character — §4.6); also an output location (`-o`, `--out-dir`, `build.output_dir`) or `mds init` filename carrying one, a `-o`/`--out-dir` value that is not valid UTF-8, a relative `-o`/`--out-dir` when the working directory cannot be determined, and a working directory that auto-detection cannot list (§7.2, §7.7, #390), a `build.output_dir` that is absolute or contains `..`, a directory argument that is a symlink or the filesystem root (§7.2), an output that is the entry file itself, and one that would replace an MDS module or a file the run reads (§7.2). The CLI's I/O failures listed in §5 "Streams and I/O failures" are `mds::io`, exit 2: an output, `.map` sidecar or starter file that cannot be written (a symlink at the destination included), an output directory that cannot be created, a stale sidecar, or a stale `.json` output shown to be mds's, that cannot be removed or whose removal is refused (§7.2), a stale sidecar or `.json` output that cannot be read, a stdout write that fails other than by a closed pipe, and stdin that cannot be read or is not valid UTF-8 (#157). In directory mode a failure of this row — one of these, or a file's own, such as a source that cannot be read — makes the run exit 2 while the other files are still processed (§7.2 continue-on-error). (Changed in v0.5.0: these exited 1, a directory run whose failed files included one of this row's errors exited 1, and a stale sibling or sidecar that could not be removed, or a stale sidecar that could not be read, only warned.) |
 | `3` | Resource limit exceeded (output too large, too many iterations, message count exceeds `MAX_MESSAGE_COUNT` (10,000), cumulative message content exceeds 50 MB, frontmatter over 1 MiB, over 200,000 YAML nodes, deeper than 1024 flow-nesting levels or past its byte allowance, compile memory over its budget, or stdin over 10 MiB — changed in v0.5.0; previously exit 1). In directory mode a run in which any file fails with one of these exits 3, whatever else failed, as `mds lint <dir>` does (§7.2 continue-on-error; changed in v0.5.0, previously exit 1) |
 | `4` | A difference in `mds build --locked` (`mds::lock_mismatch`, §7.12). See `lock_mismatch_has_a_diagnostic_code_and_exits_with_4`. |
+| `5` | A token budget breach in `mds build` (`mds::token_budget`, §7.8). See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`. |
 | `101` | Internal compiler error: a panic (§5 "Panics on the CLI", #389), or a failed memory-counter check under `mds build` or `mds check` (`mds::internal`, §5 "Compile memory budget") — wins over every other code |
 
 The empty-directory rule for exit 1 does not apply to `mds build --locked`.
 It checks for removed outputs instead (§7.12, `a_removed_output_key_is_not_opened`).
 
 If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 4 > 5 > 0`.
-See `each_pair_of_exit_codes_gives_the_higher_rank` in `crates/mds-cli/src/output.rs`
-and `a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-cli/tests/cli_lock.rs`.
+See `each_pair_of_exit_codes_gives_the_higher_rank` in `crates/mds-cli/src/output.rs`,
+`a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-cli/tests/cli_lock.rs`,
+and `directory_template_error_outranks_a_budget_breach` in `crates/mds-cli/tests/cli_tokens.rs`.
 
 | Rank (7 is highest) | Code |
 |---|---|
@@ -3578,7 +3626,7 @@ and `a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-
 | 5 | `2` |
 | 4 | `1` |
 | 3 | `4` |
-| 2 | `5` (reserved) |
+| 2 | `5` |
 | 1 | `0` |
 
 For data sources, `mds::data` is a content error (exit 1).
@@ -3856,9 +3904,10 @@ The list ends with one `help:` line (§7.10). See `directory_lock_lists_each_kin
 `live_remote_drift_is_reported_even_when_rendered_text_does_not_change`,
 `variable_drift_names_the_variable_without_either_value`, and `hidden_vars_have_no_value_or_hash_unless_named_in_config`.
 
-A match exits 0. A change only to `mds_version` gives a warning and also exits 0.
+A match exits 0 unless an error applies. A change only to `mds_version` gives a warning and counts as a match.
 A missing output counts as a difference. A difference gives `mds::lock_mismatch` (exit 4).
 An unreadable disk output or one over 50 MiB gives exit 2 (§7.9).
+For a token budget breach during a lock check, see §7.8 and `locked_budget_breach_exits_five_unless_the_lock_differs`.
 See `cached_lock_keeps_all_bytes_and_times`, `version_only_drift_warns_and_succeeds`,
 `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`,
 `reads_the_exact_output_cap_but_refuses_one_extra_byte`, and `a_directory_output_read_failure_outranks_a_lock_difference`.

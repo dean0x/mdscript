@@ -477,11 +477,12 @@ pub(crate) enum ExitPolicy {
 const IO_FAILURE_EXIT: i32 = 2;
 const RESOURCE_LIMIT_EXIT: i32 = 3;
 pub(crate) const LOCK_MISMATCH_EXIT: i32 = 4;
+pub(crate) const TOKEN_BUDGET_EXIT: i32 = 5;
 
 /// Exit codes in order from lowest to highest rank. Failures outrank findings.
 const EXIT_CODES_BY_RANK: [i32; 7] = [
     0,
-    5, // Reserved for a token budget breach.
+    TOKEN_BUDGET_EXIT,
     LOCK_MISMATCH_EXIT,
     1,
     IO_FAILURE_EXIT,
@@ -496,7 +497,8 @@ fn rank(code: i32) -> usize {
         .unwrap_or_default()
 }
 
-fn higher_ranked_exit_code(verdict: i32, candidate: i32) -> i32 {
+#[must_use]
+pub(crate) fn higher_ranked_exit_code(verdict: i32, candidate: i32) -> i32 {
     if rank(candidate) > rank(verdict) {
         candidate
     } else {

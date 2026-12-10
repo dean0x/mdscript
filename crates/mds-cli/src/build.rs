@@ -16,10 +16,12 @@ pub(crate) mod record;
 mod single;
 mod source_map;
 mod stdio;
+mod tokens;
 mod vars;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +41,7 @@ pub(crate) use out_paths::{
 #[cfg(test)]
 pub(crate) use source_map::map_path_for;
 pub(crate) use stdio::{read_stdin, write_output};
+pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
     build_runtime_vars, build_runtime_vars_logged, emit_duplicate_var_warnings,
     emit_duplicate_vars_file_warnings, parse_key_value, vars_file_error, RuntimeVarArgs,
@@ -63,6 +66,32 @@ impl miette::Diagnostic for LockMismatch {
     }
 }
 
+/// The compiled output exceeds its token budget.
+#[derive(Debug)]
+struct TokenBudget {
+    label: String,
+    estimate: u64,
+    budget: NonZeroU64,
+}
+
+impl std::fmt::Display for TokenBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: token estimate of {} exceeds the budget of {}",
+            self.label, self.estimate, self.budget
+        )
+    }
+}
+
+impl std::error::Error for TokenBudget {}
+
+impl miette::Diagnostic for TokenBudget {
+    fn code(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new("mds::token_budget"))
+    }
+}
+
 /// Map an error to a categorized exit code.
 ///
 /// Exit codes:
@@ -71,12 +100,16 @@ impl miette::Diagnostic for LockMismatch {
 /// - 2: I/O error, file-system error, denied network access or a network failure
 /// - 3: resource limit exceeded (output too large, too many iterations)
 /// - 4: lock mismatch
+/// - 5: token budget breach
 /// - 101: internal compiler error
 ///
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     if err.downcast_ref::<LockMismatch>().is_some() {
         return crate::output::LOCK_MISMATCH_EXIT;
+    }
+    if err.downcast_ref::<TokenBudget>().is_some() {
+        return crate::output::TOKEN_BUDGET_EXIT;
     }
 
     // AD-211-5: `StdinRelabeledError` is a render-only wrapper around an `MdsError`.
@@ -318,6 +351,7 @@ pub(crate) struct BuildArgs {
     pub(crate) out_dir: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
     pub(crate) locked: bool,
+    pub(crate) tokens: bool,
     pub(crate) vars: Option<PathBuf>,
     pub(crate) set_vars: Vec<(String, String)>,
     pub(crate) set_string_vars: Vec<(String, String)>,
@@ -342,6 +376,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         out_dir,
         manifest,
         locked,
+        tokens,
         vars,
         set_vars,
         set_string_vars,
@@ -376,6 +411,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         out_dir,
         manifest,
         locked,
+        tokens,
         quiet,
         flag_source_map,
         no_source_map,
@@ -412,16 +448,14 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
 /// implies N useful artifacts (PF-034-adjacent).
 /// AD-216-1: mirror the gate used by `mds check` (main.rs) and `mds fmt` (fmt.rs):
 /// suppress the summary under --quiet when every file succeeded, so a quiet CI job
-/// produces no output on a clean run.  AD-216-2: exit codes are untouched — a
-/// --quiet build with failures still exits non-zero with the summary explaining why
-/// (1, or 2 once an I/O failure was recorded, or 3 once a resource limit was — the exit
-/// funnel applies it, #157).
+/// produces no summary on a clean run. A `--quiet` build with failed files still
+/// prints the summary. The highest-ranked finding or failure sets the exit code.
 /// R5: the empty clause appears ONLY when empty_count > 0 — the historical
 /// `{ok} built, {fail} failed` form is byte-identical otherwise (no golden
 /// churn).  The suppression gate itself is unchanged (AD-216-1): empty
 /// outputs are informational, not failures, so they do not force the summary
 /// through --quiet.
-/// Return the failed file count so the caller can report cache notes before exit.
+/// Return the verdict so the caller can report cache notes before exit.
 fn run_build_directory(
     dir: &Path,
     setup: &directory::DirectoryWalk,
@@ -429,13 +463,16 @@ fn run_build_directory(
     mut writer: directory::DirectoryWriter,
     embed_sources: bool,
     net: Option<&NetRun>,
-) -> Result<usize> {
-    use crate::output::{is_partial, output_base_no_ext};
+) -> Result<i32> {
+    use crate::output::{
+        higher_ranked_exit_code, is_partial, output_base_no_ext, LOCK_MISMATCH_EXIT,
+    };
     use directory::{write_file, WriteOutcome};
 
     let quiet = writer.quiet;
     let mut ok_count: usize = 0;
     let mut fail_count: usize = 0;
+    let mut verdict = 0;
     let mut stale_error = false;
 
     for file in &setup.walk.files {
@@ -487,15 +524,16 @@ fn run_build_directory(
                     manifest.finish_compile(capture, bound)
                 })
                 .transpose()?;
-            Ok((compiled?, record))
+            let (checked, target) = writer.prepare_file(compiled?, file, dir, &setup.output_base);
+            Ok((checked, target, record))
         });
-        NetRun::finish_cache_compile(net, compiled.as_ref());
+        NetRun::finish_cache_compile(net, compiled.as_ref(), |(checked, _, _)| &checked.budget);
         let cache_reads = NetRun::take_cache_reads(net)?;
         let outcome = match compiled {
-            Ok(Ok((compiled, record))) => write_file(
-                compiled,
+            Ok(Ok((checked, target, record))) => write_file(
+                checked,
                 file,
-                dir,
+                target,
                 setup,
                 &mut writer,
                 cache_reads,
@@ -514,7 +552,13 @@ fn run_build_directory(
                 ok_count += 1;
                 stale_error = true;
             }
+            WriteOutcome::BudgetBreach(error) => {
+                verdict = higher_ranked_exit_code(verdict, exit_code(&error));
+                crate::output::eprint_error(error);
+                fail_count += 1;
+            }
             WriteOutcome::Failed => {
+                verdict = higher_ranked_exit_code(verdict, 1);
                 fail_count += 1;
                 if let Some((lock, record)) = writer.lock.as_mut().zip(writer.manifest.as_ref()) {
                     let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
@@ -540,16 +584,17 @@ fn run_build_directory(
     if let Some(record) = writer.manifest {
         if let Some(lock) = writer.lock {
             let (target, _) = record.into_parts();
-            let mismatch = lock.finish(&target.manifest)?;
-            if let Some(error) = mismatch.filter(|_| fail_count == 0) {
-                return Err(error.into());
+            if let Some(mismatch) = lock.finish(&target.manifest)? {
+                if higher_ranked_exit_code(verdict, LOCK_MISMATCH_EXIT) == LOCK_MISMATCH_EXIT {
+                    return Err(mismatch.into());
+                }
             }
         } else if fail_count == 0 && !stale_error {
             let (target, inputs) = record.into_parts();
             target.write(&inputs, quiet)?;
         }
     }
-    Ok(fail_count)
+    Ok(verdict)
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
