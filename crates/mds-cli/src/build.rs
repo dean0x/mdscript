@@ -8,6 +8,7 @@ mod config;
 mod directory;
 mod entry;
 mod flags;
+mod lock;
 mod manifest;
 mod net;
 mod out_paths;
@@ -44,6 +45,24 @@ pub(crate) use vars::{
     RuntimeVars,
 };
 
+/// The current build does not match the lock manifest.
+#[derive(Debug)]
+pub(crate) struct LockMismatch;
+
+impl std::fmt::Display for LockMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("build does not match the lock manifest")
+    }
+}
+
+impl std::error::Error for LockMismatch {}
+
+impl miette::Diagnostic for LockMismatch {
+    fn code(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new("mds::lock_mismatch"))
+    }
+}
+
 /// Map an error to a categorized exit code.
 ///
 /// Exit codes:
@@ -51,10 +70,15 @@ pub(crate) use vars::{
 /// - 1: logical or syntax error (invalid data, undefined variable, arity mismatch, recursion)
 /// - 2: I/O error, file-system error, denied network access or a network failure
 /// - 3: resource limit exceeded (output too large, too many iterations)
+/// - 4: lock mismatch
 /// - 101: internal compiler error
 ///
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
+    if err.downcast_ref::<LockMismatch>().is_some() {
+        return crate::output::LOCK_MISMATCH_EXIT;
+    }
+
     // AD-211-5: `StdinRelabeledError` is a render-only wrapper around an `MdsError`.
     // It must be unwrapped here or wrapping an error to fix its DISPLAY label would
     // silently change its EXIT CODE (a wrapped FileNotFound would fall through to 1
@@ -293,6 +317,7 @@ pub(crate) struct BuildArgs {
     pub(crate) output: Option<OsString>,
     pub(crate) out_dir: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
+    pub(crate) locked: bool,
     pub(crate) vars: Option<PathBuf>,
     pub(crate) set_vars: Vec<(String, String)>,
     pub(crate) set_string_vars: Vec<(String, String)>,
@@ -316,6 +341,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         output,
         out_dir,
         manifest,
+        locked,
         vars,
         set_vars,
         set_string_vars,
@@ -326,6 +352,9 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         embed_sources: flag_embed_sources,
         net,
     } = args;
+    if locked && net.cache && !net.offline {
+        return Err(MdsError::invalid_options("--locked with --cache requires --offline").into());
+    }
     // #265, #390: refuse a hostile output location before anything is read or compiled.
     let output =
         reject_forbidden_output_flags(output.as_deref(), out_dir.as_deref(), manifest.as_deref())?;
@@ -346,6 +375,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         output,
         out_dir,
         manifest,
+        locked,
         quiet,
         flag_source_map,
         no_source_map,
@@ -461,37 +491,45 @@ fn run_build_directory(
         });
         NetRun::finish_cache_compile(net, compiled.as_ref());
         let cache_reads = NetRun::take_cache_reads(net)?;
-        match compiled {
-            Ok(Ok((compiled, record))) => {
-                match write_file(
-                    compiled,
-                    file,
-                    dir,
-                    setup,
-                    &mut writer,
-                    cache_reads,
-                    record.as_ref(),
-                ) {
-                    WriteOutcome::Built => ok_count += 1,
-                    WriteOutcome::BuiltWithStaleError => {
-                        ok_count += 1;
-                        stale_error = true;
-                    }
-                    WriteOutcome::Failed => fail_count += 1,
-                    WriteOutcome::Stop(error) => return Err(error.into()),
-                }
-            }
+        let outcome = match compiled {
+            Ok(Ok((compiled, record))) => write_file(
+                compiled,
+                file,
+                dir,
+                setup,
+                &mut writer,
+                cache_reads,
+                record.as_ref(),
+            ),
             Ok(Err(e)) => {
                 crate::output::eprint_file_failure(e);
-                fail_count += 1;
+                WriteOutcome::Failed
             }
             // The panic hook reported it, and the run will exit 101.
-            Err(crate::output::Panicked) => fail_count += 1,
+            Err(crate::output::Panicked) => WriteOutcome::Failed,
+        };
+        match outcome {
+            WriteOutcome::Built => ok_count += 1,
+            WriteOutcome::BuiltWithStaleError => {
+                ok_count += 1;
+                stale_error = true;
+            }
+            WriteOutcome::Failed => {
+                fail_count += 1;
+                if let Some((lock, record)) = writer.lock.as_mut().zip(writer.manifest.as_ref()) {
+                    let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
+                    lock.note_failed_entry(
+                        &setup.canonical_dir.join(relative),
+                        &record.target.base,
+                    );
+                }
+            }
+            WriteOutcome::Stop(error) => return Err(error.into()),
         }
     }
 
     let empty_count = writer.empty_count;
-    if !quiet || fail_count > 0 {
+    if (!quiet && writer.lock.is_none()) || fail_count > 0 {
         if empty_count > 0 {
             crate::output::ewriteln!("{ok_count} built ({empty_count} empty), {fail_count} failed");
         } else {
@@ -499,9 +537,16 @@ fn run_build_directory(
         }
     }
 
-    if fail_count == 0 && !stale_error {
-        if let Some(manifest) = writer.manifest {
-            manifest.write(quiet)?;
+    if let Some(record) = writer.manifest {
+        if let Some(lock) = writer.lock {
+            let (target, _) = record.into_parts();
+            let mismatch = lock.finish(&target.manifest)?;
+            if let Some(error) = mismatch.filter(|_| fail_count == 0) {
+                return Err(error.into());
+            }
+        } else if fail_count == 0 && !stale_error {
+            let (target, inputs) = record.into_parts();
+            target.write(&inputs, quiet)?;
         }
     }
     Ok(fail_count)
@@ -512,6 +557,16 @@ fn run_build_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_mismatch_has_a_diagnostic_code_and_exits_with_4() {
+        let report = miette::Report::new(LockMismatch);
+        assert_eq!(
+            report.code().map(|code| code.to_string()).as_deref(),
+            Some("mds::lock_mismatch")
+        );
+        assert_eq!(exit_code(&report), 4);
+    }
 
     #[test]
     fn exit_code_distinguishes_data_network_and_limit_failures() {

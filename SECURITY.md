@@ -411,9 +411,16 @@ when `--manifest` sets the destination. See `config_manifest_creates_and_replace
 `config_manifest_keeps_unrelated_json`, and `config_manifest_preserves_the_bytes_and_mode_of_an_excluded_file`.
 
 The manifest detects changes in recorded bytes. It does not prove their origin.
+`mds build --locked` checks for differences against a new build and the current output files.
+A match is not a signature or proof of origin. See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`
+in [`cli_lock.rs`](crates/mds-cli/tests/cli_lock.rs).
+
 The output hash describes the bytes that `mds` emits. A public manifest can make a
 value in a private output easier to guess. Keep the manifest private if the output
 is private. See `file_routes_record_exact_output_and_raw_entry_bytes`.
+
+On a difference, `mds build --locked` can show output, input, and HTTP body and header hashes on stderr.
+Share the log of a locked build only with people who may see the manifest.
 
 The manifest records runtime variable names, not their values, by default. For a
 name in `build.manifest.record_values`, it records the effective value. This can

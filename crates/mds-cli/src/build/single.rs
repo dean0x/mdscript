@@ -7,6 +7,7 @@ use miette::Result;
 use super::admit::{admit_output, EntryPaths};
 use super::config::{compile_inputs, load_config, run_reads};
 use super::flags::{effective_build_flags, warn_build_flags};
+use super::lock::LockCheck;
 use super::manifest::{
     check_output_size, check_vars_config, manifest_config_path, ManifestTarget, Variant,
 };
@@ -27,6 +28,7 @@ pub(super) struct BuildRun {
     pub(super) output: Option<String>,
     pub(super) out_dir: Option<PathBuf>,
     pub(super) manifest: Option<PathBuf>,
+    pub(super) locked: bool,
     pub(super) quiet: bool,
     pub(super) flag_source_map: bool,
     pub(super) no_source_map: bool,
@@ -46,6 +48,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         entry,
         run.output.as_deref() == Some("-"),
     )?;
+    let lock = LockCheck::load_if_locked(run.locked, manifest.as_ref())?;
     let mut vars = if manifest.is_some() {
         build_runtime_vars_for_manifest(args)?
     } else {
@@ -100,7 +103,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             .as_ref()
             .and_then(|c| c.config.build.manifest.as_ref())
             .map_or(&[][..], |m| m.record_values.as_slice());
-        variant = variables(&vars, allow);
+        variant = variables(&vars, allow)?;
     }
 
     let flags = effective_build_flags(
@@ -118,7 +121,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         .with_source_map(flags.use_source_map)
         .with_include_sources_content(flags.use_embed_sources)
         .with_source_map_base(source_map_base);
-    let net = NetRun::from_flags(&run.net, config.as_ref(), false)?;
+    let net = NetRun::from_flags(&run.net, config.as_ref(), false, run.locked)?;
     let compiled = compile_to_content(
         &input,
         vars.vars.take(),
@@ -198,10 +201,20 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         sidecar,
         remove_stale_map: !stdin && (!flags.use_source_map || run.inline),
     };
-    if let (Some(manifest), Some(record)) = (manifest, record) {
-        artifact.write_recorded(manifest, &record, entry, variant, &inputs, run.quiet)
-    } else {
-        artifact.write(&inputs, run.quiet)
+    match (lock, manifest, record) {
+        (Some(mut lock), Some(mut manifest), Some(record)) => {
+            for (key, target) in artifact.record(&mut manifest, &record, entry, variant)? {
+                lock.read_output(key, &target);
+            }
+            lock.finish(&manifest.manifest)?
+                .map_or(Ok(()), |error| Err(error.into()))
+        }
+        (None, Some(mut manifest), Some(record)) => {
+            let targets = artifact.record(&mut manifest, &record, entry, variant)?;
+            artifact.write_recorded(manifest, &inputs, targets, run.quiet)
+        }
+        (None, None, None) => artifact.write(&inputs, run.quiet),
+        _ => Err(mds::MdsError::Internal.into()),
     }
 }
 
@@ -225,50 +238,57 @@ impl Artifacts {
         Ok(())
     }
 
-    fn write_recorded(
-        self,
-        mut manifest: ManifestTarget,
+    fn record(
+        &self,
+        manifest: &mut ManifestTarget,
         record: &CompileRecord,
         entry: Option<&Path>,
         mut variant: Variant,
-        inputs: &Inputs,
-        quiet: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, WriteTarget)>, mds::MdsError> {
         check_output_size(self.content.len() as u64)?;
-        if let Some(sidecar) = &self.sidecar {
-            check_output_size(sidecar.len() as u64)?;
-        }
         let entry = entry.map_or_else(
             || Ok("stdin".into()),
             |path| manifest.file_key(path, "entry is outside the manifest base"),
         )?;
-        let mut outputs = Vec::with_capacity(2);
+        let mut targets = Vec::with_capacity(2);
         let key = if let Some(out) = &self.output {
             let key = manifest.output_key(out)?;
-            outputs.push(out.path.clone());
-            let map_key = self
-                .sidecar
-                .as_ref()
-                .map(|_| {
-                    let map = out.sibling(map_path_for);
-                    let key =
-                        manifest.file_key(&map.path, "source map is outside the manifest base")?;
-                    outputs.push(map.path);
-                    Ok::<_, mds::MdsError>(key)
-                })
-                .transpose()?;
+            targets.push((key.clone(), out.clone()));
+            if let Some(sidecar) = &self.sidecar {
+                check_output_size(sidecar.len() as u64)?;
+                let map = out.sibling(map_path_for);
+                let map_key =
+                    manifest.file_key(&map.path, "source map is outside the manifest base")?;
+                variant
+                    .outputs
+                    .insert(map_key.clone(), record.artifact(&entry, sidecar));
+                targets.push((map_key, map));
+            }
+            key
+        } else {
+            "stdout".into()
+        };
+        variant
+            .outputs
+            .insert(key, record.artifact(&entry, &self.content));
+        manifest.manifest.variants.insert("default".into(), variant);
+        Ok(targets)
+    }
+
+    fn write_recorded(
+        &self,
+        manifest: ManifestTarget,
+        inputs: &Inputs,
+        targets: Vec<(String, WriteTarget)>,
+        quiet: bool,
+    ) -> Result<()> {
+        if self.output.is_some() {
             self.write(
                 &inputs
                     .clone()
                     .with_files(vec![manifest.target.path.clone()]),
                 quiet,
             )?;
-            if let Some((map_key, sidecar)) = map_key.zip(self.sidecar) {
-                variant
-                    .outputs
-                    .insert(map_key, record.artifact(&entry, &sidecar));
-            }
-            key
         } else {
             let outcome = crate::output::write_stdout(self.content.as_bytes());
             let written = matches!(outcome, StdoutOutcome::Written);
@@ -276,13 +296,9 @@ impl Artifacts {
             if !written {
                 return Ok(());
             }
-            "stdout".into()
-        };
-        variant
-            .outputs
-            .insert(key, record.artifact(&entry, &self.content));
-        manifest.manifest.variants.insert("default".into(), variant);
-        manifest.write(&inputs.clone().with_files(outputs), quiet)?;
+        }
+        let paths = targets.into_iter().map(|(_, target)| target.path).collect();
+        manifest.write(&inputs.clone().with_files(paths), quiet)?;
         Ok(())
     }
 }

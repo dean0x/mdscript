@@ -7,9 +7,9 @@ use std::sync::Arc;
 use mds::{MdsError, Request, Response};
 
 use super::manifest::{
-    check_distinct, check_output_count, check_output_size, hash_bytes, limits, output_size_floor,
-    relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath, RemoteRecord, Sha256,
-    Unrecorded, VariableRecord, Variant,
+    check_distinct, check_output_count, check_output_size, check_value_depth, hash_bytes, limits,
+    output_size_floor, relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath,
+    RemoteRecord, Sha256, Unrecorded, VariableRecord, Variant,
 };
 use super::source_map::map_path_for;
 use super::vars::{RuntimeVars, VarSource};
@@ -242,21 +242,22 @@ impl DirectoryRecord {
         vars: &RuntimeVars,
         allow: &[String],
         reads: &[PathBuf],
-    ) -> Self {
+    ) -> Result<Self, MdsError> {
+        let variant = variables(vars, allow)?;
         let vars_file = vars
             .manifest
             .as_ref()
             .and_then(|vars| vars.file.as_ref())
             .map(|file| file.path.clone());
         let protected = reads.iter().chain(vars_file.iter()).cloned().collect();
-        Self {
+        Ok(Self {
             target,
             vars_file,
-            variant: variables(vars, allow),
+            variant,
             encoded_size_floor: 0,
             digests: BTreeMap::new(),
             protected,
-        }
+        })
     }
 
     pub(super) fn finish_compile(
@@ -287,7 +288,7 @@ impl DirectoryRecord {
         content: &str,
         sidecar: Option<&str>,
         cache_reads: &[PathBuf],
-    ) -> Result<(), ArtifactError> {
+    ) -> Result<(String, Option<String>), ArtifactError> {
         self.target.check_distinct(
             cache_reads.iter().map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
@@ -322,18 +323,19 @@ impl DirectoryRecord {
         for (path, digest) in &record.files {
             self.digests.entry(path.clone()).or_insert(*digest);
         }
-        if let Some((map, map_key, json)) = map {
+        let map_key = map.map(|(map, map_key, json)| {
             self.protected.insert(map.path);
             self.variant
                 .outputs
-                .insert(map_key, record.artifact(&entry, json));
-        }
+                .insert(map_key.clone(), record.artifact(&entry, json));
+            map_key
+        });
         self.protected.insert(target.path.clone());
         self.protected.extend(cache_reads.iter().cloned());
         self.variant
             .outputs
-            .insert(key, record.artifact(&entry, content));
-        Ok(())
+            .insert(key.clone(), record.artifact(&entry, content));
+        Ok((key, map_key))
     }
 
     fn check_new_output_key(&self, key: &str) -> Result<(), MdsError> {
@@ -343,14 +345,14 @@ impl DirectoryRecord {
         Ok(())
     }
 
-    pub(super) fn write(mut self, quiet: bool) -> Result<(), MdsError> {
+    pub(super) fn into_parts(mut self) -> (ManifestTarget, Inputs) {
         self.target
             .manifest
             .variants
             .insert("default".into(), self.variant);
-        self.target.write(
-            &Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
-            quiet,
+        (
+            self.target,
+            Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
         )
     }
 }
@@ -369,16 +371,18 @@ fn duplicate_output_key() -> MdsError {
     }
 }
 
-pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Variant {
+#[must_use = "recorded value limits must be checked before compilation"]
+pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant, MdsError> {
     let allow: BTreeSet<_> = allow.iter().map(String::as_str).collect();
     let mut variant = Variant::default();
     let Some(provenance) = &vars.manifest else {
-        return variant;
+        return Ok(variant);
     };
     for (name, value) in vars.vars.iter().flatten() {
         let record = if allow.contains(name.as_str())
             || provenance.sources.get(name) == Some(&VarSource::Variant)
         {
+            check_value_depth(value, 0)?;
             VariableRecord::Recorded {
                 value: value.clone(),
             }
@@ -394,7 +398,7 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Variant {
             DigestRecord::Hidden(Unrecorded::Unrecorded)
         }
     });
-    variant
+    Ok(variant)
 }
 
 #[cfg(test)]
@@ -432,6 +436,7 @@ mod tests {
         let file = dir.target.base.join("new.mds");
         let target = WriteTarget::as_typed(file.with_extension("md"));
         dir.artifacts(record, &file, &target, "output", sidecar, &[])
+            .map(|_| ())
             .map_err(|error| match error {
                 ArtifactError::File(error) => error.into(),
                 ArtifactError::SizeLimit => size_error().into(),

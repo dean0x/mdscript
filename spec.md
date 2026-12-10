@@ -1499,7 +1499,8 @@ and have no forbidden path character (§4.6). Its last component must name a fol
 `.` or `..`. The shared directory resolver checks its parent. The parent must exist and
 must not be a symlink or the filesystem root. It anchors folder access.
 The entry folder itself must not be a symlink. The user must be able to list and access its entries.
-A cache build creates the folder if necessary.
+A cache build creates the folder if necessary, except under `--locked` (§7.12).
+See `locked_cache_miss_does_not_create_cache_folders`.
 The same Unix owner and mode checks apply to this folder. The key always stays at
 `<per-user>/key`. It must be a regular file of 32 bytes, not a symbolic link. On Unix,
 the key must belong to the effective user. Its mode bits must give no permissions to the
@@ -2731,6 +2732,7 @@ and I/O failures are described below the table.
 | `mds::formatter_invariant` | The formatter's rewrite failed the compile-equivalence gate — a formatter defect; nothing is written | formatter | 1 / n/a | CLI (`fmt`), Rust |
 | `mds::internal` | A lexer step that does not advance or a failed memory-counter check at the end of a compile (§5 "Compile memory budget"), or an evaluator read of a pending data entry, which the check calls never do (§4.12). Each gives `internal compiler error` with no help and no span. Also: a panic caught at a binding boundary, or a result that could not be serialised; the raw payload is attached as `detail` only under the off-by-default `debug-panics` feature (`SECURITY.md`). On the CLI, also the error `mds lint --format json` records for an input whose analysis panicked, with the fixed message `internal compiler error` and nothing of the panic (§5 "Panics on the CLI") | lexer (the progress check); resolver (the counter check); napi, WASM, Python; `mds lint` | 101 / 101 | all |
 | `mds::invalid_options` | Malformed or type-incorrect options: unknown keys, wrong types, `basePath` on file methods or on the WASM backend, source-map options on `check`, an empty `basePath`, a WASM `moduleAliases` entry that is not a normalized module key or names no module (`options.moduleAliases["<alias>"]: <reason>`). In the core, a step compile whose fetch state holds a response that the compile did not request (`invalid options: the fetch state holds a response that this compile did not request`), and a second response for one request ID in a fetch state (`invalid options: the fetch state already holds a response for this request`), fixed text with no source span (§4.12 "Step compiles"). In the bindings, a `network` option or a fetch state that the JSON forms refuse, and a bad `requests` or `deadlineMs` argument of the napi `send`; the message names the field, never a value or the run key (§4.12 "JSON forms of the step API", "Binding hosts"). In `mds build`, a network flag or a `network` key of `mds.json` that the policy refuses: an allow item, a `--secret` value, a `--tls-root` file that is not a PEM list of valid roots, or a `network` section that is wider than the flags (§7.2, §7.8). The message names the flag or the field, never a secret value | napi, WASM, Python, `@mdscript/mds`; resolver (step compile); CLI (`mds build`) | 2 / n/a | napi, WASM, Python, `@mdscript/mds`, Rust, CLI |
+| `mds::lock_mismatch` | The build or its outputs differ from the manifest (§7.12). See `lock_mismatch_has_a_diagnostic_code_and_exits_with_4`. | `mds build --locked` | 4 / n/a | CLI |
 | `mds::filename_collision` | `options.modules` already contains the entry `filename` | WASM (surfaced through `@mdscript/mds`) | n/a | WASM, `@mdscript/mds` |
 | `mds::invalid_backend_result` | The selected backend returned a result of an unexpected shape | `@mdscript/mds` | n/a | `@mdscript/mds` |
 
@@ -2745,7 +2747,7 @@ that is not valid UTF-8, a relative output location with no working directory to
 resolve it against, and a working directory that auto-detection cannot list, are `mds::io`
 (exit 2) instead (#390).
 
-Manifest errors in `mds build` use the existing codes (§7.12):
+Other manifest errors in `mds build` (§7.12):
 
 - `mds::invalid_options`: `--manifest -` or a config-only manifest path with `-o -`.
   See `refuses_dash_and_a_config_only_path_for_stdout`.
@@ -2753,9 +2755,9 @@ Manifest errors in `mds build` use the existing codes (§7.12):
   See `refuses_forbidden_and_non_relative_config_paths_before_write`,
   `refuses_a_manifest_read_as_data_before_an_output_write` and
   `directory_refuses_different_source_digests_for_one_input`.
-- `mds::resource_limit`: a manifest size or count limit, or a recorded output size limit.
+- `mds::resource_limit`: a manifest size or count limit, a recorded output size limit, or a recorded value depth limit.
   See `writer_rejects_size_after_escape_expansion`, `manifest_count_limit_exits_with_code_3`,
-  and `final_messages_bytes_over_the_cap_are_not_written`.
+  `final_messages_bytes_over_the_cap_are_not_written`, and `writer_refuses_a_recorded_value_one_over_the_depth_limit`.
 
 **Streams and I/O failures on the CLI (#157).** Under `mds build`, `mds check`,
 `mds fmt`, `mds init` and `mds lint`, and for clap's own help, version and usage output:
@@ -2882,7 +2884,7 @@ by the bindings and do not exist in `mds-core`.
 
 | Command | Purpose |
 |---------|---------|
-| `mds build [FILE\|DIR]` | Compile a template or directory. Use `--manifest` to record the build (§7.12). |
+| `mds build [FILE\|DIR]` | Compile a template or directory. Use `--manifest` to record the build or `--locked` to check it (§7.12). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
@@ -2913,6 +2915,10 @@ mds build template.mds -o - --manifest ship.json
 
 **Directory mode** (`mds build <dir>`):
 
+With `--locked`, use the rules in §7.12 instead of the write and cleanup rules below.
+A lock check can report a removed output if the directory contains no sources.
+See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_is_not_opened`.
+
 - Compiles every non-partial `.mds` file in the tree (recursively).
 - `_`-prefixed files are partials and are skipped (not compiled to output).
 - Symlinked files and symlinked directories inside the tree are skipped.
@@ -2933,7 +2939,8 @@ mds build template.mds -o - --manifest ship.json
 |--------|-------------|
 | `-o, --output <PATH>` | Output file path, or `-` for stdout. Mutually exclusive with `--out-dir`. Rejected for directory input. Warns if the extension contradicts the template kind — once the write is certain, so not for an output refused as the entry file itself (#425). A path carrying a forbidden path character (§4.6) is refused before any input is read (`mds::io`, exit 2). A relative path is resolved against the working directory, so when that cannot be determined — deleted while the shell is still in it, say — it is refused before any input is read (`mds::io`, exit 2, `cannot determine current directory: <reason>`, #390); so is `-o -` with `--source-map --inline`, whose map's `sources` are relative to the working directory. A value that is not valid UTF-8 is refused before any input is read, as `--out-dir` is (`mds::io`, exit 2, `-o/--output is not valid UTF-8: "<value>"`, #390). |
 | `--out-dir <DIR>` | Output directory. Mirrors subtree (dir mode) or writes `<stem>.<ext>` inside it (file mode). Created if absent, when the output is written — never for an output refused as the entry file itself (#425). A path carrying a forbidden path character (§4.6) is refused before any input is read (`mds::io`, exit 2), as is a path that is not valid UTF-8 (`--out-dir is not valid UTF-8: "<value>"`, #390) and a relative path when the working directory cannot be determined (`cannot determine current directory: <reason>`, #390) — never resolved against `.` instead. |
-| `--manifest <PATH>` | Write the build manifest (§7.12). The flag sets the destination instead of `build.manifest.path`. Use a file path, not `-`. For stdin or `-o -`, use the flag to request a manifest. See `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached`, `refuses_dash_and_a_config_only_path_for_stdout`, and `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`. |
+| `--manifest <PATH>` | Set the manifest path instead of `build.manifest.path` (§7.12). Write the manifest, or read it with `--locked`. Use a file path, not `-`. For stdin or `-o -`, use the flag to select a manifest. See `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached`, `refuses_dash_and_a_config_only_path_for_stdout`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, and `locked_reads_the_configured_manifest_unless_the_flag_sets_the_path`. |
+| `--locked` | Check the build and its outputs against the manifest (§7.12). Do not write build output, sidecars, the manifest or cache files. Do not use `--allow-methods`. If you use `--cache`, also use `--offline`. See `cached_lock_keeps_all_bytes_and_times`, `locked_stdout_compares_the_rebuild_without_writing_stdout`, and `lock_refuses_effect_methods_and_cache_without_offline`. |
 | `--vars <FILE>` | JSON file with runtime variable overrides. A key repeated at any depth warns with its dotted/bracketed path (e.g. `x.a`, `x[2].a`); the last value wins. |
 | `--set KEY=VALUE` | Set a single variable. Repeatable. Values are coerced to boolean, number, null, or array when possible. Repeating a key emits a warning; the last value wins. |
 | `--set-string KEY=VALUE` | Set a single variable as a **string**, bypassing type coercion. Repeatable. Use when the value must remain a string (e.g. a numeric-looking ID). Repeating a key emits a warning; the last value wins. |
@@ -3554,7 +3561,25 @@ Maximum config file size: 1 MiB (1,048,576 bytes).
 | `1` | Template error (syntax, undefined variable, arity mismatch, recursion, etc.); in directory mode, also "nothing to process" (no `.mds` files, all under default-excluded directories, or — `build`/`check` only — nothing but `_`-prefixed partials), and a run in which files failed but none with an error of the `2` or `3` row below — template errors, say (§7.2 continue-on-error) |
 | `2` | I/O or file-system error (file not found, not an MDS file, I/O failure, a path that is not valid UTF-8, a path carrying a forbidden path character — §4.6); also an output location (`-o`, `--out-dir`, `build.output_dir`) or `mds init` filename carrying one, a `-o`/`--out-dir` value that is not valid UTF-8, a relative `-o`/`--out-dir` when the working directory cannot be determined, and a working directory that auto-detection cannot list (§7.2, §7.7, #390), a `build.output_dir` that is absolute or contains `..`, a directory argument that is a symlink or the filesystem root (§7.2), an output that is the entry file itself, and one that would replace an MDS module or a file the run reads (§7.2). The CLI's I/O failures listed in §5 "Streams and I/O failures" are `mds::io`, exit 2: an output, `.map` sidecar or starter file that cannot be written (a symlink at the destination included), an output directory that cannot be created, a stale sidecar, or a stale `.json` output shown to be mds's, that cannot be removed or whose removal is refused (§7.2), a stale sidecar or `.json` output that cannot be read, a stdout write that fails other than by a closed pipe, and stdin that cannot be read or is not valid UTF-8 (#157). In directory mode a failure of this row — one of these, or a file's own, such as a source that cannot be read — makes the run exit 2 while the other files are still processed (§7.2 continue-on-error). (Changed in v0.5.0: these exited 1, a directory run whose failed files included one of this row's errors exited 1, and a stale sibling or sidecar that could not be removed, or a stale sidecar that could not be read, only warned.) |
 | `3` | Resource limit exceeded (output too large, too many iterations, message count exceeds `MAX_MESSAGE_COUNT` (10,000), cumulative message content exceeds 50 MB, frontmatter over 1 MiB, over 200,000 YAML nodes, deeper than 1024 flow-nesting levels or past its byte allowance, compile memory over its budget, or stdin over 10 MiB — changed in v0.5.0; previously exit 1). In directory mode a run in which any file fails with one of these exits 3, whatever else failed, as `mds lint <dir>` does (§7.2 continue-on-error; changed in v0.5.0, previously exit 1) |
+| `4` | A difference in `mds build --locked` (`mds::lock_mismatch`, §7.12). See `lock_mismatch_has_a_diagnostic_code_and_exits_with_4`. |
 | `101` | Internal compiler error: a panic (§5 "Panics on the CLI", #389), or a failed memory-counter check under `mds build` or `mds check` (`mds::internal`, §5 "Compile memory budget") — wins over every other code |
+
+The empty-directory rule for exit 1 does not apply to `mds build --locked`.
+It checks for removed outputs instead (§7.12, `a_removed_output_key_is_not_opened`).
+
+If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 4 > 5 > 0`.
+See `each_pair_of_exit_codes_gives_the_higher_rank` in `crates/mds-cli/src/output.rs`
+and `a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-cli/tests/cli_lock.rs`.
+
+| Rank (7 is highest) | Code |
+|---|---|
+| 7 | `101` |
+| 6 | `3` |
+| 5 | `2` |
+| 4 | `1` |
+| 3 | `4` |
+| 2 | `5` (reserved) |
+| 1 | `0` |
 
 For data sources, `mds::data` is a content error (exit 1).
 A data file that does not parse is `mds::yaml` (exit 1, `tooling_reads_no_data_file` in `crates/mds-cli/tests/cli_data.rs`).
@@ -3581,7 +3606,7 @@ The code-by-code classification behind these tables is the "Error Codes" registr
 
 ### 7.10 Path labels
 
-The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` and `mds init` that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
+The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` and `mds init` that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the lock warning and help line, which name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
 
 The forms:
 
@@ -3604,6 +3629,10 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds build` | `Source map written to` | as its output is named, with `.map`: `./x.md.map`, `out/sub/page.md.map`, `./dist/page.md.map` | `source_map_lines_under_an_out_dir_name_the_out_dir_as_typed`, `a_config_output_dir_names_the_map_written_and_the_stale_map_removed`, `no_listed_build_check_or_lint_run_names_the_working_directory` |
 | `mds build` | `Removed stale map` | as its output is named, with `.map`: `./dist/page.md.map` | `a_config_output_dir_names_the_map_written_and_the_stale_map_removed` |
 | `mds build` | `Manifest written to <path>` | The flag path as typed, or the configured path below `mds.json` as reached: `src/../ship.json`. The line goes to stderr. `--quiet` suppresses it. | `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached` |
+| `mds build --locked` | `manifest not found: <path>` | The flag path as typed: `lock.json`. | `missing_manifest_is_refused_before_compile_in_both_routes` |
+| `mds build --locked` | Output difference lines, for example `output missing <key>: …` | A key relative to the manifest base, with `/` on each platform: `out/missing.md`. | `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files` |
+| `mds build --locked` | `help: run the build without --locked to refresh the outputs and manifest` | No path. | `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files` |
+| `mds build --locked` | `warning: recorded mds version differs from the current version` | No path. | `version_only_drift_warns_and_succeeds` |
 | `mds build` | `cannot write <path>` for an output whose directory cannot be created | as its `Compiled to` would name the output: `out/sub/page.md`, `./dist/page.md` | `an_output_directory_that_cannot_be_created_is_named_as_its_output_is` |
 | `mds build` | `warning: source_map in <mds.json> has no effect …` | `mds.json` as reached: `./mds.json`, `src/../mds.json` | `the_config_source_map_warning_names_mds_json_as_reached` |
 | `mds build` | the `[<file>:<line>:<column>]` header of a compile error's source frame | the source's path relative to the project root (§5): `sub/err_test.mds` | `r3_error_frame_names_root_relative_path_for_subdir_file` |
@@ -3789,10 +3818,65 @@ The final file size check still includes JSON escapes and white space.
 See `directory_record_refuses_a_batch_that_exceeds_the_size_budget` and
 `directory_manifest_size_limit_stops_the_run_and_keeps_the_report`.
 
-The CLI integration tests are in `crates/mds-cli/tests/cli_manifest.rs` and
-`crates/mds-cli/tests/cli_watch.rs`. The format unit tests are in
-`crates/mds-cli/src/build/manifest.rs`. The record limit tests are in
-`crates/mds-cli/src/build/record.rs`. The exit code test is in `crates/mds-cli/src/build.rs`.
+**Recorded value limit.** A recorded value can have up to 60 nested array or object levels.
+For a deeper value, `mds` reports `mds::resource_limit` (exit 3) before it compiles, sends any requests, or writes any files.
+See `single_recorded_value_depth_limit_preserves_artifacts` and `directory_recorded_value_depth_limit_preserves_artifacts`.
+
+**Lock check.** Use `mds build --locked` with the same build options and manifest path.
+If neither `--manifest` nor `build.manifest.path` supplies a path, `mds` exits 2.
+If the file is missing, `mds` gives `manifest not found: <path>` and exits 2 before the compile.
+See `locked_reads_the_configured_manifest_unless_the_flag_sets_the_path`,
+`missing_manifest_is_refused_before_compile_in_both_routes`, and `refuses_missing_manifest_with_escaped_path`.
+
+The reader applies the 10 MiB manifest cap before it parses JSON. It refuses an unknown
+`manifest_version` or a different `run.mode`, `run.base`, or `run.variants` with exit 2.
+It gives fixed text for invalid JSON, duplicate keys, unknown fields, invalid hashes, and invalid path keys.
+See `applies_file_byte_limit_before_the_json_prepass`, `refuses_unknown_manifest_version_before_the_versioned_fields`,
+`refuses_different_run_shape`, `refuses_invalid_json_and_duplicate_keys_without_echo`,
+`refuses_unknown_fields_at_each_record_level`, `refuses_bad_hashes_in_each_hash_field`, and
+`refuses_bad_path_keys_without_echo`.
+
+`mds` recompiles in memory and compares the output records, input records, HTTP answer records and variable records.
+It also compares the bytes on disk at the current build's output paths with the rebuilt bytes.
+A path found only in the old manifest is a label, not a file to open.
+For `stdout`, the check compares the rebuilt record and emits no compiled bytes.
+See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`, `a_removed_output_key_is_not_opened`,
+`locked_stdout_compares_the_rebuild_without_writing_stdout`,
+`live_remote_drift_is_reported_even_when_rendered_text_does_not_change`, and
+`variable_drift_names_the_variable_without_either_value`.
+
+The check lists differences on stderr by key: `output`, `output missing`, `input`, `remote`, and `variable`.
+The lines show hashes, counts or whether a record is present, as applicable. They identify added and removed records.
+On a difference, stderr can show output, input, and HTTP body and header hashes.
+Share the log of a locked build only with people who may see the manifest.
+If one source fails, the check still reports removed outputs of other sources.
+See `a_compile_failure_does_not_hide_an_unrelated_removed_output`.
+Variable lines name the variable or `vars_file` but show no values. An `unrecorded` value has no hash to compare.
+The list ends with one `help:` line (§7.10). See `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`,
+`live_remote_drift_is_reported_even_when_rendered_text_does_not_change`,
+`variable_drift_names_the_variable_without_either_value`, and `hidden_vars_have_no_value_or_hash_unless_named_in_config`.
+
+A match exits 0. A change only to `mds_version` gives a warning and also exits 0.
+A missing output counts as a difference. A difference gives `mds::lock_mismatch` (exit 4).
+An unreadable disk output or one over 50 MiB gives exit 2 (§7.9).
+See `cached_lock_keeps_all_bytes_and_times`, `version_only_drift_warns_and_succeeds`,
+`directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`,
+`reads_the_exact_output_cap_but_refuses_one_extra_byte`, and `a_directory_output_read_failure_outranks_a_lock_difference`.
+
+The check does not write outputs, sidecars, the manifest or cache files. It does not remove stale outputs.
+With `--cache --offline`, it does not create cache folders or a key.
+If a cache folder or key is absent, there is no cache to replay. A request with no cache entry exits 2.
+Without `--cache`, a lock check can fetch fresh answers if the network flags permit it.
+For an envelope, a change to a recorded header hash also counts as a difference.
+Use `--cache --offline` to compare with a cached answer instead.
+See `remote_records_keep_templates_and_match_cache_replay`, `cached_lock_keeps_all_bytes_and_times`, `locked_directory_does_not_remove_a_stale_output`,
+`locked_cache_miss_does_not_create_cache_folders`, `locked_cache_miss_does_not_replace_a_missing_or_invalid_key`, and
+`live_remote_drift_is_reported_even_when_rendered_text_does_not_change`.
+
+The manifest tests are in `crates/mds-cli/tests/cli_manifest.rs` and `crates/mds-cli/tests/cli_watch.rs`.
+The lock integration tests are in `crates/mds-cli/tests/cli_lock.rs`.
+The format and reader unit tests are in `crates/mds-cli/src/build/manifest.rs` and `crates/mds-cli/src/build/lock.rs`.
+The record limit tests are in `crates/mds-cli/src/build/record.rs`. The exit code tests are in `crates/mds-cli/src/build.rs`.
 
 ---
 

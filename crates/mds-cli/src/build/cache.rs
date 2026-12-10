@@ -202,20 +202,32 @@ fn load_key(target: &WriteTarget) -> Result<hmac::Key, MdsError> {
     })
 }
 
+fn read_key(target: &WriteTarget) -> Result<Option<hmac::Key>, MdsError> {
+    match read_capped(target, KEY_BYTES as u64 + 1) {
+        Ok(Some(CappedRead::Bytes {
+            bytes,
+            private: true,
+        })) if bytes.len() == KEY_BYTES => Ok(Some(hmac::Key::new(hmac::HMAC_SHA256, &bytes))),
+        Ok(None) => Ok(None),
+        Ok(Some(_)) | Err(PrivateIo::Link | PrivateIo::NotAFile) => Err(refusal(KEY_REFUSAL)),
+        Err(e) => Err(refusal(format!(
+            "--cache: cannot read the cache key: {}",
+            safe_inline(private_cause(&e))
+        ))),
+    }
+}
+
 fn load_or_create_key(
     target: &WriteTarget,
     mut create: impl FnMut(&WriteTarget) -> Result<(), PrivateIo>,
 ) -> Result<hmac::Key, MdsError> {
     const CREATE_ATTEMPTS: usize = 3;
     for attempt in 0..=CREATE_ATTEMPTS {
-        match read_capped(target, KEY_BYTES as u64 + 1) {
-            Ok(Some(CappedRead::Bytes {
-                bytes,
-                private: true,
-            })) if bytes.len() == KEY_BYTES => {
-                return Ok(hmac::Key::new(hmac::HMAC_SHA256, &bytes));
-            }
-            Ok(None) if attempt < CREATE_ATTEMPTS => match create(target) {
+        if let Some(key) = read_key(target)? {
+            return Ok(key);
+        }
+        if attempt < CREATE_ATTEMPTS {
+            match create(target) {
                 Ok(()) | Err(PrivateIo::Exists) => (),
                 Err(e) => {
                     return Err(refusal(format!(
@@ -223,13 +235,6 @@ fn load_or_create_key(
                         safe_inline(private_cause(&e))
                     )))
                 }
-            },
-            Ok(_) | Err(PrivateIo::Link | PrivateIo::NotAFile) => return Err(refusal(KEY_REFUSAL)),
-            Err(e) => {
-                return Err(refusal(format!(
-                    "--cache: cannot read the cache key: {}",
-                    safe_inline(private_cause(&e))
-                )))
             }
         }
     }
@@ -378,6 +383,7 @@ pub(crate) struct DiskCache {
     key_path: PathBuf,
     start: SystemTime,
     refresh: bool,
+    read_only: bool,
     store: Mutex<StoreState>,
 }
 
@@ -473,22 +479,58 @@ impl StoreState {
 }
 
 impl DiskCache {
-    pub(crate) fn open(directory: Option<&Path>, refresh: bool) -> Result<Self, MdsError> {
+    /// In read-only mode, an absent folder or key means there is no store.
+    pub(crate) fn open(
+        directory: Option<&Path>,
+        refresh: bool,
+        read_only: bool,
+    ) -> Result<Option<Self>, MdsError> {
+        Self::open_at_base(&user_base(os_var)?, directory, refresh, read_only)
+    }
+
+    fn open_at_base(
+        base: &Path,
+        directory: Option<&Path>,
+        refresh: bool,
+        read_only: bool,
+    ) -> Result<Option<Self>, MdsError> {
         let start = SystemTime::now();
-        let base = user_base(os_var)?;
-        let user = user_folder(&base, true)?
-            .ok_or_else(|| refusal("--cache: the per-user cache folder is unavailable"))?;
-        let folder = match directory {
-            Some(typed) => project_folder(typed, true)?
-                .ok_or_else(|| refusal("--cache-dir: the cache folder is unavailable"))?,
-            None => CacheFolder {
-                path: user.path.clone(),
-                identity: user.identity,
-            },
+        let user = user_folder(base, !read_only)?;
+        if user.is_none() && !read_only {
+            return Err(refusal("--cache: the per-user cache folder is unavailable"));
+        }
+        let project = if let Some(typed) = directory {
+            let Some(folder) = project_folder(typed, !read_only)? else {
+                return if read_only {
+                    Ok(None)
+                } else {
+                    Err(refusal("--cache-dir: the cache folder is unavailable"))
+                };
+            };
+            Some(folder)
+        } else {
+            None
+        };
+        let Some(user) = user else {
+            return Ok(None);
         };
         let target = user.target("key");
-        let key = load_key(&target)?;
-        Ok(Self::new(folder, key, target.path, refresh, start))
+        let key = if read_only {
+            let Some(key) = read_key(&target)? else {
+                return Ok(None);
+            };
+            key
+        } else {
+            load_key(&target)?
+        };
+        Ok(Some(Self::new(
+            project.unwrap_or(user),
+            key,
+            target.path,
+            refresh,
+            read_only,
+            start,
+        )))
     }
 
     fn new(
@@ -496,6 +538,7 @@ impl DiskCache {
         key: hmac::Key,
         key_path: PathBuf,
         refresh: bool,
+        read_only: bool,
         start: SystemTime,
     ) -> Self {
         Self {
@@ -503,6 +546,7 @@ impl DiskCache {
             key,
             key_path,
             refresh,
+            read_only,
             start,
             store: Mutex::new(StoreState::default()),
         }
@@ -557,7 +601,7 @@ impl DiskCache {
     }
 
     fn hold_entry(&self, id: RequestId, rule: CacheRule, response: &Response) {
-        if !enabled(rule) {
+        if self.read_only || !enabled(rule) {
             return;
         }
         let Ok(mut state) = self.store.lock() else {
@@ -597,6 +641,9 @@ impl DiskCache {
 
     /// Write or discard the entries of this compile, outside its panic boundary.
     pub(super) fn finish_compile<T>(&self, compiled: Result<&miette::Result<T>, &Panicked>) {
+        if self.read_only {
+            return;
+        }
         let Ok(mut state) = self.store.lock() else {
             return;
         };
@@ -809,6 +856,7 @@ mod tests {
             folder(dir),
             key(1),
             dir.join("key"),
+            false,
             false,
             SystemTime::now(),
         )
@@ -1111,6 +1159,35 @@ mod tests {
             message(offline_refusal()),
             "--offline: a request has no fresh cache entry, and the run sends nothing"
         );
+    }
+
+    #[test]
+    fn a_read_only_store_does_not_write_cache_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = DiskCache::open_at_base(dir.path(), None, false, false)
+            .unwrap()
+            .unwrap();
+        let read_only = DiskCache::open_at_base(dir.path(), None, false, true)
+            .unwrap()
+            .unwrap();
+        let id = request_id('a');
+        let rule = CacheRule::Forever;
+        let response = answer();
+        let key = fs::read(&writable.key_path).unwrap();
+        let entry = writable.folder.path.join(entry_name(&writable.key, id));
+
+        read_only.hold_entry(id, rule, &response);
+        read_only.finish_compile(Ok(&Ok(())));
+        assert_eq!(fs::read_dir(&writable.folder.path).unwrap().count(), 1);
+        assert!(
+            fs::read(&writable.key_path).unwrap() == key,
+            "key must stay the same"
+        );
+
+        writable.hold_entry(id, rule, &response);
+        writable.finish_compile(Ok(&Ok(())));
+        assert!(entry.is_file());
+        assert!(read_only.lookup_entry(id, rule).unwrap().is_some());
     }
 
     #[test]

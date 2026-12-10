@@ -62,9 +62,13 @@ enum Commands {
         /// Mutually exclusive with -o/--output.
         #[arg(long = "out-dir", conflicts_with = "output")]
         out_dir: Option<PathBuf>,
-        /// Write a manifest of the build to this file.
+        /// Write a build manifest to this file, or read it with --locked.
         #[arg(long, value_name = "PATH")]
         manifest: Option<PathBuf>,
+        /// Check the build and its outputs against a manifest without writing them.
+        /// Requires --offline when used with --cache.
+        #[arg(long, conflicts_with = "allow_methods")]
+        locked: bool,
         /// JSON file with runtime variable overrides (a repeated key warns; the last value wins)
         #[arg(long)]
         vars: Option<PathBuf>,
@@ -348,6 +352,8 @@ fn main() {
 fn verdict_of(result: Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
+        // The lock comparison already printed its report and help.
+        Err(e) if e.downcast_ref::<build::LockMismatch>().is_some() => exit_code(&e),
         Err(e) => {
             // Route through the single render choke point, never a hand-rolled
             // sanitize_control_chars. Every subcommand's error propagates here; guarding
@@ -623,6 +629,7 @@ fn run(cli: Cli) -> Result<()> {
             output,
             out_dir,
             manifest,
+            locked,
             vars,
             set_vars,
             set_string_vars,
@@ -646,6 +653,7 @@ fn run(cli: Cli) -> Result<()> {
             output,
             out_dir,
             manifest,
+            locked,
             vars,
             set_vars,
             set_string_vars,

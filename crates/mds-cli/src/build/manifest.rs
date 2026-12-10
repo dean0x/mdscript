@@ -1,5 +1,6 @@
 //! Typed records for the build manifest.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +23,9 @@ pub(super) mod limits {
     pub(in crate::build) const MAX_KEY_BYTES: usize = 4_096;
     pub(in crate::build) const MAX_TEMPLATE_BYTES: usize = 8_192;
     pub(in crate::build) const MAX_RECORDED_OUTPUT_BYTES: u64 = 52_428_800;
+    // The vars pre-pass permits depth 64 below each root member. A recorded
+    // value is four levels below `variants`: variant, variables, name, value.
+    pub(in crate::build) const MAX_RECORDED_VALUE_DEPTH: usize = 64 - 4;
 }
 
 pub(super) const MANIFEST_VERSION: u32 = 1;
@@ -294,7 +298,7 @@ pub(super) struct Manifest {
     manifest_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) config: Option<ConfigRecord>,
-    mds_version: &'static str,
+    pub(super) mds_version: Cow<'static, str>,
     pub(super) run: Run,
     pub(super) variants: BTreeMap<String, Variant>,
 }
@@ -304,7 +308,7 @@ impl Manifest {
         Self {
             manifest_version: MANIFEST_VERSION,
             config: None,
-            mds_version: env!("CARGO_PKG_VERSION"),
+            mds_version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
             run,
             variants: BTreeMap::new(),
         }
@@ -318,10 +322,20 @@ pub(super) struct ConfigRecord {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Run {
+    #[serde(deserialize_with = "run_label")]
     pub(super) base: RunBase,
+    #[serde(deserialize_with = "run_label")]
     pub(super) mode: RunMode,
     pub(super) variants: bool,
+}
+
+// The wire format uses a string, not an externally tagged enum object.
+fn run_label<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    T::deserialize(serde::de::value::StringDeserializer::new(
+        String::deserialize(d)?,
+    ))
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -359,7 +373,7 @@ pub(super) struct OutputRecord {
     pub(super) sha256: Sha256,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(super) struct RemoteRecord {
     pub(super) body: DigestRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -381,7 +395,16 @@ pub(super) enum DigestRecord {
     Hidden(Unrecorded),
 }
 
-#[derive(Serialize)]
+impl std::fmt::Display for DigestRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Digest(hash) => std::fmt::Display::fmt(hash, f),
+            Self::Hidden(_) => f.write_str(Unrecorded::TEXT),
+        }
+    }
+}
+
+#[derive(PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum VariableRecord {
     Recorded {
@@ -391,18 +414,49 @@ pub(super) enum VariableRecord {
     Hidden(Unrecorded),
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Unrecorded {
     Unrecorded,
+}
+
+impl Unrecorded {
+    pub(super) const TEXT: &'static str = "unrecorded";
+}
+
+impl Serialize for Unrecorded {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(Self::TEXT)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Sha256(pub(super) [u8; 32]);
 
+impl Sha256 {
+    const PREFIX: &'static str = "sha256-";
+    const BASE64_LEN: usize = 44;
+
+    #[must_use]
+    pub(super) fn from_sri(text: &str) -> Option<Self> {
+        let encoded = text.strip_prefix(Self::PREFIX)?;
+        if encoded.len() != Self::BASE64_LEN {
+            return None;
+        }
+        let mut digest = [0; 32];
+        let len = STANDARD.decode_slice(encoded, &mut digest).ok()?;
+        (len == digest.len()).then_some(Self(digest))
+    }
+}
+
+impl std::fmt::Display for Sha256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", Self::PREFIX, STANDARD.encode(self.0))
+    }
+}
+
 impl Serialize for Sha256 {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&format_args!("sha256-{}", STANDARD.encode(self.0)))
+        s.collect_str(self)
     }
 }
 
@@ -414,18 +468,13 @@ pub(super) fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn serialize_value<S: Serializer>(value: &mds::Value, s: S) -> Result<S::Ok, S::Error> {
-    ValueRef(value, 0).serialize(s)
+    ValueRef(value).serialize(s)
 }
 
-struct ValueRef<'a>(&'a mds::Value, usize);
+struct ValueRef<'a>(&'a mds::Value);
 
 impl Serialize for ValueRef<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        // Match the JSON reader's depth bound; leave room for the manifest fields.
-        if self.1 >= 120 {
-            return Err(S::Error::custom("manifest value is too deeply nested"));
-        }
-        let depth = self.1 + 1;
         match self.0 {
             mds::Value::Null => s.serialize_unit(),
             mds::Value::Boolean(value) => s.serialize_bool(*value),
@@ -441,10 +490,10 @@ impl Serialize for ValueRef<'_> {
                     s.serialize_f64(*value)
                 }
             }
-            mds::Value::Array(values) => s.collect_seq(values.iter().map(|v| Self(v, depth))),
+            mds::Value::Array(values) => s.collect_seq(values.iter().map(Self)),
             mds::Value::Object(values) => values
                 .iter()
-                .map(|(key, value)| (key, Self(value, depth)))
+                .map(|(key, value)| (key, Self(value)))
                 .collect::<BTreeMap<_, _>>()
                 .serialize(s),
             _ => Err(S::Error::custom("unsupported manifest value")),
@@ -483,8 +532,11 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
         check_key_bytes(name)?;
         output_count = output_count.saturating_add(variant.outputs.len());
         check_output_count(output_count)?;
-        for name in variant.variables.keys() {
+        for (name, record) in &variant.variables {
             check_key_bytes(name)?;
+            if let VariableRecord::Recorded { value } = record {
+                check_value_depth(value, 0)?;
+            }
         }
         for (path, out) in &variant.outputs {
             check_relative_key(path)?;
@@ -500,6 +552,28 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
         }
     }
     Ok(())
+}
+
+pub(super) fn check_value_depth(value: &mds::Value, parents: usize) -> Result<(), MdsError> {
+    let depth = parents
+        + usize::from(matches!(
+            value,
+            mds::Value::Array(_) | mds::Value::Object(_)
+        ));
+    check_limit(
+        depth,
+        limits::MAX_RECORDED_VALUE_DEPTH,
+        "manifest value depth",
+    )?;
+    match value {
+        mds::Value::Array(values) => values
+            .iter()
+            .try_for_each(|child| check_value_depth(child, depth)),
+        mds::Value::Object(values) => values
+            .values()
+            .try_for_each(|child| check_value_depth(child, depth)),
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn check_output_count(count: usize) -> Result<(), MdsError> {
@@ -519,7 +593,7 @@ pub(super) fn check_per_output_counts(inputs: usize, remote: usize) -> Result<()
     )
 }
 
-fn check_key_bytes(key: &str) -> Result<(), MdsError> {
+pub(super) fn check_key_bytes(key: &str) -> Result<(), MdsError> {
     check_limit(key.len(), limits::MAX_KEY_BYTES, "manifest key bytes")
 }
 
@@ -539,7 +613,7 @@ pub(super) fn output_size_floor(
     inputs: &BTreeMap<String, Sha256>,
     remote: &[RemoteRecord],
 ) -> Result<usize, MdsError> {
-    const DIGEST_BYTES: usize = "sha256-".len() + 44;
+    const DIGEST_BYTES: usize = Sha256::PREFIX.len() + Sha256::BASE64_LEN;
     const OUTPUT_FRAME: usize =
         r#""":{"bytes":0,"entry":"","inputs":{},"inputs_outside_base":0,"remote":[],"sha256":""}"#
             .len();

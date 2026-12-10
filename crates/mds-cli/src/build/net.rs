@@ -76,7 +76,8 @@ impl NetRun {
     /// narrowed by the `network` section of the `mds.json` in force, with the host roots
     /// of `--tls-root` and a new run key. With `repeated` (a directory build) the policy
     /// has the repeated-build mark, with the separate grant of `--allow-repeated-methods`.
-    /// With `--cache`, open and check the disk store before any request.
+    /// With `--cache`, open and check the disk store before any request. A lock
+    /// check opens only an existing store.
     ///
     /// # Errors
     ///
@@ -87,6 +88,7 @@ impl NetRun {
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
         repeated: bool,
+        locked: bool,
     ) -> Result<Option<Self>, MdsError> {
         let Some(policy) = effective_policy(flags, config, repeated)? else {
             return Ok(None);
@@ -94,10 +96,11 @@ impl NetRun {
         let (roots, owners) = read_roots(&flags.tls_roots)?;
         let fetcher = Fetcher::new(Arc::new(policy.clone()), &roots)
             .map_err(|reason| root_error(&flags.tls_roots, &owners, reason))?;
-        let cache = flags
-            .cache
-            .then(|| DiskCache::open(flags.cache_dir.as_deref(), flags.refresh))
-            .transpose()?;
+        let cache = if flags.cache {
+            DiskCache::open(flags.cache_dir.as_deref(), flags.refresh, locked)?
+        } else {
+            None
+        };
         Self::new(policy, fetcher, cache, flags.offline).map(Some)
     }
 
@@ -567,7 +570,7 @@ mod tests {
         let source = "---\ndata:\n  d: {url: 'https://api.example/items/{{id}}', method: DELETE}\n---\n{{d}}\n";
         let vars = HashMap::from([("id".to_owned(), Value::Number(7.0))]);
         let run = |flags: &NetFlags| {
-            NetRun::from_flags(flags, config.as_ref(), true)
+            NetRun::from_flags(flags, config.as_ref(), true, false)
                 .unwrap()
                 .expect("the flags open the network")
         };
@@ -620,15 +623,18 @@ mod tests {
         )
         .unwrap();
         let config = super::super::load_config(dir.path()).unwrap();
-        assert!(NetRun::from_flags(&flags(&[]), config.as_ref(), false)
-            .unwrap()
-            .is_none());
+        assert!(
+            NetRun::from_flags(&flags(&[]), config.as_ref(), false, false)
+                .unwrap()
+                .is_none()
+        );
         let control = NetRun::from_flags(
             &NetFlags {
                 allow_imports: true,
                 ..flags(&["api.example"])
             },
             config.as_ref(),
+            false,
             false,
         );
         assert!(

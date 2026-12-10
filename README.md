@@ -146,7 +146,8 @@ Build/Watch options:
                               templates contain secrets or PII.
 
 Build-only options:
-  --manifest <PATH>           Write a build manifest to PATH. See "Know what you ship".
+  --manifest <PATH>           Write a build manifest to PATH, or read it with --locked.
+  --locked                    Check the build against the manifest. See "Know what you ship".
   --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
   --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
   --secret NAME=env:VAR@ORIGIN  A host secret for a header, sent to ORIGIN only (repeatable).
@@ -285,6 +286,14 @@ Use these hashes to detect changes, not to prove origin. The output
 hash identifies the bytes for any eval runner. See
 `file_routes_record_exact_output_and_raw_entry_bytes` in
 [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
+
+```bash
+mds build page.mds --manifest ship.json --locked
+```
+
+Use `--locked` to check the build and its outputs against the manifest without a file write.
+A difference gives exit 4. See `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`
+and `cached_lock_keeps_all_bytes_and_times` in [`cli_lock.rs`](crates/mds-cli/tests/cli_lock.rs).
 
 Set `build.manifest.path` in `mds.json` to select a default destination. See
 `config_route_records_each_file_read_and_the_config`.
