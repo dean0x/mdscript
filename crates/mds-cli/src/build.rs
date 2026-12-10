@@ -8,6 +8,11 @@ mod config;
 mod directory;
 mod entry;
 mod flags;
+#[allow(
+    dead_code,
+    reason = "The locked build route uses this API in the next step."
+)]
+mod lock;
 mod manifest;
 mod net;
 mod out_paths;

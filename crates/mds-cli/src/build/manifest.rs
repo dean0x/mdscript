@@ -1,5 +1,6 @@
 //! Typed records for the build manifest.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -294,7 +295,7 @@ pub(super) struct Manifest {
     manifest_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) config: Option<ConfigRecord>,
-    mds_version: &'static str,
+    pub(super) mds_version: Cow<'static, str>,
     pub(super) run: Run,
     pub(super) variants: BTreeMap<String, Variant>,
 }
@@ -304,7 +305,7 @@ impl Manifest {
         Self {
             manifest_version: MANIFEST_VERSION,
             config: None,
-            mds_version: env!("CARGO_PKG_VERSION"),
+            mds_version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
             run,
             variants: BTreeMap::new(),
         }
@@ -318,6 +319,7 @@ pub(super) struct ConfigRecord {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Run {
     pub(super) base: RunBase,
     pub(super) mode: RunMode,
@@ -391,18 +393,43 @@ pub(super) enum VariableRecord {
     Hidden(Unrecorded),
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Unrecorded {
     Unrecorded,
+}
+
+impl Unrecorded {
+    pub(super) const TEXT: &'static str = "unrecorded";
+}
+
+impl Serialize for Unrecorded {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(Self::TEXT)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Sha256(pub(super) [u8; 32]);
 
+impl Sha256 {
+    const PREFIX: &'static str = "sha256-";
+    const BASE64_LEN: usize = 44;
+
+    #[must_use]
+    pub(super) fn from_sri(text: &str) -> Option<Self> {
+        let encoded = text.strip_prefix(Self::PREFIX)?;
+        if encoded.len() != Self::BASE64_LEN {
+            return None;
+        }
+        let mut digest = [0; 32];
+        let len = STANDARD.decode_slice(encoded, &mut digest).ok()?;
+        (len == digest.len()).then_some(Self(digest))
+    }
+}
+
 impl Serialize for Sha256 {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&format_args!("sha256-{}", STANDARD.encode(self.0)))
+        s.collect_str(&format_args!("{}{}", Self::PREFIX, STANDARD.encode(self.0)))
     }
 }
 
@@ -519,7 +546,7 @@ pub(super) fn check_per_output_counts(inputs: usize, remote: usize) -> Result<()
     )
 }
 
-fn check_key_bytes(key: &str) -> Result<(), MdsError> {
+pub(super) fn check_key_bytes(key: &str) -> Result<(), MdsError> {
     check_limit(key.len(), limits::MAX_KEY_BYTES, "manifest key bytes")
 }
 
@@ -539,7 +566,7 @@ pub(super) fn output_size_floor(
     inputs: &BTreeMap<String, Sha256>,
     remote: &[RemoteRecord],
 ) -> Result<usize, MdsError> {
-    const DIGEST_BYTES: usize = "sha256-".len() + 44;
+    const DIGEST_BYTES: usize = Sha256::PREFIX.len() + Sha256::BASE64_LEN;
     const OUTPUT_FRAME: usize =
         r#""":{"bytes":0,"entry":"","inputs":{},"inputs_outside_base":0,"remote":[],"sha256":""}"#
             .len();
