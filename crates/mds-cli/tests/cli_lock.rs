@@ -298,7 +298,7 @@ fn recorded_decimal_values_round_trip_without_drift() {
         ("main.mds", "Hello\n"),
         (
             "mds.json",
-            r#"{"build":{"manifest":{"path":"lock.json","record_values":["x","y"]}}}"#,
+            r#"{"build":{"manifest":{"path":"lock.json","record_values":["x","y","max","min"]}}}"#,
         ),
     ]);
     let values = [
@@ -306,6 +306,10 @@ fn recorded_decimal_values_round_trip_without_drift() {
         "x=9.999999999999999e30",
         "--set",
         "y=7.347346746324325e-22",
+        "--set",
+        "max=1.7976931348623157e308",
+        "--set",
+        "min=5e-324",
     ];
     build(dir.path(), "main.mds", &values);
     assert_code(

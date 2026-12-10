@@ -35,8 +35,7 @@ mds = { package = "mds-core", path = "../mds-core", version = "0.9.0" }
 mds-fetch = { path = "../mds-fetch", version = "0.9.0" }
 clap = { workspace = true }
 serde = { workspace = true }
-# Recover the same f64 that the manifest writer serialized.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 notify = { workspace = true }
 ctrlc = { workspace = true }

@@ -123,8 +123,11 @@ impl LockCheck {
         &self,
         current: &Manifest,
     ) -> Result<Option<super::LockMismatch>, MdsError> {
-        // Apply the same limits, including the encoded byte cap, as for a write.
-        canonical_bytes(current)?;
+        // Apply the writer's limits, then use the same parse as for the recorded
+        // manifest. The JSON parser can round a decimal differently from --set.
+        let doc =
+            serde_json::from_slice(&canonical_bytes(current)?).map_err(|_| MdsError::Internal)?;
+        let current = decode_manifest(doc, &current.run).map_err(|_| MdsError::Internal)?;
         let mut diff = Differences::default();
         match (&self.recorded.config, &current.config) {
             (Some(old), Some(new)) if old.path != new.path || old.sha256 != new.sha256 => {
