@@ -419,6 +419,9 @@ The output hash describes the bytes that `mds` emits. A public manifest can make
 value in a private output easier to guess. Keep the manifest private if the output
 is private. See `file_routes_record_exact_output_and_raw_entry_bytes`.
 
+On a difference, `mds build --locked` can show output, input, and HTTP body and header hashes on stderr.
+Share the log of a locked build only with people who may see the manifest.
+
 The manifest records runtime variable names, not their values, by default. For a
 name in `build.manifest.record_values`, it records the effective value. This can
 include a value from `--set` or `--set-string`. The `unrecorded` marker contains

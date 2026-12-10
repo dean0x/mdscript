@@ -3847,6 +3847,8 @@ See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`, `a_removed_outp
 
 The check lists differences on stderr by key: `output`, `output missing`, `input`, `remote`, and `variable`.
 The lines show hashes, counts or whether a record is present, as applicable. They identify added and removed records.
+On a difference, stderr can show output, input, and HTTP body and header hashes.
+Share the log of a locked build only with people who may see the manifest.
 If one source fails, the check still reports removed outputs of other sources.
 See `a_compile_failure_does_not_hide_an_unrelated_removed_output`.
 Variable lines name the variable or `vars_file` but show no values. An `unrecorded` value has no hash to compare.

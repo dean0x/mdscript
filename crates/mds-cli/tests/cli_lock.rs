@@ -10,7 +10,9 @@ use std::process::Output;
 use std::time::{Duration, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use net_listener::{answer, cache_command, cached_module, command, http_item, project, Server};
+use net_listener::{
+    answer, cache_command, cached_module, command, http_item, http_url, project, Server,
+};
 use serde_json::{json, Value};
 
 const REPORT: &str = "lock.json";
@@ -35,6 +37,35 @@ fn assert_code(out: &Output, code: i32) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.is_empty(), "lock check must not write stdout");
+}
+
+fn assert_not_echoed(out: &Output, recorded: &str) {
+    for captured in [&out.stdout, &out.stderr] {
+        assert!(
+            !String::from_utf8_lossy(captured).contains(recorded),
+            "recorded text must stay hidden"
+        );
+    }
+}
+
+fn assert_one_difference(out: &Output, expected: &str) {
+    assert_code(out, 4);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        [
+            expected,
+            "help: run the build without --locked to refresh the outputs and manifest"
+        ],
+        "expected only the {expected} difference and help"
+    );
+}
+
+fn sri(bytes: &[u8]) -> String {
+    format!(
+        "sha256-{}",
+        STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, bytes))
+    )
 }
 
 fn read_manifest(dir: &Path) -> Value {
@@ -215,24 +246,30 @@ fn directory_lock_lists_each_kind_of_drift_and_keeps_stale_files() {
     fs::remove_file(path.join("out/missing.md")).unwrap();
     fs::remove_file(path.join("removed.mds")).unwrap();
     fs::write(path.join("new.mds"), "Added\n").unwrap();
+    let report = path.join(REPORT);
+    set_old_time(&report);
+    let before = snapshot(&report);
     let out = run(path, ".", &["--out-dir", "out", "--locked"]);
     assert_code(&out, 4);
+    assert!(
+        snapshot(&report) == before,
+        "lock check changed the manifest"
+    );
     let stderr = String::from_utf8(out.stderr).unwrap();
-    for (kind, key) in [
-        ("input", "changed.mds"),
-        ("output", "changed.md"),
-        ("output out/disk.md:", "on disk sha256-"),
-        ("output missing out/missing.md:", "on disk absent"),
-        ("removed output out/removed.md:", "current absent"),
-        ("added output out/new.md:", "current present"),
+    let original = sri(b"Original\n");
+    let changed = sri(b"Changed\n");
+    for expected in [
+        &format!("input out/changed.md / changed.mds: recorded {original}, current {changed}"),
+        &format!("output out/changed.md: recorded {original} (9 bytes), rebuilt {changed} (8 bytes), on disk {original}"),
+        &format!("output out/disk.md: recorded {original} (9 bytes), rebuilt {original} (9 bytes), on disk {changed}"),
+        &format!("output missing out/missing.md: recorded {original}, on disk absent"),
+        "removed output out/removed.md: recorded present, current absent",
+        "added output out/new.md: recorded absent, current present",
     ] {
         assert_eq!(
-            stderr
-                .lines()
-                .filter(|line| line.starts_with(kind) && line.contains(key))
-                .count(),
+            stderr.lines().filter(|line| *line == expected).count(),
             1,
-            "{kind} {key}: {stderr}"
+            "expected {expected}: {stderr}"
         );
     }
     let help: Vec<_> = stderr
@@ -247,6 +284,116 @@ fn directory_lock_lists_each_kind_of_drift_and_keeps_stale_files() {
     assert!(path.join("out/removed.md").is_file());
     assert!(!path.join("out/missing.md").exists());
     assert!(!path.join("out/new.md").exists());
+}
+
+#[test]
+fn lock_lists_one_difference_for_each_local_record_change() {
+    const CONFIG: &str = r#"{"build":{"manifest":{"path":"lock.json","record_values":["x"]}}}"#;
+    const VARS: &str = r#"{"x":1}"#;
+    const SOURCE: &str = "Hello\n";
+    const VARIANT: &str = "/variants/default";
+    const OUTPUT: &str = "/variants/default/outputs/main.md";
+    let dir = project(&[
+        ("main.mds", SOURCE),
+        ("vars.json", VARS),
+        ("mds.json", CONFIG),
+    ]);
+    let no_config = project(&[("main.mds", SOURCE), ("vars.json", VARS)]);
+    let flags = ["--vars", "vars.json"];
+    build(dir.path(), "main.mds", &flags);
+    build(no_config.path(), "main.mds", &flags);
+    let configured = (dir.path(), read_manifest(dir.path()));
+    let plain = (no_config.path(), read_manifest(no_config.path()));
+    let source_hash = sri(SOURCE.as_bytes());
+    let old_config_hash = sri(format!("{CONFIG}\n").as_bytes());
+    let config_hash = sri(CONFIG.as_bytes());
+    let locked = ["--vars", "vars.json", "--locked"];
+
+    // Edit one field at a time. Keep the current inputs and output bytes fixed.
+    for ((path, baseline), parent, key, recorded, expected) in [
+        (
+            &configured,
+            "/variants/default/variables",
+            "x",
+            None,
+            "variable added x: recorded absent, current present".into(),
+        ),
+        (
+            &configured,
+            "/variants/default/variables",
+            "extra",
+            Some(json!("unrecorded")),
+            "variable removed extra: recorded present, current absent".into(),
+        ),
+        (
+            &configured,
+            VARIANT,
+            "vars_file",
+            Some(json!(sri(br#"{"x": 1}"#))),
+            "variable vars_file: recorded and current differ".into(),
+        ),
+        (
+            &configured,
+            "/config",
+            "sha256",
+            Some(json!(old_config_hash)),
+            format!("input mds.json: recorded mds.json ({old_config_hash}), current mds.json ({config_hash})"),
+        ),
+        (
+            &configured,
+            "",
+            "config",
+            None,
+            "added input mds.json: recorded absent, current present".into(),
+        ),
+        // Config discovery also selects run.base. Keep each fixture's base fixed.
+        (
+            &plain,
+            "",
+            "config",
+            Some(configured.1["config"].clone()),
+            "removed input mds.json: recorded present, current absent".into(),
+        ),
+        (
+            &configured,
+            "/variants/default/outputs/main.md/inputs",
+            "main.mds",
+            None,
+            format!("added input main.md / main.mds: recorded absent, current {source_hash}"),
+        ),
+        (
+            &configured,
+            "/variants/default/outputs/main.md/inputs",
+            "other.mds",
+            Some(json!(source_hash)),
+            format!("removed input main.md / other.mds: recorded {source_hash}, current absent"),
+        ),
+        (
+            &configured,
+            OUTPUT,
+            "entry",
+            Some(json!("other.mds")),
+            "input entry main.md: recorded other.mds, current main.mds".into(),
+        ),
+        (
+            &configured,
+            OUTPUT,
+            "inputs_outside_base",
+            Some(json!(1)),
+            "input count outside base main.md: recorded 1, current 0".into(),
+        ),
+    ] {
+        let mut doc = baseline.clone();
+        let fields = doc.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        assert_ne!(fields.get(key), recorded.as_ref(), "fixture must change");
+        if let Some(record) = recorded {
+            fields.insert(key.into(), record);
+        } else {
+            fields.remove(key);
+        }
+        save_manifest(path, &doc);
+        assert_one_difference(&run(path, "main.mds", &locked), &expected);
+    }
 }
 
 #[test]
@@ -301,7 +448,7 @@ fn recorded_decimal_values_round_trip_without_drift() {
             r#"{"build":{"manifest":{"path":"lock.json","record_values":["x","y","max","min"]}}}"#,
         ),
     ]);
-    let values = [
+    let mut values = [
         "--set",
         "x=9.999999999999999e30",
         "--set",
@@ -310,15 +457,21 @@ fn recorded_decimal_values_round_trip_without_drift() {
         "max=1.7976931348623157e308",
         "--set",
         "min=5e-324",
+        "--locked",
     ];
-    build(dir.path(), "main.mds", &values);
-    assert_code(
-        &run(
-            dir.path(),
-            "main.mds",
-            &[values.as_slice(), &["--locked"]].concat(),
-        ),
-        0,
+    build(dir.path(), "main.mds", &values[..8]);
+    let doc = read_manifest(dir.path());
+    for name in ["x", "y", "max", "min"] {
+        assert!(
+            doc["variants"]["default"]["variables"][name]["value"].is_number(),
+            "{name} must be recorded as a JSON number"
+        );
+    }
+    assert_code(&run(dir.path(), "main.mds", &values), 0);
+    values[1] = "x=1.25";
+    assert_one_difference(
+        &run(dir.path(), "main.mds", &values),
+        "variable x: recorded and current differ",
     );
 }
 
@@ -335,22 +488,30 @@ fn recorded_decimal_parse_uses_shared_defaults() {
 
 #[test]
 fn version_only_drift_warns_and_succeeds() {
+    const RECORDED_VERSION: &str = "0.0.0-recorded-lock-fixture";
     let dir = project(&[("main.mds", "Hello\n")]);
     let path = dir.path();
     build(path, "main.mds", &[]);
+    let unchanged = run(path, "main.mds", &["--locked"]);
+    assert_not_echoed(&unchanged, RECORDED_VERSION);
+    assert_code(&unchanged, 0);
+    assert!(unchanged.stderr.is_empty(), "a match must not warn");
+
     let mut doc = read_manifest(path);
-    doc["mds_version"] = json!("0.0.0-test");
+    assert!(
+        doc["mds_version"] != RECORDED_VERSION,
+        "fixture must differ"
+    );
+    doc["mds_version"] = json!(RECORDED_VERSION);
     save_manifest(path, &doc);
     let out = run(path, "main.mds", &["--locked"]);
+    assert_not_echoed(&out, RECORDED_VERSION);
     assert_code(&out, 0);
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr
-            .lines()
-            .any(|line| line == "warning: recorded mds version differs from the current version"),
-        "{stderr}"
+        String::from_utf8_lossy(&out.stderr).trim_end()
+            == "warning: recorded mds version differs from the current version",
+        "expected only the version warning"
     );
-    assert!(!stderr.contains("help:"), "{stderr}");
 }
 
 #[test]
@@ -579,35 +740,79 @@ fn locked_stdout_compares_the_rebuild_without_writing_stdout() {
 fn live_remote_drift_is_reported_even_when_rendered_text_does_not_change() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let calls = AtomicUsize::new(0);
-    let server = Server::plain(move |_| {
-        let body = if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-            r#"{"n":7}"#
+    const BODY: &str = r#"{"n":7,"unused":0}"#;
+    const RECORDED_TEMPLATE: &str = "https://example.invalid/recorded-lock-template";
+    let header_hash = |label: &str| {
+        let length = BODY.len().to_string();
+        let bytes: Vec<u8> = [
+            "connection",
+            "close",
+            "content-length",
+            &length,
+            "x-label",
+            label,
+        ]
+        .into_iter()
+        .flat_map(|text| {
+            (text.len() as u64)
+                .to_be_bytes()
+                .into_iter()
+                .chain(text.bytes())
+        })
+        .collect();
+        sri(&bytes)
+    };
+    for (current_body, current_label, template_differs) in [
+        (r#"{"n":7,"unused":1}"#, "first", false),
+        (BODY, "other", false),
+        (BODY, "first", true),
+    ] {
+        // Equal body lengths keep Content-Length fixed in the body-only case.
+        assert_eq!(BODY.len(), current_body.len());
+        let calls = AtomicUsize::new(0);
+        let server = Server::plain(move |_| {
+            let (body, label) = if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                (BODY, "first")
+            } else {
+                (current_body, current_label)
+            };
+            Some(answer("200 OK", &format!("X-Label: {label}\r\n"), body))
+        });
+        let url = http_url(&server, "/u");
+        let source =
+            format!("---\ndata:\n  u: {{url: '{url}', envelope: true}}\n---\n{{{{u.status}}}}\n");
+        let dir = project(&[("main.mds", &source)]);
+        let path = dir.path();
+        let origin = http_item(&server);
+        build(path, "main.mds", &["--allow-net", &origin]);
+        if template_differs {
+            let mut doc = read_manifest(path);
+            let template =
+                &mut doc["variants"]["default"]["outputs"]["main.md"]["remote"][0]["template"];
+            assert!(
+                *template == url,
+                "fixture must record the original template"
+            );
+            *template = json!(RECORDED_TEMPLATE);
+            save_manifest(path, &doc);
+        }
+        let out = run(path, "main.mds", &["--allow-net", &origin, "--locked"]);
+        assert_not_echoed(&out, RECORDED_TEMPLATE);
+        let suffix = if template_differs {
+            "; template differs"
         } else {
-            r#"{"n":7,"unused":1}"#
+            ""
         };
-        Some(answer("200 OK", "", body))
-    });
-    let dir = project(&[("main.mds", &cached_module(&server))]);
-    let origin = http_item(&server);
-    build(dir.path(), "main.mds", &["--allow-net", &origin]);
-    let out = run(
-        dir.path(),
-        "main.mds",
-        &["--allow-net", &origin, "--locked"],
-    );
-    assert_code(&out, 4);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr
-            .lines()
-            .filter(|line| line.starts_with("remote"))
-            .count(),
-        1,
-        "{stderr}"
-    );
-    assert!(
-        !stderr.lines().any(|line| line.starts_with("output")),
-        "{stderr}"
-    );
+        assert_one_difference(
+            &out,
+            &format!(
+                "remote main.md #1: recorded GET 200 body {} headers {}, current GET 200 body {} headers {}{suffix}",
+                sri(BODY.as_bytes()),
+                header_hash("first"),
+                sri(current_body.as_bytes()),
+                header_hash(current_label),
+            ),
+        );
+        assert_eq!(server.stop().connections, 2);
+    }
 }
