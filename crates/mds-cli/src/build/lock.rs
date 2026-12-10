@@ -74,7 +74,7 @@ pub(super) struct LockCheck {
 }
 
 impl LockCheck {
-    pub(super) fn start(
+    pub(super) fn load_if_locked(
         locked: bool,
         target: Option<&ManifestTarget>,
     ) -> Result<Option<Self>, MdsError> {

@@ -53,7 +53,7 @@ pub(super) fn build_directory_mode(
     let dir_config = load_config(&input)?;
     let target =
         ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir)?;
-    let lock = LockCheck::start(locked, target.as_ref())?;
+    let lock = LockCheck::load_if_locked(locked, target.as_ref())?;
     let vars = if target.is_some() {
         build_runtime_vars_for_manifest(args)?
     } else {

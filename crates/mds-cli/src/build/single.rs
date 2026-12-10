@@ -48,7 +48,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         entry,
         run.output.as_deref() == Some("-"),
     )?;
-    let lock = LockCheck::start(run.locked, manifest.as_ref())?;
+    let lock = LockCheck::load_if_locked(run.locked, manifest.as_ref())?;
     let mut vars = if manifest.is_some() {
         build_runtime_vars_for_manifest(args)?
     } else {
