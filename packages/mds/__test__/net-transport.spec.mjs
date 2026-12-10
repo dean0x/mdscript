@@ -862,15 +862,18 @@ const childSender = `
 function loopbackCertificate() {
   // The system LibreSSL on macOS needs an explicit path to standard output.
   const output = process.platform === 'darwin' ? '/dev/stdout' : '-';
-  const args = ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-batch', '-subj', '/CN=localhost',
-    '-days', '1', '-keyout', output, '-out', output];
-  const options = { timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] };
+  // An EC P-256 key takes milliseconds to make. An RSA key search can pass a short bound on a
+  // slow runner. The bound stays for a slow process start, for example a cold Windows runner.
+  const args = ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-batch', '-subj', '/CN=localhost', '-days', '1', '-keyout', output, '-out', output];
+  const options = { timeout: 30000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] };
   let result = spawnSync('openssl', args, options);
   if (process.platform === 'win32' && result.error?.code === 'ENOENT') {
     const gitOpenSsl = path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'mingw64', 'bin', 'openssl.exe');
     result = spawnSync(gitOpenSsl, args, options);
   }
-  assert.equal(result.status, 0, 'generate the loopback certificate with openssl');
+  assert.equal(result.status, 0,
+    `generate the loopback certificate with openssl (signal ${result.signal}, error ${result.error?.code})`);
   return result.stdout;
 }
 
