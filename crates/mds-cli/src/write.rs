@@ -2650,19 +2650,17 @@ mod windows {
             Err(Failure::Io(e)) if e.kind() == NotFound => return Ok(None),
             Err(failure) => return Err(failure),
         };
-        let Some((file, meta)) =
-            open_regular(&dir.join(below.name), |path| std::fs::File::open(path))?
-        else {
+        let Some((file, meta)) = open_regular(&dir.join(below.name))? else {
             return Ok(None);
         };
         Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
     }
 
-    fn open_regular(
-        target: &Path,
-        open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
-    ) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {
+    fn open_regular(target: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {
         use std::io::ErrorKind::NotFound;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
         match std::fs::symlink_metadata(target) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(Failure::LinkAtTarget),
@@ -2671,12 +2669,19 @@ mod windows {
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         }
-        let file = match open(target) {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(target)
+        {
             Ok(file) => file,
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(Failure::LinkAtTarget);
+        }
         if !meta.is_file() {
             return Err(Failure::NotARegularFile);
         }
@@ -2691,24 +2696,15 @@ mod windows {
         cap: u64,
         accepts: fn(&[u8]) -> bool,
     ) -> Result<Landed, Failure> {
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        // Do not follow a file symlink put in place after the metadata check.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let dir = walk(below, anchor, Parents::Create)?;
         let target = dir.join(below.name);
-        let stamp = open_regular(&target, |path| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-        })
-        .map_err(|_| Failure::UnprovenOutput)?
-        .map(|(file, meta)| {
-            prove_output(file, meta.len(), cap, accepts)?;
-            Ok::<_, Failure>(Stamp::of(&meta))
-        })
-        .transpose()?;
+        let stamp = open_regular(&target)
+            .map_err(|_| Failure::UnprovenOutput)?
+            .map(|(file, meta)| {
+                prove_output(file, meta.len(), cap, accepts)?;
+                Ok::<_, Failure>(Stamp::of(&meta))
+            })
+            .transpose()?;
         replace(
             &dir,
             &target,
