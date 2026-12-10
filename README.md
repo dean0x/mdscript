@@ -148,6 +148,7 @@ Build/Watch options:
 Build-only options:
   --manifest <PATH>           Write a build manifest to PATH, or read it with --locked.
   --locked                    Check the build against the manifest. See "Know what you ship".
+  --tokens                    Report an approximate token count for each output on stderr.
   --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
   --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
   --secret NAME=env:VAR@ORIGIN  A host secret for a header, sent to ORIGIN only (repeatable).
@@ -306,6 +307,21 @@ Add `*.mds text eol=lf` to `.gitattributes` for consistent Git checkouts. The
 file input hash distinguishes CRLF from LF. See
 `file_routes_record_exact_output_and_raw_entry_bytes` and the
 [manifest format and limits](spec.md#712-build-manifest).
+
+```bash
+mds build page.mds --tokens
+```
+
+`--tokens` prints an approximate count for each main output on stderr, even with `--quiet`.
+See `quiet_stdout_prints_only_the_output_and_reports_utf8_bytes_on_stderr` and
+`directory_reports_once_per_main_output_and_counts_serialized_messages` in
+[`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
+
+To set a per-output limit, add `{"build":{"token_budget":2000}}` to `mds.json`.
+If an output exceeds the budget, `mds build` skips that output and its sidecar.
+It writes no manifest and exits 5 unless a higher-ranked error applies.
+See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`
+and the [budget rules](spec.md#78-mdsjson-project-config).
 
 ### Live preview with `mds watch`
 

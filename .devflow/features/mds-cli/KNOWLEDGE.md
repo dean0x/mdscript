@@ -207,11 +207,12 @@ File-mode build uses `mds::compile_with_deps`; stdin uses `mds::compile_str_with
 ## Error Handling
 
 Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks the result):
-- 0: success. A `--locked` match, or a change only to `mds_version` (a warning), also exits 0.
-- 1: compile/logic error, or `fail_count > 0` in directory mode (`output::exit(1)`). `eprint_file_failure` records the class of each failed file, so a file that fails with an exit-2 or exit-3 error lifts the run to that code (a directory build of effect methods with no separate grant ends `0 built, N failed`, exit 2).
+- 0: success. A `--locked` match, or a change only to `mds_version` (a warning), exits 0 if no error applies.
+- 1: compile/logic error. A directory build ranks file failures via `higher_ranked_exit_code` (KB-INV-13). `eprint_file_failure` also records I/O, resource-limit and internal failures in the output state.
 - 2: a clap usage error (a flag with no `requires` partner, a network flag on a command that has none, `--locked` with `--allow-methods`); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal, and `--locked` with `--cache` and no `--offline`); I/O or filesystem error (`Io`, `FileNotFound`, `NotMdsFile`), including (#265) a forbidden path character in an output value (typed or resolved), a `build.output_dir` with `..`, a directory argument that is a symlink or the filesystem root (#413), the #425 entry-overwrite refusal, and every `--locked` manifest read refusal (missing file, wrong shape, invalid JSON) or unreadable output.
 - 3: `MdsError::ResourceLimit`, including every manifest count, key, template, size and value-depth limit (KB-INV-8). A manifest path conflict, a config the manifest cannot resolve and a target that is not a prior manifest are exit 2 (`mds::io`).
 - 4: `LockMismatch` (`mds::lock_mismatch`): the `--locked` build differs from the manifest (KB-INV-13).
+- 5: `TokenBudget` (`mds::token_budget`): the final main output estimate exceeds `build.token_budget`. A lock difference outranks the breach. See `locked_budget_breach_exits_five_unless_the_lock_differs`.
 - 101: internal compiler error or panic (`PANIC_EXIT`).
 
 `MdsError::NotMdsFile { path }` holds the path **as the caller typed it**, escaped (#417).
