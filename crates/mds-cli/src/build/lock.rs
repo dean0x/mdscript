@@ -720,6 +720,7 @@ mod tests {
         let mut doc = fixture();
         let value = (0..61).fold(Json::Null, |child, _| Json::Array(vec![child]));
         doc["variants"]["default"]["variables"]["nested"] = json!({"value": value});
+        // The vars pre-pass rejects this document before the reader checks value depth.
         assert_refusal(load_json(&doc), "root: invalid JSON object");
     }
 
@@ -793,20 +794,29 @@ mod tests {
         result
     }
 
-    #[cfg(unix)]
     #[test]
-    fn refuses_symlink_manifest_and_fifo_manifest() {
+    fn refuses_a_symlink_manifest() {
         let dir = tempdir().unwrap();
-        let regular = dir.path().join("regular.json");
+        let regular = dir.path().join("regular-lock.json");
         fs::write(&regular, fixture().to_string()).unwrap();
         assert!(read_manifest(&WriteTarget::as_typed(regular.clone()), &file_run()).is_ok());
 
         let link = dir.path().join("link-lock.json");
-        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&regular, &link).expect("cannot create a test file link");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&regular, &link)
+            .expect("cannot create test file link; check Developer Mode or privileges");
         assert_refusal(
             read_manifest(&WriteTarget::as_typed(link), &file_run()),
             "file: expected a regular file, not a symlink or special file",
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_fifo_manifest() {
+        let dir = tempdir().unwrap();
         let fifo = dir.path().join("fifo-lock.json");
         make_fifo(&fifo);
         assert_refusal(

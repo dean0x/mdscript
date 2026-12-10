@@ -710,7 +710,7 @@ pub(crate) fn read_capped(target: &WriteTarget, cap: u64) -> Result<Option<Cappe
 }
 
 fn read_opened_capped(
-    mut file: std::fs::File,
+    mut reader: impl std::io::Read,
     size: u64,
     cap: u64,
     private: bool,
@@ -718,9 +718,9 @@ fn read_opened_capped(
     if size > cap {
         return Ok(CappedRead::TooLarge);
     }
-    let bytes = mds::read_at_most(&mut file, cap, size)?;
+    let bytes = mds::read_at_most(&mut reader, cap, size)?;
     // A file can grow after the size check. At the cap, confirm end of file.
-    if bytes.len() as u64 == cap && std::io::Read::read(&mut file, &mut [0])? != 0 {
+    if bytes.len() as u64 == cap && !mds::read_at_most(&mut reader, 1, 0)?.is_empty() {
         return Ok(CappedRead::TooLarge);
     }
     Ok(CappedRead::Bytes { bytes, private })
@@ -2662,9 +2662,6 @@ mod windows {
 
     fn open_regular(target: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {
         use std::io::ErrorKind::NotFound;
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
         match std::fs::symlink_metadata(target) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(Failure::LinkAtTarget),
@@ -2673,6 +2670,18 @@ mod windows {
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         }
+        open_regular_no_follow(target)
+    }
+
+    #[must_use = "check the result before use of the file"]
+    fn open_regular_no_follow(
+        target: &Path,
+    ) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {
+        use std::io::ErrorKind::NotFound;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -2690,6 +2699,23 @@ mod windows {
             return Err(Failure::NotARegularFile);
         }
         Ok(Some((file, meta)))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_open_handle_check_accepts_files_but_refuses_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        let link = dir.path().join("link");
+        std::fs::write(&regular, b"abc").unwrap();
+        std::os::windows::fs::symlink_file(&regular, &link)
+            .expect("cannot create test file link; check Developer Mode or privileges");
+
+        assert!(matches!(open_regular_no_follow(&regular), Ok(Some(_))));
+        assert!(matches!(
+            open_regular_no_follow(&link),
+            Err(Failure::LinkAtTarget)
+        ));
     }
 
     pub(super) fn write_proven_output(
@@ -3351,6 +3377,26 @@ mod tests {
         assert!(matches!(read(), CappedRead::Bytes { bytes, .. } if bytes == b"abc"));
         std::fs::write(&path, b"abcd").unwrap();
         assert_eq!(read(), CappedRead::TooLarge);
+    }
+
+    #[test]
+    fn a_capped_read_retries_an_interruption_at_the_cap() {
+        use std::io::{self, Read as _};
+
+        struct InterruptOnce(bool);
+
+        impl io::Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if buf.is_empty() || std::mem::replace(&mut self.0, true) {
+                    return Ok(0);
+                }
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+
+        let reader = b"abc".as_slice().chain(InterruptOnce(false));
+        let result = read_opened_capped(reader, 3, 3, true);
+        assert!(matches!(result, Ok(CappedRead::Bytes { bytes, .. }) if bytes == b"abc"));
     }
 
     #[test]
