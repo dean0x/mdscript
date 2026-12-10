@@ -719,6 +719,10 @@ fn read_opened_capped(
         return Ok(CappedRead::TooLarge);
     }
     let bytes = mds::read_at_most(&mut file, cap, size)?;
+    // A file can grow after the size check. At the cap, confirm end of file.
+    if bytes.len() as u64 == cap && std::io::Read::read(&mut file, &mut [0])? != 0 {
+        return Ok(CappedRead::TooLarge);
+    }
     Ok(CappedRead::Bytes { bytes, private })
 }
 
@@ -3336,6 +3340,17 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_capped_read_checks_the_end_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let read = || read_opened_capped(std::fs::File::open(&path).unwrap(), 2, 3, false).unwrap();
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(matches!(read(), CappedRead::Bytes { bytes, .. } if bytes == b"abc"));
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(read(), CappedRead::TooLarge);
     }
 
     #[test]
