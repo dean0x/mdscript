@@ -202,9 +202,13 @@ Exit codes:
       UTF-8), or invalid CLI argument (clap parse error)
   3   Resource limit exceeded (stdin over 10 MiB included; a directory run exits 3 when
       any of its files exceeds one)
+  4   `mds build --locked` found a difference from the manifest
+  5   An output of `mds build` is over `build.token_budget`
   101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
       while one file of a directory run or a watch session compiles fails that file alone:
       the run goes on, and `mds watch` keeps watching; both exit 101 when they end
+
+When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 4 > 5 > 0.
 ```
 
 A closed pipe never changes the exit code of `mds build`, `mds check`, `mds fmt`, `mds init` or
