@@ -14,13 +14,13 @@ use super::net::NetRun;
 use super::out_paths::OutputKind;
 use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
 use super::single::BuildRun;
-use super::source_map::{apply_source_map_file_label, embed_map_in_content, write_sidecar_map};
-use super::tokens::TokenCheck;
+use super::source_map::write_sidecar_map;
+use super::tokens::{CheckedOutput, TokenCheck};
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
 use super::{build_runtime_vars, emit_duplicate_var_warnings, run_build_directory, CompileOutput};
 use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
-    stale_output, OutputBase, RootPaths, WalkResult,
+    stale_output, OutputBase, RootPaths, WalkResult, WriteTarget,
 };
 use crate::write::{write_compiled, write_compiled_and_look, Beside};
 
@@ -259,10 +259,34 @@ pub(super) struct DirectoryWriter {
     pub(super) lock: Option<LockCheck>,
 }
 
+impl DirectoryWriter {
+    pub(super) fn prepare_file(
+        &self,
+        compiled: CompileOutput,
+        file: &Path,
+        dir: &Path,
+        base: &OutputBase,
+    ) -> (CheckedOutput, WriteTarget) {
+        let target = output_path_for(
+            file,
+            RootPaths::as_typed(dir),
+            base,
+            compiled.kind.extension(),
+        );
+        let checked = self.tokens.check_main_output(
+            compiled,
+            Some(&target),
+            false,
+            self.source_map && self.inline,
+        );
+        (checked, target)
+    }
+}
+
 pub(super) enum WriteOutcome {
     Built,
     BuiltWithStaleError,
-    BudgetBreach(super::TokenBudget),
+    BudgetBreach(miette::Report),
     Failed,
     Stop(mds::MdsError),
 }
@@ -310,9 +334,9 @@ pub(super) enum WriteOutcome {
 /// name their output `a.md` or `a.json` there. Skip cleanup when the write found nothing to remove.
 /// If removal fails, count the file as built but record the I/O error for the exit code (#157).
 pub(super) fn write_file(
-    mut compiled: CompileOutput,
+    checked: CheckedOutput,
     file: &Path,
-    dir: &Path,
+    target: WriteTarget,
     setup: &DirectoryWalk,
     writer: &mut DirectoryWriter,
     cache_reads: Vec<PathBuf>,
@@ -325,21 +349,9 @@ pub(super) fn write_file(
         ..
     } = *writer;
     let output_base = &setup.output_base;
-    let ext = compiled.kind.extension();
+    let CheckedOutput { compiled, budget } = checked;
     let mut inputs = source_inputs(file, &compiled.dependencies, &setup.reads);
-    let target = output_path_for(file, RootPaths::as_typed(dir), output_base, ext);
-
-    if let Some(ref mut sm) = compiled.source_map {
-        apply_source_map_file_label(sm, Some(&target.path), false);
-    }
-
-    let final_content = if source_map && inline {
-        embed_map_in_content(compiled.content, compiled.source_map.as_ref())
-    } else {
-        compiled.content
-    };
-
-    let budget = writer.tokens.check_tokens(Some(&target), &final_content);
+    let final_content = compiled.content;
     let sidecar = if source_map && !inline {
         compiled.source_map.as_ref().map(mds::SourceMap::to_json)
     } else {

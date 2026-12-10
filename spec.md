@@ -1529,9 +1529,10 @@ no connection. The error is `mds::io`, exit 2:
 and use them in later compiles of the same run.
 
 **Stores.** At a successful compiler step (`Done`), the driver gives eligible responses
-to the CLI. The CLI holds them in memory until the compile call returns. It writes
-them only if that call succeeds. If the call returns an error or panics, the CLI discards
-them. A hit does not cause a write. The response must be a `2xx` answer for a request
+to the CLI. The CLI holds them in memory until the compile succeeds and the output meets its token budget (§7.8).
+If the compile fails or panics, or the output exceeds its budget, the CLI discards those entries.
+See `a_budget_breach_discards_only_the_failed_outputs_cache_entries` in `crates/mds-cli/tests/cli_tokens.rs`.
+A hit does not cause a write. The response must be a `2xx` answer for a request
 with an active cache rule. The driver omits responses if any `Cache-Control` header has a
 `no-store` directive, in any letter case or among other directives. It also omits a
 response if its body or a retained header contains the exact value of a host secret.
@@ -3568,9 +3569,13 @@ the flags set them (§7.2). `mds watch`,
 **Token budget.** `mds build` checks each output's estimate before it writes that output.
 It checks the budget even without `--tokens`. An estimate equal to the budget passes.
 On a breach, the build writes neither the affected output nor its `.map` sidecar.
-The build writes no manifest. A directory build continues with the other files.
-See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest` and
+The build leaves any prior manifest unchanged. A directory build continues with the other files.
+See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`,
+`a_breach_preserves_the_configured_manifest_and_recorded_files`, and
 `directory_budget_breach_leaves_other_outputs_but_no_manifest` in `crates/mds-cli/tests/cli_tokens.rs`.
+
+Stdin has no project config, so `mds build -` can report an estimate but has no budget.
+See `stdin_reports_tokens_without_a_project_budget`.
 
 If no higher-ranked error applies, a breach gives exit 5 (§7.9).
 With `--locked`, the build still compares against the manifest. If it finds a difference, exit 4 outranks exit 5.

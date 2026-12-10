@@ -125,13 +125,17 @@ impl NetRun {
         Ok(Self { driver, cache })
     }
 
-    /// Write this compile's held entries only if the compile succeeds.
+    /// Discard held responses if the compile fails, panics, or exceeds its output budget.
     pub(super) fn finish_cache_compile<T>(
         net: Option<&Self>,
         compiled: Result<&miette::Result<T>, &Panicked>,
+        budget: impl FnOnce(&T) -> &miette::Result<()>,
     ) {
         if let Some(cache) = net.and_then(|net| net.cache.as_deref()) {
-            cache.finish_compile(compiled);
+            match compiled {
+                Ok(Ok(output)) => cache.finish_compile(Ok(budget(output))),
+                failure => cache.finish_compile(failure),
+            }
         }
     }
 

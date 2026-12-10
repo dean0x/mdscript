@@ -523,15 +523,16 @@ fn run_build_directory(
                     manifest.finish_compile(capture, bound)
                 })
                 .transpose()?;
-            Ok((compiled?, record))
+            let (checked, target) = writer.prepare_file(compiled?, file, dir, &setup.output_base);
+            Ok((checked, target, record))
         });
-        NetRun::finish_cache_compile(net, compiled.as_ref());
+        NetRun::finish_cache_compile(net, compiled.as_ref(), |(checked, _, _)| &checked.budget);
         let cache_reads = NetRun::take_cache_reads(net)?;
         let outcome = match compiled {
-            Ok(Ok((compiled, record))) => write_file(
-                compiled,
+            Ok(Ok((checked, target, record))) => write_file(
+                checked,
                 file,
-                dir,
+                target,
                 setup,
                 &mut writer,
                 cache_reads,
@@ -551,9 +552,8 @@ fn run_build_directory(
                 stale_error = true;
             }
             WriteOutcome::BudgetBreach(error) => {
-                let report = miette::Report::new(error);
-                verdict = higher_ranked_exit_code(verdict, exit_code(&report));
-                crate::output::eprint_error(report);
+                verdict = higher_ranked_exit_code(verdict, exit_code(&error));
+                crate::output::eprint_error(error);
                 fail_count += 1;
             }
             WriteOutcome::Failed => {

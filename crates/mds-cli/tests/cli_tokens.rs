@@ -1,6 +1,8 @@
 //! Build token reports and pre-write budgets.
 
 mod common;
+#[allow(dead_code)] // Each integration target uses a subset of this shared harness.
+mod net_listener;
 
 use std::fs;
 use std::path::Path;
@@ -114,6 +116,102 @@ fn budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest() {
     assert_eq!(fs::read(path.join("a.md")).unwrap(), SMALL.as_bytes());
     assert!(fs::metadata(path.join("a.md.map")).unwrap().len() > 8);
     assert!(path.join("lock.json").is_file());
+}
+
+#[test]
+fn a_breach_preserves_the_configured_manifest_and_recorded_files() {
+    let dir = project(&[
+        ("a.mds", SMALL),
+        (
+            "mds.json",
+            r#"{"build":{"token_budget":2,"output_dir":"dist","manifest":{"path":"lock.json"}}}"#,
+        ),
+    ]);
+    let path = dir.path();
+    let args = ["a.mds", "--source-map"];
+    assert_code(&run(path, &args), 0);
+    let artifacts = ["lock.json", "dist/a.md", "dist/a.md.map"];
+    let before = artifacts.map(|name| fs::read(path.join(name)).unwrap());
+    fs::write(path.join("a.mds"), LARGE).unwrap();
+    assert_code(&run(path, &args), 5);
+    assert_eq!(
+        artifacts.map(|name| fs::read(path.join(name)).unwrap()),
+        before
+    );
+}
+
+#[test]
+fn a_messages_budget_applies_to_explicit_file_directory_and_stdout_targets() {
+    let dir = project(&[
+        ("a.mds", "@message user:\nHi\n@end\n"),
+        ("mds.json", BUDGET),
+    ]);
+    for flags in [["-o", "custom.json"], ["--out-dir", "dist"], ["-o", "-"]] {
+        let out = run(dir.path(), &["a.mds", flags[0], flags[1]]);
+        assert_code(&out, 5);
+        assert!(String::from_utf8_lossy(&out.stderr).contains(BREACH));
+        assert!(out.stdout.is_empty());
+    }
+    assert!(!dir.path().join("custom.json").try_exists().unwrap());
+    assert!(!dir.path().join("dist").try_exists().unwrap());
+}
+
+#[test]
+fn stdin_reports_tokens_without_a_project_budget() {
+    let dir = project(&[("mds.json", BUDGET)]);
+    let out = net_listener::run_with_stdin(
+        common::mds_bin()
+            .current_dir(dir.path())
+            .args(["build", "-", "--tokens", "--quiet"]),
+        LARGE,
+    );
+    assert_code(&out, 0);
+    assert_eq!(out.stdout, LARGE.as_bytes());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{}\n", report_line("stdout", &out.stdout))
+    );
+}
+
+#[test]
+fn a_budget_breach_discards_only_the_failed_outputs_cache_entries() {
+    use net_listener::{cache_command, cached_module, http_item, Server};
+
+    for input in ["a.mds", "."] {
+        let server = Server::ok();
+        let source = cached_module(&server);
+        let other = source.replace("/u'", "/other'");
+        let dir = project(&[
+            ("a.mds", &format!("{source}{LARGE}")),
+            ("b.mds", &other),
+            ("mds.json", BUDGET),
+        ]);
+        let home = tempdir().unwrap();
+        let origin = http_item(&server);
+        let cached = |entry, offline| {
+            let mut command = cache_command(
+                dir.path(),
+                home.path(),
+                &["build", entry, "--cache", "--allow-net", &origin],
+            );
+            if offline {
+                command.arg("--offline");
+            }
+            command.output().unwrap()
+        };
+        let breach = cached(input, false);
+        assert_code(&breach, 5);
+        assert!(String::from_utf8_lossy(&breach.stderr).contains(BREACH));
+        fs::write(dir.path().join("a.mds"), &source).unwrap();
+        let miss = cached("a.mds", true);
+        assert_code(&miss, 2);
+        assert!(String::from_utf8_lossy(&miss.stderr).contains("no fresh cache entry"));
+        if input == "." {
+            assert_code(&cached("b.mds", true), 0);
+        }
+        assert_code(&cached("a.mds", false), 0);
+        assert_code(&cached("a.mds", true), 0);
+    }
 }
 
 #[test]
