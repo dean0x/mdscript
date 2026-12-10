@@ -545,7 +545,12 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
     Ok(())
 }
 
-fn check_value_depth(value: &mds::Value, depth: usize) -> Result<(), MdsError> {
+pub(super) fn check_value_depth(value: &mds::Value, parents: usize) -> Result<(), MdsError> {
+    let depth = parents
+        + usize::from(matches!(
+            value,
+            mds::Value::Array(_) | mds::Value::Object(_)
+        ));
     check_limit(
         depth,
         limits::MAX_RECORDED_VALUE_DEPTH,
@@ -554,10 +559,10 @@ fn check_value_depth(value: &mds::Value, depth: usize) -> Result<(), MdsError> {
     match value {
         mds::Value::Array(values) => values
             .iter()
-            .try_for_each(|child| check_value_depth(child, depth + 1)),
+            .try_for_each(|child| check_value_depth(child, depth)),
         mds::Value::Object(values) => values
             .values()
-            .try_for_each(|child| check_value_depth(child, depth + 1)),
+            .try_for_each(|child| check_value_depth(child, depth)),
         _ => Ok(()),
     }
 }
