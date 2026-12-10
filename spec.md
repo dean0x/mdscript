@@ -3577,6 +3577,8 @@ With `--locked`, the build still compares against the manifest. If it finds a di
 See `locked_budget_breach_exits_five_unless_the_lock_differs`.
 
 `mds watch` does not enforce the budget. Use `mds build` for this check.
+See `watch_writes_output_that_exceeds_the_build_token_budget` in `crates/mds-cli/tests/cli_watch.rs`.
+
 An unknown key in `build` gives no message. If you misspell `token_budget`, there is no budget.
 See `token_budget_config_accepts_positive_integers_and_old_configs` in `crates/mds-cli/src/build/config.rs`
 for the config check that accepts an unknown `build` key without a budget.

@@ -399,6 +399,45 @@ fn watch_writes_no_manifest_with_a_configured_path() {
     );
 }
 
+#[test]
+fn watch_writes_output_that_exceeds_the_build_token_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "Hello World!\n";
+    std::fs::write(dir.path().join("hello.mds"), content).unwrap();
+    std::fs::write(
+        dir.path().join("mds.json"),
+        r#"{"build":{"output_dir":"dist","token_budget":1}}"#,
+    )
+    .unwrap();
+    let out = dir.path().join("dist/hello.md");
+
+    let build = mds_bin()
+        .current_dir(dir.path())
+        .args(["build", "hello.mds"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(!out.try_exists().unwrap(), "build must refuse the output");
+
+    let (child, _stderr_tap) = spawn_ready(
+        mds_bin()
+            .current_dir(dir.path())
+            .args(["watch", "hello.mds", "--debounce", "0", "-q"])
+            .stdout(Stdio::null()),
+    );
+    assert!(
+        wait_for_file_contains(&out, content, TIMEOUT),
+        "the startup compile must write the output despite the budget"
+    );
+    drop(child);
+    assert_eq!(std::fs::read(out).unwrap(), content.as_bytes());
+}
+
 /// A `.md` entry that declares `type: mds` is an MDS file: file mode compiles it and
 /// rebuilds it on an edit. The resolver judges the file type, so watch must not run
 /// the CLI's `.mds`-extension check on its entry (#417 compiles the entry by the path
