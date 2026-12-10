@@ -322,9 +322,9 @@ fn note_file_failure(state: &OutputState, report: &miette::Report) {
 /// - A closed pipe (the reader is gone) records [`OutputState::note_stderr_closed`];
 ///   this write and every later stderr write are dropped, and the exit code does not
 ///   change.
-/// - Any other write error records [`OutputState::note_io_failure`], which
-///   [`final_exit_code`] turns into an exit of at least 2. Later writes are still
-///   attempted.
+/// - Any other write error records [`OutputState::note_io_failure`]. For a batch run,
+///   [`final_exit_code`] gives exit 2 unless a higher-ranked code applies. The run can
+///   still attempt later writes.
 pub(crate) fn write_stderr_fmt(args: std::fmt::Arguments<'_>) {
     write_stderr_to(&OUTPUT_STATE, &mut std::io::stderr().lock(), args);
 }
@@ -466,48 +466,65 @@ fn write_stdout_to<W: std::io::Write + ?Sized>(
 /// Which rule [`final_exit_code`] applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExitPolicy {
-    /// A run that ends on its own — build, check, fmt, lint, init, and a watch session
-    /// that never went live. An output failure lifts the exit code to at least 2.
-    /// A resource limit lifts it to at least 3. An internal compiler error sets it to 101.
+    /// A run that ends on its own, or a watch session that did not go live.
+    /// The highest-ranked code from the verdict and recorded failures takes precedence.
     Batch,
     /// A watch session after it went live ([`note_watch_session_live`]): its per-rebuild
     /// failures were reported as they happened, and they do not change the exit code.
     WatchSession,
 }
 
-/// The lowest exit code a batch run with an output failure ends with.
 const IO_FAILURE_EXIT: i32 = 2;
-
-/// The lowest exit code a batch run with a file refused for a resource limit ends with.
 const RESOURCE_LIMIT_EXIT: i32 = 3;
+pub(crate) const LOCK_MISMATCH_EXIT: i32 = 4;
+
+/// Exit codes in order from lowest to highest rank. Failures outrank findings.
+const EXIT_CODES_BY_RANK: [i32; 7] = [
+    0,
+    5, // Reserved for a token budget breach.
+    LOCK_MISMATCH_EXIT,
+    1,
+    IO_FAILURE_EXIT,
+    RESOURCE_LIMIT_EXIT,
+    PANIC_EXIT,
+];
+
+fn rank(code: i32) -> usize {
+    EXIT_CODES_BY_RANK
+        .iter()
+        .position(|&ranked| ranked == code)
+        .unwrap_or_default()
+}
+
+fn higher_ranked_exit_code(verdict: i32, candidate: i32) -> i32 {
+    if rank(candidate) > rank(verdict) {
+        candidate
+    } else {
+        verdict
+    }
+}
 
 /// The code a run whose verdict is `verdict` exits with, given what happened to its
 /// output and to its files.
 ///
-/// A panic comes first: a run that panicked exits 101 ([`PANIC_EXIT`]) under either
-/// policy, whatever its verdict (#389). Otherwise a closed stdout or stderr pipe never
-/// changes the code. A batch exits 101 after an internal compiler error in any file.
-/// Otherwise, an output failure lifts the batch code to at least 2. A resource limit
-/// lifts it to at least 3. [`ExitPolicy::WatchSession`] returns `verdict` unchanged.
+/// A panic always exits 101 ([`PANIC_EXIT`]) under either policy (#389).
+/// A closed stdout or stderr pipe never changes the code. A batch takes the highest rank
+/// from `verdict` and any recorded I/O failure, resource limit or internal compiler error.
+/// [`ExitPolicy::WatchSession`] returns `verdict` unchanged unless the run panicked.
 #[must_use]
 pub(crate) fn final_exit_code(verdict: i32, state: &OutputState, policy: ExitPolicy) -> i32 {
     if state.panicked() {
         return PANIC_EXIT;
     }
     match policy {
-        ExitPolicy::Batch if state.internal_failed() => PANIC_EXIT,
-        ExitPolicy::Batch => {
-            let after_io = if state.io_failed() {
-                verdict.max(IO_FAILURE_EXIT)
-            } else {
-                verdict
-            };
-            if state.resource_limited() {
-                after_io.max(RESOURCE_LIMIT_EXIT)
-            } else {
-                after_io
-            }
-        }
+        ExitPolicy::Batch => [
+            state.io_failed().then_some(IO_FAILURE_EXIT),
+            state.resource_limited().then_some(RESOURCE_LIMIT_EXIT),
+            state.internal_failed().then_some(PANIC_EXIT),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(verdict, higher_ranked_exit_code),
         ExitPolicy::WatchSession => verdict,
     }
 }
@@ -5365,6 +5382,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_pair_of_exit_codes_gives_the_higher_rank() {
+        let highest_first = [101, 3, 2, 1, 4, 5, 0];
+        for (index, &higher) in highest_first.iter().enumerate() {
+            for &lower in &highest_first[index..] {
+                assert_eq!(
+                    higher_ranked_exit_code(higher, lower),
+                    higher,
+                    "{higher}, {lower}"
+                );
+                assert_eq!(
+                    higher_ranked_exit_code(lower, higher),
+                    higher,
+                    "{lower}, {higher}"
+                );
+            }
+        }
+    }
+
     /// Every combination of verdict, recorded facts and policy that matters, with the
     /// code each one must exit with — written out, not recomputed.
     #[test]
@@ -5398,6 +5434,8 @@ mod tests {
             case(1, false, false, Batch, 1),
             case(2, false, false, Batch, 2),
             case(3, false, false, Batch, 3),
+            case(4, false, false, Batch, 4),
+            case(5, false, false, Batch, 5),
             case(101, false, false, Batch, 101),
             // A closed pipe never changes the code.
             case(0, true, false, Batch, 0),
@@ -5408,6 +5446,8 @@ mod tests {
             case(1, false, true, Batch, 2),
             case(2, false, true, Batch, 2),
             case(3, false, true, Batch, 3),
+            case(4, false, true, Batch, 2),
+            case(5, false, true, Batch, 2),
             case(101, false, true, Batch, 101),
             case(0, true, true, Batch, 2),
             case(1, true, true, Batch, 2),

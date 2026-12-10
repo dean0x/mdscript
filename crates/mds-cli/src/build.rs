@@ -44,6 +44,24 @@ pub(crate) use vars::{
     RuntimeVars,
 };
 
+/// The current build does not match the lock manifest.
+#[derive(Debug)]
+pub(crate) struct LockMismatch;
+
+impl std::fmt::Display for LockMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("build does not match the lock manifest")
+    }
+}
+
+impl std::error::Error for LockMismatch {}
+
+impl miette::Diagnostic for LockMismatch {
+    fn code(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new("mds::lock_mismatch"))
+    }
+}
+
 /// Map an error to a categorized exit code.
 ///
 /// Exit codes:
@@ -51,10 +69,15 @@ pub(crate) use vars::{
 /// - 1: logical or syntax error (invalid data, undefined variable, arity mismatch, recursion)
 /// - 2: I/O error, file-system error, denied network access or a network failure
 /// - 3: resource limit exceeded (output too large, too many iterations)
+/// - 4: lock mismatch
 /// - 101: internal compiler error
 ///
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
+    if err.downcast_ref::<LockMismatch>().is_some() {
+        return crate::output::LOCK_MISMATCH_EXIT;
+    }
+
     // AD-211-5: `StdinRelabeledError` is a render-only wrapper around an `MdsError`.
     // It must be unwrapped here or wrapping an error to fix its DISPLAY label would
     // silently change its EXIT CODE (a wrapped FileNotFound would fall through to 1
@@ -512,6 +535,16 @@ fn run_build_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_mismatch_has_a_diagnostic_code_and_exits_with_4() {
+        let report = miette::Report::new(LockMismatch);
+        assert_eq!(
+            report.code().map(|code| code.to_string()).as_deref(),
+            Some("mds::lock_mismatch")
+        );
+        assert_eq!(exit_code(&report), 4);
+    }
 
     #[test]
     fn exit_code_distinguishes_data_network_and_limit_failures() {
