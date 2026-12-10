@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, and
   `directory_records_exact_artifacts_and_each_sources_inputs` tests in
   [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
+- `mds build --locked` checks a build and its outputs against the manifest without a file write.
+  A difference gives exit 4. See `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files`
+  and `cached_lock_keeps_all_bytes_and_times` in [`cli_lock.rs`](crates/mds-cli/tests/cli_lock.rs).
+
+### Fixed
+
+- A build manifest accepts up to 60 nested array or object levels in a recorded value.
+  The writer refuses a deeper value with exit 3. See `deepest_recorded_value_round_trips`
+  and `writer_refuses_a_recorded_value_one_over_the_depth_limit` in
+  [`lock.rs`](crates/mds-cli/src/build/lock.rs).
 
 ## [0.9.0] — 2026-12-01
 
