@@ -2884,7 +2884,7 @@ by the bindings and do not exist in `mds-core`.
 
 | Command | Purpose |
 |---------|---------|
-| `mds build [FILE\|DIR]` | Compile a template or directory. Use `--manifest` to record the build (§7.12). |
+| `mds build [FILE\|DIR]` | Compile a template or directory. Use `--manifest` to record the build or `--locked` to check it (§7.12). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
@@ -3564,6 +3564,9 @@ Maximum config file size: 1 MiB (1,048,576 bytes).
 | `4` | A difference in `mds build --locked` (`mds::lock_mismatch`, §7.12). See `lock_mismatch_has_a_diagnostic_code_and_exits_with_4`. |
 | `101` | Internal compiler error: a panic (§5 "Panics on the CLI", #389), or a failed memory-counter check under `mds build` or `mds check` (`mds::internal`, §5 "Compile memory budget") — wins over every other code |
 
+The empty-directory rule for exit 1 does not apply to `mds build --locked`.
+It checks for removed outputs instead (§7.12, `a_removed_output_key_is_not_opened`).
+
 If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 4 > 5 > 0`.
 See `each_pair_of_exit_codes_gives_the_higher_rank` in `crates/mds-cli/src/output.rs`
 and `a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-cli/tests/cli_lock.rs`.
@@ -3862,7 +3865,9 @@ The check does not write outputs, sidecars, the manifest or cache files. It does
 With `--cache --offline`, it does not create cache folders or a key.
 If a cache folder or key is absent, there is no cache to replay. A request with no cache entry exits 2.
 Without `--cache`, a lock check can fetch fresh answers if the network flags permit it.
-See `cached_lock_keeps_all_bytes_and_times`, `locked_directory_does_not_remove_a_stale_output`,
+For an envelope, a change to a recorded header hash also counts as a difference.
+Use `--cache --offline` to compare with a cached answer instead.
+See `remote_records_keep_templates_and_match_cache_replay`, `cached_lock_keeps_all_bytes_and_times`, `locked_directory_does_not_remove_a_stale_output`,
 `locked_cache_miss_does_not_create_cache_folders`, `locked_cache_miss_does_not_replace_a_missing_or_invalid_key`, and
 `live_remote_drift_is_reported_even_when_rendered_text_does_not_change`.
 
