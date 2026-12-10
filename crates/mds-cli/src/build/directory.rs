@@ -100,7 +100,7 @@ pub(super) fn build_directory_mode(
         .transpose()?;
     // One grant covers every source. The run needs the repeated-effect grant, and
     // the shared driver sends an unchanged effect request once.
-    let net = NetRun::from_flags(&net_flags, dir_config.as_ref(), true)?;
+    let net = NetRun::from_flags(&net_flags, dir_config.as_ref(), true, locked)?;
     let writer = DirectoryWriter {
         quiet,
         source_map: flags.use_source_map,

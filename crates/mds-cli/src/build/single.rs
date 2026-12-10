@@ -121,7 +121,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         .with_source_map(flags.use_source_map)
         .with_include_sources_content(flags.use_embed_sources)
         .with_source_map_base(source_map_base);
-    let net = NetRun::from_flags(&run.net, config.as_ref(), false)?;
+    let net = NetRun::from_flags(&run.net, config.as_ref(), false, run.locked)?;
     let compiled = compile_to_content(
         &input,
         vars.vars.take(),

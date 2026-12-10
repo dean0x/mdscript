@@ -10,7 +10,7 @@ use std::process::Output;
 use std::time::{Duration, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use net_listener::{answer, cached_module, command, http_item, project, Server};
+use net_listener::{answer, cache_command, cached_module, command, http_item, project, Server};
 use serde_json::{json, Value};
 
 const REPORT: &str = "lock.json";
@@ -62,22 +62,120 @@ fn snapshot(path: &Path) -> (Vec<u8>, SystemTime) {
     )
 }
 
+fn user_cache(home: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    let home = home.join("Library/Caches");
+    home.join("mds")
+}
+
+#[test]
+fn locked_cache_miss_does_not_create_cache_folders() {
+    let server = Server::plain(|_| Some(answer("200 OK", "", r#"{"n":7}"#)));
+    let dir = project(&[("main.mds", &cached_module(&server))]);
+    let home = tempfile::tempdir().unwrap();
+    let run = |flags: &[&str]| {
+        cache_command(
+            dir.path(),
+            home.path(),
+            &["build", "main.mds", "--manifest", REPORT],
+        )
+        .args(["--allow-net", &http_item(&server)])
+        .args(flags)
+        .output()
+        .unwrap()
+    };
+    let user = user_cache(home.path());
+    let project_cache = dir.path().join("cache");
+    assert_code(&run(&[]), 0);
+    for cache_dir in [&[][..], &["--cache-dir", "cache"][..]] {
+        let out = run(&[&["--locked", "--cache", "--offline"][..], cache_dir].concat());
+        assert_code(&out, 2);
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("--offline: a request has no fresh cache entry"));
+        assert!(!user.exists(), "lock check created a per-user cache folder");
+        assert!(
+            !project_cache.exists(),
+            "lock check created a project cache folder"
+        );
+    }
+
+    assert_code(&run(&["--cache"]), 0);
+    assert!(user.join("key").is_file());
+    assert_code(&run(&["--locked", "--cache", "--offline"]), 0);
+    let out = run(&["--locked", "--cache", "--offline", "--cache-dir", "cache"]);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("--offline: a request has no fresh cache entry"));
+    assert!(
+        !project_cache.exists(),
+        "a per-user key must not cause a project cache write"
+    );
+    assert_eq!(server.stop().connections, 2);
+}
+
+#[test]
+fn locked_cache_miss_does_not_replace_a_missing_or_invalid_key() {
+    let server = Server::plain(|_| Some(answer("200 OK", "", r#"{"n":7}"#)));
+    let dir = project(&[("main.mds", &cached_module(&server))]);
+    let home = tempfile::tempdir().unwrap();
+    let run = |flags: &[&str]| {
+        cache_command(
+            dir.path(),
+            home.path(),
+            &["build", ".", "--manifest", REPORT],
+        )
+        .args(["--allow-net", &http_item(&server), "--cache"])
+        .args(flags)
+        .output()
+        .unwrap()
+    };
+    assert_code(&run(&[]), 0);
+    let flags = ["--locked", "--offline"];
+    assert_code(&run(&flags), 0);
+
+    let key = user_cache(home.path()).join("key");
+    fs::write(&key, b"not a key").unwrap();
+    let out = run(&flags);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the cache key must be a 32-byte file"));
+    assert_eq!(fs::read(&key).unwrap(), b"not a key");
+    fs::remove_file(&key).unwrap();
+    let out = run(&flags);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("--offline: a request has no fresh cache entry"));
+    assert!(!key.exists(), "lock check created a cache key");
+    assert_eq!(server.stop().connections, 1);
+}
+
 #[test]
 fn cached_lock_keeps_all_bytes_and_times() {
     let server = Server::plain(|_| Some(answer("200 OK", "", r#"{"n":7}"#)));
     let dir = project(&[("main.mds", &cached_module(&server))]);
-    let flags = [
-        "--allow-net",
-        &http_item(&server),
-        "--cache",
-        "--cache-dir",
-        "cache",
-        "--source-map",
-    ];
-    build(dir.path(), "main.mds", &flags);
+    let home = tempfile::tempdir().unwrap();
+    let run = |flags: &[&str]| {
+        cache_command(
+            dir.path(),
+            home.path(),
+            &["build", "main.mds", "--manifest", REPORT],
+        )
+        .args([
+            "--allow-net",
+            &http_item(&server),
+            "--cache",
+            "--cache-dir",
+            "cache",
+            "--source-map",
+        ])
+        .args(flags)
+        .output()
+        .unwrap()
+    };
+    assert_code(&run(&[]), 0);
     let mut paths = ["main.md", "main.md.map", REPORT]
         .map(|p| dir.path().join(p))
         .to_vec();
+    paths.push(user_cache(home.path()).join("key"));
     let cache_files: Vec<_> = fs::read_dir(dir.path().join("cache"))
         .unwrap()
         .take(16)
@@ -91,16 +189,11 @@ fn cached_lock_keeps_all_bytes_and_times() {
         set_old_time(path);
     }
     let before: Vec<_> = paths.iter().map(|path| snapshot(path)).collect();
-    let out = run(
-        dir.path(),
-        "main.mds",
-        &[flags.as_slice(), &["--locked", "--offline"]].concat(),
-    );
-    assert_code(&out, 0);
+    assert_code(&run(&["--locked", "--offline"]), 0);
     assert_eq!(server.stop().connections, 1);
     assert_eq!(
         fs::read_dir(dir.path().join("cache")).unwrap().count(),
-        paths.len() - 3
+        paths.len() - 4
     );
     for (path, expected) in paths.iter().zip(before) {
         assert!(snapshot(path) == expected, "lock check changed a file");

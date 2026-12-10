@@ -202,20 +202,32 @@ fn load_key(target: &WriteTarget) -> Result<hmac::Key, MdsError> {
     })
 }
 
+fn read_key(target: &WriteTarget) -> Result<Option<hmac::Key>, MdsError> {
+    match read_capped(target, KEY_BYTES as u64 + 1) {
+        Ok(Some(CappedRead::Bytes {
+            bytes,
+            private: true,
+        })) if bytes.len() == KEY_BYTES => Ok(Some(hmac::Key::new(hmac::HMAC_SHA256, &bytes))),
+        Ok(None) => Ok(None),
+        Ok(Some(_)) | Err(PrivateIo::Link | PrivateIo::NotAFile) => Err(refusal(KEY_REFUSAL)),
+        Err(e) => Err(refusal(format!(
+            "--cache: cannot read the cache key: {}",
+            safe_inline(private_cause(&e))
+        ))),
+    }
+}
+
 fn load_or_create_key(
     target: &WriteTarget,
     mut create: impl FnMut(&WriteTarget) -> Result<(), PrivateIo>,
 ) -> Result<hmac::Key, MdsError> {
     const CREATE_ATTEMPTS: usize = 3;
     for attempt in 0..=CREATE_ATTEMPTS {
-        match read_capped(target, KEY_BYTES as u64 + 1) {
-            Ok(Some(CappedRead::Bytes {
-                bytes,
-                private: true,
-            })) if bytes.len() == KEY_BYTES => {
-                return Ok(hmac::Key::new(hmac::HMAC_SHA256, &bytes));
-            }
-            Ok(None) if attempt < CREATE_ATTEMPTS => match create(target) {
+        if let Some(key) = read_key(target)? {
+            return Ok(key);
+        }
+        if attempt < CREATE_ATTEMPTS {
+            match create(target) {
                 Ok(()) | Err(PrivateIo::Exists) => (),
                 Err(e) => {
                     return Err(refusal(format!(
@@ -223,13 +235,6 @@ fn load_or_create_key(
                         safe_inline(private_cause(&e))
                     )))
                 }
-            },
-            Ok(_) | Err(PrivateIo::Link | PrivateIo::NotAFile) => return Err(refusal(KEY_REFUSAL)),
-            Err(e) => {
-                return Err(refusal(format!(
-                    "--cache: cannot read the cache key: {}",
-                    safe_inline(private_cause(&e))
-                )))
             }
         }
     }
@@ -473,22 +478,49 @@ impl StoreState {
 }
 
 impl DiskCache {
-    pub(crate) fn open(directory: Option<&Path>, refresh: bool) -> Result<Self, MdsError> {
+    /// In read-only mode, an absent folder or key means there is no store.
+    pub(crate) fn open(
+        directory: Option<&Path>,
+        refresh: bool,
+        read_only: bool,
+    ) -> Result<Option<Self>, MdsError> {
         let start = SystemTime::now();
         let base = user_base(os_var)?;
-        let user = user_folder(&base, true)?
-            .ok_or_else(|| refusal("--cache: the per-user cache folder is unavailable"))?;
-        let folder = match directory {
-            Some(typed) => project_folder(typed, true)?
-                .ok_or_else(|| refusal("--cache-dir: the cache folder is unavailable"))?,
-            None => CacheFolder {
-                path: user.path.clone(),
-                identity: user.identity,
-            },
+        let user = user_folder(&base, !read_only)?;
+        if user.is_none() && !read_only {
+            return Err(refusal("--cache: the per-user cache folder is unavailable"));
+        }
+        let project = if let Some(typed) = directory {
+            let Some(folder) = project_folder(typed, !read_only)? else {
+                return if read_only {
+                    Ok(None)
+                } else {
+                    Err(refusal("--cache-dir: the cache folder is unavailable"))
+                };
+            };
+            Some(folder)
+        } else {
+            None
+        };
+        let Some(user) = user else {
+            return Ok(None);
         };
         let target = user.target("key");
-        let key = load_key(&target)?;
-        Ok(Self::new(folder, key, target.path, refresh, start))
+        let key = if read_only {
+            let Some(key) = read_key(&target)? else {
+                return Ok(None);
+            };
+            key
+        } else {
+            load_key(&target)?
+        };
+        Ok(Some(Self::new(
+            project.unwrap_or(user),
+            key,
+            target.path,
+            refresh,
+            start,
+        )))
     }
 
     fn new(
