@@ -364,7 +364,7 @@ pub(super) struct OutputRecord {
     pub(super) sha256: Sha256,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(super) struct RemoteRecord {
     pub(super) body: DigestRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,7 +386,16 @@ pub(super) enum DigestRecord {
     Hidden(Unrecorded),
 }
 
-#[derive(Serialize)]
+impl std::fmt::Display for DigestRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Digest(hash) => std::fmt::Display::fmt(hash, f),
+            Self::Hidden(_) => f.write_str(Unrecorded::TEXT),
+        }
+    }
+}
+
+#[derive(PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum VariableRecord {
     Recorded {
@@ -430,9 +439,15 @@ impl Sha256 {
     }
 }
 
+impl std::fmt::Display for Sha256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", Self::PREFIX, STANDARD.encode(self.0))
+    }
+}
+
 impl Serialize for Sha256 {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&format_args!("{}{}", Self::PREFIX, STANDARD.encode(self.0)))
+        s.collect_str(self)
     }
 }
 

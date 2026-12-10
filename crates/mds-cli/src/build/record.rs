@@ -287,7 +287,7 @@ impl DirectoryRecord {
         content: &str,
         sidecar: Option<&str>,
         cache_reads: &[PathBuf],
-    ) -> Result<(), ArtifactError> {
+    ) -> Result<(String, Option<String>), ArtifactError> {
         self.target.check_distinct(
             cache_reads.iter().map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
@@ -322,18 +322,19 @@ impl DirectoryRecord {
         for (path, digest) in &record.files {
             self.digests.entry(path.clone()).or_insert(*digest);
         }
-        if let Some((map, map_key, json)) = map {
+        let map_key = map.map(|(map, map_key, json)| {
             self.protected.insert(map.path);
             self.variant
                 .outputs
-                .insert(map_key, record.artifact(&entry, json));
-        }
+                .insert(map_key.clone(), record.artifact(&entry, json));
+            map_key
+        });
         self.protected.insert(target.path.clone());
         self.protected.extend(cache_reads.iter().cloned());
         self.variant
             .outputs
-            .insert(key, record.artifact(&entry, content));
-        Ok(())
+            .insert(key.clone(), record.artifact(&entry, content));
+        Ok((key, map_key))
     }
 
     fn check_new_output_key(&self, key: &str) -> Result<(), MdsError> {
@@ -343,14 +344,14 @@ impl DirectoryRecord {
         Ok(())
     }
 
-    pub(super) fn write(mut self, quiet: bool) -> Result<(), MdsError> {
+    pub(super) fn into_parts(mut self) -> (ManifestTarget, Inputs) {
         self.target
             .manifest
             .variants
             .insert("default".into(), self.variant);
-        self.target.write(
-            &Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
-            quiet,
+        (
+            self.target,
+            Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
         )
     }
 }
@@ -432,6 +433,7 @@ mod tests {
         let file = dir.target.base.join("new.mds");
         let target = WriteTarget::as_typed(file.with_extension("md"));
         dir.artifacts(record, &file, &target, "output", sidecar, &[])
+            .map(|_| ())
             .map_err(|error| match error {
                 ArtifactError::File(error) => error.into(),
                 ArtifactError::SizeLimit => size_error().into(),

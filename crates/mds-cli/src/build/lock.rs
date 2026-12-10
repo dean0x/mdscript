@@ -7,8 +7,9 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::Value as Json;
 
 use super::manifest::{
-    check_key_bytes, check_relative_key, limits, ConfigRecord, DigestRecord, Manifest,
-    OutputRecord, RemoteRecord, Run, Sha256, Unrecorded, VariableRecord, Variant, MANIFEST_VERSION,
+    canonical_bytes, check_key_bytes, check_relative_key, hash_bytes, limits, ConfigRecord,
+    DigestRecord, Manifest, ManifestTarget, OutputRecord, RemoteRecord, Run, Sha256, Unrecorded,
+    VariableRecord, Variant, MANIFEST_VERSION,
 };
 use crate::output::{safe_inline, safe_path, WriteTarget};
 use crate::write::{read_capped, CappedRead, PrivateIo};
@@ -62,6 +63,288 @@ pub(super) fn read_manifest(target: &WriteTarget, expected: &Run) -> Result<Mani
         });
     }
     decode_manifest(doc, expected).map_err(fail)
+}
+
+/// A lock check uses only targets supplied by the current build for disk reads.
+pub(super) struct LockCheck {
+    recorded: Manifest,
+    disk: BTreeMap<String, Option<Sha256>>,
+}
+
+impl LockCheck {
+    pub(super) fn start(
+        locked: bool,
+        target: Option<&ManifestTarget>,
+    ) -> Result<Option<Self>, MdsError> {
+        if !locked {
+            return Ok(None);
+        }
+        let target =
+            target.ok_or_else(|| MdsError::invalid_options("--locked requires a manifest path"))?;
+        let recorded = read_manifest(&target.target, &target.manifest.run)?;
+        Ok(Some(Self {
+            recorded,
+            disk: BTreeMap::new(),
+        }))
+    }
+
+    /// Report an unreadable output but continue to check the other targets.
+    pub(super) fn read_output(&mut self, key: String, target: &WriteTarget) {
+        let reason = match read_capped(target, limits::MAX_RECORDED_OUTPUT_BYTES) {
+            Ok(Some(CappedRead::Bytes { bytes, .. })) => {
+                self.disk.insert(key, Some(Sha256(hash_bytes(&bytes))));
+                return;
+            }
+            Ok(None) => {
+                self.disk.insert(key, None);
+                return;
+            }
+            Ok(Some(CappedRead::TooLarge)) => "exceeds the output byte limit",
+            Err(_) => "cannot read output",
+        };
+        crate::output::eprint_io_failure(MdsError::Io {
+            message: format!("{}: {reason}", safe_path(&target.shown)),
+        });
+    }
+
+    pub(super) fn finish(
+        &self,
+        current: &Manifest,
+        complete: bool,
+    ) -> Result<Option<super::LockMismatch>, MdsError> {
+        // Apply the same limits, including the encoded byte cap, as for a write.
+        canonical_bytes(current)?;
+        let mut diff = Differences::default();
+        match (&self.recorded.config, &current.config) {
+            (Some(old), Some(new)) if old.path != new.path || old.sha256 != new.sha256 => {
+                diff.line(
+                    "input",
+                    &new.path,
+                    format_args!(
+                        "recorded {} ({}), current {} ({})",
+                        old.path, old.sha256, new.path, new.sha256
+                    ),
+                );
+            }
+            (None, Some(new)) => {
+                diff.line("added input", &new.path, "recorded absent, current present")
+            }
+            (Some(old), None) => diff.line(
+                "removed input",
+                &old.path,
+                "recorded present, current absent",
+            ),
+            _ => {}
+        }
+        for (name, new) in &current.variants {
+            let old = self.recorded.variants.get(name).ok_or(MdsError::Internal)?;
+            diff.variant(old, new, &self.disk, complete);
+        }
+        if self.recorded.mds_version != current.mds_version {
+            crate::output::ewriteln!(
+                "warning: recorded mds version differs from the current version"
+            );
+        }
+        if diff.0 {
+            crate::output::ewriteln!(
+                "help: run the build without --locked to refresh the outputs and manifest"
+            );
+        }
+        Ok(diff.0.then_some(super::LockMismatch))
+    }
+}
+
+#[derive(Default)]
+struct Differences(bool);
+
+impl Differences {
+    fn line(
+        &mut self,
+        kind: &'static str,
+        key: impl std::fmt::Display,
+        detail: impl std::fmt::Display,
+    ) {
+        self.0 = true;
+        crate::output::ewriteln!(
+            "{} {}: {}",
+            safe_inline(kind),
+            safe_inline(key),
+            safe_inline(detail)
+        );
+    }
+
+    fn variant(
+        &mut self,
+        old: &Variant,
+        new: &Variant,
+        disk: &BTreeMap<String, Option<Sha256>>,
+        complete: bool,
+    ) {
+        for (key, current) in &new.outputs {
+            let recorded = old.outputs.get(key);
+            let on_disk = disk.get(key);
+            let disk_hash = on_disk.and_then(Option::as_ref);
+            if on_disk == Some(&None) {
+                if let Some(recorded) = recorded {
+                    self.line(
+                        "output missing",
+                        key,
+                        format_args!("recorded {}, on disk absent", recorded.sha256),
+                    );
+                } else {
+                    self.line("output missing", key, "recorded absent, on disk absent");
+                }
+            }
+            if let Some(recorded) = recorded {
+                self.output(key, recorded, current, disk_hash);
+            } else {
+                self.line("added output", key, "recorded absent, current present");
+                if let Some(hash) = disk_hash.filter(|hash| **hash != current.sha256) {
+                    self.line(
+                        "output",
+                        key,
+                        format_args!(
+                            "recorded absent, rebuilt {}, on disk {hash}",
+                            current.sha256
+                        ),
+                    );
+                }
+            }
+        }
+        if complete {
+            for key in old
+                .outputs
+                .keys()
+                .filter(|key| !new.outputs.contains_key(*key))
+            {
+                self.line("removed output", key, "recorded present, current absent");
+            }
+        }
+        for (name, record) in &new.variables {
+            match old.variables.get(name) {
+                Some(previous) if previous != record => {
+                    self.line("variable", name, "recorded and current differ")
+                }
+                None => self.line("variable added", name, "recorded absent, current present"),
+                _ => {}
+            }
+        }
+        for name in old
+            .variables
+            .keys()
+            .filter(|name| !new.variables.contains_key(*name))
+        {
+            self.line("variable removed", name, "recorded present, current absent");
+        }
+        if old.vars_file != new.vars_file {
+            self.line("variable", "vars_file", "recorded and current differ");
+        }
+    }
+
+    fn output(&mut self, key: &str, old: &OutputRecord, new: &OutputRecord, disk: Option<&Sha256>) {
+        if old.sha256 != new.sha256
+            || old.bytes != new.bytes
+            || disk.is_some_and(|hash| *hash != new.sha256)
+        {
+            let disk = disk.map_or_else(|| "not read".to_owned(), ToString::to_string);
+            self.line(
+                "output",
+                key,
+                format_args!(
+                    "recorded {} ({} bytes), rebuilt {} ({} bytes), on disk {disk}",
+                    old.sha256, old.bytes, new.sha256, new.bytes
+                ),
+            );
+        }
+        if old.entry != new.entry {
+            self.line(
+                "input entry",
+                key,
+                format_args!("recorded {}, current {}", old.entry, new.entry),
+            );
+        }
+        if old.inputs_outside_base != new.inputs_outside_base {
+            self.line(
+                "input count outside base",
+                key,
+                format_args!(
+                    "recorded {}, current {}",
+                    old.inputs_outside_base, new.inputs_outside_base
+                ),
+            );
+        }
+        for (path, digest) in &new.inputs {
+            match old.inputs.get(path) {
+                Some(previous) if previous != digest => self.line(
+                    "input",
+                    format_args!("{key} / {path}"),
+                    format_args!("recorded {previous}, current {digest}"),
+                ),
+                None => self.line(
+                    "added input",
+                    format_args!("{key} / {path}"),
+                    format_args!("recorded absent, current {digest}"),
+                ),
+                _ => {}
+            }
+        }
+        for (path, digest) in old
+            .inputs
+            .iter()
+            .filter(|(path, _)| !new.inputs.contains_key(*path))
+        {
+            self.line(
+                "removed input",
+                format_args!("{key} / {path}"),
+                format_args!("recorded {digest}, current absent"),
+            );
+        }
+        for i in 0..old.remote.len().max(new.remote.len()) {
+            let recorded = old.remote.get(i);
+            let current = new.remote.get(i);
+            if recorded != current {
+                self.line(
+                    "remote",
+                    format_args!("{key} #{}", i + 1),
+                    format_args!(
+                        "recorded {}, current {}{}",
+                        RemoteSummary(recorded),
+                        RemoteSummary(current),
+                        if recorded
+                            .zip(current)
+                            .is_some_and(|(a, b)| a.template != b.template)
+                        {
+                            "; template differs"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        }
+    }
+}
+
+// A manifest may name any version or URL template. Do not copy that text to stderr.
+struct RemoteSummary<'a>(Option<&'a RemoteRecord>);
+
+impl std::fmt::Display for RemoteSummary<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(record) = self.0 else {
+            return f.write_str("absent");
+        };
+        write!(
+            f,
+            "{} {} body {}",
+            record.method.as_str(),
+            record.status,
+            record.body
+        )?;
+        if let Some(headers) = &record.headers {
+            write!(f, " headers {headers}")?;
+        }
+        Ok(())
+    }
 }
 
 type FieldError = (&'static str, &'static str);

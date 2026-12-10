@@ -8,6 +8,7 @@ use miette::Result;
 use super::config::compile_inputs;
 use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
+use super::lock::LockCheck;
 use super::manifest::{check_vars_config, manifest_config_path, size_error, ManifestTarget};
 use super::net::NetRun;
 use super::out_paths::OutputKind;
@@ -31,6 +32,7 @@ pub(super) fn build_directory_mode(
         output,
         out_dir,
         manifest,
+        locked,
         quiet,
         flag_source_map,
         no_source_map,
@@ -51,6 +53,7 @@ pub(super) fn build_directory_mode(
     let dir_config = load_config(&input)?;
     let target =
         ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir)?;
+    let lock = LockCheck::start(locked, target.as_ref())?;
     let vars = if target.is_some() {
         build_runtime_vars_for_manifest(args)?
     } else {
@@ -70,6 +73,7 @@ pub(super) fn build_directory_mode(
         out_dir.as_ref(),
         vars.vars_file.as_deref(),
         &dir_config,
+        locked,
     )?;
     let manifest = target
         .map(|target| {
@@ -103,6 +107,7 @@ pub(super) fn build_directory_mode(
         inline,
         empty_count: 0,
         manifest,
+        lock,
     };
     let failed = run_build_directory(
         &input,
@@ -147,6 +152,7 @@ fn setup_walk(
     out_dir: Option<&PathBuf>,
     vars_file: Option<&Path>,
     config: &Option<ProjectConfig>,
+    locked: bool,
 ) -> Result<DirectoryWalk> {
     const MAX_DEPTH: usize = 64;
 
@@ -164,7 +170,8 @@ fn setup_walk(
     let walk = collect_mds_files_detailed(dir, MAX_DEPTH, exclude_prefix.as_deref());
     let files = &walk.files;
 
-    if files.is_empty() {
+    // An empty current walk is valid for a lock check: the last output may be gone.
+    if !locked && files.is_empty() {
         if walk.excluded_by_default > 0 {
             // All candidates were inside default-excluded directories.  Emit the
             // diagnostic even under --quiet (avoids a silent CI green pass — avoids
@@ -196,7 +203,7 @@ fn setup_walk(
     // #204 closed for the empty tree. Same shape as the all-excluded arm: count-carrying,
     // emitted even under --quiet, exit 1. fmt and lint operate on partials and keep their
     // behaviour; `mds watch <dir>` still starts.
-    if let Some(partials_only_count) = crate::output::partials_only(files) {
+    if let Some(partials_only_count) = crate::output::partials_only(files).filter(|_| !locked) {
         crate::output::ewriteln!(
             "{partials_only_count} .mds file(s) found in {} but all are _-prefixed partials; \
              nothing was built",
@@ -244,6 +251,7 @@ pub(super) struct DirectoryWriter {
     inline: bool,
     pub(super) empty_count: usize,
     pub(super) manifest: Option<DirectoryRecord>,
+    pub(super) lock: Option<LockCheck>,
 }
 
 pub(super) enum WriteOutcome {
@@ -332,7 +340,11 @@ pub(super) fn write_file(
     };
     let stale =
         matches!(output_base, OutputBase::Dir { .. }).then(|| stale_output(&target, compiled.kind));
-    if let Some((manifest, record)) = writer.manifest.as_mut().zip(record) {
+    let recording = writer.manifest.as_mut().zip(record);
+    if writer.lock.is_some() && recording.is_none() {
+        return WriteOutcome::Stop(mds::MdsError::Internal);
+    }
+    if let Some((manifest, record)) = recording {
         let recorded = (|| {
             manifest.target.check_distinct(
                 stale.iter().map(|target| target.path.as_path()),
@@ -348,7 +360,15 @@ pub(super) fn write_file(
             )
         })();
         match recorded {
-            Ok(()) => {}
+            Ok((key, map_key)) => {
+                if let Some(lock) = &mut writer.lock {
+                    lock.read_output(key, &target);
+                    if let Some(key) = map_key {
+                        lock.read_output(key, &target.sibling(super::source_map::map_path_for));
+                    }
+                    return WriteOutcome::Built;
+                }
+            }
             Err(ArtifactError::File(error)) => {
                 crate::output::eprint_file_failure(error.into());
                 return WriteOutcome::Failed;

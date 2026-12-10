@@ -8,10 +8,6 @@ mod config;
 mod directory;
 mod entry;
 mod flags;
-#[allow(
-    dead_code,
-    reason = "The locked build route uses this API in the next step."
-)]
 mod lock;
 mod manifest;
 mod net;
@@ -321,6 +317,7 @@ pub(crate) struct BuildArgs {
     pub(crate) output: Option<OsString>,
     pub(crate) out_dir: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
+    pub(crate) locked: bool,
     pub(crate) vars: Option<PathBuf>,
     pub(crate) set_vars: Vec<(String, String)>,
     pub(crate) set_string_vars: Vec<(String, String)>,
@@ -344,6 +341,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         output,
         out_dir,
         manifest,
+        locked,
         vars,
         set_vars,
         set_string_vars,
@@ -354,6 +352,9 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         embed_sources: flag_embed_sources,
         net,
     } = args;
+    if locked && net.cache && !net.offline {
+        return Err(MdsError::invalid_options("--locked with --cache requires --offline").into());
+    }
     // #265, #390: refuse a hostile output location before anything is read or compiled.
     let output =
         reject_forbidden_output_flags(output.as_deref(), out_dir.as_deref(), manifest.as_deref())?;
@@ -374,6 +375,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         output,
         out_dir,
         manifest,
+        locked,
         quiet,
         flag_source_map,
         no_source_map,
@@ -519,7 +521,7 @@ fn run_build_directory(
     }
 
     let empty_count = writer.empty_count;
-    if !quiet || fail_count > 0 {
+    if (!quiet && writer.lock.is_none()) || fail_count > 0 {
         if empty_count > 0 {
             crate::output::ewriteln!("{ok_count} built ({empty_count} empty), {fail_count} failed");
         } else {
@@ -527,9 +529,16 @@ fn run_build_directory(
         }
     }
 
-    if fail_count == 0 && !stale_error {
-        if let Some(manifest) = writer.manifest {
-            manifest.write(quiet)?;
+    if let Some(record) = writer.manifest {
+        if let Some(lock) = writer.lock {
+            let (target, _) = record.into_parts();
+            let mismatch = lock.finish(&target.manifest, fail_count == 0)?;
+            if let Some(error) = mismatch.filter(|_| fail_count == 0) {
+                return Err(error.into());
+            }
+        } else if fail_count == 0 && !stale_error {
+            let (target, inputs) = record.into_parts();
+            target.write(&inputs, quiet)?;
         }
     }
     Ok(fail_count)

@@ -323,6 +323,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("cache.rs", 4),
     ("directory.rs", 4),
     ("flags.rs", 2),
+    ("lock.rs", 3),
     ("manifest.rs", 1),
     ("out_paths.rs", 1),
     ("source_map.rs", 6),
