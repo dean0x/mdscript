@@ -1532,6 +1532,8 @@ and use them in later compiles of the same run.
 to the CLI. The CLI holds them in memory until the compile succeeds and the output meets its token budget (§7.8).
 If the compile fails or panics, or the output exceeds its budget, the CLI discards those entries.
 See `a_budget_breach_discards_only_the_failed_outputs_cache_entries` in `crates/mds-cli/tests/cli_tokens.rs`.
+If a single-file build cannot resolve the output route before the cache decision,
+it discards that file's held responses. A later output admission refusal does not undo a store.
 A hit does not cause a write. The response must be a `2xx` answer for a request
 with an active cache rule. The driver omits responses if any `Cache-Control` header has a
 `no-store` directive, in any letter case or among other directives. It also omits a
@@ -3554,7 +3556,7 @@ Place `mds.json` in the repository root or any ancestor directory of the input f
 | `build.source_map` | bool | Enable source-map generation for all builds (equivalent to `--source-map`). Ignored for messages-mode templates. Default: `false`. |
 | `build.embed_sources` | bool | Embed source file contents in `sourcesContent[]` (equivalent to `--embed-sources`). Has no effect when `build.source_map` is `false`. Default: `false`. |
 | `build.manifest` | object | Write a manifest for `mds build` (§7.12). Set `path` to a relative file path below `mds.json`. Do not use `..` or forbidden path characters. A stdin build does not read `mds.json`, so it ignores `build.manifest.path`. Use `--manifest <PATH>` for stdin. See `stdin_without_a_manifest_flag_stays_plain`. Optional `record_values` lists up to 256 variable names. Each name has a limit of 128 bytes. The object rejects unknown fields. See `config_route_records_each_file_read_and_the_config`, `manifest_config_rejects_unknown_fields_and_invalid_types`, `manifest_config_caps_the_count_and_byte_length_of_names`, and `refuses_forbidden_and_non_relative_config_paths_before_write`. |
-| `build.token_budget` | integer | Maximum estimate for each main output (§7.2). Use an integer from 1 to 18446744073709551615. If this key is absent, there is no budget. An invalid value fails config load with `mds::invalid_options` (exit 2 for `mds build`). See `token_budget_config_accepts_positive_integers_and_old_configs` and `token_budget_config_refuses_invalid_values_with_exit_2`. |
+| `build.token_budget` | integer | Maximum token estimate for each main output of a file or directory build (§7.2). `mds watch` uses `build.output_dir` but does not enforce `build.token_budget`. Use `mds build` to check the budget. Use an integer from 1 to 18446744073709551615. If this key is absent, there is no budget. If `mds build`, `mds watch`, `mds lint`, or `mds fmt <dir>` loads an invalid value, it exits 2. See `token_budget_config_accepts_positive_integers_and_old_configs` and `token_budget_config_refuses_invalid_values_with_exit_2`. |
 | `lint.rules` | object | Per-rule severity overrides for `mds lint`. Keys are rule names; values are `"off"`, `"info"`, `"warn"`, or `"error"`. Any other value fails config loading (exit 1; under `mds lint` an `mds::io` error, exit 2, §5), naming the rule and the value as the bindings name a `rules` value — `lint.rules["<name>"]: unknown severity "<value>"; expected "off", "info", "warn", or "error"`, or `lint.rules["<name>"] must be a severity string, got <type>` for a value that is not a string — each WIRE-escaped (§7.5). An unknown rule name emits a warning naming it and listing the rules this build recognises, the config still loads, and lint continues — the unknown rule is not enforced (forward compat: a config naming a rule added in a newer release warns instead of failing on an older binary). Under `mds lint`, the warning goes to stderr, names `mds.json` as the run reached it (`warning: in ./mds.json: …`, `sub/../mds.json`, as a config error names it) and is suppressed by `--quiet`; `mds build`, `mds watch` and directory-mode `mds fmt` also read this file but do not emit the unknown-rule warning, and `mds check` does not read it. On the `lint` API surfaces it is returned in `lint_warnings`. |
 | `fmt.sort_frontmatter_keys` | bool | **Reserved — accepted, currently inert.** The key is parsed and type-checked (a non-boolean value is a hard config-load error, like any other field) so that `{"fmt": {"sort_frontmatter_keys": true}}` is valid today, but it drives no formatting behaviour in this version: `mds fmt` does not sort frontmatter keys and there is no matching CLI flag. Frontmatter key sorting is deferred to a future version; when it ships, this key will control it without a breaking `mds.json` schema change. Default: `true`. Pinned by `fmt_config_valid_section_loads_cleanly` and `fmt_config_malformed_bool_field_fails_loading` in `crates/mds-cli/src/build/config.rs`. |
 | `network.allow` | array of strings | A narrower allow list for `mds build --allow-net` (§7.2). Each item has the grammar of `--allow-net` and is parsed when the config loads; a refused item fails config loading (exit 1, `network.allow[<index>]: <reason>`). Each item must permit no request that the `--allow-net` list refuses; else `mds build` fails with `mds::invalid_options`, exit 2, before the compile starts (`./mds.json network.allow[<index>]: the item permits a request that the --allow-net list refuses`). Default: the `--allow-net` list. |
@@ -3566,13 +3568,13 @@ section has no key for the method grant, its separate grant or the strict origin
 the flags set them (§7.2). `mds watch`,
 `mds check`, `mds lint` and `mds fmt` send nothing, so the section has no effect on them.
 
-**Token budget.** `mds build` checks each output's estimate before it writes that output.
+**Token budget.** `mds build` checks each main output's estimate before it writes that output.
 It checks the budget even without `--tokens`. An estimate equal to the budget passes.
+See `directory_budget_breach_leaves_other_outputs_but_no_manifest` in `crates/mds-cli/tests/cli_tokens.rs`.
 On a breach, the build writes neither the affected output nor its `.map` sidecar.
 The build leaves any prior manifest unchanged. A directory build continues with the other files.
-See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`,
-`a_breach_preserves_the_configured_manifest_and_recorded_files`, and
-`directory_budget_breach_leaves_other_outputs_but_no_manifest` in `crates/mds-cli/tests/cli_tokens.rs`.
+See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest` and
+`a_breach_preserves_the_configured_manifest_and_recorded_files` in `crates/mds-cli/tests/cli_tokens.rs`.
 
 Stdin has no project config, so `mds build -` can report an estimate but has no budget.
 See `stdin_reports_tokens_without_a_project_budget`.
@@ -3581,8 +3583,8 @@ If no higher-ranked error applies, a breach gives exit 5 (§7.9).
 With `--locked`, the build still compares against the manifest. If it finds a difference, exit 4 outranks exit 5.
 See `locked_budget_breach_exits_five_unless_the_lock_differs`.
 
-`mds watch` does not enforce the budget. Use `mds build` for this check.
-See `watch_writes_output_that_exceeds_the_build_token_budget` in `crates/mds-cli/tests/cli_watch.rs`.
+For the scope of `mds watch`, see `watch_writes_output_that_exceeds_the_build_token_budget`
+in `crates/mds-cli/tests/cli_watch.rs`.
 
 An unknown key in `build` gives no message. If you misspell `token_budget`, there is no budget.
 See `token_budget_config_accepts_positive_integers_and_old_configs` in `crates/mds-cli/src/build/config.rs`

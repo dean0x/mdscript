@@ -6,7 +6,8 @@ mod net_listener;
 
 use std::fs;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -41,6 +42,65 @@ fn assert_code(out: &Output, code: i32) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn assert_invalid_budget_rejected(args: [&str; 2]) {
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL: Duration = Duration::from_millis(20);
+
+    let dir = project(&[
+        ("a.mds", SMALL),
+        ("mds.json", r#"{"build":{"token_budget":0}}"#),
+    ]);
+    let mut child = common::ChildGuard(
+        common::mds_bin()
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = common::tap_reader(child.0.stderr.take().unwrap());
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        std::thread::sleep(POLL.min(remaining));
+    };
+    let stderr = stderr.finish_text(&mut child);
+    let status = status.unwrap_or_else(|| panic!("{args:?} did not exit in {TIMEOUT:?}: {stderr}"));
+    assert_eq!(status.code(), Some(2), "{args:?}: {stderr}");
+    assert!(
+        stderr.contains("build.token_budget must be an integer"),
+        "{args:?}: {stderr}"
+    );
+}
+
+#[test]
+fn build_rejects_an_invalid_token_budget() {
+    assert_invalid_budget_rejected(["build", "a.mds"]);
+}
+
+#[test]
+fn watch_rejects_an_invalid_token_budget() {
+    assert_invalid_budget_rejected(["watch", "a.mds"]);
+}
+
+#[test]
+fn lint_rejects_an_invalid_token_budget() {
+    assert_invalid_budget_rejected(["lint", "a.mds"]);
+}
+
+#[test]
+fn directory_fmt_rejects_an_invalid_token_budget() {
+    assert_invalid_budget_rejected(["fmt", "."]);
 }
 
 fn report_line(label: &str, bytes: &[u8]) -> String {
@@ -244,6 +304,7 @@ fn inline_map_counts_as_part_of_the_main_output() {
 fn directory_budget_breach_leaves_other_outputs_but_no_manifest() {
     let dir = project(&[
         ("a.mds", LARGE),
+        // Eight bytes give an estimate of 2. An estimate equal to the budget passes.
         ("b.mds", "1234567\n"),
         ("mds.json", BUDGET),
     ]);

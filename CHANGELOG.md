@@ -23,8 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   See `quiet_stdout_prints_only_the_output_and_reports_utf8_bytes_on_stderr` and
   `directory_reports_once_per_main_output_and_counts_serialized_messages` in
   [`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
-- `build.token_budget` sets a limit for each output. A breach prevents that output and
-  its sidecar, and the build writes no manifest. Other outputs in a directory build can succeed.
+- For file and directory builds, `mds build` checks the token estimate for each main output
+  against `build.token_budget`. `mds watch` does not enforce the budget.
+  `mds build -` reads no project config, so it has no budget.
+  If an estimate exceeds the budget, the build skips that output and its sidecar.
+  The build writes no manifest. Other outputs in a directory build can succeed.
   The breach gives exit 5 unless a higher-ranked error applies. A lock difference outranks it.
   See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`,
   `directory_budget_breach_leaves_other_outputs_but_no_manifest`, and
