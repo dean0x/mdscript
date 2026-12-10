@@ -324,6 +324,46 @@ pub(crate) fn write_compiled(
     write_compiled_in(target, content, inputs).map(drop)
 }
 
+/// Write an output only at a new name or over a file that passes `accepts` and stays
+/// unchanged. Read the prior file in the same directory that receives the write.
+pub(crate) fn write_proven_output(
+    target: &WriteTarget,
+    content: &str,
+    inputs: &Inputs,
+    cap: u64,
+    accepts: fn(&[u8]) -> bool,
+) -> Result<(), mds::MdsError> {
+    let below = Below::of(target).map_err(|e| io_error(&target.shown, io_cause(&e)))?;
+    imp::write_proven_output(
+        &below,
+        target.checked_anchor(),
+        content.as_bytes(),
+        inputs,
+        cap,
+        accepts,
+    )
+    .map_err(|failure| worded(target, failure))?
+    .synced(target)
+    .map(drop)
+}
+
+fn prove_output(
+    mut file: std::fs::File,
+    size: u64,
+    cap: u64,
+    accepts: fn(&[u8]) -> bool,
+) -> Result<(), Failure> {
+    if size > cap {
+        return Err(Failure::UnprovenOutput);
+    }
+    let bytes = mds::read_at_most(&mut file, cap.saturating_add(1), size)
+        .map_err(|_| Failure::UnprovenOutput)?;
+    if bytes.len() as u64 > cap || !accepts(&bytes) {
+        return Err(Failure::UnprovenOutput);
+    }
+    Ok(())
+}
+
 /// [`write_compiled`], giving back the directory the output went in — on unix still open.
 fn write_compiled_in(
     target: &WriteTarget,
@@ -338,6 +378,7 @@ fn write_compiled_in(
         Commit::Output {
             inputs,
             module: declares_a_module(content),
+            stamp: None,
         },
     )
     .map_err(|failure| worded(target, failure))?
@@ -612,7 +653,7 @@ impl From<Failure> for PrivateIo {
             Failure::LinkAtTarget | Failure::LinkBelowAnchor { .. } => Self::Link,
             Failure::NotARegularFile => Self::NotAFile,
             Failure::Io(e) | Failure::Unreadable(e) | Failure::UnreadMarkdown(e) => Self::Io(e),
-            Failure::Changed | Failure::Input | Failure::Module => {
+            Failure::Changed | Failure::Input | Failure::Module | Failure::UnprovenOutput => {
                 Self::Io(std::io::ErrorKind::Other.into())
             }
         }
@@ -724,9 +765,26 @@ enum Commit<'i> {
     Replace(Option<&'i imp::Stamp>),
     /// Renamed over whatever file is there, unless it is one of the files the run reads, or
     /// an MDS module while the output itself is none (`module`) ([`write_compiled`], #425).
-    Output { inputs: &'i Inputs, module: bool },
+    Output {
+        inputs: &'i Inputs,
+        module: bool,
+        stamp: Option<&'i imp::Stamp>,
+    },
     /// Given the name only where nothing has it ([`create_new`]).
     New,
+}
+
+impl<'i> Commit<'i> {
+    fn proven_output(inputs: &'i Inputs, stamp: Option<&'i imp::Stamp>) -> Self {
+        match stamp {
+            Some(stamp) => Self::Output {
+                inputs,
+                module: false,
+                stamp: Some(stamp),
+            },
+            None => Self::New,
+        }
+    }
 }
 
 /// A file `mds fmt` or `mds lint --fix` is about to rewrite, read again by
@@ -1059,11 +1117,11 @@ fn not_removed(target: &WriteTarget, failure: Failure) -> NotRemoved {
             safe_path(&shown_directory(target, depth))
         )),
         Failure::LinkAtTarget => NotRemoved::Link,
-        // Only a new file's commit meets a file at its name, and only an output's refuses a
-        // module or an input; a removal never does either.
+        // These checks apply to writes, not removals.
         Failure::Exists => NotRemoved::Failed(cause(&std::io::ErrorKind::AlreadyExists.into())),
         Failure::Module => NotRemoved::Failed(MODULE_REFUSAL.to_owned()),
         Failure::Input => NotRemoved::Failed(INPUT_REFUSAL.to_owned()),
+        Failure::UnprovenOutput => NotRemoved::Failed(MANIFEST_REFUSAL.to_owned()),
         Failure::UnreadMarkdown(e) | Failure::Io(e) => NotRemoved::Failed(cause(&e)),
     }
 }
@@ -1092,6 +1150,9 @@ fn worded(target: &WriteTarget, failure: Failure) -> mds::MdsError {
             format!("{MODULE_REFUSAL} ({MODULE_WAY_OUT})"),
         ),
         Failure::Input => io_error(&target.shown, INPUT_REFUSAL.to_owned()),
+        Failure::UnprovenOutput => mds::MdsError::Io {
+            message: MANIFEST_REFUSAL.into(),
+        },
         Failure::UnreadMarkdown(e) => mds::MdsError::Io {
             message: format!(
                 "cannot write {}: {MODULE_UNKNOWN}: {}",
@@ -1108,6 +1169,8 @@ fn worded(target: &WriteTarget, failure: Failure) -> mds::MdsError {
 /// Why `mds init` refuses a target that is there — found by its own look, or met by
 /// [`create_new`]'s commit ([`NotCreated::Exists`]) — after the file's name.
 pub(crate) const ALREADY_EXISTS: &str = "already exists (use --force to overwrite)";
+
+const MANIFEST_REFUSAL: &str = "the configured manifest target is not a prior MDS manifest";
 
 /// Why [`atomic_write_file`] refuses to replace a symlink at its target.
 const SYMLINK_REFUSAL: &str = "refusing to replace a symlink";
@@ -1214,6 +1277,8 @@ enum Failure {
     Module,
     /// An output's target is one of the files the run reads ([`write_compiled`], #425).
     Input,
+    /// An existing output did not pass its format check.
+    UnprovenOutput,
     /// An output's target, a `.md` file, could not be opened or read to tell whether it
     /// is an MDS module ([`write_compiled`], #425).
     UnreadMarkdown(std::io::Error),
@@ -1472,9 +1537,9 @@ mod unix {
     use rustix::io::Errno;
 
     use super::{
-        read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity, Durability,
-        Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX, TEMP_RANDOM_LEN,
-        TEMP_SUFFIX,
+        prove_output, read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity,
+        Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX,
+        TEMP_RANDOM_LEN, TEMP_SUFFIX,
     };
 
     /// How the walk opens a directory: for search alone (`O_PATH`) on Linux and Android, so
@@ -1579,6 +1644,33 @@ mod unix {
     ) -> Result<Landed, Failure> {
         let dir = walk(below, anchor, parents, access)?;
         replace(dir, below.name, content, durability, commit, access)
+    }
+
+    pub(super) fn write_proven_output(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        content: &[u8],
+        inputs: &Inputs,
+        cap: u64,
+        accepts: fn(&[u8]) -> bool,
+    ) -> Result<Landed, Failure> {
+        let dir = walk(below, anchor, Parents::Create, Access::Shared)?;
+        let stamp = open_regular(dir.as_fd(), below.name)
+            .map_err(|_| Failure::UnprovenOutput)?
+            .map(|(file, stat)| {
+                let size = u64::try_from(stat.st_size).map_err(|_| Failure::UnprovenOutput)?;
+                prove_output(file, size, cap, accepts)?;
+                Ok::<_, Failure>(Stamp::of(&stat))
+            })
+            .transpose()?;
+        replace(
+            dir,
+            below.name,
+            content,
+            Durability::RenameOnly,
+            Commit::proven_output(inputs, stamp.as_ref()),
+            Access::Shared,
+        )
     }
 
     /// Whether anything has `name` in `dir`, looked at without following a symlink: only a
@@ -2105,7 +2197,17 @@ mod unix {
     ) -> Result<(), Failure> {
         match commit {
             Commit::Replace(Some(stamp)) if !stamp.holds(dir, name) => Err(Failure::Changed),
-            Commit::Output { inputs, module } => never_over_an_input(dir, name, inputs, module),
+            Commit::Output {
+                inputs,
+                module,
+                stamp,
+            } => {
+                never_over_an_input(dir, name, inputs, module)?;
+                if stamp.is_some_and(|stamp| !stamp.holds(dir, name)) {
+                    return Err(Failure::Changed);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -2487,8 +2589,8 @@ mod windows {
     use std::time::SystemTime;
 
     use super::{
-        create_temporary_file, read_opened_capped, Access, Below, Beside, CappedRead, Commit,
-        DirIdentity, Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal,
+        create_temporary_file, prove_output, read_opened_capped, Access, Below, Beside, CappedRead,
+        Commit, DirIdentity, Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2548,15 +2650,28 @@ mod windows {
             Err(Failure::Io(e)) if e.kind() == NotFound => return Ok(None),
             Err(failure) => return Err(failure),
         };
-        let target = dir.join(below.name);
-        match std::fs::symlink_metadata(&target) {
+        let Some((file, meta)) =
+            open_regular(&dir.join(below.name), |path| std::fs::File::open(path))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
+    }
+
+    fn open_regular(
+        target: &Path,
+        open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    ) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {
+        use std::io::ErrorKind::NotFound;
+
+        match std::fs::symlink_metadata(target) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(Failure::LinkAtTarget),
             Ok(meta) if !meta.is_file() => return Err(Failure::NotARegularFile),
             Ok(_) => {}
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         }
-        let file = match std::fs::File::open(&target) {
+        let file = match open(target) {
             Ok(file) => file,
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -2565,7 +2680,46 @@ mod windows {
         if !meta.is_file() {
             return Err(Failure::NotARegularFile);
         }
-        Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
+        Ok(Some((file, meta)))
+    }
+
+    pub(super) fn write_proven_output(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        content: &[u8],
+        inputs: &Inputs,
+        cap: u64,
+        accepts: fn(&[u8]) -> bool,
+    ) -> Result<Landed, Failure> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // Do not follow a file symlink put in place after the metadata check.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let dir = walk(below, anchor, Parents::Create)?;
+        let target = dir.join(below.name);
+        let stamp = open_regular(&target, |path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        })
+        .map_err(|_| Failure::UnprovenOutput)?
+        .map(|(file, meta)| {
+            prove_output(file, meta.len(), cap, accepts)?;
+            Ok::<_, Failure>(Stamp::of(&meta))
+        })
+        .transpose()?;
+        replace(
+            &dir,
+            &target,
+            content,
+            Durability::RenameOnly,
+            Commit::proven_output(inputs, stamp.as_ref()),
+        )?;
+        Ok(Landed {
+            dir,
+            not_synced: None,
+        })
     }
 
     pub(super) fn private_folder(
@@ -2824,7 +2978,17 @@ mod windows {
     fn ready_to_replace(target: &Path, commit: Commit<'_>) -> Result<(), Failure> {
         match commit {
             Commit::Replace(Some(stamp)) if !stamp.holds(target) => Err(Failure::Changed),
-            Commit::Output { inputs, module } => never_over_an_input(target, inputs, module),
+            Commit::Output {
+                inputs,
+                module,
+                stamp,
+            } => {
+                never_over_an_input(target, inputs, module)?;
+                if stamp.is_some_and(|stamp| !stamp.holds(target)) {
+                    return Err(Failure::Changed);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

@@ -1240,8 +1240,8 @@ pub struct NativeFs {
     read_log: Option<Arc<ReadLog>>,
 }
 
-/// The byte count of each file a [`NativeFs`] read, by key: what a caller needs to know
-/// what a compile saw, after it ended, without reading or `stat`ing the files again.
+/// The byte count and optional digest of each file a [`NativeFs`] read, by key.
+/// Use the log after a compile to see what it read without another read or `stat`.
 ///
 /// Give the same log to [`NativeFs::with_read_log`] and keep a clone of the `Arc`. Every
 /// read that gets the file's bytes records their count, a compile that fails included; a
@@ -1253,22 +1253,75 @@ pub struct NativeFs {
 #[derive(Debug, Default)]
 pub struct ReadLog {
     sizes: Mutex<HashMap<String, u64>>,
+    digests: Option<ReadDigests>,
+}
+
+#[derive(Debug)]
+struct ReadDigests {
+    hash: fn(&[u8]) -> [u8; 32],
+    entries: Mutex<HashMap<String, Option<[u8; 32]>>>,
 }
 
 impl ReadLog {
-    /// An empty log.
+    /// An empty log that records sizes only.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record that the file at `key` was read, `bytes` long.
-    pub(crate) fn record(&self, key: &str, bytes: u64) {
-        let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-        sizes
+    /// An empty log that records sizes and uses `hash` on the raw bytes of each read.
+    #[must_use]
+    pub fn with_digest(hash: fn(&[u8]) -> [u8; 32]) -> Self {
+        Self {
+            digests: Some(ReadDigests {
+                hash,
+                entries: Mutex::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Record the bytes read from `key`.
+    pub(crate) fn record(&self, key: &str, bytes: &[u8]) {
+        let size = bytes.len() as u64;
+        self.sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(key.to_owned())
-            .and_modify(|seen| *seen = (*seen).min(bytes))
-            .or_insert(bytes);
+            .and_modify(|seen| *seen = (*seen).min(size))
+            .or_insert(size);
+        if let Some(digests) = &self.digests {
+            let digest = Some((digests.hash)(bytes));
+            digests
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key.to_owned())
+                .and_modify(|seen| {
+                    if *seen != digest {
+                        *seen = None;
+                    }
+                })
+                .or_insert(digest);
+        }
+    }
+
+    /// Each file read and its digest, in no set order. Each key is the canonical
+    /// path, with its verbatim prefix on Windows. Use this form for path comparisons.
+    /// A key stays at `None` after two reads of that key give different digests.
+    /// A log made without [`Self::with_digest`] returns an empty list.
+    #[must_use]
+    pub fn digests(&self) -> Vec<(String, Option<[u8; 32]>)> {
+        let Some(digests) = &self.digests else {
+            return Vec::new();
+        };
+        digests
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(key, &digest)| (key.clone(), digest))
+            .collect()
     }
 
     /// Each file read and its byte count, in no set order. A key is spelled as
@@ -1333,7 +1386,7 @@ impl NativeFs {
         }
     }
 
-    /// Record the byte count of every file this filesystem reads in `log` ([`ReadLog`]).
+    /// Record the byte count and, if enabled, the digest of every file this filesystem reads.
     #[must_use]
     pub fn with_read_log(self, log: Arc<ReadLog>) -> Self {
         Self {
@@ -1650,7 +1703,7 @@ impl NativeFs {
         match read_verified_capped(path, &display, &id, cap, rule)? {
             Capped::Bytes(bytes) => {
                 if let Some(log) = &self.read_log {
-                    log.record(normalized, bytes.len() as u64);
+                    log.record(normalized, &bytes);
                 }
                 checked_text(bytes, &display, cap)
             }

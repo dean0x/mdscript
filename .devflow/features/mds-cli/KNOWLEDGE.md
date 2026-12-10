@@ -1,7 +1,7 @@
 ---
 feature: mds-cli
 name: MDS CLI (mds-cli)
-description: "Use when you change build, check, watch, init or cache clear, or their paths, directory mode, mds.json, exit codes or entry-overwrite checks. Keywords: mds-cli, --allow-net, --allow-methods, --cache, --offline."
+description: "Use when you change build, check, watch, init or cache clear, their paths, mds.json, exit codes, entry-overwrite checks or the build manifest. Keywords: mds-cli, --manifest, build.manifest, record_values."
 category: component-patterns
 directories: ["crates/mds-cli/"]
 referencedFiles:
@@ -10,6 +10,9 @@ referencedFiles:
   - crates/mds-cli/src/build.rs
   - crates/mds-cli/src/build
   - crates/mds-cli/src/build/cache.rs
+  - crates/mds-cli/src/build/manifest.rs
+  - crates/mds-cli/src/build/record.rs
+  - crates/mds-cli/tests/cli_manifest.rs
   - crates/mds-cli/src/write.rs
   - crates/mds-cli/src/output.rs
   - crates/mds-cli/src/watch.rs
@@ -23,7 +26,7 @@ referencedFiles:
   - crates/mds-cli/tests/print_discipline.rs
   - crates/mds-cli/Cargo.toml
 created: 2026-06-26
-updated: 2026-11-30
+updated: 2026-12-08
 ---
 
 # MDS CLI (mds-cli)
@@ -43,10 +46,17 @@ updated: 2026-11-30
 - **KB-INV-4** Route cache file access through `write.rs` with the checked folder anchor. Keep entry replacement and key creation in their separate private write tiers.
 - **KB-INV-5** Every build mode passes its compile result to `NetRun::finish_cache_compile`: held cache entries are stored only on success, never after an error or panic. A new build path must call it too.
 - **KB-INV-6** `is_temporary_name` and the Windows `create_temporary_file` constructor in `write.rs` define the temporary name together. `mds cache clear` removes a regular file with that exact name only. Change both together.
+- **KB-INV-7** `ReadLog::digests` keys are canonical paths (verbatim prefix on Windows): compare them only with the canonical manifest base, through `relativize`. `ReadLog::sizes` keeps display form and never serves a manifest comparison.
+- **KB-AP-8** Never insert a directory record before its limit checks: `DirectoryRecord::artifacts` checks counts, key bytes, template bytes and the running `encoded_size_floor` first, so a refused record leaves the state unchanged.
+- **KB-INV-8** Every manifest limit refusal is `MdsError::ResourceLimit`, exit 3. A size-floor refusal ends the run (`WriteOutcome::Stop`) and keeps the prior manifest.
+- **KB-INV-9** A config-selected manifest path ends in `.json` (any case), has no `.git` component, and replaces an existing file only if it is a prior MDS manifest, proven in the anchored write (`write_proven_output`). A `--manifest <path>` value takes any name.
+- **KB-INV-10** Manifest config resolution fails closed: if `manifest_config_path` or a `file_identity` call cannot resolve a path, the build refuses. Never skip a conflict check on a resolution error.
+- **KB-INV-11** A response that follows a redirect from a request holding a secret keeps its body and header hashes as `unrecorded`, for the whole chain and for every answer of that method in the compile.
+- **KB-INV-12** The vars-file hash is recorded only if every key of the vars file is named in `record_values`. One unnamed key makes it `unrecorded`; a `--set` variable that is not a file key does not.
 
 ## Overview
 
-The `mds` binary has seven top-level subcommands: `build`, `cache`, `check`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can reuse or store responses.
+The `mds` binary has seven top-level subcommands: `build`, `cache`, `check`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can reuse or store responses. Only `mds build` can write a manifest (`--manifest` or `build.manifest`).
 
 The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary.
 
@@ -217,6 +227,18 @@ The flag fields are in `main.rs` (`Commands::Build`). `NetFlags` keeps them as t
 - Entry names use the keyed digest of the request ID. A hit requires a valid MAC before decode, a matching ID and a fresh entry. `decode` checks the tag in constant time (`subtle` `ct_eq`) over the entry domain and the payload, with no full copy of the payload. A link or non-file gives a refusal, not a miss. The store measures usage on its first attempt to hold an entry. The scan skips a name whose metadata read gives `NotFound` (a concurrent clear). A list, folder or other metadata error stops stores for the run. Each compile can hold only the unused part of the run's `STORE_ENTRIES` and `STORE_BYTES` limits. File, stdin and directory builds all pass the compile result to `NetRun::finish_cache_compile`, which calls `DiskCache::finish_compile` outside the per-file panic boundary. It writes the held entries only for `Ok(Ok(_))`. It discards them after an error or panic (KB-INV-5). There is no eviction.
 - `mds cache clear` never creates a folder or loads the key. A bounded walk calls `remove_proven` for each lowercase hex digest name or exact platform temporary name (`is_temporary_name` in `write.rs`; KB-INV-6). That check accepts only a regular file with the format tag and version. It needs no MAC. A link, an unrelated file or a partial-prefix name is kept. If the check detects a changed file, the command counts that file as kept and the walk continues. A folder change or a removal error still fails the command. The command reports counts and any walk limit on stderr unless quiet. A closed stream does not change the result.
 
+### Build manifest (`build/manifest.rs`, `build/record.rs`)
+
+`mds build --manifest <path>` or `build.manifest` in `mds.json` (`path`, `record_values`) writes a canonical JSON report of what each output was made from. Only `build` records; the manifest types are in `manifest.rs`, the capture in `record.rs`.
+
+- **Target and base.** `ManifestTarget::for_single` and `for_directory` pick the target: a `--manifest` path wins; else the config path, written below the config directory (`WriteTarget::below`). A config path with stdout output is `invalid_options` (use `--manifest <path>`). The base is the config directory, else the directory root, the entry parent or the cwd, and `run.base` records which. Keys are paths relative to the canonical base, one portable grammar (`check_relative_key`). A path outside the base is counted in `inputs_outside_base`; an output or entry outside it is refused.
+- **Config path rules (KB-INV-9).** `load_config` refuses a forbidden character, an absolute path and `..` in `build.manifest.path`, typed or resolved. `check_config_manifest_name` adds the `.json` and `.git` rules. An existing target passes `is_prior_manifest` (JSON object with the format version, `mds_version`, `run`, `variants.default`) within the file-size cap, read in the same directory that receives the write. A typed `--manifest` path uses `write_compiled`.
+- **Conflict checks (KB-INV-10).** `check_distinct` compares `file_identity` values, never text. The manifest path must differ from every input, the config, the vars file, TLS root files, cache reads, each output and its `.map` sidecar, and the stale sibling. The vars file must not also be `mds.json` or a compile input. These run before the compile where the paths are known, and again on the files the compile read.
+- **Capture.** `CompileCapture` holds a `ReadLog::with_digest` log, the stdin hash and the answers the fetch observer saw. `finish` turns `digests()` into input keys (KB-INV-7), refuses a file that changed between reads (digest `None`), and sorts the remote records. A directory run keeps one `DirectoryRecord`: it never holds output text, only digests, and refuses a file whose digest differs between two compiles.
+- **Remote records (KB-INV-11).** The body hash and header hash are `unrecorded` when the request had a secret header or the response chain held a secret. Headers are recorded only for an answer whose request is an envelope input; the hash keeps the envelope headers by lower-case name, in received order for a repeated name, each framed by its length.
+- **Variables (KB-INV-12).** A variable is recorded in clear only if its name is in `record_values` or it comes from a variant; else it is `unrecorded`. `build_runtime_vars_for_manifest` reads the vars file through one digest log and keeps its keys before `--set` overrides.
+- **Limits (KB-AP-8, KB-INV-8).** `manifest::limits` holds the output, per-output input, per-output remote, key, template and size caps; the `record.rs` unit tests pin each one with an at-cap control. `output_size_floor` is a lower bound of the encoded bytes of one output, and `next_size_floor` adds it to the running floor and refuses above the file-size cap. `canonical_bytes` re-checks with a capped writer, so the exact bytes never exceed the cap. The manifest is written once at the end; any earlier failure keeps the prior file. Message: `Manifest written to <path>` on stderr unless quiet.
+
 ### Resource limits and bounded reads
 
 - `MAX_FILE_SIZE` (10 MiB): enforced by `mds-core` for file inputs; enforced in `read_stdin`/`read_stdin_from` for stdin via `mds::read_at_most(reader, MAX_FILE_SIZE + 1, 0)` — reads at most one byte past the cap and never grows its buffer further (#428), so an oversized or still-growing stdin stream is never held in memory whole.
@@ -251,7 +273,7 @@ Exit codes:
 - 0: success
 - 1: compile/logic error, or `fail_count > 0` in directory mode (`output::exit(1)`). `eprint_file_failure` records the class of each failed file, so a file that fails with an exit-2 or exit-3 error lifts the run to that code (a directory build of effect methods with no separate grant ends `0 built, N failed`, exit 2)
 - 2: a clap usage error (a flag with no `requires` partner, or a network flag on a command that has none); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal); I/O or filesystem error (`MdsError::Io`, `FileNotFound`, `NotMdsFile`) — including (#265) an `-o`/`--out-dir`/`mds.json build.output_dir`/`mds init <filename>` value carrying a forbidden path character (typed or resolved form), a `build.output_dir` with a `..` component, a directory argument that is a symlink or the filesystem root (#413), and the #425 entry-overwrite refusal
-- 3: resource limit exceeded (`MdsError::ResourceLimit`)
+- 3: resource limit exceeded (`MdsError::ResourceLimit`), including every manifest count, key, template and size limit (KB-INV-8). A manifest path conflict, a config the manifest cannot resolve and a target that is not a prior manifest are exit 2 (`mds::io`).
 
 `MdsError::NotMdsFile { path }` now holds the path **as the caller typed it**, escaped (#417) — it used to hold the resolved canonical path. `run_build_directory` calls `output::exit(1)` in `build.rs` when `fail_count > 0`.
 
@@ -268,8 +290,11 @@ Exit codes:
 - **KB-AP-4: a wrong repeated-build mark** — a new route that compiles more than one template in one run (a new directory-like mode) must pass `repeated = true` to `NetRun::from_flags`. With `false`, `--allow-methods` alone lets each template send its effect requests, and the user gave no separate grant. `a_directory_build_needs_the_separate_grant` (unit) and `a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant` (`cli_net.rs`) pin the directory route.
 - **KB-AP-5: a network flag on a command that never sends** — `mds watch` rebuilds on each save, so an effect request would go again on each save. It has no network flag, and the parser refuses `--allow-net` and `--allow-methods` before any compile. Do not add one; keep the refusal a clap usage error, not a runtime check.
 
+- **KB-AP-8: a record inserted before its checks** — a directory run can hold many outputs, and the manifest has fixed caps. If an insert came first, one oversized output would drop the whole run's report late, at encode time. `DirectoryRecord::artifacts` runs the count, byte and `next_size_floor` checks first, so a refused output changes nothing; the `directory_record_*` unit tests in `record.rs` assert the empty state after each refusal, and `directory_size_floor_accepts_the_limit_but_not_one_more_byte` pins the boundary.
+
 ## Gotchas
 
+- KB-INV-7: on Windows a `ReadLog::digests` key carries the verbatim prefix and the manifest base is canonical too; a display-form path (`ReadLog::sizes`, `dependencies`) strips it and would make every input look outside the base. Watch uses `sizes`; the manifest uses `digests`.
 - `probe_and_remove_stale` is fire-and-forget (soft-warn on failure, never propagates). A stale sibling is an annoyance, not a correctness bug.
 - `canonicalize_out_dir` resolves relative paths against `current_dir` and then canonicalizes; must run BEFORE `resolve_output_base` so later `starts_with` checks are reliable.
 - Watch mode derives the extension from `compiled.kind.extension()` after each compile. On deletion (kind unknown) it probes both `.md` and `.json`.
@@ -303,6 +328,9 @@ Exit codes:
 - `crates/mds-cli/src/build/directory.rs` — directory build setup and per-file output; makes the one `NetRun` of the run with the repeated-build mark
 - `crates/mds-cli/src/build/net.rs` — `NetFlags`, `NetRun::from_flags`, `effective_policy`, `parse_methods`, `compile_native`/`compile_source_text`
 - `crates/mds-cli/src/build/cache.rs` — `DiskCache`, entry format, key setup, `offline_refusal` and `run_clear`
+- `crates/mds-cli/src/build/manifest.rs` — `ManifestTarget`, manifest types, `check_config_manifest_name`, `is_prior_manifest`, `check_distinct`, limits, `canonical_bytes`, `relativize`
+- `crates/mds-cli/src/build/record.rs` — `CompileCapture`, the fetch `observer`, `DirectoryRecord`, `variables`
+- `crates/mds-cli/tests/cli_manifest.rs` — manifest integration tests: routes, limits, redirects, config path rules
 - `crates/mds-cli/src/write.rs` — private file access and `remove_proven`
 - `crates/mds-cli/src/build/entry.rs` — `resolve_input` and `auto_detect_mds_file`
 - `crates/mds-cli/src/build/flags.rs` — shared flag and warning logic
@@ -326,5 +354,6 @@ Exit codes:
 
 - Feature: mds-compiler — provides `mds::CompileResult`, `mds::CompiledOutput`, `mds::compile_with_deps`, `mds::NativeFs::check_directory`, `mds::reject_forbidden_path`, `mds::read_at_most`, and the network policy (`NetworkPolicy`, `Method`, `METHOD_GRANT_GRAMMAR`, the repeated-build mark) that `build/net.rs` builds
 - [Compiler knowledge base](../mds-compiler/KNOWLEDGE.md) — request cache rules, sender checks and the `Driver` store hook
+- `crates/mds-core/src/fs.rs` — `ReadLog` (`with_digest`, `digests`, `sizes`), which the manifest capture reads; `spec.md` §7.12 defines the manifest format
 - Feature: mds-napi — parallel consumer of `CompileResult`; uses the same `kind` discriminant
 - Feature: bundler-plugins — parallel consumer of the kind-based branch for bundler emitted modules

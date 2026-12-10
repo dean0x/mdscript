@@ -402,6 +402,41 @@ segment-count rules above are specified normatively — with their error codes, 
 place each check runs, and the tests that pin them — in `spec.md` §4.6
 "Filesystem constraints"; this section is the overview.
 
+### Build manifest
+
+A path from `build.manifest.path` must end in `.json` and must not contain a `.git` component.
+These checks do not distinguish ASCII letter case. If the file exists, `mds` replaces it only
+if it fits the manifest size limit and has the MDS manifest format. These rules do not apply
+when `--manifest` sets the destination. See `config_manifest_creates_and_replaces_a_report`,
+`config_manifest_keeps_unrelated_json`, and `config_manifest_preserves_the_bytes_and_mode_of_an_excluded_file`.
+
+The manifest detects changes in recorded bytes. It does not prove their origin.
+The output hash describes the bytes that `mds` emits. A public manifest can make a
+value in a private output easier to guess. Keep the manifest private if the output
+is private. See `file_routes_record_exact_output_and_raw_entry_bytes`.
+
+The manifest records runtime variable names, not their values, by default. For a
+name in `build.manifest.record_values`, it records the effective value. This can
+include a value from `--set` or `--set-string`. The `unrecorded` marker contains
+no hash and cannot show a change to that value. A change to the output bytes still
+changes the output hash. See `hidden_vars_have_no_value_or_hash_unless_named_in_config`
+and `directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`.
+
+The manifest keeps the vars file out of the input map. It records the file's hash
+separately only if `record_values` names every key in the file. A manifest build
+refuses the vars file if it resolves to `mds.json` or to a file the compile reads.
+This rule also applies if `record_values` names every key. See
+`manifest_refuses_the_config_as_a_vars_file` and `manifest_refuses_the_vars_file_as_a_compile_input`.
+
+For a request with a secret header or an answer with a host secret value, the body hash is `unrecorded`.
+The body and any envelope header hashes stay `unrecorded` after a redirect from such a request.
+See `remote_digests_hide_secret_requests_and_answers`,
+`remote_digests_stay_unrecorded_after_a_cross_origin_redirect`, and
+`shared_remote_answer_stays_unrecorded_after_a_cross_origin_redirect`.
+
+These tests are in [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
+See the [manifest specification](spec.md#712-build-manifest) for the format.
+
 ### Resource limits
 
 | Limit | Value | Location |

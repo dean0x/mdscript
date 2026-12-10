@@ -321,6 +321,49 @@ fn source_map_lines_under_an_out_dir_name_the_out_dir_as_typed() {
     assert_eq!(leak(&stderr, dir.path()), None, "stderr: {stderr}");
 }
 
+#[test]
+fn manifest_status_names_the_path_as_typed_or_below_the_config_as_reached() {
+    let dir = scratch();
+    let root = dir.path();
+    put(root, "src/page.mds", "Page\n");
+    put(
+        root,
+        "mds.json",
+        r#"{"build":{"manifest":{"path":"ship.json"}}}"#,
+    );
+    let entry = native("src/page.mds");
+    let typed_path = native("src/../custom.json");
+    let cases: [(&[&str], &str, &str); 3] = [
+        (&[], "src/../ship.json", "ship.json"),
+        (
+            &["--manifest", &typed_path],
+            "src/../custom.json",
+            "custom.json",
+        ),
+        (&["--quiet"], "", "ship.json"),
+    ];
+    for (flags, label, file) in cases {
+        let mut args = vec!["build", entry.as_str()];
+        args.extend_from_slice(flags);
+        let out = run(root, &args);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        if label.is_empty() {
+            assert!(stderr.is_empty(), "stderr: {stderr}");
+        } else {
+            assert_eq!(
+                stderr,
+                format!(
+                    "Compiled to {}\nManifest written to {}\n",
+                    native("src/page.md"),
+                    native(label)
+                ),
+            );
+        }
+        std::fs::remove_file(root.join(file)).expect("build must write the manifest");
+    }
+}
+
 /// An output whose directory cannot be created is named as its `Compiled to` line would
 /// name it, in the one wording of a failed write (#160): below `--out-dir` as typed, and
 /// below the directory `mds.json` was reached by.
@@ -1045,7 +1088,11 @@ fn watch_startup_names_an_out_dir_and_a_config_output_dir_as_build_does() {
     let dir = scratch();
     put(dir.path(), "src/sub/page.mds", "Page\n");
     let proj = dir.path().join("proj");
-    put(&proj, "mds.json", r#"{"build":{"output_dir":"dist"}}"#);
+    put(
+        &proj,
+        "mds.json",
+        r#"{"build":{"output_dir":"dist","manifest":{"path":"ship.json"}}}"#,
+    );
     put(&proj, "p.mds", "P\n");
     put(&proj, "src/q.mds", "Q\n");
 
@@ -1084,6 +1131,10 @@ fn watch_startup_names_an_out_dir_and_a_config_output_dir_as_build_does() {
         assert!(
             !stderr.contains(&format!("Compiled to {}", canonical.display())),
             "{args:?}: never below the canonical directory; got: {stderr}"
+        );
+        assert!(
+            !cwd.join("ship.json").exists(),
+            "{args:?}: wrote a manifest"
         );
     }
 }
@@ -2224,6 +2275,7 @@ const LABEL_TABLE: &[&[&str]] = &[
         SWEEP,
     ],
     &["a_config_output_dir_names_the_map_written_and_the_stale_map_removed"],
+    &["manifest_status_names_the_path_as_typed_or_below_the_config_as_reached"],
     &["an_output_directory_that_cannot_be_created_is_named_as_its_output_is"],
     &["the_config_source_map_warning_names_mds_json_as_reached"],
     &["r3_error_frame_names_root_relative_path_for_subdir_file"],

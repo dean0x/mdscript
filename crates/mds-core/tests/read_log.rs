@@ -5,7 +5,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use mds::{CompileOptions, NativeFs, ReadLog};
+use mds::{CompileOptions, FileSystem, NativeFs, ReadLog};
+
+fn fixture_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    digest[..bytes.len()].copy_from_slice(bytes);
+    digest
+}
 
 /// The count `log` holds for `path`, if it holds one. Keys are compared as the files they
 /// name: on Windows a key drops the verbatim prefix that `canonicalize` gives.
@@ -43,6 +49,59 @@ fn a_compile_records_the_byte_count_of_every_file_it_read() {
     assert_eq!(count(&log, &part), Some(6));
     assert_eq!(count(&log, &empty), Some(0));
     assert_eq!(log.sizes().len(), 3, "{:?}", log.sizes());
+    assert!(log.digests().is_empty());
+}
+
+#[test]
+fn the_digest_uses_the_raw_bytes_the_compile_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.mds");
+    let source = b"First\r\nSecond\r\n";
+    std::fs::write(&entry, source).unwrap();
+    let log = Arc::new(ReadLog::with_digest(fixture_digest));
+    let fs = NativeFs::new().with_read_log(Arc::clone(&log));
+
+    mds::compile_native_fs(fs, &entry, None, CompileOptions::default()).unwrap();
+    std::fs::write(&entry, b"First\nSecond\n").unwrap();
+
+    let canonical = entry.canonicalize().unwrap();
+    let shown = mds::display_native_path(&canonical);
+    assert_eq!(
+        log.sizes(),
+        [(shown.to_str().unwrap().to_owned(), source.len() as u64)]
+    );
+    assert_eq!(
+        log.digests(),
+        [(
+            canonical.to_str().unwrap().to_owned(),
+            Some(fixture_digest(source))
+        )]
+    );
+}
+
+#[test]
+fn a_different_read_of_the_same_key_stays_marked_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.mds");
+    std::fs::write(&entry, b"One\n").unwrap();
+    let log = Arc::new(ReadLog::with_digest(fixture_digest));
+    let fs = NativeFs::new().with_read_log(Arc::clone(&log));
+    let key = fs.resolve_entry(entry.to_str().unwrap()).unwrap();
+
+    assert_eq!(fs.read(&key).unwrap(), "One\n");
+    assert_eq!(fs.read(&key).unwrap(), "One\n");
+    assert_eq!(
+        log.digests(),
+        [(key.clone(), Some(fixture_digest(b"One\n")))]
+    );
+
+    for bytes in ["Two\n", "One\n", ""] {
+        std::fs::write(&entry, bytes).unwrap();
+        assert_eq!(fs.read(&key).unwrap(), bytes);
+        assert_eq!(log.digests(), [(key.clone(), None)]);
+    }
+    let shown = mds::display_native_path(Path::new(&key));
+    assert_eq!(log.sizes(), [(shown.to_str().unwrap().to_owned(), 0)]);
 }
 
 #[test]
@@ -190,4 +249,24 @@ fn a_logged_vars_load_records_the_file_it_loaded() {
         mds::load_vars_file_reporting_duplicates(&vars).unwrap()
     );
     assert_eq!(count(&log, &vars), Some(8));
+}
+
+#[test]
+fn a_logged_vars_load_records_the_digest_of_the_file_it_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let vars = dir.path().join("vars.json");
+    let source = b"{\r\n  \"a\": 1\r\n}\r\n";
+    std::fs::write(&vars, source).unwrap();
+    let log = ReadLog::with_digest(fixture_digest);
+
+    mds::load_vars_file_logged(&vars, &log).unwrap();
+
+    let canonical = vars.canonicalize().unwrap();
+    assert_eq!(
+        log.digests(),
+        [(
+            canonical.to_str().unwrap().to_owned(),
+            Some(fixture_digest(source))
+        )]
+    );
 }

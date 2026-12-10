@@ -170,6 +170,7 @@ pub(crate) fn resolve_output_path_for_kind(
         config,
         dir,
         shown_dir,
+        ..
     }) = config
     {
         if let Some(ref output_dir) = config.build.output_dir {
@@ -253,6 +254,7 @@ pub(super) fn warn_output_extension_mismatch(
 pub(crate) fn reject_forbidden_output_flags(
     output: Option<&OsStr>,
     out_dir: Option<&Path>,
+    manifest: Option<&Path>,
 ) -> Result<Option<String>> {
     use crate::output::{
         reject_forbidden_output_path, reject_forbidden_resolved_output_path,
@@ -270,10 +272,18 @@ pub(crate) fn reject_forbidden_output_flags(
         }
         None => None,
     };
-    if let Some(d) = out_dir {
-        reject_forbidden_output_path("--out-dir", d.as_os_str())?;
-        reject_non_utf8_output_path("--out-dir", d.as_os_str())?;
-        reject_forbidden_resolved_output_path("--out-dir", d, d.as_os_str())?;
+    for (flag, path) in [("--out-dir", out_dir), ("--manifest", manifest)] {
+        if let Some(path) = path {
+            reject_forbidden_output_path(flag, path.as_os_str())?;
+            reject_non_utf8_output_path(flag, path.as_os_str())?;
+            if flag == "--manifest" && path == Path::new("-") {
+                return Err(mds::MdsError::invalid_options(
+                    "--manifest requires a file path, not -",
+                )
+                .into());
+            }
+            reject_forbidden_resolved_output_path(flag, path, path.as_os_str())?;
+        }
     }
     Ok(output)
 }
@@ -438,6 +448,7 @@ mod tests {
             },
             dir: PathBuf::from("/project"),
             shown_dir: PathBuf::from(shown_dir),
+            bytes: Vec::new(),
         })
     }
 

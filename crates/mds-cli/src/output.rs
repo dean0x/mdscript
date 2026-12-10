@@ -1136,25 +1136,32 @@ fn resolve_existing_prefix(path: &Path) -> std::result::Result<Option<PathBuf>, 
 /// (`resolve_output_path_for_kind`) and directory ([`resolve_output_base`]) resolvers so
 /// both refuse it identically.
 pub(crate) fn reject_output_dir_escape(output_dir: &str) -> std::result::Result<(), mds::MdsError> {
+    reject_config_path_escape("mds.json output_dir", output_dir)
+}
+
+pub(crate) fn reject_config_path_escape(
+    label: &str,
+    path: &str,
+) -> std::result::Result<(), mds::MdsError> {
     use std::path::Component;
 
-    let mut components = Path::new(output_dir).components();
+    let mut components = Path::new(path).components();
     if components
         .clone()
         .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
     {
         return Err(mds::MdsError::Io {
             message: format!(
-                "mds.json output_dir '{}' must be a relative path",
-                mds::escape_path_for_message(output_dir)
+                "{label} '{}' must be a relative path",
+                mds::escape_path_for_message(path)
             ),
         });
     }
     if components.any(|c| c == Component::ParentDir) {
         return Err(mds::MdsError::Io {
             message: format!(
-                "mds.json output_dir '{}' must not contain '..' components",
-                mds::escape_path_for_message(output_dir)
+                "{label} '{}' must not contain '..' components",
+                mds::escape_path_for_message(path)
             ),
         });
     }
@@ -1425,6 +1432,7 @@ pub(crate) fn resolve_output_base(
         config,
         dir,
         shown_dir,
+        ..
     }) = config
     {
         if let Some(ref output_dir) = config.build.output_dir {
@@ -3032,6 +3040,7 @@ mod tests {
             true,
             mds::CompileOptions::default(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(compiled.kind, OutputKind::Messages, "{source:?}");
@@ -3383,6 +3392,7 @@ mod tests {
             },
             dir: PathBuf::from("/project"),
             shown_dir: PathBuf::from("src/.."),
+            bytes: Vec::new(),
         });
         match resolve_output_base(None, &config).expect("a config output_dir resolves") {
             OutputBase::Dir {
@@ -3414,6 +3424,7 @@ mod tests {
                 },
                 dir: PathBuf::from("/project"),
                 shown_dir: PathBuf::from("."),
+                bytes: Vec::new(),
             })
         };
         let root = PathBuf::from("/project/src");

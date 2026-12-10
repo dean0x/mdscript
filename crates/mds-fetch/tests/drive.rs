@@ -4,21 +4,23 @@
 
 mod common;
 
-use std::sync::atomic::Ordering;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    answer, context, effect_policy, policy, read_head, read_request, reply_on, request, try_step,
-    Reply, Scripted, Server,
+    answer, context, effect_policy, entry, header, http, policy, read_head, read_request, reply_on,
+    request, try_step, Reply, Scripted, Server,
 };
 use mds::{
     AllowItem, CompileOptions, CompileResult, CompiledOutput, FetchState, HeaderValue, MdsError,
-    Method, NetworkPolicy, Secret, SecretValue, Step, TransportFailure, MAX_EFFECT_RECORD_BYTES,
-    MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS, MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
+    Method, NetworkPolicy, Request, Response, Secret, SecretValue, Step, TransportFailure,
+    MAX_EFFECT_RECORD_BYTES, MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS,
+    MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
-use mds_fetch::{add_group, body_share, Driver, Fetcher};
+use mds_fetch::{add_group, body_share, Driver, Fetcher, ResponseStore};
 
 fn code(error: &MdsError) -> String {
     error.serialize().code
@@ -350,6 +352,202 @@ fn compile(run: &Driver, source: &str) -> Result<CompileResult, MdsError> {
 /// The compile rendered `1`, the value of [`OK`].
 fn renders_one(result: Result<CompileResult, MdsError>) -> bool {
     result.is_ok_and(|result| result.output == CompiledOutput::Markdown("1\n".into()))
+}
+
+/// A store with a fixed read result and counts of its calls.
+#[derive(Debug, Default)]
+struct TestStore {
+    hit: Option<Response>,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl ResponseStore for TestStore {
+    fn lookup(&self, _: &Request) -> Result<Option<Response>, MdsError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.hit.clone())
+    }
+
+    fn store(&self, _: &Request, _: &Response) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn the_observer_sees_each_redirect_answer_and_the_shared_final_answer_once() {
+    let redirect = Reply::bytes(answer("302 Found", "Location: /next\r\n", b""));
+    let ok = Reply::bytes(answer("200 OK", "", OK));
+    let server = Server::start_with(move |mut stream, stop| {
+        let head = read_head(&mut stream).ok()?;
+        let reply = if head.starts_with("GET /next ") {
+            &ok
+        } else {
+            &redirect
+        };
+        reply_on(&mut stream, reply, stop);
+        Some(head)
+    });
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let source = format!(
+        "---\ndata:\n  a: {{url: '{origin}/start'}}\n  b: {{url: '{origin}/start'}}\n---\n{{{{a.n}}}} {{{{b.n}}}}\n"
+    );
+    let mut paths = Vec::new();
+    let observe = &mut |request: &Request, response: &Response, holds_secret: bool| {
+        paths.push(request.url().path().to_owned());
+        assert!(request.template() == format!("{origin}/start"));
+        assert_eq!(request.method(), Method::Get);
+        assert!(!holds_secret);
+        match request.url().path() {
+            "/start" => assert!(http(response) == Some((302, b"".as_slice()))),
+            "/next" => assert!(http(response) == Some((200, OK))),
+            _ => panic!("unexpected request path"),
+        }
+    };
+    let result: Result<CompileResult, MdsError> =
+        driver(&[&origin]).drive_observed(|ctx, state| try_step(&source, ctx, state), observe);
+    let result = result.unwrap();
+
+    assert_eq!(result.output, CompiledOutput::Markdown("1 1\n".into()));
+    assert_eq!(result.remote_inputs.len(), 2);
+    assert_eq!(paths, ["/start", "/next"]);
+    assert_eq!(server.stop().connections, 2);
+}
+
+#[test]
+fn the_observer_sees_a_store_hit_without_another_store_write() {
+    let server = ok_server();
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let source = entry(&format!("url: '{origin}/x', cache: 1h"));
+    let store = Arc::new(TestStore {
+        hit: Some(Response::http(201, vec![], OK.to_vec())),
+        ..TestStore::default()
+    });
+    let run = driver(&[&origin]).with_store(store.clone());
+    run.reserve(MAX_REQUESTS_PER_RUN).unwrap();
+    let mut calls = 0;
+
+    assert!(renders_one(run.drive_observed(
+        |ctx, state| try_step(&source, ctx, state),
+        &mut |request, response, holds_secret| {
+            calls += 1;
+            assert_eq!(request.method(), Method::Get);
+            assert!(http(response) == Some((201, OK)));
+            assert!(!holds_secret);
+        },
+    )));
+    assert_eq!(calls, 1);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(server.stop().connections, 0);
+}
+
+#[test]
+fn the_observer_sees_a_recorded_effect_answer_without_a_send_or_store_call() {
+    let server = ok_server();
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let source = post(&origin, "x", "a");
+    let store = Arc::new(TestStore::default());
+    let run = post_driver(&origin, true).with_store(store.clone());
+    assert!(renders_one(compile(&run, &source)));
+    run.reserve(MAX_REQUESTS_PER_RUN - 1).unwrap();
+    let mut calls = 0;
+
+    assert!(renders_one(run.drive_observed(
+        |ctx, state| try_step(&source, ctx, state),
+        &mut |request, response, holds_secret| {
+            calls += 1;
+            assert_eq!(request.method(), Method::Post);
+            assert!(http(response) == Some((200, OK)));
+            assert!(!holds_secret);
+        },
+    )));
+    assert_eq!(calls, 1);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(server.stop().connections, 1);
+}
+
+#[test]
+fn the_observer_gets_no_answer_until_done_and_none_from_a_failed_compile() {
+    let server = ok_server();
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let source = entry(&format!("url: '{origin}/x'"));
+    let run = driver(&[&origin]);
+    let calls = Cell::new(0);
+    let mut observe = |_: &Request, _: &Response, _| calls.set(calls.get() + 1);
+
+    let failed = run.drive_observed(
+        |ctx, state| {
+            assert_eq!(calls.get(), 0, "no callback before Done");
+            if !state.is_empty() {
+                return Err(MdsError::Internal);
+            }
+            try_step(&source, ctx, state)
+        },
+        &mut observe,
+    );
+    assert!(matches!(failed, Err(MdsError::Internal)));
+    assert_eq!(calls.get(), 0);
+    assert!(renders_one(run.drive_observed(
+        |ctx, state| {
+            assert_eq!(calls.get(), 0, "no callback before Done");
+            try_step(&source, ctx, state)
+        },
+        &mut observe,
+    )));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(server.stop().connections, 2);
+}
+
+#[test]
+fn the_observer_and_the_store_check_the_body_and_only_kept_headers() {
+    for (value, holds_secret) in [
+        ("fixture-note", true),
+        ("x-note", true),
+        ("\"n\":", true),
+        ("fixture-cookie", false),
+        ("absent-fixture", false),
+    ] {
+        let server = Server::start(Reply::bytes(answer(
+            "200 OK",
+            "X-Note: fixture-note\r\nSet-Cookie: fixture-cookie\r\n",
+            OK,
+        )));
+        let origin = format!("http://127.0.0.1:{}", server.port());
+        let binding = AllowItem::parse("api.test").unwrap();
+        let value = SecretValue::new(value.into()).unwrap();
+        let secret = Secret::new("token", value, binding.origin()).unwrap();
+        let policy = Arc::unwrap_or_clone(policy(&[&origin, "api.test"]))
+            .with_secret(secret)
+            .unwrap();
+        let store = Arc::new(TestStore::default());
+        let run = Driver::new(
+            context(&policy),
+            Fetcher::new(Arc::new(policy), &[]).unwrap(),
+        )
+        .with_store(store.clone());
+        let source = entry(&format!("url: '{origin}/x', cache: 1h"));
+        let mut seen = Vec::new();
+
+        assert!(renders_one(run.drive_observed(
+            |ctx, state| try_step(&source, ctx, state),
+            &mut |_, response, secret| {
+                assert!(http(response) == Some((200, OK)), "expected the live body");
+                assert!(
+                    header(response, "set-cookie").is_some(),
+                    "expected the dropped header on the raw response"
+                );
+                seen.push(secret);
+            },
+        )));
+        assert_eq!(seen, [holds_secret]);
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.writes.load(Ordering::SeqCst),
+            usize::from(!holds_secret)
+        );
+        assert_eq!(server.stop().connections, 1);
+    }
 }
 
 /// An effect request is sent once, with no retry: a listener that resets the first POST

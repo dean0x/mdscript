@@ -2039,7 +2039,7 @@ pub(crate) fn run_watch(args: WatchArgs) -> Result<()> {
 
     // #265, #390: refuse a hostile output location before anything is read or compiled.
     let output =
-        crate::build::reject_forbidden_output_flags(output.as_deref(), out_dir.as_deref())?;
+        crate::build::reject_forbidden_output_flags(output.as_deref(), out_dir.as_deref(), None)?;
 
     // ── Input mode dispatch ───────────────────────────────────────────────────
 
@@ -6933,6 +6933,7 @@ mod tests {
             },
             dir: PathBuf::from("/project"),
             shown_dir: PathBuf::from("."),
+            bytes: Vec::new(),
         })
     }
 
@@ -12401,6 +12402,7 @@ mod tests {
             },
             dir: dir.clone(),
             shown_dir: base.path().to_path_buf(),
+            bytes: Vec::new(),
         };
         let dist = config(Some("dist"));
         std::fs::create_dir(dir.join("dist")).unwrap();
