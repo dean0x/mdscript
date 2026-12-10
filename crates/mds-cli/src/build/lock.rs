@@ -928,6 +928,15 @@ mod tests {
     }
 
     #[test]
+    fn run_mode_and_base_must_be_strings() {
+        for (field, label) in [("mode", "file"), ("base", "config")] {
+            let mut data = fixture();
+            data["run"][field] = json!({(label): null});
+            assert_refusal(load_json(&data), "run: invalid fields");
+        }
+    }
+
+    #[test]
     fn refuses_different_run_shape() {
         for (field, value) in [
             ("mode", json!("directory")),

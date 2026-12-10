@@ -324,9 +324,18 @@ pub(super) struct ConfigRecord {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Run {
+    #[serde(deserialize_with = "run_label")]
     pub(super) base: RunBase,
+    #[serde(deserialize_with = "run_label")]
     pub(super) mode: RunMode,
     pub(super) variants: bool,
+}
+
+// The wire format uses a string, not an externally tagged enum object.
+fn run_label<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    T::deserialize(serde::de::value::StringDeserializer::new(
+        String::deserialize(d)?,
+    ))
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
