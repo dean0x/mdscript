@@ -20,6 +20,29 @@ impl Estimator {
     }
 }
 
+/// Warn after a successful watch write. Quiet mode suppresses this warning, as it does
+/// other compile warnings.
+pub(crate) fn warn_over_budget(
+    budget: Option<NonZeroU64>,
+    output: Option<&WriteTarget>,
+    content: &str,
+    quiet: bool,
+) {
+    let Some(budget) = budget.filter(|_| !quiet) else {
+        return;
+    };
+    let estimate = Estimator::BytesQuarter.estimate(content);
+    if estimate > budget.get() {
+        let path = output.map_or(Path::new("stdout"), |target| target.shown.as_path());
+        crate::output::ewriteln!(
+            "warning: {}: token estimate of {} exceeds the budget of {}",
+            safe_path(path),
+            safe_inline(estimate),
+            safe_inline(budget)
+        );
+    }
+}
+
 pub(super) struct CheckedOutput {
     pub(super) compiled: CompileOutput,
     pub(super) budget: miette::Result<()>,

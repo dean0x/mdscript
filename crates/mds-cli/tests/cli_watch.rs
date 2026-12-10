@@ -400,42 +400,102 @@ fn watch_writes_no_manifest_with_a_configured_path() {
 }
 
 #[test]
-fn watch_writes_output_that_exceeds_the_build_token_budget() {
+fn watch_file_mode_warns_once_per_output_over_budget() {
+    watch_budget_writes("hello.mds", false);
+}
+
+#[test]
+fn watch_directory_mode_warns_once_per_output_over_budget() {
+    watch_budget_writes(".", false);
+}
+
+#[test]
+fn watch_quiet_suppresses_budget_warnings_in_both_modes() {
+    for target in ["hello.mds", "."] {
+        watch_budget_writes(target, true);
+    }
+}
+
+fn watch_budget_writes(target: &str, quiet: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let content = "Hello World!\n";
-    std::fs::write(dir.path().join("hello.mds"), content).unwrap();
+    let startup = "Hello World!\n";
+    let src = dir.path().join("hello.mds");
+    let out = dir.path().join("dist/hello.md");
+    std::fs::write(&src, startup).unwrap();
     std::fs::write(
         dir.path().join("mds.json"),
         r#"{"build":{"output_dir":"dist","token_budget":1}}"#,
     )
     .unwrap();
-    let out = dir.path().join("dist/hello.md");
 
-    let build = mds_bin()
-        .current_dir(dir.path())
-        .args(["build", "hello.mds"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        build.status.code(),
-        Some(5),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    assert!(!out.try_exists().unwrap(), "build must refuse the output");
-
-    let (child, _stderr_tap) = spawn_ready(
-        mds_bin()
+    if !quiet {
+        let build = mds_bin()
             .current_dir(dir.path())
-            .args(["watch", "hello.mds", "--debounce", "0", "-q"])
-            .stdout(Stdio::null()),
-    );
-    assert!(
-        wait_for_file_contains(&out, content, TIMEOUT),
-        "the startup compile must write the output despite the budget"
-    );
-    drop(child);
-    assert_eq!(std::fs::read(out).unwrap(), content.as_bytes());
+            .args(["build", target])
+            .output()
+            .unwrap();
+        assert_eq!(
+            build.status.code(),
+            Some(5),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert!(!out.try_exists().unwrap(), "build must refuse the output");
+    }
+
+    let mut cmd = mds_bin();
+    cmd.current_dir(dir.path())
+        .args(["watch", target, "--debounce", "0"])
+        .stdout(Stdio::null());
+    if quiet {
+        cmd.arg("--quiet");
+    }
+    let (mut child, tap) = spawn_ready(&mut cmd);
+    assert_eq!(std::fs::read(&out).unwrap(), startup.as_bytes());
+
+    for content in ["Hello, rebuilt world!\n", "Fit\n"] {
+        write_atomic(&src, content);
+        assert!(
+            wait_for_file_contains(&out, content, TIMEOUT),
+            "watch {target} must write {content:?}; stderr:\n{}",
+            tap.text()
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), content.as_bytes());
+    }
+
+    // The marker follows all three writes on stderr, even under --quiet.
+    write_atomic(&src, ORDER_MARKER_SOURCE);
+    wait_for_tap(&tap, ORDER_MARKER_LINE, TIMEOUT);
+    assert!(child.0.try_wait().unwrap().is_none(), "watch must continue");
+    #[cfg(unix)]
+    {
+        interrupt(&child);
+        let status = wait_bounded(
+            &mut child,
+            SESSION_END_TIMEOUT,
+            "watch after budget breaches",
+        );
+        assert_eq!(status.code(), Some(0), "Ctrl+C must still give exit 0");
+    }
+    let stderr = tap.finish_text(&mut child);
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    if quiet {
+        assert!(warnings.is_empty(), "unexpected warnings:\n{stderr}");
+    } else {
+        assert_eq!(warnings.len(), 2, "expected two warnings:\n{stderr}");
+        for (line, estimate) in warnings.into_iter().zip([4, 6]) {
+            let (path, message) = line
+                .strip_prefix("warning: ")
+                .unwrap()
+                .split_once(": token estimate of ")
+                .expect("the warning must name the output and estimate");
+            assert!(Path::new(path).ends_with("dist/hello.md"), "{line}");
+            assert_eq!(message, format!("{estimate} exceeds the budget of 1"));
+        }
+    }
 }
 
 /// A `.md` entry that declares `type: mds` is an MDS file: file mode compiles it and

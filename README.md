@@ -322,8 +322,8 @@ See `quiet_stdout_prints_only_the_output_and_reports_utf8_bytes_on_stderr` and
 [`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
 
 To set a budget for each main output, add `{"build":{"token_budget":2000}}` to `mds.json`.
-`mds watch` uses `build.output_dir` but does not enforce `build.token_budget`.
-Use `mds build` to check the budget.
+`mds watch` writes outputs over the budget and prints one warning after each such write.
+`--quiet` suppresses these warnings. Use `mds build` to enforce the budget.
 If an estimate exceeds the budget, `mds build` skips that output and its sidecar.
 It writes no manifest and exits 5 unless a higher-ranked error applies.
 See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`

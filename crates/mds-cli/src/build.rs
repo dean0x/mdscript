@@ -41,6 +41,7 @@ pub(crate) use out_paths::{
 #[cfg(test)]
 pub(crate) use source_map::map_path_for;
 pub(crate) use stdio::{read_stdin, write_output};
+pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
     build_runtime_vars, build_runtime_vars_logged, emit_duplicate_var_warnings,
     emit_duplicate_vars_file_warnings, parse_key_value, vars_file_error, RuntimeVarArgs,
