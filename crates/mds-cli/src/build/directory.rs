@@ -84,7 +84,7 @@ pub(super) fn build_directory_mode(
             let config_file = manifest_config_path(config)?;
             setup.reads.extend(config_file.iter().cloned());
             setup.reads.extend(net_flags.tls_roots.iter().cloned());
-            let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads);
+            let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads)?;
             check_vars_config(manifest.vars_file.as_deref(), config_file.as_deref())?;
             if let Some(path) = &manifest.vars_file {
                 setup.reads.push(path.clone());

@@ -103,7 +103,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             .as_ref()
             .and_then(|c| c.config.build.manifest.as_ref())
             .map_or(&[][..], |m| m.record_values.as_slice());
-        variant = variables(&vars, allow);
+        variant = variables(&vars, allow)?;
     }
 
     let flags = effective_build_flags(

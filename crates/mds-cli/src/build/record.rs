@@ -7,9 +7,9 @@ use std::sync::Arc;
 use mds::{MdsError, Request, Response};
 
 use super::manifest::{
-    check_distinct, check_output_count, check_output_size, hash_bytes, limits, output_size_floor,
-    relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath, RemoteRecord, Sha256,
-    Unrecorded, VariableRecord, Variant,
+    check_distinct, check_output_count, check_output_size, check_value_depth, hash_bytes, limits,
+    output_size_floor, relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath,
+    RemoteRecord, Sha256, Unrecorded, VariableRecord, Variant,
 };
 use super::source_map::map_path_for;
 use super::vars::{RuntimeVars, VarSource};
@@ -242,21 +242,22 @@ impl DirectoryRecord {
         vars: &RuntimeVars,
         allow: &[String],
         reads: &[PathBuf],
-    ) -> Self {
+    ) -> Result<Self, MdsError> {
+        let variant = variables(vars, allow)?;
         let vars_file = vars
             .manifest
             .as_ref()
             .and_then(|vars| vars.file.as_ref())
             .map(|file| file.path.clone());
         let protected = reads.iter().chain(vars_file.iter()).cloned().collect();
-        Self {
+        Ok(Self {
             target,
             vars_file,
-            variant: variables(vars, allow),
+            variant,
             encoded_size_floor: 0,
             digests: BTreeMap::new(),
             protected,
-        }
+        })
     }
 
     pub(super) fn finish_compile(
@@ -370,16 +371,18 @@ fn duplicate_output_key() -> MdsError {
     }
 }
 
-pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Variant {
+#[must_use = "recorded value limits must be checked before compilation"]
+pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant, MdsError> {
     let allow: BTreeSet<_> = allow.iter().map(String::as_str).collect();
     let mut variant = Variant::default();
     let Some(provenance) = &vars.manifest else {
-        return variant;
+        return Ok(variant);
     };
     for (name, value) in vars.vars.iter().flatten() {
         let record = if allow.contains(name.as_str())
             || provenance.sources.get(name) == Some(&VarSource::Variant)
         {
+            check_value_depth(value, 0)?;
             VariableRecord::Recorded {
                 value: value.clone(),
             }
@@ -395,7 +398,7 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Variant {
             DigestRecord::Hidden(Unrecorded::Unrecorded)
         }
     });
-    variant
+    Ok(variant)
 }
 
 #[cfg(test)]

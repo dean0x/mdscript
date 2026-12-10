@@ -3819,8 +3819,8 @@ See `directory_record_refuses_a_batch_that_exceeds_the_size_budget` and
 `directory_manifest_size_limit_stops_the_run_and_keeps_the_report`.
 
 **Recorded value limit.** A recorded value can have up to 60 nested array or object levels.
-The writer refuses a deeper value with `mds::resource_limit` (exit 3).
-See `deepest_recorded_value_round_trips` and `writer_refuses_a_recorded_value_one_over_the_depth_limit`.
+For a deeper value, `mds` reports `mds::resource_limit` (exit 3) before it compiles, sends any requests, or writes any files.
+See `single_recorded_value_depth_limit_preserves_artifacts` and `directory_recorded_value_depth_limit_preserves_artifacts`.
 
 **Lock check.** Use `mds build --locked` with the same build options and manifest path.
 If neither `--manifest` nor `build.manifest.path` supplies a path, `mds` exits 2.

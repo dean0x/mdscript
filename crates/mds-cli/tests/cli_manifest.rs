@@ -300,6 +300,71 @@ fn directory_config_records_a_named_variable_in_clear() {
 }
 
 #[test]
+fn single_recorded_value_depth_limit_preserves_artifacts() {
+    assert_recorded_value_depth_limit("main.mds", false);
+}
+
+#[test]
+fn directory_recorded_value_depth_limit_preserves_artifacts() {
+    assert_recorded_value_depth_limit(".", true);
+}
+
+fn assert_recorded_value_depth_limit(input: &str, directory: bool) {
+    let config = r#"{"build":{"manifest":{"path":"ship.json","record_values":["nested"]}}}"#;
+    let dir = project(&[
+        ("mds.json", config),
+        ("main.mds", SOURCE),
+        ("vars.json", "{}"),
+    ]);
+    let path = dir.path();
+    let args = [input, "--out-dir", "out", "--vars", "vars.json", "--quiet"];
+    success(&build(path, &args));
+    let output = path.join("out/main.md");
+    let report = path.join(REPORT);
+    let stale = path.join("out/main.json");
+    let messages = b"[\n  {\n    \"role\": \"user\",\n    \"content\": \"Hi\"\n  }\n]\n";
+    if directory {
+        fs::write(&stale, messages).unwrap();
+    }
+    let before_output = fs::read(&output).unwrap();
+    let before_report = fs::read(&report).unwrap();
+    fs::write(path.join("main.mds"), "Changed\n").unwrap();
+    let set_depth = |depth: usize| {
+        let json = format!(
+            r#"{{"nested":{}0{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        fs::write(path.join("vars.json"), json).unwrap();
+    };
+
+    set_depth(61);
+    let out = build(path, &args);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mds::resource_limit"));
+    assert!(stderr.contains("manifest value depth"));
+    assert_eq!(
+        (
+            fs::read(&output).unwrap() == before_output,
+            fs::read(&report).unwrap() == before_report,
+            stale.exists(),
+        ),
+        (true, true, directory),
+        "expected the prior output, manifest, and stale file state to stay the same"
+    );
+    if directory {
+        assert_eq!(fs::read(&stale).unwrap(), messages);
+    }
+
+    set_depth(60);
+    success(&build(path, &args));
+    assert_eq!(fs::read(&output).unwrap(), b"Changed\n");
+    assert_ne!(fs::read(report).unwrap(), before_report);
+    assert!(!stale.exists());
+}
+
+#[test]
 fn directory_manifest_refuses_duplicate_output_keys() {
     let dir = project(&[("a.b.mds", "First\n"), ("a.mds", "Second\n")]);
     success(&build(dir.path(), &["."]));
