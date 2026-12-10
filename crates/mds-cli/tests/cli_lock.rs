@@ -221,10 +221,10 @@ fn directory_lock_lists_each_kind_of_drift_and_keeps_stale_files() {
     for (kind, key) in [
         ("input", "changed.mds"),
         ("output", "changed.md"),
-        ("output", "disk.md"),
-        ("output missing", "missing.md"),
-        ("removed", "removed.md"),
-        ("added", "new.md"),
+        ("output out/disk.md:", "on disk sha256-"),
+        ("output missing out/missing.md:", "on disk absent"),
+        ("removed output out/removed.md:", "current absent"),
+        ("added output out/new.md:", "current present"),
     ] {
         assert_eq!(
             stderr
@@ -235,12 +235,13 @@ fn directory_lock_lists_each_kind_of_drift_and_keeps_stale_files() {
             "{kind} {key}: {stderr}"
         );
     }
+    let help: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("help:"))
+        .collect();
     assert_eq!(
-        stderr
-            .lines()
-            .filter(|line| line.starts_with("help:"))
-            .count(),
-        1
+        help,
+        ["help: run the build without --locked to refresh the outputs and manifest"]
     );
     assert_eq!(fs::read(path.join("out/disk.md")).unwrap(), b"Changed\n");
     assert!(path.join("out/removed.md").is_file());
@@ -329,7 +330,9 @@ fn version_only_drift_warns_and_succeeds() {
     assert_code(&out, 0);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("warning:") && stderr.contains("version"),
+        stderr
+            .lines()
+            .any(|line| line == "warning: recorded mds version differs from the current version"),
         "{stderr}"
     );
     assert!(!stderr.contains("help:"), "{stderr}");
@@ -386,7 +389,7 @@ fn missing_manifest_is_refused_before_compile_in_both_routes() {
     let path = dir.path();
     for input in ["main.mds", "."] {
         for (flags, message) in [
-            (&["--manifest", REPORT][..], "manifest not found"),
+            (&["--manifest", REPORT][..], "manifest not found: lock.json"),
             (&[][..], "--locked requires a manifest path"),
         ] {
             let out = command(path, &["build", input, "--locked"])
@@ -400,6 +403,31 @@ fn missing_manifest_is_refused_before_compile_in_both_routes() {
         }
     }
     assert!(!path.join("main.md").exists());
+}
+
+#[test]
+fn locked_reads_the_configured_manifest_unless_the_flag_sets_the_path() {
+    let dir = project(&[
+        ("main.mds", "Hello\n"),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"configured.json"}}}"#,
+        ),
+    ]);
+    let path = dir.path();
+    let configured = |flags: &[&str]| {
+        command(path, &["build", "main.mds"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    assert_code(&configured(&[]), 0);
+    assert_code(&configured(&["--locked"]), 0);
+    let out = run(path, "main.mds", &["--locked"]);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("manifest not found: lock.json"));
+    build(path, "main.mds", &[]);
+    assert_code(&run(path, "main.mds", &["--locked"]), 0);
 }
 
 #[test]
