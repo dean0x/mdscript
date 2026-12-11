@@ -127,7 +127,10 @@ pub(crate) struct WatchArgs {
     pub(crate) poll_interval: u64,
 }
 
+mod admission;
 mod pages;
+
+use admission::{DirAdmission, DirReadHistory, WalkOutcome};
 use pages::{PageWatch, WatchInputs};
 
 // ── Internal message types ────────────────────────────────────────────────────
@@ -1904,7 +1907,14 @@ impl WatchedPath {
         reads: &Arc<mds::ReadLog>,
     ) -> std::result::Result<CompileOutput, CompileFailure> {
         self.ensure_unmoved().map_err(miette::Error::from)?;
-        compile_caught(&self.typed, &self.canonical, runtime_vars, quiet, reads)
+        compile_caught(
+            &self.typed,
+            &self.canonical,
+            runtime_vars,
+            quiet,
+            reads,
+            None,
+        )
     }
 
     /// The root in the two forms an output below it is resolved and named by: walked
@@ -1951,17 +1961,24 @@ impl WatchedPath {
         runtime_vars: Option<HashMap<String, mds::Value>>,
         quiet: bool,
         reads: &Arc<mds::ReadLog>,
+        admission: &Arc<mds::PageReadSet>,
     ) -> std::result::Result<CompileOutput, CompileFailure> {
+        let path = self.dir_source_route(src)?;
+        compile_caught(&path, src, runtime_vars, quiet, reads, Some(admission))
+    }
+
+    fn dir_source_route(&self, src: &Path) -> Result<PathBuf> {
         if !src.starts_with(&self.canonical) {
-            return compile_caught(src, src, runtime_vars, quiet, reads);
+            return Ok(src.to_path_buf());
         }
         self.ensure_unmoved().map_err(miette::Error::from)?;
-        WatchedPath {
+        let source = WatchedPath {
             typed: self.walked(src),
             canonical: src.to_path_buf(),
             what: Watched::Source,
-        }
-        .compile(runtime_vars, quiet, reads)
+        };
+        source.ensure_unmoved().map_err(miette::Error::from)?;
+        Ok(source.typed)
     }
 }
 
@@ -2003,10 +2020,14 @@ fn compile_caught(
     runtime_vars: Option<HashMap<String, mds::Value>>,
     quiet: bool,
     reads: &Arc<mds::ReadLog>,
+    admission: Option<&Arc<mds::PageReadSet>>,
 ) -> std::result::Result<CompileOutput, CompileFailure> {
-    let fs = mds::NativeFs::new()
+    let mut fs = mds::NativeFs::new()
         .with_entry_pin(mds::EntryPin::parent_dir(mds::effective_parent(canonical)))
         .with_read_log(Arc::clone(reads));
+    if let Some(admission) = admission {
+        fs = fs.with_read_admission(Arc::clone(admission));
+    }
     pause_before_compile();
     let compiled = crate::output::catch_compile(
         path,
@@ -4044,6 +4065,8 @@ struct DirWatchState {
     forward_deps: HashMap<PathBuf, Vec<PathBuf>>,
     /// The page inputs of each source. Shared paths can have distinct read stamps.
     page_watches: HashMap<PathBuf, PageWatch>,
+    admission_reads: DirReadHistory,
+    kept_reads: HashSet<PathBuf>,
     /// Sources whose observations changed before their watches were armed.
     reconcile_pages: BTreeSet<PathBuf>,
     /// Sources whose last compile attempt failed. Re-seeded into every batch that
@@ -4248,6 +4271,52 @@ impl DirWatchState {
         }
     }
 
+    fn note_dir_walk_observations(&mut self, source: &Path, pages: PageWatch) {
+        if !pages.is_empty() {
+            pages.seed(&mut self.last_mtimes);
+            self.page_watches
+                .entry(source.to_path_buf())
+                .or_default()
+                .join_dir_observations(pages);
+        }
+    }
+
+    fn watch_walk_report(
+        &mut self,
+        source: &Path,
+        report: Option<miette::Report>,
+    ) -> Option<miette::Report> {
+        match self.page_watches.get_mut(source) {
+            Some(watch) => watch.report_failure(report),
+            None => report,
+        }
+    }
+
+    fn keep_read_output(&mut self, target: &WriteTarget, quiet: bool) {
+        if !quiet && self.kept_reads.insert(target.path.clone()) {
+            crate::output::ewriteln!("{} kept: another source reads it", safe_path(&target.shown));
+        }
+    }
+
+    fn retire_admitted_output(
+        &mut self,
+        src: &Path,
+        out: &WriteTarget,
+        now: OutDirNow,
+        why: Retirement,
+        run: &crate::build::readset::ProtectedPaths,
+        quiet: bool,
+    ) {
+        match run.resolve_watch_target(out) {
+            Ok(None) => self.keep_read_output(out, quiet),
+            Ok(Some(_)) => {
+                self.kept_reads.remove(&out.path);
+                self.retire(src, out, now, why, quiet);
+            }
+            Err(error) => eprint_error(error.into()),
+        }
+    }
+
     fn reconcile_page_inputs(&mut self) {
         for (source, watch) in &mut self.page_watches {
             if watch.reconcile() {
@@ -4261,11 +4330,7 @@ impl DirWatchState {
         source: &Path,
         failure: CompileFailure,
     ) -> Option<miette::Report> {
-        let report = failure.into_report();
-        match self.page_watches.get_mut(source) {
-            Some(watch) => watch.report_failure(report),
-            None => report,
-        }
+        self.watch_walk_report(source, failure.into_report())
     }
 
     /// `content` was written to `out`, the output of `src`: what a later write for `src`
@@ -4277,6 +4342,7 @@ impl DirWatchState {
             source: src.to_path_buf(),
             content,
         };
+        self.kept_reads.remove(&out.path);
         self.last_written.insert(out.path.clone(), written);
         self.outputs.insert(src.to_path_buf(), out.clone());
     }
@@ -4454,6 +4520,7 @@ impl DirWatchState {
     fn forget_graph(&mut self, src: &Path) {
         self.forward_deps.remove(src);
         self.page_watches.remove(src);
+        self.admission_reads.forget_dir_reads(src);
         self.reconcile_pages.remove(src);
         self.errored.remove(src);
         self.known_files.remove(src);
@@ -4499,6 +4566,7 @@ impl DirWatchState {
         src: &Path,
         watch_root: &WatchedPath,
         output_base: &OutputBase,
+        run: &crate::build::readset::ProtectedPaths,
         quiet: bool,
     ) {
         if src.exists() {
@@ -4528,7 +4596,20 @@ impl DirWatchState {
             let now = check_out_dir(self.out_dir.as_mut(), &mut self.last_written);
             for kind in [OutputKind::Markdown, OutputKind::Messages] {
                 let candidate = out.sibling(|path| path.with_extension(kind.extension()));
-                self.retire(src, &candidate, now, Retirement::SourceDeleted, quiet);
+                self.retire_admitted_output(
+                    src,
+                    &candidate,
+                    now,
+                    Retirement::SourceDeleted,
+                    run,
+                    quiet,
+                );
+            }
+        }
+        if let Some(out) = self.outputs.get(src) {
+            for kind in [OutputKind::Markdown, OutputKind::Messages] {
+                self.kept_reads
+                    .remove(&out.path.with_extension(kind.extension()));
             }
         }
         self.forget(src);
@@ -4660,7 +4741,12 @@ struct BatchCtx<'a> {
 ///
 /// Compile success/failure is already signalled via `state.errored`; the caller uses
 /// that set for error tracking.
-fn compile_one_source(src: &Path, ctx: &mut BatchCtx<'_>, state: &mut DirWatchState) {
+fn compile_one_source(
+    src: &Path,
+    ctx: &mut BatchCtx<'_>,
+    state: &mut DirWatchState,
+    run: &mut DirAdmission,
+) {
     let BatchCtx {
         watch_root,
         output_base,
@@ -4668,17 +4754,16 @@ fn compile_one_source(src: &Path, ctx: &mut BatchCtx<'_>, state: &mut DirWatchSt
         ..
     } = *ctx;
     let root = watch_root.canonical.as_path();
-    let t0 = Instant::now();
     // What the rebuild of `src` before this one kept from being written (#160): told again
     // unless this rebuild keeps the same once more, as another event of the same save does.
     let kept_before = state.kept.remove(src);
     // A debug build's test pause (#160): the batch found `src` there, and has not read it.
     pause_after_batch_split();
     let reads = Arc::new(mds::ReadLog::new());
-    let compiled = watch_root.compile_source(src, ctx.vars.map.clone(), quiet, &reads);
+    let compiled = run.compile_admitted_source(src, ctx, &reads);
     // A debug build's test pause (#380): the reads are done, the late look is not.
     pause_before_late_look();
-    let compiled = match compiled {
+    let (compiled, reads, t0) = match compiled {
         Ok(compiled) => compiled,
         // The source went after the batch found it there (#160): whatever the compile
         // said of a file that is no longer there — `file not found`, or a read that
@@ -4686,7 +4771,7 @@ fn compile_one_source(src: &Path, ctx: &mut BatchCtx<'_>, state: &mut DirWatchSt
         // error. A source still there, or one whose presence cannot be told, fails as
         // any other compile does.
         Err(CompileFailure::Error(_)) if matches!(src.try_exists(), Ok(false)) => {
-            state.retire_deleted(src, watch_root, output_base, quiet);
+            state.retire_deleted(src, watch_root, output_base, &run.boundary, quiet);
             return;
         }
         Err(failure) => {
@@ -4828,7 +4913,14 @@ fn compile_one_source(src: &Path, ctx: &mut BatchCtx<'_>, state: &mut DirWatchSt
     // failure never changes how the session exits, so one to remove
     // it stays a warning (#157).
     if let Some(previous) = &previous {
-        state.retire(src, previous, out_dir, Retirement::KindChanged, quiet);
+        state.retire_admitted_output(
+            src,
+            previous,
+            out_dir,
+            Retirement::KindChanged,
+            &run.boundary,
+            quiet,
+        );
     }
 
     state.record_success(src, watch, root, Some(&out), Some(compiled.content));
@@ -5537,9 +5629,9 @@ mod dir_startup {
         canonicalize_vars_path, extra_vars_dir, graph_key, handle_fs_event_dir, live,
         liveness_probe_dir, pause_after_read, rebuild_dir_batch, resolve_output_base,
         settle_startup_error, shown_watched_dir, snapshot_state, startup_race_probe,
-        DirEventOutcome, DirWatchCtx, DirWatchState, EmptyHold, FileStamp, HeldBatch,
-        LivenessState, Msg, OutDirAnchor, SessionArgs, StampMap, StartupInto, StopReason,
-        WatchInputs, WatchedPath, WorkingDir, MAX_COLLECT_DEPTH,
+        DirEventOutcome, DirReadHistory, DirWatchCtx, DirWatchState, EmptyHold, FileStamp,
+        HeldBatch, LivenessState, Msg, OutDirAnchor, SessionArgs, StampMap, StartupInto,
+        StopReason, WatchInputs, WatchedPath, WorkingDir, MAX_COLLECT_DEPTH,
     };
 
     /// The root armed recursively, and the `--vars` file's directory outside it, before the
@@ -5823,12 +5915,13 @@ mod dir_startup {
             set_string_vars: static_set_string_vars.clone(),
         })?;
         emit_duplicate_var_warnings(&resolved, quiet);
-        let runtime_vars = resolved.vars;
 
         // Build the dependency graph and compile all files at startup.
         let mut state = DirWatchState {
             forward_deps: HashMap::new(),
             page_watches: HashMap::new(),
+            admission_reads: DirReadHistory::default(),
+            kept_reads: HashSet::new(),
             reconcile_pages: BTreeSet::new(),
             errored: HashSet::new(),
             known_files: BTreeSet::new(),
@@ -5846,16 +5939,78 @@ mod dir_startup {
             held: HeldBatch::default(),
         };
 
-        for source in &all_files {
-            let key = graph_key(source);
+        let sources: BTreeSet<_> = all_files.iter().map(|path| graph_key(path)).collect();
+        state.known_files.extend(sources.iter().cloned());
+        let ctx = super::BatchCtx {
+            watch_root,
+            output_base,
+            vars: super::BatchVars::of(&resolved),
+            quiet,
+        };
+        let run = match super::admission::collect_dir_reads(
+            &sources,
+            &BTreeSet::new(),
+            &ctx,
+            &mut state,
+            true,
+        ) {
+            super::WalkOutcome::Ready(reads) => super::DirAdmission::prepare_dir_run(
+                reads, &sources, &ctx, &mut state,
+            )
+            .map_err(|failure| {
+                failure
+                    .into_report()
+                    .into_iter()
+                    .map(|report| (watch_root.canonical.clone(), report))
+                    .collect()
+            }),
+            super::WalkOutcome::Refused(reports) => Err(reports),
+            super::WalkOutcome::Held(_) => Err(vec![(
+                watch_root.canonical.clone(),
+                mds::MdsError::Internal.into(),
+            )]),
+        };
+        let mut run = match run {
+            Ok(run) => run,
+            Err(reports) => {
+                for (source, report) in reports {
+                    let into = if sources.contains(&source) {
+                        StartupInto::Dir(&mut state)
+                    } else {
+                        StartupInto::File
+                    };
+                    settle_startup_error(into, Some(report), &source);
+                }
+                for key in &sources {
+                    settle_startup_error(StartupInto::Dir(&mut state), None, key);
+                }
+                state.external_dep_dirs = state.dep_dirs_outside(root);
+                for (path, stamp) in std::mem::take(&mut state.last_mtimes) {
+                    pre_mtimes.entry(path).or_insert(stamp);
+                }
+                state.out_dir = OutDirAnchor::record(out_dir.as_deref(), config.as_ref());
+                return Ok(Compiled {
+                    armed,
+                    state,
+                    pre_mtimes,
+                });
+            }
+        };
+        let generators: Vec<_> = run.generator_sources().cloned().collect();
+        for key in generators.iter().chain(
+            sources
+                .iter()
+                .filter(|key| generators.binary_search(key).is_err()),
+        ) {
             let log = Arc::new(mds::ReadLog::new());
-            match watch_root.compile_source(source, runtime_vars.clone(), quiet, &log) {
-                Ok(compiled) => {
+            match run.compile_admitted_source(key, &ctx, &log) {
+                Ok((compiled, log, _)) => {
                     let WatchInputs {
                         deps: dep_paths,
                         pages,
                     } = WatchInputs::from_compile(&compiled, &log);
-                    if !pages.is_empty() {
+                    let pages_are_empty = pages.is_empty();
+                    if !pages_are_empty {
                         pause_after_read();
                         pages.seed(&mut pre_mtimes);
                         state.page_watches.insert(key.clone(), pages);
@@ -5883,10 +6038,12 @@ mod dir_startup {
                     }
 
                     state.forward_deps.insert(key.clone(), dep_paths);
-                    state.known_files.insert(key.clone());
+                    if pages_are_empty {
+                        state.page_watches.remove(key);
+                    }
 
                     // Partials (DD2): track in graph but don't emit their own output.
-                    if !is_partial(source) {
+                    if !is_partial(key) {
                         // Derive the output path from the compiled kind (intrinsic extension).
                         //
                         // Invariant: `key` is `graph_key(source)` for a source the walker
@@ -5895,16 +6052,16 @@ mod dir_startup {
                         // prefixed by `root` and the out-of-root flatten arm cannot fire
                         // here (#217).
                         let ext = compiled.kind.extension();
-                        let out = output_path_for(&key, watch_root.root_paths(), output_base, ext);
+                        let out = output_path_for(key, watch_root.root_paths(), output_base, ext);
                         // The content dedup holds only what was written: a source whose
                         // write failed is errored instead, so the next rebuild with a real
                         // change writes it even when its content has not changed (#257) —
                         // and nothing it did not write is ever its to remove (#160).
-                        let inputs = source_inputs(&key, &compiled.dependencies, &state.reads);
+                        let inputs = source_inputs(key, &compiled.dependencies, &state.reads);
                         if let Err(e) =
                             write_output(Some(&out), &compiled.content, &inputs, quiet, true)
                         {
-                            settle_startup_error(StartupInto::Dir(&mut state), Some(e), &key);
+                            settle_startup_error(StartupInto::Dir(&mut state), Some(e), key);
                         } else {
                             warn_over_budget(
                                 state.token_budget,
@@ -5912,17 +6069,20 @@ mod dir_startup {
                                 &compiled.content,
                                 quiet,
                             );
-                            state.wrote(&key, &out, compiled.content);
+                            state.wrote(key, &out, compiled.content);
                         }
                     }
                 }
                 Err(failure) => {
                     // `key` is new to the graph — each source is compiled once here — so the
                     // errored source's dependency set is the empty one.
-                    settle_startup_error(StartupInto::Dir(&mut state), failure.into_report(), &key);
-                    state.known_files.insert(key);
+                    settle_startup_error(StartupInto::Dir(&mut state), failure.into_report(), key);
                 }
             }
+        }
+        state.external_dep_dirs = state.dep_dirs_outside(root);
+        for (path, stamp) in std::mem::take(&mut state.last_mtimes) {
+            pre_mtimes.entry(path).or_insert(stamp);
         }
         // The directory the startup writes made, or found, is the one the first rebuild's
         // write compares (#160).
@@ -6175,11 +6335,148 @@ fn process_dir_batch(
     ctx: &mut BatchCtx<'_>,
     state: &mut DirWatchState,
 ) {
-    if vars_changed {
-        process_dir_batch_vars_changed(changed, ctx, state);
+    let root = ctx.watch_root.canonical.as_path();
+    let mut affected: BTreeSet<PathBuf> = if vars_changed {
+        state
+            .known_files
+            .iter()
+            .chain(
+                state
+                    .errored
+                    .iter()
+                    .chain(changed)
+                    .filter(|path| names_a_source(root, path)),
+            )
+            .cloned()
+            .collect()
     } else {
-        process_dir_batch_incremental(changed, ctx, state);
+        let mut seeds = changed.clone();
+        if !seeds.is_empty() {
+            seeds.extend(
+                state
+                    .errored
+                    .iter()
+                    .filter(|src| {
+                        !state
+                            .page_watches
+                            .get(*src)
+                            .is_some_and(PageWatch::has_reported_fault)
+                    })
+                    .cloned(),
+            );
+        }
+        affected_sources(&state.forward_deps, &seeds)
+            .into_iter()
+            .collect()
+    };
+    // A batch can delete a source before its walk, including a source that a prior
+    // stopped batch carried here. A lookup error is not evidence of a deletion.
+    pause_after_batch_split();
+    let gone: BTreeSet<PathBuf> = affected
+        .iter()
+        .chain(changed)
+        .filter(|path| matches!(path.try_exists(), Ok(false)))
+        .cloned()
+        .collect();
+    let sources: BTreeSet<PathBuf> = affected
+        .iter()
+        .filter(|path| !gone.contains(*path) && names_a_source(root, path))
+        .cloned()
+        .collect();
+    let deps: BTreeSet<PathBuf> = if vars_changed {
+        BTreeSet::new()
+    } else {
+        affected
+            .iter()
+            .filter(|path| {
+                !gone.contains(*path)
+                    && has_mds_extension(path)
+                    && matches!(
+                        classify(root, path, &state.external_dep_dirs),
+                        Node::ExternalDep | Node::ExcludedDep
+                    )
+            })
+            .cloned()
+            .collect()
+    };
+    let walked = sources.union(&deps).cloned().collect();
+    let mut run = match admission::collect_dir_reads(&walked, &gone, ctx, state, false) {
+        WalkOutcome::Ready(reads) => DirAdmission::prepare_dir_run(reads, &sources, ctx, state)
+            .map_err(|failure| failure.into_report().into_iter().collect::<Vec<_>>()),
+        WalkOutcome::Refused(reports) => {
+            Err(reports.into_iter().map(|(_, report)| report).collect())
+        }
+        WalkOutcome::Held(emptied) => {
+            affected.extend(changed.iter().cloned());
+            state.held.hold(
+                &Batch {
+                    paths: affected,
+                    vars_changed,
+                },
+                root,
+            );
+            state.held.read_empty.extend(emptied);
+            state.rebaseline();
+            return;
+        }
+    };
+    match &mut run {
+        Ok(run) => {
+            if vars_changed {
+                state.errored.retain(|path| names_a_source(root, path));
+            }
+            let generators: Vec<_> = run.generator_sources().cloned().collect();
+            for src in &generators {
+                compile_one_source(src, ctx, state, run);
+            }
+            for src in sources
+                .iter()
+                .filter(|src| generators.binary_search(src).is_err())
+            {
+                compile_one_source(src, ctx, state, run);
+            }
+            for src in &deps {
+                refresh_dependency(src, ctx, state, run);
+            }
+            for src in &gone {
+                if classify(root, src, &state.external_dep_dirs) == Node::ExternalDep {
+                    state.forget(src);
+                    continue;
+                }
+                state.retire_deleted(
+                    src,
+                    ctx.watch_root,
+                    ctx.output_base,
+                    &run.boundary,
+                    ctx.quiet,
+                );
+            }
+        }
+        Err(reports) => {
+            for report in std::mem::take(reports) {
+                eprint_error(report);
+            }
+            for src in &sources {
+                state.record_error(src);
+            }
+            for dep in &deps {
+                state.record_error(dep);
+            }
+            // Keep deletions and new paths for the next real change. Do not retire
+            // them from an incomplete or refused run.
+            state.held.carry(
+                &Batch {
+                    paths: changed.clone(),
+                    vars_changed,
+                },
+                root,
+            );
+        }
     }
+    state.external_dep_dirs = state.dep_dirs_outside(root);
+    state
+        .admission_reads
+        .retain_dir_reads(root, &state.forward_deps);
 
     // Re-baseline the content backstop over the post-batch watched set (#321) — the
     // tracked set and the `--vars` file, so a file the batch compiled empty is not taken
@@ -6271,99 +6568,22 @@ fn names_a_source(root: &Path, path: &Path) -> bool {
     classify(root, path, &BTreeSet::new()).is_source()
 }
 
-/// Full recompile of every source triggered by a vars-file change: the known ones, and
-/// those `changed` names that no walk has found ([`names_a_source`]) — one created in the
-/// same batch, in a batch held with it, or in one the vars file could not be read for,
-/// which is then known as the walk's are (#380) — and those whose last compile failed,
-/// which only `errored` may name: one created by a batch whose compile failed (#380).
-/// A dependency `changed` names is recompiled through its importers, which all are; an
-/// errored dependency is no source, and is left to its importers the same way.
-///
-/// Recomputes the entire forward-deps graph, external-dep-dirs, and errored set
-/// from scratch (prunes stale entries left over from deleted sources) — but a source whose
-/// compile fails, or is held, keeps the dependencies its last compile reported, as an
-/// incremental batch keeps them (#380).
-///
-/// Also runs the same deletion cleanup that `process_dir_batch_incremental` does so
-/// that a `.mds` deleted in the same debounce window as a vars edit does not orphan its
-/// output `.md` or leave stale `last_written` / `forward_deps` / `errored` entries
-/// (rust.md / reliability issue #3 fix). A source found gone later in the batch — before
-/// its compile, during it, or after it — is retired the same way (#160).
-///
-/// Uses `compile_one_source` for the shared compile→dedup→write sequence.
-fn process_dir_batch_vars_changed(
-    changed: &BTreeSet<PathBuf>,
-    ctx: &mut BatchCtx<'_>,
-    state: &mut DirWatchState,
-) {
-    let BatchCtx {
-        watch_root,
-        output_base,
-        quiet,
-        ..
-    } = *ctx;
-    let root = watch_root.canonical.as_path();
-    let all_sources: BTreeSet<PathBuf> = state
-        .known_files
-        .iter()
-        .chain(
-            state
-                .errored
-                .iter()
-                .chain(changed)
-                .filter(|path| names_a_source(root, path)),
-        )
-        .cloned()
-        .collect();
-
-    // Determine which of them no longer exist — their outputs are retired just as in the
-    // incremental deletion step (step 5), by the same rule (#160).
-    for del_src in all_sources.iter().filter(|p| !p.exists()) {
-        state.retire_deleted(del_src, watch_root, output_base, quiet);
-    }
-
-    // The graph is built again by the compiles below, so the records of a path that is no
-    // source any more go. A source whose compile fails, or is held because a file it read
-    // was emptied since the batch looked, reports no dependencies of its own: it keeps the
-    // ones its last compile reported (#380), so the directory of one outside the root stays
-    // watched, and a failed compile's look for a file emptied since takes them in.
-    let mut previous = std::mem::take(&mut state.forward_deps);
-    state.errored.clear();
-
-    for src in &all_sources {
-        // A source gone since the pass above is a deleted source too (#160).
-        if !src.exists() {
-            state.retire_deleted(src, watch_root, output_base, quiet);
-            continue;
-        }
-        // A compile that succeeds records the dependencies it reported in their place.
-        if let Some(deps) = previous.remove(src) {
-            state.forward_deps.insert(src.clone(), deps);
-        }
-        compile_one_source(src, ctx, state);
-    }
-    state.external_dep_dirs = state.dep_dirs_outside(root);
-
-    // Keep the sources still there. One gone since its compile is a deleted source as
-    // well, retired by the same rule rather than dropped with its outputs left (#160).
-    let (present, gone): (BTreeSet<PathBuf>, BTreeSet<PathBuf>) =
-        all_sources.into_iter().partition(|p| p.exists());
-    for src in &gone {
-        state.retire_deleted(src, watch_root, output_base, quiet);
-    }
-    state.known_files = present;
-}
-
 /// Refresh the edges of `src`, a dependency outside the root or in a directory the walk
 /// skips ([`Node::ExternalDep`], [`Node::ExcludedDep`]): compiled quietly, for the
 /// dependencies it reports and never for an output.
-fn refresh_dependency(src: &Path, ctx: &BatchCtx<'_>, state: &mut DirWatchState) {
+fn refresh_dependency(
+    src: &Path,
+    ctx: &BatchCtx<'_>,
+    state: &mut DirWatchState,
+    run: &DirAdmission,
+) {
     // Compile to refresh deps only; suppress output by using quiet=true.
     let log = Arc::new(mds::ReadLog::new());
-    match ctx
-        .watch_root
-        .compile_source(src, ctx.vars.map.clone(), true, &log)
-    {
+    let compiled = run.admitted_dir_source(src).and_then(|reads| {
+        ctx.watch_root
+            .compile_source(src, ctx.vars.map.clone(), true, &log, reads)
+    });
+    match compiled {
         Ok(compiled) => {
             let WatchInputs { deps, pages } = WatchInputs::from_compile(&compiled, &log);
             state.record_page_watch(src, pages);
@@ -6375,137 +6595,6 @@ fn refresh_dependency(src: &Path, ctx: &BatchCtx<'_>, state: &mut DirWatchState)
             settle(SettleInto::Dir(state), report, Settle::MarkErrored(src));
         }
     }
-}
-
-/// Incremental recompile: compile only transitive importers of the changed seeds.
-///
-/// Steps:
-/// 1. Partition changed paths into `existing` / `deleted`.
-/// 2. Compute seeds = existing ∪ deleted ∪ (errored ∩ real-change batch).
-/// 3. Compute affected = transitive importers of seeds (freshness-rule snapshot).
-/// 4. Compile each affected source ([`Node::Source`], [`Node::Partial`]) that exists; one
-///    in the root found gone here, or by its compile, is retired as a deleted source
-///    (#160). An affected dependency is no source: one outside the root or in a skipped
-///    directory gets a quiet refresh of its own edges ([`refresh_dependency`]), and one in
-///    the root — a `type: mds` `.md` module — none, its importers being affected with it
-///    (#380).
-/// 5. Delete outputs for removed sources.
-///
-/// Uses `compile_one_source` for the shared compile→dedup→write sequence.
-fn process_dir_batch_incremental(
-    changed: &BTreeSet<PathBuf>,
-    ctx: &mut BatchCtx<'_>,
-    state: &mut DirWatchState,
-) {
-    let BatchCtx {
-        watch_root,
-        output_base,
-        quiet,
-        ..
-    } = *ctx;
-    let root = watch_root.canonical.as_path();
-
-    // 1. Partition.
-    let (existing, deleted): (BTreeSet<PathBuf>, BTreeSet<PathBuf>) =
-        changed.iter().cloned().partition(|p| p.exists());
-
-    // 2. Seeds = existing ∪ deleted ∪ errored-if-real-change.
-    let has_real_change = !existing.is_empty() || !deleted.is_empty();
-    let mut seeds: BTreeSet<PathBuf> = existing.union(&deleted).cloned().collect();
-    if has_real_change {
-        seeds.extend(
-            state
-                .errored
-                .iter()
-                .filter(|src| {
-                    // A reported lookup fault is retried on a change to its own inputs,
-                    // not merely because an unrelated source starts a batch.
-                    !state
-                        .page_watches
-                        .get(*src)
-                        .is_some_and(PageWatch::has_reported_fault)
-                })
-                .cloned(),
-        );
-    }
-
-    if seeds.is_empty() {
-        return;
-    }
-
-    // 3. Affected = seeds ∪ transitive importers (uses start-of-batch graph snapshot).
-    let affected = affected_sources(&state.forward_deps, &seeds);
-
-    // A debug build's test pause (#160): the batch has told its sources still there from
-    // those gone, and has compiled none of them.
-    pause_after_batch_split();
-
-    // 4. Compile each affected source that exists; refresh each dependency outside the
-    //    root or in a skipped directory, and leave one in the root to its importers.
-    for src in &affected {
-        let node = classify(root, src, &state.external_dep_dirs);
-
-        // Not in root and not a known external dep — skip.
-        if node == Node::Unrelated {
-            continue;
-        }
-
-        if !src.exists() {
-            // If `src` is in the `deleted` set, it is retired in step 5. If it is NOT —
-            // deleted since this batch's partition, or seeded from `errored` while its
-            // delete event never came (issue #7) — a source in the root is a deleted
-            // source all the same: its outputs are retired now, by the same rule, and its
-            // records go with them, so it does not stay a ghost entry (#160). An external
-            // dependency has no output (#217), and is only forgotten.
-            if !deleted.contains(src) {
-                if node == Node::ExternalDep {
-                    state.forget(src);
-                } else {
-                    state.retire_deleted(src, watch_root, output_base, quiet);
-                }
-            }
-            continue;
-        }
-
-        match node {
-            // In-root source: full compile→dedup→write via shared helper.
-            Node::Source | Node::Partial => compile_one_source(src, ctx, state),
-            // External deps (out-of-root) AND excluded-in-root paths (node_modules/, .git/,
-            // hidden dirs) are graph nodes but never emit their own output (DD3 pattern).
-            // The same limit as the initial walker's, which never recurses into those
-            // dirs, applied here on the parallel event-processing path so the two paths
-            // stay consistent.
-            Node::ExternalDep | Node::ExcludedDep if has_mds_extension(src) => {
-                refresh_dependency(src, ctx, state)
-            }
-            // A dependency that is no `.mds` file — a `type: mds` `.md` module, in the root
-            // or not — is rebuilt through its importers, which `affected` holds, and never
-            // compiled as an entry (#380). Its edges from them stay. Compiled as an entry,
-            // a module edited into a plain `.md` was refused under its own path, beside
-            // its importers' refusal, in every batch with a change that followed.
-            Node::InRootModule | Node::ExternalDep | Node::ExcludedDep | Node::Unrelated => {}
-        }
-    }
-
-    // 5. Deletions: after importers recompiled, retire the outputs and forget the graph
-    //    records of each deleted source (#160).
-    for del_src in &deleted {
-        state.retire_deleted(del_src, watch_root, output_base, quiet);
-    }
-
-    // 6. Prune external_dep_dirs to only dirs still referenced by live forward_deps.
-    //
-    // `external_dep_dirs` is monotonically grown by `record_success` on every compile
-    // (issue #2 / reliability.md): when a cross-root @import is edited away, the now-
-    // unused dir stays in the set, causing the liveness probe to re-arm it on every tick
-    // forever. Recompute from the current `forward_deps` after each batch so abandoned
-    // external dirs are unwatched and removed (applies the reconcile rule / mirrors the prune
-    // already done in `process_dir_batch_vars_changed`).
-    //
-    // The watcher is not in scope here: every rebuild is followed by
-    // `arm_external_dirs_after_rebuild`, which unwatches the dirs no longer live — under
-    // `--poll-interval 0` too, where no liveness tick runs (#257).
-    state.external_dep_dirs = state.dep_dirs_outside(root);
 }
 
 // ── Test-only pause between a directory batch's split and its compile (#160) ──
@@ -6763,6 +6852,7 @@ mod tests {
             None,
             true,
             &Arc::new(mds::ReadLog::new()),
+            None,
         )
         .unwrap();
         let reported = mds::compile_with_deps(&main, None).unwrap().dependencies;
@@ -8610,6 +8700,8 @@ mod tests {
         let mut state = DirWatchState {
             forward_deps: HashMap::new(),
             page_watches: HashMap::new(),
+            admission_reads: DirReadHistory::default(),
+            kept_reads: HashSet::new(),
             reconcile_pages: BTreeSet::new(),
             errored: HashSet::new(),
             known_files: BTreeSet::new(),
@@ -8656,6 +8748,8 @@ mod tests {
         let mut state = DirWatchState {
             forward_deps: HashMap::new(),
             page_watches: HashMap::new(),
+            admission_reads: DirReadHistory::default(),
+            kept_reads: HashSet::new(),
             reconcile_pages: BTreeSet::new(),
             errored: HashSet::new(),
             known_files: BTreeSet::new(),
@@ -8714,8 +8808,8 @@ mod tests {
         let root_dir = tempfile::tempdir().unwrap();
         let out_dir = tempfile::tempdir().unwrap();
         let shared_dir = tempfile::tempdir().unwrap();
-        let root = root_dir.path().to_path_buf();
-        let out = out_dir.path().to_path_buf();
+        let root = root_dir.path().canonicalize().unwrap();
+        let out = out_dir.path().canonicalize().unwrap();
 
         // The in-root source that carries the batch's real change.
         let other = root.join("other.mds");
@@ -8734,6 +8828,8 @@ mod tests {
         let mut state = DirWatchState {
             forward_deps: HashMap::new(),
             page_watches: HashMap::new(),
+            admission_reads: DirReadHistory::default(),
+            kept_reads: HashSet::new(),
             reconcile_pages: BTreeSet::new(),
             errored: HashSet::new(),
             known_files: BTreeSet::new(),
@@ -8763,8 +8859,9 @@ mod tests {
             .insert(shared_dir.path().to_path_buf());
 
         let changed: BTreeSet<PathBuf> = std::iter::once(other).collect();
-        process_dir_batch_incremental(
+        process_dir_batch(
             &changed,
+            false,
             &mut BatchCtx {
                 watch_root: &WatchedPath {
                     typed: root.clone(),
@@ -8909,6 +9006,8 @@ mod tests {
         let mut state = DirWatchState {
             forward_deps: HashMap::new(),
             page_watches: HashMap::new(),
+            admission_reads: DirReadHistory::default(),
+            kept_reads: HashSet::new(),
             reconcile_pages: BTreeSet::new(),
             errored: HashSet::new(),
             known_files: BTreeSet::new(),
@@ -9368,6 +9467,8 @@ mod tests {
         DirWatchState {
             forward_deps: HashMap::new(),
             page_watches: HashMap::new(),
+            admission_reads: DirReadHistory::default(),
+            kept_reads: HashSet::new(),
             reconcile_pages: BTreeSet::new(),
             errored: HashSet::new(),
             known_files: BTreeSet::new(),
@@ -12171,7 +12272,7 @@ mod tests {
         let reads = Arc::new(mds::ReadLog::new());
         for path in [&entry, &was_empty] {
             assert!(
-                compile_caught(path, path, None, true, &reads).is_ok(),
+                compile_caught(path, path, None, true, &reads, None).is_ok(),
                 "setup: {} compiles",
                 path.display()
             );

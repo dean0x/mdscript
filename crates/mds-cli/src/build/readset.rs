@@ -90,6 +90,22 @@ impl ProtectedPaths {
         target: &WriteTarget,
         look: impl FnOnce(&Path) -> std::io::Result<PathLook>,
     ) -> Result<PathBuf, MdsError> {
+        self.resolve_run_target(target, look)?
+            .ok_or_else(|| target_error(target, "refusing to replace a file this run reads"))
+    }
+
+    pub(crate) fn resolve_watch_target(
+        &self,
+        target: &WriteTarget,
+    ) -> Result<Option<PathBuf>, MdsError> {
+        self.resolve_run_target(target, look_up_path)
+    }
+
+    fn resolve_run_target(
+        &self,
+        target: &WriteTarget,
+        look: impl FnOnce(&Path) -> std::io::Result<PathLook>,
+    ) -> Result<Option<PathBuf>, MdsError> {
         let found = look(&target.path).map_err(|error| look_error(&target.shown, &error))?;
         let name_matches = self.names.contains(&OutputName::of(&found.path));
         #[cfg(unix)]
@@ -97,13 +113,7 @@ impl ProtectedPaths {
             || found
                 .identity
                 .is_some_and(|id| self.identities.contains(&id));
-        if name_matches {
-            return Err(target_error(
-                target,
-                "refusing to replace a file this run reads",
-            ));
-        }
-        Ok(found.path)
+        Ok((!name_matches).then_some(found.path))
     }
 }
 
@@ -190,7 +200,7 @@ fn look_error(shown: &Path, error: &std::io::Error) -> MdsError {
     }
 }
 
-pub(super) fn target_error(target: &WriteTarget, cause: &'static str) -> MdsError {
+pub(crate) fn target_error(target: &WriteTarget, cause: &'static str) -> MdsError {
     MdsError::Io {
         message: format!("cannot write {}: {cause}", safe_path(&target.shown)),
     }
@@ -240,6 +250,16 @@ impl HeldModules {
         targets: impl IntoIterator<Item = (&'a str, &'a WriteTarget)>,
         vars: Option<&HashMap<String, Value>>,
     ) -> Result<(), ProofFailure> {
+        self.prove_modules_with(run, targets, vars, |_, _| {})
+    }
+
+    pub(crate) fn prove_modules_with<'a>(
+        &self,
+        run: &mut PageReadSet,
+        targets: impl IntoIterator<Item = (&'a str, &'a WriteTarget)>,
+        vars: Option<&HashMap<String, Value>>,
+        mut proved_module: impl FnMut(&'a str, PageReadSet),
+    ) -> Result<(), ProofFailure> {
         let boundary = ProofBoundary::from_run_reads(run);
         let mut proved = PageReadSet::new();
         for (key, target) in targets {
@@ -252,6 +272,7 @@ impl HeldModules {
                 ))
             })?;
             merge_run_reads(&mut proved, &proof.0).map_err(ProofFailure::Refused)?;
+            proved_module(key, proof.0);
         }
         merge_run_reads(run, &proved).map_err(ProofFailure::Refused)
     }

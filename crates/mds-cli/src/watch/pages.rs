@@ -132,6 +132,38 @@ impl PageWatch {
         self.paths.is_empty()
     }
 
+    pub(super) fn from_dir_walk(reads: &mds::PageReadSet, log: &mds::ReadLog) -> Self {
+        let mut watch = Self::default();
+        for key in reads.pages().chain(reads.indexes()) {
+            if let Some((mtime, size)) = log.stamp(key) {
+                watch.paths.insert(
+                    PathBuf::from(key),
+                    TrackedInput::new(Observation::Present((mtime, Some(size)))),
+                );
+            }
+        }
+        for key in reads.absent_probes() {
+            watch
+                .paths
+                .insert(PathBuf::from(key), TrackedInput::new(Observation::Absent));
+        }
+        for key in reads.failed_attempts() {
+            let path = PathBuf::from(key);
+            let observed = Observation::look(&path);
+            watch
+                .paths
+                .entry(path)
+                .or_insert_with(|| TrackedInput::new(observed));
+        }
+        watch
+    }
+
+    pub(super) fn join_dir_observations(&mut self, other: Self) {
+        for (path, input) in other.paths {
+            self.paths.entry(path).or_insert(input);
+        }
+    }
+
     pub(super) fn contains(&self, path: &Path) -> bool {
         self.paths.contains_key(path)
     }

@@ -8940,6 +8940,167 @@ const PAGE_IMPORT: &str =
     "@import \"../bundle/pages/rule.md\" as rule\nID: {{rule.id}}\n{{rule.body}}\n";
 const WATCH_PAGE: &str = "---\ntype: Rule\n---\nFirst body\n";
 
+fn admission_watch(root: &Path) -> Command {
+    let mut cmd = mds_bin();
+    cmd.current_dir(root)
+        .args(["watch", "src", "--poll-interval", "0", "--debounce", "100"])
+        .stdout(Stdio::null());
+    cmd
+}
+
+#[test]
+fn watch_admission_refuses_a_page_target_at_startup_in_both_orders() {
+    for (writer, reader) in [("a", "z"), ("z", "a")] {
+        let base = page_watch_fixture("Other output\n");
+        let root = base.path();
+        let src = root.join("src");
+        std::fs::remove_file(src.join("a.mds")).unwrap();
+        let page = src.join(format!("{writer}.md"));
+        std::fs::write(&page, WATCH_PAGE).unwrap();
+        std::fs::write(src.join(format!("{writer}.mds")), "Writer\n").unwrap();
+        std::fs::write(
+            src.join(format!("{reader}.mds")),
+            format!("@import \"./{writer}.md\" as p\n{{{{p.body}}}}\n"),
+        )
+        .unwrap();
+
+        let (mut child, tap) = spawn_ready(&mut admission_watch(root));
+        let stderr = tap.finish_text(&mut child);
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        assert!(!src.join(format!("{reader}.md")).exists());
+        assert_eq!(text_of(&page).as_deref(), Some(WATCH_PAGE));
+    }
+}
+
+#[test]
+fn watch_admission_keeps_an_idle_readers_page_on_kind_change_and_deletion() {
+    let base = page_watch_fixture(WATCH_PAGE);
+    let root = base.path();
+    let src = root.join("src");
+    let page = src.join("a.md");
+    let writer = src.join("a.mds");
+    let (mut child, tap) = spawn_ready(&mut admission_watch(root));
+    let original = std::fs::read(&page).unwrap();
+    write_atomic(&src.join("b.mds"), "@import \"./a.md\" as p\n{{p.body}}\n");
+    assert!(wait_for_file_contains(
+        &src.join("b.md"),
+        "First body",
+        TIMEOUT
+    ));
+
+    write_atomic(&writer, "@message user:\nNew kind\n@end\n");
+    wait_for_tap(&tap, "kept: another source reads it", TIMEOUT);
+    assert!(!src.join("a.json").exists());
+    assert_eq!(std::fs::read(&page).unwrap(), original);
+
+    std::fs::remove_file(&writer).unwrap();
+    // An unrelated output proves the session settled the delete. The retained page
+    // survived even though its bytes still matched the session's write.
+    write_atomic(&src.join("c.mds"), "Control\n");
+    assert!(wait_for_file_contains(
+        &src.join("c.md"),
+        "Control",
+        TIMEOUT
+    ));
+    assert_eq!(std::fs::read(&page).unwrap(), original);
+    // Once the reader goes, the page can be replaced by its generator again.
+    std::fs::remove_file(src.join("b.mds")).unwrap();
+    wait_for_tap(&tap, "Removed src", TIMEOUT);
+    assert!(!src.join("b.md").exists());
+    write_atomic(&writer, "New output\n");
+    assert!(wait_for_file_contains(&page, "New output", TIMEOUT));
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        count_occurrences(&stderr, "kept: another source reads it"),
+        1
+    );
+}
+
+#[test]
+fn watch_admission_stops_startup_and_recovers_all_sources() {
+    let base = page_watch_fixture("@import \"./_missing.mds\" as m\n@include m\n");
+    let root = base.path();
+    let src = root.join("src");
+    std::fs::write(src.join("b.mds"), "Other\n").unwrap();
+    std::fs::write(src.join("b.json"), "Stale\n").unwrap();
+    let (mut child, tap) = spawn_ready(&mut admission_watch(root));
+    let stderr = tap.text();
+    assert!(stderr.contains("mds::file_not_found"), "{stderr}");
+    assert!(!src.join("b.md").exists());
+    assert_eq!(text_of(&src.join("b.json")).as_deref(), Some("Stale\n"));
+
+    write_atomic(&src.join("_missing.mds"), "Fixed\n");
+    assert!(wait_for_file_contains(&src.join("a.md"), "Fixed", TIMEOUT));
+    assert!(wait_for_file_contains(&src.join("b.md"), "Other", TIMEOUT));
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, "mds::file_not_found"), 1);
+}
+
+#[test]
+fn watch_admission_refuses_a_batch_before_writes_or_retirement() {
+    let base = page_watch_fixture("Old A\n");
+    let root = base.path();
+    let src = root.join("src");
+    let vars = root.join("vars.json");
+    std::fs::write(&vars, r#"{"v":"old"}"#).unwrap();
+    std::fs::write(src.join("b.mds"), "B {{v}}\n").unwrap();
+    std::fs::write(src.join("c.mds"), "Delete me\n").unwrap();
+    let (mut child, tap) = spawn_ready(admission_watch(root).arg("--vars").arg(&vars));
+
+    write_atomic(
+        &src.join("a.mds"),
+        "@import \"./_missing.mds\" as m\n@include m\n",
+    );
+    std::fs::remove_file(src.join("c.mds")).unwrap();
+    write_atomic(&vars, r#"{"v":"new"}"#);
+    wait_for_tap(&tap, "mds::file_not_found", TIMEOUT);
+    assert_eq!(text_of(&src.join("a.md")).as_deref(), Some("Old A\n"));
+    assert_eq!(text_of(&src.join("b.md")).as_deref(), Some("B old\n"));
+    assert!(src.join("c.md").exists());
+
+    write_atomic(&src.join("_missing.mds"), "Fixed\n");
+    assert!(wait_for_file_contains(&src.join("a.md"), "Fixed", TIMEOUT));
+    assert!(wait_for_file_contains(&src.join("b.md"), "B new", TIMEOUT));
+    wait_for_tap(&tap, "Removed ", TIMEOUT);
+    assert!(!src.join("c.md").exists());
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, "mds::file_not_found"), 1);
+}
+
+#[test]
+fn watch_admission_publishes_proved_modules_before_consumers() {
+    let base = page_watch_fixture("@import \"./z.md\" as z\n@include z\n");
+    let root = base.path();
+    let src = root.join("src");
+    std::fs::write(src.join("z.md"), "---\ntype: mds\n---\nOld module\n").unwrap();
+    let page = src.join("page.md");
+    let witness = src.join("witness.mds");
+    std::fs::write(&page, WATCH_PAGE).unwrap();
+    std::fs::write(&witness, "@import \"./page.md\" as p\n{{p.body}}\n").unwrap();
+    std::fs::write(src.join("z.mds"), "{{module}}\n").unwrap();
+    let module = "---\ntype: mds\n---\n@import \"./page.md\" as p\nNew module: {{p.body}}";
+    std::fs::write(
+        root.join("vars.json"),
+        serde_json::json!({"module": module}).to_string(),
+    )
+    .unwrap();
+
+    let (mut child, tap) = spawn_ready(admission_watch(root).args(["--vars", "vars.json"]));
+    assert!(
+        text_of(&src.join("a.md")).is_some_and(|text| text.contains("New module: First body")),
+        "{}",
+        tap.text()
+    );
+
+    std::fs::remove_file(&witness).unwrap();
+    // The original reader is gone. The consumer of the replaced module still
+    // protects the page, although its original preflight used the old module.
+    write_atomic(&src.join("page.mds"), "New page output\n");
+    wait_for_tap(&tap, "refusing to replace a file this run reads", TIMEOUT);
+    assert_eq!(text_of(&page).as_deref(), Some(WATCH_PAGE));
+    let _ = tap.finish_text(&mut child);
+}
+
 fn page_watch_fixture(source: &str) -> tempfile::TempDir {
     let base = tempfile::tempdir().unwrap();
     std::fs::create_dir(base.path().join("src")).unwrap();
@@ -9054,7 +9215,7 @@ fn watch_does_not_rebuild_for_an_unchanged_absent_index() {
             mds_bin()
                 .current_dir(root)
                 .args(args)
-                .args(["--debounce", "0", "--poll-interval", "100"])
+                .args(["--debounce", "100", "--poll-interval", "100"])
                 .env(READ_PAUSE, &release)
                 .stdout(Stdio::null()),
         );
@@ -9063,21 +9224,32 @@ fn watch_does_not_rebuild_for_an_unchanged_absent_index() {
                 .and_then(|metadata| metadata.modified())
                 .ok()
         };
-        let startup = stamp();
-        std::thread::sleep(Duration::from_millis(350));
-        assert_eq!(
-            stamp(),
-            startup,
-            "{args:?}: no compile while the index stays absent"
+        // FSEvents can deliver the fixture's source events after readiness. Measure
+        // from the last read marker. A recurring false rebuild must still fail.
+        let mut observed = stamp();
+        assert!(text_of(&root.join("src/a.md"))
+            .is_some_and(|text| text.contains("ID: bundle/pages/rule")));
+        let quiet = Duration::from_millis(350);
+        let mut quiet_since = Instant::now();
+        for _ in 0..(TIMEOUT.as_millis() / 10) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = stamp();
+            if now != observed {
+                observed = now;
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= quiet {
+                break;
+            }
+        }
+        assert!(
+            quiet_since.elapsed() >= quiet,
+            "{args:?}: no quiet interval while the index stays absent; {}",
+            tap.text()
         );
 
         std::fs::write(root.join("bundle/index.md"), "---\ntitle: Bundle\n---\n").unwrap();
         wait_for_tap(&tap, "Recompiled ", TIMEOUT);
-        assert_ne!(
-            stamp(),
-            startup,
-            "{args:?}: the marker detects an actual rebuild"
-        );
+        assert_ne!(stamp(), observed, "{args:?}: the marker detects a rebuild");
     }
 }
 
@@ -9169,11 +9341,17 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
         let root = base.path();
         let blocked = root.join("bundle/pages");
         let perms = std::fs::metadata(&blocked).unwrap().permissions();
+        let go = root.join("go");
+        let vars = root.join("vars.json");
+        std::fs::write(&go, "").unwrap();
+        std::fs::write(&vars, "{}").unwrap();
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
                 .args(args)
-                .args(["--debounce", "0", "--poll-interval", "100"])
+                .args(["--debounce", "100", "--poll-interval", "100", "--vars"])
+                .arg(&vars)
+                .env("MDS_TEST_PAUSE_BEFORE_LATE_LOOK", &go)
                 .stdout(Stdio::null()),
         );
         assert!(text_of(&root.join("src/a.md"))
@@ -9181,18 +9359,35 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
             .contains("First body"));
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
         let report = poll_tap_until(&tap, TIMEOUT, |text| text.contains("mds::io"));
+        let unrelated = root.join("src/b.md");
         if args[1] == "src" {
+            let paused = root.join("go.paused");
+            #[cfg(debug_assertions)]
+            if paused.exists() {
+                std::fs::remove_file(&paused).unwrap();
+            }
             write_atomic(&root.join("src/b.mds"), "Unrelated source\n");
+            // A vars edit walks every source, including the importer with the fault.
+            write_atomic(&vars, "{\"unused\":true}");
+            #[cfg(debug_assertions)]
+            wait_paused(&paused, &mut child, &tap, "unrelated preflight");
+        }
+        // Let three more polls run while the fault stays. Restore access before assertions.
+        std::thread::sleep(Duration::from_millis(350));
+        let held = !unrelated.exists();
+        std::fs::set_permissions(&blocked, perms).unwrap();
+        if args[1] == "src" {
+            assert!(
+                held,
+                "an incomplete admission must not publish another output"
+            );
             assert!(wait_for_file_contains(
-                &root.join("src/b.md"),
+                &unrelated,
                 "Unrelated source",
                 TIMEOUT
             ));
         }
-        // Let three more polls run while the fault stays. Restore access before assertions.
-        std::thread::sleep(Duration::from_millis(350));
         let stderr = tap.finish_text(&mut child);
-        std::fs::set_permissions(&blocked, perms).unwrap();
         assert!(
             report.is_ok(),
             "{args:?}: lookup fault must be reported; {stderr}"
