@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
-use mds::MdsError;
+use mds::{FileSystem, MdsError};
 use miette::Result;
 
 use crate::build::{
@@ -13,7 +13,7 @@ use crate::build::{
     load_config, named_variant, parse_config, CompileOutput, NetFlags, NetRun, RuntimeVarArgs,
     RuntimeVars,
 };
-use crate::git::{validate_revision, GitRunner, GIT_PHASE_BOUND};
+use crate::git::{validate_revision, GitRunner, RevisionFiles, GIT_PHASE_BOUND};
 use crate::output::{
     catch_compile, diff_label, eprint_error, higher_ranked_exit_code, reject_forbidden_output_path,
     reject_non_utf8_output_path, render_unified_diff_labeled, safe_path, write_stdout, Panicked,
@@ -209,7 +209,7 @@ fn revision_entry_key(entry: &Path, absolute: &Path, root: &Path) -> Result<Stri
 }
 
 fn revision_net(
-    files: &HashMap<String, String>,
+    files: &RevisionFiles,
     entry_key: &str,
     rev: &str,
     flags: &NetFlags,
@@ -222,11 +222,15 @@ fn revision_net(
         } else {
             format!("{parent}/mds.json")
         };
-        if let Some(bytes) = files.get(&candidate) {
-            let shown = diff_label(Path::new(&candidate), rev);
-            let config = parse_config(bytes.as_bytes(), &shown)?;
-            let network = config.network.as_ref().map(|section| (section, shown));
-            return Ok(NetRun::from_network_config(flags, network, true, true)?);
+        match files.read(&candidate) {
+            Ok(text) => {
+                let shown = diff_label(Path::new(&candidate), rev);
+                let config = parse_config(text.as_bytes(), &shown)?;
+                let network = config.network.as_ref().map(|section| (section, shown));
+                return Ok(NetRun::from_network_config(flags, network, true, true)?);
+            }
+            Err(MdsError::ModuleNotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
         if parent.is_empty() {
             break;
@@ -260,7 +264,7 @@ fn compile_variant(
 
 fn compile_revision(
     entry: &Path,
-    files: HashMap<String, String>,
+    files: RevisionFiles,
     key: &str,
     vars: Option<HashMap<String, mds::Value>>,
     quiet: bool,

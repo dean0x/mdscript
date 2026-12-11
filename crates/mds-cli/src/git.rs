@@ -1,21 +1,21 @@
 //! Read revision trees without a checkout.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mds::MdsError;
+use mds::{FileSystem, MdsError, VirtualFs};
 
 use crate::build::check_relative_key;
 use crate::output::safe_file_display;
 
 #[cfg(test)]
-#[path = "../tests/git_fixture/env.rs"]
 mod fixture_env;
 
 pub(crate) const GIT_PHASE_BOUND: Duration = Duration::from_secs(30);
@@ -66,7 +66,65 @@ pub(crate) fn validate_revision(rev: &str) -> Result<Revision<'_>, MdsError> {
 
 pub(crate) struct RevisionTrees {
     pub(crate) root: PathBuf,
-    pub(crate) files: [HashMap<String, String>; 2],
+    pub(crate) files: [RevisionFiles; 2],
+}
+
+/// The text and oversized keys of one revision, shared across cache rounds.
+#[derive(Clone, Debug)]
+pub(crate) struct RevisionFiles(Arc<RevisionData>);
+
+#[derive(Debug)]
+struct RevisionData {
+    fs: VirtualFs,
+    oversized: HashSet<String>,
+}
+
+impl RevisionFiles {
+    fn new(files: HashMap<String, String>, oversized: HashSet<String>) -> Self {
+        Self(Arc::new(RevisionData {
+            fs: VirtualFs::new(files),
+            oversized,
+        }))
+    }
+
+    fn oversized_error(&self, key: &str) -> Option<MdsError> {
+        self.0.oversized.contains(key).then(|| MdsError::Io {
+            message: format!("{BLOB_LIMIT}: {}", safe_preview(key)),
+        })
+    }
+}
+
+impl FileSystem for RevisionFiles {
+    fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
+        self.0.fs.resolve_entry(path)
+    }
+
+    fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.0.fs.normalize_in_dir(dir, relative)
+    }
+
+    fn parent_dir(&self, key: &str) -> String {
+        self.0.fs.parent_dir(key)
+    }
+
+    fn read(&self, key: &str) -> Result<String, MdsError> {
+        match self.oversized_error(key) {
+            Some(error) => Err(error),
+            None => self.0.fs.read(key),
+        }
+    }
+
+    fn read_data(&self, key: &str) -> Result<String, MdsError> {
+        // Let VirtualFs validate the data key before reporting the size refusal.
+        self.0.fs.read_data(key).map_err(|error| match error {
+            MdsError::DataFileNotFound { .. } => self.oversized_error(key).unwrap_or(error),
+            _ => error,
+        })
+    }
+
+    fn is_markdown(&self, key: &str) -> bool {
+        self.0.fs.is_markdown(key)
+    }
 }
 
 /// Run all Git reads against one deadline.
@@ -148,7 +206,7 @@ impl GitRunner {
         Ok(oid.to_owned())
     }
 
-    fn read_tree(&self, dir: &Path, oid: &str) -> Result<HashMap<String, String>, MdsError> {
+    fn read_tree(&self, dir: &Path, oid: &str) -> Result<RevisionFiles, MdsError> {
         let output = self.read_stdout(
             Some(dir),
             &["ls-tree", "-r", "-z", "--full-tree", oid],
@@ -157,11 +215,11 @@ impl GitRunner {
         )?;
         let entries = parse_tree(&output, oid.len())?;
         if entries.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(RevisionFiles::new(HashMap::new(), HashSet::new()));
         }
         self.run_git(
             Some(dir),
-            &["cat-file", "--batch"],
+            &["cat-file", "--batch-command"],
             Stdio::piped(),
             BATCH_ERROR,
             move |child_out, child_in| {
@@ -430,21 +488,21 @@ fn read_blobs(
     mut output: impl BufRead,
     entries: BTreeMap<String, String>,
     mut budget: u64,
-) -> Result<HashMap<String, String>, MdsError> {
+) -> Result<RevisionFiles, MdsError> {
     let mut files = HashMap::with_capacity(entries.len());
+    let mut oversized = HashSet::new();
     let mut header = Vec::with_capacity(MAX_BATCH_HEADER_BYTES as usize);
     for (key, oid) in entries {
-        writeln!(input, "{oid}")
-            .and_then(|()| input.flush())
-            .map_err(|_| git_error(PIPE_ERROR))?;
-        header.clear();
-        output
-            .by_ref()
-            .take(MAX_BATCH_HEADER_BYTES)
-            .read_until(b'\n', &mut header)
-            .map_err(|_| git_error(PIPE_ERROR))?;
-        let size = blob_size(&header, &oid, budget)?;
-        budget -= size;
+        let size = batch_size(&mut input, &mut output, &mut header, "info", &oid)?;
+        if size > MAX_BLOB_BYTES {
+            oversized.insert(key);
+            continue;
+        }
+        // Git sends one response per request without --buffer. Check the content
+        // header against the preflight before allocating or reading the body.
+        if batch_size(&mut input, &mut output, &mut header, "contents", &oid)? != size {
+            return Err(git_error(BATCH_ERROR));
+        }
         let mut blob = vec![0; size as usize];
         output
             .read_exact(&mut blob)
@@ -457,6 +515,9 @@ fn read_blobs(
             return Err(git_error(BATCH_ERROR));
         }
         if let Ok(text) = String::from_utf8(blob) {
+            budget = budget
+                .checked_sub(size)
+                .ok_or_else(|| git_error(TOTAL_LIMIT))?;
             files.insert(key, text);
         }
     }
@@ -469,10 +530,28 @@ fn read_blobs(
     {
         return Err(git_error(BATCH_ERROR));
     }
-    Ok(files)
+    Ok(RevisionFiles::new(files, oversized))
 }
 
-fn blob_size(header: &[u8], oid: &str, budget: u64) -> Result<u64, MdsError> {
+fn batch_size(
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+    header: &mut Vec<u8>,
+    command: &str,
+    oid: &str,
+) -> Result<u64, MdsError> {
+    writeln!(input, "{command} {oid}")
+        .and_then(|()| input.flush())
+        .map_err(|_| git_error(PIPE_ERROR))?;
+    header.clear();
+    output
+        .take(MAX_BATCH_HEADER_BYTES)
+        .read_until(b'\n', header)
+        .map_err(|_| git_error(PIPE_ERROR))?;
+    blob_size(header, oid)
+}
+
+fn blob_size(header: &[u8], oid: &str) -> Result<u64, MdsError> {
     let line = git_line(header, BATCH_ERROR)?;
     let fields = line
         .strip_prefix(oid)
@@ -480,18 +559,11 @@ fn blob_size(header: &[u8], oid: &str, budget: u64) -> Result<u64, MdsError> {
     if fields == " missing" {
         return Err(git_error(MISSING_OBJECT));
     }
-    let size = fields
+    fields
         .strip_prefix(" blob ")
         .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| git_error(BATCH_ERROR))?;
-    if size > MAX_BLOB_BYTES {
-        return Err(git_error(BLOB_LIMIT));
-    }
-    if size > budget {
-        return Err(git_error(TOTAL_LIMIT));
-    }
-    Ok(size)
+        .ok_or_else(|| git_error(BATCH_ERROR))
 }
 
 #[cfg(test)]
@@ -561,35 +633,73 @@ mod tests {
     }
 
     #[test]
-    fn git_batch_header_checks_object_and_byte_caps() {
-        let header = |size| format!("{OID} blob {size}\n");
-        for (size, budget, message) in [
-            (MAX_BLOB_BYTES + 1, MAX_TOTAL_BLOB_BYTES, BLOB_LIMIT),
-            (MAX_BLOB_BYTES, MAX_BLOB_BYTES - 1, TOTAL_LIMIT),
-        ] {
-            let error = blob_size(header(size).as_bytes(), OID, budget).unwrap_err();
-            assert_eq!(io_message(error), message);
-        }
-        let missing = format!("{OID} missing\n");
-        let error = blob_size(missing.as_bytes(), OID, MAX_TOTAL_BLOB_BYTES).unwrap_err();
-        assert_eq!(io_message(error), "git object is missing");
+    fn git_batch_header_checks_object_and_byte_cap() {
+        let header = format!("{OID} blob {MAX_BLOB_BYTES}\n");
+        assert_eq!(blob_size(header.as_bytes(), OID).unwrap(), MAX_BLOB_BYTES);
         assert_eq!(
-            blob_size(header(MAX_BLOB_BYTES).as_bytes(), OID, MAX_BLOB_BYTES).unwrap(),
-            MAX_BLOB_BYTES
+            io_message(blob_size(header.as_bytes(), "wrong-oid").unwrap_err()),
+            BATCH_ERROR
+        );
+        let missing = format!("{OID} missing\n");
+        assert_eq!(
+            io_message(blob_size(missing.as_bytes(), OID).unwrap_err()),
+            MISSING_OBJECT
+        );
+
+        let long = format!(
+            "{OID} blob {}1\n",
+            "0".repeat(MAX_BATCH_HEADER_BYTES as usize)
+        );
+        let mut output = long.as_bytes();
+        let error =
+            batch_size(&mut Vec::new(), &mut output, &mut Vec::new(), "info", OID).unwrap_err();
+        assert_eq!(io_message(error), BATCH_ERROR);
+        assert_eq!(output.len(), long.len() - MAX_BATCH_HEADER_BYTES as usize);
+    }
+
+    #[test]
+    fn git_batch_does_not_request_oversize_contents() {
+        let small_oid = "2345678901234567890123456789012345678901";
+        let entries = BTreeMap::from([
+            ("large.md".into(), OID.into()),
+            ("small.md".into(), small_oid.into()),
+        ]);
+        let info = format!(
+            "{OID} blob {}\n{small_oid} blob 1\n{small_oid} blob 1\nx\n",
+            MAX_BLOB_BYTES + 1
+        );
+        let mut requests = Vec::new();
+        let files = read_blobs(&mut requests, info.as_bytes(), entries, 1).unwrap();
+        assert_eq!(
+            requests,
+            format!("info {OID}\ninfo {small_oid}\ncontents {small_oid}\n").as_bytes()
+        );
+        assert_eq!(files.read("small.md").unwrap(), "x");
+        assert_eq!(
+            io_message(files.read("large.md").unwrap_err()),
+            format!("{BLOB_LIMIT}: large.md")
         );
     }
 
     #[test]
-    fn git_batch_counts_bytes_across_text_and_skipped_blobs() {
-        let entries = BTreeMap::from([("a.md".into(), OID.into()), ("b.md".into(), OID.into())]);
-        let mut batch = format!("{OID} blob 1\n").into_bytes();
+    fn git_batch_counts_only_kept_text_bytes() {
+        let entries = BTreeMap::from([
+            ("a.md".into(), OID.into()),
+            ("b.md".into(), OID.into()),
+            ("c.md".into(), OID.into()),
+        ]);
+        let headers = format!("{OID} blob 1\n{OID} blob 1\n");
+        let mut batch = headers.as_bytes().to_vec();
         batch.extend([255, b'\n']);
-        batch.extend(format!("{OID} blob 1\nb\n").bytes());
+        batch.extend(format!("{headers}b\n{headers}c\n").bytes());
         let read = |budget| read_blobs(Vec::new(), batch.as_slice(), entries.clone(), budget);
-        assert_eq!(
-            read(2).unwrap(),
-            HashMap::from([("b.md".into(), "b".into())])
-        );
+        let files = read(2).unwrap();
+        assert!(matches!(
+            files.read("a.md"),
+            Err(MdsError::ModuleNotFound { .. })
+        ));
+        assert_eq!(files.read("b.md").unwrap(), "b");
+        assert_eq!(files.read("c.md").unwrap(), "c");
         assert_eq!(io_message(read(1).unwrap_err()), TOTAL_LIMIT);
     }
 
@@ -620,9 +730,9 @@ mod tests {
             .env("GIT_INDEX_FILE", file.path().join("index"))
             .output()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{stdout}");
-        assert!(stdout.contains("1 passed"), "{stdout}");
+        let result = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{result}");
+        assert!(result.contains("1 passed"), "{result}");
     }
 
     #[test]
@@ -671,13 +781,14 @@ mod tests {
             dir.canonicalize().unwrap()
         );
         for (files, text) in trees.files.iter().zip(["old\n", "new\n"]) {
-            assert_eq!(
-                files,
-                &HashMap::from([
-                    ("entry.mds".into(), text.into()),
-                    ("mds.json".into(), "{}\n".into())
-                ])
-            );
+            assert_eq!(files.read("entry.mds").unwrap(), text);
+            assert_eq!(files.read("mds.json").unwrap(), "{}\n");
+            for key in ["skip.txt", "binary.yaml"] {
+                assert!(matches!(
+                    files.read(key),
+                    Err(MdsError::ModuleNotFound { .. })
+                ));
+            }
         }
     }
 

@@ -162,7 +162,7 @@ mds::compile_file(path)            // path as &str
 mds::compile_collecting_warnings(path, runtime_vars)
 mds::compile_str_collecting_warnings(source, base_dir, runtime_vars)
 mds::compile_virtual(modules, entry, runtime_vars)
-mds::compile_virtual_fs(fs: VirtualFs, entry, runtime_vars, opts)
+mds::compile_virtual_fs(fs: impl FileSystem + 'static, entry, runtime_vars, opts)
 mds::compile_virtual_collecting_warnings(modules, entry, runtime_vars)
 mds::compile_with_deps(path, runtime_vars)
 mds::compile_str_with_deps(source, base_dir, runtime_vars)
@@ -182,7 +182,7 @@ mds::check_virtual_fs(fs: VirtualFs, entry, runtime_vars) -> Result<Vec<String>,
 mds::check_virtual_collecting_warnings(modules, entry, runtime_vars)
 ```
 
-`compile_virtual_fs(fs, entry, runtime_vars, opts: CompileOptions)`, `check_virtual_fs(fs, entry, runtime_vars)` and `lint_virtual_fs(fs, entry, runtime_vars, config: &LintConfig)` accept a caller-built `VirtualFs` (so a caller can seed it with `with_aliases`, see below); `compile_virtual`/`check_virtual`/`lint_virtual` are unchanged wrappers that build a plain `VirtualFs::new(modules)` and delegate to the `_fs` sibling.
+`compile_virtual_fs` and `compile_step_virtual_fs` accept a `FileSystem` with virtual keys. `check_virtual_fs` and `lint_virtual_fs` take a `VirtualFs`. Use `VirtualFs::with_aliases` if imports need aliases. The map-based wrappers use `VirtualFs::new(modules)`.
 
 ### Consuming CompileResult
 
@@ -320,7 +320,7 @@ Normative rules, codes and pinning tests: `spec.md` §4.6 "Filesystem constraint
 
 - `mds::scan_import_records(source, resolve_as: ResolveAs) -> Result<Vec<ImportRecord>, MdsError>` is `scan_imports`' superset: the same paths, but each an `ImportRecord { path, kind: ImportKind, frontmatter_index: Option<usize>, span: Option<SerializedSpan> }` (`#[non_exhaustive]`, obtained only from the function) carrying the CONTEXT the resolver attaches when resolving that path fails — an `@extends`/`@import` miss gets `mds::file_not_found` with `span` on the directive's whole line; a frontmatter miss gets `(in frontmatter imports[<i>])` via `frontmatter_index`; `@export … from` gets neither. `ImportKind` (`Extends`/`Frontmatter`/`Import`/`ExportFrom`/`Data`, `.name()` → `extends`/`frontmatter`/`import`/`export-from`/`data`; a `Data` record is the local file of a `data:` entry, listed after every module record with no span and no frontmatter index, and `scan_imports` drops it) and `ResolveAs` (`Standalone`/`Base`) are both `#[non_exhaustive]`. `ResolveAs::Standalone` lists the `@extends` base FIRST (`scan_imports`' existing order, now implemented as `scan_import_records(source, ResolveAs::Standalone)`); `ResolveAs::Base` lists it LAST — mirroring how the resolver's skeleton pass actually resolves a module reached as another's base (its own imports before its own `@extends`). `@mdscript/mds`'s WASM pre-scanner uses this to report an import failure it raises before its engine runs in the native resolver's own terms.
 - `mds::VirtualFs::with_aliases(aliases: HashMap<String, String>) -> Result<Self, ModuleAliasError>` lets an import resolving to key `alias` reach the module keyed `aliases[alias]` instead — applied ONLY inside `normalize_in_dir` (the alias lookup happens after `resolve_relative_segments`); an ENTRY key is always taken as given, never redirected. Bounds are checked before any alias is validated: `MAX_MODULE_ALIASES` (65,536) aliases, `MAX_MODULE_ALIASES_SIZE` (10 MiB) total bytes of keys + targets. Then every alias key AND every module key it targets is checked as a key an import can resolve to (`module_key_violation`: non-empty, no forbidden character, ≤256 segments, no empty/`.`/`..` segment) — case-folding is lossy, so both the alias spelling and its target are validated independently — and no alias may itself be a module key (`alias_violation`). `ModuleAliasError` (`#[non_exhaustive]`): `TooMany{count}` / `TooLarge` (→ `mds::resource_limit`) checked first, then `Refused{alias, reason}` (→ `mds::io`, `module alias "<alias>": <reason>`) for the first offending alias in KEY ORDER — both fields already escaped. `@mdscript/mds`'s WASM backend uses this to key every spelling that reaches a module (a case variant, a path through a symlinked directory) to the ONE key the native backend would use, matching its module-identity model (#408).
-- `compile_virtual_fs`/`check_virtual_fs`/`lint_virtual_fs` take a caller-built `VirtualFs` (so a caller seeds `with_aliases` before compiling); `compile_virtual_with_deps_opts`, `check_virtual_collecting_warnings` and `lint_virtual` are unchanged — each still builds a plain `VirtualFs::new(modules)` and calls its `_fs` sibling. Note `check_virtual_fs` takes no `opts`/`config` parameter at all (just `fs, entry, runtime_vars`), unlike its `compile_`/`lint_` siblings.
+- `compile_virtual_fs`, `check_virtual_fs`, and `lint_virtual_fs` accept a `VirtualFs` with aliases. Only the compile route accepts other virtual `FileSystem` implementations. The map-based wrappers use a plain `VirtualFs`. `check_virtual_fs` takes only `fs`, `entry`, and `runtime_vars`.
 
 ### Directory-argument check and forbidden-path reuse outside mds-core (#413)
 

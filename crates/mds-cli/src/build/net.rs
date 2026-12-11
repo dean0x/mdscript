@@ -32,6 +32,7 @@ use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
 use super::cache::{offline_refusal, DiskCache};
 use super::config::{NetworkConfig, ProjectConfig};
+use crate::git::RevisionFiles;
 use crate::output::{io_cause, safe_inline, safe_path, Panicked};
 
 /// The largest `--tls-root` file: 1 MiB, the cap of `mds.json`.
@@ -230,17 +231,17 @@ pub(super) fn compile_source_text(
 }
 
 pub(super) fn compile_virtual(
-    files: HashMap<String, String>,
+    files: RevisionFiles,
     entry: &str,
     runtime_vars: Option<HashMap<String, Value>>,
     net: Option<&NetRun>,
 ) -> Result<CompileResult, MdsError> {
     let opts = CompileOptions::default();
     match net {
-        None => mds::compile_virtual_fs(mds::VirtualFs::new(files), entry, runtime_vars, opts),
+        None => mds::compile_virtual_fs(files, entry, runtime_vars, opts),
         Some(net) => net.driver.drive(|ctx, state| {
             mds::compile_step_virtual_fs(
-                mds::VirtualFs::new(files.clone()),
+                files.clone(),
                 entry,
                 runtime_vars.clone(),
                 opts.clone(),

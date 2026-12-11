@@ -326,7 +326,7 @@ pub(crate) fn compile_native_to_content(
 
 /// Compile a revision entry without access to the working tree.
 pub(crate) fn compile_virtual_to_content(
-    files: HashMap<String, String>,
+    files: crate::git::RevisionFiles,
     key: &str,
     runtime_vars: Option<HashMap<String, mds::Value>>,
     quiet: bool,

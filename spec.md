@@ -4052,13 +4052,23 @@ See `git_probe_requires_lazy_fetch_switch` and `revision_diff_does_not_fetch_a_m
 The command refuses invalid revision text before it starts Git. A revision takes at most 256 bytes.
 See `git_revision_check_refuses_invalid_text_before_git` and `control_and_oversize_revisions_report_escaped_bounded_text`.
 
-Each revision has a 16 MiB tree listing limit, a 10,000-file limit, and a 64 MiB total blob limit.
-Each blob has a 10 MiB limit. Git reads for both revisions share one 30-second limit.
+The 16 MiB limit counts all tree listing bytes for each revision.
+The 10,000-file limit counts regular files with a `.mds`, `.md`, `.json`, `.yaml`, or `.yml` suffix.
+This count includes oversized files but excludes symlinks and submodules.
+The command checks each eligible blob's size before it requests the content.
+If a blob exceeds 10 MiB, the command does not request its content.
+If an entry, import, data file, or nearest `mds.json` lookup needs that blob, the command returns exit 2.
+Other file limits for data and config still apply.
+The 64 MiB total per revision counts only the content of eligible UTF-8 files at or below 10 MiB.
+Each batch response header has a 128-byte limit. Git reads for both revisions share one 30-second limit.
 On a Git read failure, the command stops the direct child and waits for it to exit.
 Cleanup allows up to two more seconds for the reader to finish. After that, the command returns exit 2.
 See `revision_diff_refuses_a_tree_over_its_file_or_listing_limit`,
-`git_batch_header_checks_object_and_byte_caps`, `a_blob_over_the_limit_fails_without_leaving_a_git_child`,
-`git_timeout_kills_and_reaps_child_with_or_without_stdout`, and `git_timeout_bounds_reader_cleanup`.
+`git_batch_header_checks_object_and_byte_cap`, `git_batch_counts_only_kept_text_bytes`,
+`revision_diff_skips_an_unused_oversize_blob`, `an_entry_over_the_limit_fails_without_leaving_a_git_child`,
+`revision_diff_names_an_oversize_import`, `revision_diff_names_an_oversize_data_file`,
+`revision_diff_refuses_an_oversize_nearest_config`, `git_timeout_kills_and_reaps_child_with_or_without_stdout`,
+and `git_timeout_bounds_reader_cleanup`.
 
 Git read errors give exit 2. These messages do not include Git output:
 
@@ -4069,7 +4079,7 @@ Git read errors give exit 2. These messages do not include Git output:
 | A required blob is not present | `git object is missing` |
 | A tree listing exceeds the byte limit | `git output exceeds its byte limit` |
 | A tree has too many eligible files | `git revision tree exceeds its file limit` |
-| A blob exceeds the byte limit | `git blob exceeds its byte limit` |
+| A file that the comparison needs exceeds the blob byte limit | `git blob exceeds its byte limit: <escaped key>` |
 | The blobs exceed the total byte limit | `git revision blobs exceed their total byte limit` |
 | The Git phase exceeds its time limit | `git phase exceeded its time limit` |
 

@@ -1,3 +1,4 @@
+#[path = "../../src/git/fixture_env.rs"]
 mod env;
 
 use std::fs;

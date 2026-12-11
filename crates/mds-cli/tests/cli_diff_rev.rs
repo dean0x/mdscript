@@ -330,17 +330,43 @@ fn revision_diff_uses_raw_blobs_with_different_eol_attributes() {
         .any(|line| line == "No differences: main.mds"));
 }
 
+fn write_oversize_blob(fixture: &Fixture, key: &str) {
+    fixture.write(key, vec![b'x'; mds::MAX_FILE_SIZE as usize + 1]);
+}
+
 #[test]
-fn a_blob_over_the_limit_fails_without_leaving_a_git_child() {
+fn revision_diff_skips_an_unused_oversize_blob() {
     let fixture = simple_repo();
-    fixture.write("main.mds", vec![b'x'; mds::MAX_FILE_SIZE as usize + 1]);
+    write_oversize_blob(&fixture, "pnpm-lock.yaml");
+    fixture.write("main.mds", "two\n");
+    fixture.commit("second");
+
+    let out = fixture
+        .diff("main.mds", ["first", "second"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        code_and_stdout(&out),
+        (
+            Some(4),
+            "--- main.mds (first)\n+++ main.mds (second)\n@@ -1 +1 @@\n-one\n+two\n".into()
+        ),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn an_entry_over_the_limit_fails_without_leaving_a_git_child() {
+    let fixture = simple_repo();
+    write_oversize_blob(&fixture, "main.mds");
     fixture.commit("second");
     let mut cmd = fixture.diff("main.mds", ["first", "second"]);
     // A shell shim can record the PID and then replace itself with real Git.
     #[cfg(unix)]
     let (pids, _shim) = record_batch_pids(&fixture, &mut cmd);
     let out = cmd.output().unwrap();
-    assert_fails(&out, "mds::io", "git blob exceeds its byte limit");
+    assert_fails(&out, "mds::io", "git blob exceeds its byte limit: main.mds");
 
     // Windows still checks the real blob cap. It cannot launch the shell shim as git.exe.
     #[cfg(unix)]
@@ -361,6 +387,67 @@ fn a_blob_over_the_limit_fails_without_leaving_a_git_child() {
             assert!(check.stdout.is_empty());
         }
     }
+}
+
+#[test]
+fn revision_diff_names_an_oversize_import() {
+    let fixture = simple_repo();
+    let key = "sub/large file.mds";
+    fixture.write(
+        "main.mds",
+        "@import \"./sub/large file.mds\" as large\n@include large\n",
+    );
+    write_oversize_blob(&fixture, key);
+    fixture.commit("second");
+
+    let out = fixture
+        .diff("main.mds", ["first", "second"])
+        .output()
+        .unwrap();
+    assert_fails(
+        &out,
+        "mds::io",
+        &format!("git blob exceeds its byte limit: {key}"),
+    );
+}
+
+#[test]
+fn revision_diff_names_an_oversize_data_file() {
+    let fixture = simple_repo();
+    fixture.write(
+        "main.mds",
+        "---\ndata:\n  value: ./large.yaml\n---\n{{value}}\n",
+    );
+    write_oversize_blob(&fixture, "large.yaml");
+    fixture.commit("second");
+
+    let out = fixture
+        .diff("main.mds", ["first", "second"])
+        .output()
+        .unwrap();
+    assert_fails(
+        &out,
+        "mds::io",
+        "git blob exceeds its byte limit: large.yaml",
+    );
+}
+
+#[test]
+fn revision_diff_refuses_an_oversize_nearest_config() {
+    let fixture = Fixture::two_commits("sub/deeper/main.mds");
+    fixture.write("mds.json", "{}");
+    write_oversize_blob(&fixture, "sub/mds.json");
+    fixture.commit("third");
+
+    let out = fixture
+        .diff("sub/deeper/main.mds", ["first", "third"])
+        .output()
+        .unwrap();
+    assert_fails(
+        &out,
+        "mds::io",
+        "git blob exceeds its byte limit: sub/mds.json",
+    );
 }
 
 #[test]
@@ -425,7 +512,7 @@ fn record_batch_pids(fixture: &Fixture, cmd: &mut Command) -> (PathBuf, tempfile
         &program,
         r#"#!/bin/sh
 for arg in "$@"; do
-    if [ "$arg" = --batch ]; then
+    if [ "$arg" = --batch-command ]; then
         printf '%s\n' "$$" >> "$MDS_TEST_BATCH_PIDS"
         break
     fi
