@@ -38,6 +38,7 @@ mod module_scope;
 mod page;
 mod process;
 mod read_set;
+pub mod virtual_modules;
 
 use page::{is_page_target, ImportForm};
 

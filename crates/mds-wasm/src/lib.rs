@@ -60,18 +60,6 @@ use wasm_bindgen::prelude::*;
 /// so the limit must be re-enforced here to prevent memory exhaustion.
 const MAX_SOURCE_SIZE: usize = mds::MAX_FILE_SIZE as usize;
 
-/// Maximum number of module entries in `options.modules`.
-///
-/// Permits the entry plus 256 other modules. This input-size bound counts unused
-/// entries too. The core separately bounds the resolved graph, including modules
-/// still being resolved. Data file keys ([`mds::is_data_path`]) are counted apart,
-/// against [`mds::MAX_DATA_FILES`].
-const MAX_MODULE_COUNT: usize = 256 + 1;
-
-/// Maximum aggregate byte size of all module values combined (same as source limit).
-/// Data file values are counted apart, against [`mds::MAX_DATA_BYTES`].
-const MAX_MODULES_AGGREGATE_SIZE: usize = MAX_SOURCE_SIZE;
-
 // ── Defaults ─────────────────────────────────────────────────────────────────
 
 /// Default filename used when the caller does not supply `options.filename`.
@@ -319,85 +307,21 @@ fn extract_modules(obj: &js_sys::Object) -> Result<HashMap<String, String>, JsVa
     parse_modules_from_map(mods_map, "options.modules")
 }
 
-/// Parse a modules map (after deserialization) into HashMap<String, String>.
-///
-/// `field_label` names the field in error messages (e.g. `"options.modules"` for the
-/// compile/check path where modules are nested under `options`, or `"modules"` for
-/// `lintVirtual` where the map is a top-level positional argument).
-///
-/// Extracted from the original `parse_modules` to allow reuse by `extract_modules` and
-/// `lint_virtual`.
-///
-/// A key with a data extension ([`mds::is_data_path`]) is a data file: data files have
-/// their own count and byte aggregate (#405), with the napi and Python messages.
+/// Parse a modules map and label a refusal with `options.modules` or `modules`.
 fn parse_modules_from_map(
     mods: serde_json::Map<String, serde_json::Value>,
     field_label: &str,
 ) -> Result<HashMap<String, String>, JsValue> {
-    let data_count = mods.keys().filter(|key| mds::is_data_path(key)).count();
-    let module_count = mods.len() - data_count;
-    if module_count > MAX_MODULE_COUNT {
-        return Err(js_error(
-            &format!(
-                "{field_label} exceeds maximum module count of {MAX_MODULE_COUNT} ({module_count} provided)"
-            ),
-            "mds::resource_limit",
-        ));
-    }
-    if data_count > mds::MAX_DATA_FILES {
-        return Err(js_error(
-            &format!(
-                "{field_label} exceeds maximum data file count of {} ({data_count} provided)",
-                mds::MAX_DATA_FILES
-            ),
-            "mds::resource_limit",
-        ));
-    }
-
-    let mut result = HashMap::with_capacity(mods.len());
-    let mut module_bytes: usize = 0;
-    let mut data_bytes: usize = 0;
-
-    for (key, val) in mods {
-        // A key is caller input, escaped wherever a message names it (#265).
-        let shown = mds::escape_path_for_message(&key);
-        match val {
-            serde_json::Value::String(s) => {
-                if s.len() > MAX_SOURCE_SIZE {
-                    return Err(js_error(
-                        &format!(
-                            "{field_label}[\"{shown}\"] exceeds maximum size of {} bytes ({} bytes provided)",
-                            MAX_SOURCE_SIZE,
-                            s.len()
-                        ),
-                        "mds::resource_limit",
-                    ));
-                }
-                let (total, cap, kind) = if mds::is_data_path(&key) {
-                    (&mut data_bytes, mds::MAX_DATA_BYTES, " data")
-                } else {
-                    (&mut module_bytes, MAX_MODULES_AGGREGATE_SIZE, "")
-                };
-                *total = total.saturating_add(s.len());
-                if *total > cap {
-                    return Err(js_error(
-                        &format!(
-                            "{field_label}{kind} aggregate size exceeds maximum of {cap} bytes"
-                        ),
-                        "mds::resource_limit",
-                    ));
-                }
-                result.insert(key, s);
-            }
-            other => {
-                return Err(options_error(&format!(
-                    "{field_label}[\"{shown}\"] must be a string, got {}",
-                    json_type_name(&other)
-                )));
-            }
-        }
-    }
-    Ok(result)
+    mds::virtual_modules::parse(
+        mods,
+        field_label,
+        |msg| js_error(msg, "mds::resource_limit"),
+        |key, kind| {
+            options_error(&format!(
+                "{field_label}[\"{key}\"] must be a string, got {kind}"
+            ))
+        },
+    )
 }
 
 /// Extract the `moduleAliases` field from the options object: a plain object of
@@ -405,7 +329,7 @@ fn parse_modules_from_map(
 ///
 /// Bounded as `modules` is, before the map is collected (#414): more than
 /// [`mds::MAX_MODULE_ALIASES`] aliases, or aliases and module keys that together pass
-/// [`MAX_MODULES_AGGREGATE_SIZE`] bytes, is `mds::resource_limit` — the bounds
+/// [`MAX_SOURCE_SIZE`] bytes, is `mds::resource_limit` — the bounds
 /// [`mds::VirtualFs::with_aliases`] applies too. Otherwise only its shape is checked
 /// here; [`virtual_fs`] checks every alias and module key it names against the modules.
 fn extract_module_aliases(obj: &js_sys::Object) -> Result<HashMap<String, String>, JsValue> {
@@ -447,11 +371,11 @@ fn extract_module_aliases(obj: &js_sys::Object) -> Result<HashMap<String, String
         aggregate_size = aggregate_size
             .saturating_add(alias.len())
             .saturating_add(target.len());
-        if aggregate_size > MAX_MODULES_AGGREGATE_SIZE {
+        if aggregate_size > MAX_SOURCE_SIZE {
             return Err(js_error(
                 &format!(
                     "options.moduleAliases aggregate size exceeds maximum of {} bytes",
-                    MAX_MODULES_AGGREGATE_SIZE
+                    MAX_SOURCE_SIZE
                 ),
                 "mds::resource_limit",
             ));

@@ -92,6 +92,8 @@ pub use options::{
     attach_lint_warnings, format_unknown_keys_error, json_type_name, parse_json_vars,
     parse_rule_severities, reject_unknown_json_keys, VarsError,
 };
+#[doc(hidden)]
+pub use resolver::virtual_modules;
 pub use resolver::{check_marker_agreement, check_module_type, ModuleCache, ModuleKey, ModuleRef};
 pub use source_path::relativize_source;
 pub use sourcemap::{CompileOptions, InvalidOptionsError, SourceMap, STRING_SOURCE_MAP_LABEL};

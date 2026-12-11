@@ -232,6 +232,70 @@ fn virtual_map_bounds_module_and_data_bytes_apart() {
     }
 }
 
+#[wasm_bindgen_test]
+fn virtual_page_count_is_separate_from_module_and_data_counts() {
+    let mut modules: JsonMap = (1..257)
+        .map(|i| (format!("m{i}.md"), "---\ntype: mds\n---\nOK\n".into()))
+        .collect();
+    modules.insert("m0.mds".into(), "OK\n".into());
+    for i in 0..256 {
+        modules.insert(format!("d{i}.json"), "1".into());
+    }
+    for i in 0..1_024 {
+        modules.insert(format!("p{i}.md"), "---\ntype: Rule\n---\n".into());
+    }
+    mds_wasm::lint_virtual(to_js_object(&modules), "m0.mds", JsValue::NULL)
+        .expect("1,024 page keys must pass apart from module and data keys");
+    for call in [mds_wasm::compile, mds_wasm::check, mds_wasm::lint] {
+        call("OK\n", modules_opts(&modules.clone().into())).expect("page count at the cap");
+    }
+
+    let refused = |message: &str| vec![("mds::resource_limit".into(), message.into()); 4];
+    modules.insert("index.md".into(), "# Index\n".into());
+    assert_eq!(
+        map_refusals(&modules),
+        refused("<label> exceeds maximum entry count of 1537 (1538 provided)")
+    );
+    // Leave one data slot free so the next refusal reaches the per-kind cap.
+    modules.remove("d255.json");
+    assert_eq!(
+        map_refusals(&modules),
+        refused("<label> exceeds maximum page file count of 1024 (1025 provided)")
+    );
+    modules.remove("index.md");
+    modules.insert("m-extra.md".into(), "---\ntype: mds\n---\n".into());
+    assert_eq!(
+        map_refusals(&modules),
+        refused("<label> exceeds maximum module count of 257 (258 provided)")
+    );
+}
+
+#[wasm_bindgen_test]
+fn virtual_page_byte_cap_counts_utf8_bytes_apart_from_modules() {
+    const MIB: usize = 1 << 20;
+    let mut modules = JsonMap::new();
+    modules.insert("m0.mds".into(), "OK\n".into());
+    for i in 0..4 {
+        modules.insert(format!("p{i}.md"), "é".repeat(4 * MIB).into());
+    }
+    mds_wasm::lint_virtual(to_js_object(&modules), "m0.mds", JsValue::NULL)
+        .expect("32 MiB of pages must pass with separate module bytes");
+    mds_wasm::compile("OK\n", modules_opts(&modules.clone().into()))
+        .expect("32 MiB of pages must pass in options.modules");
+
+    modules.insert("p4.md".into(), "x".into());
+    assert_eq!(
+        map_refusals(&modules),
+        vec![
+            (
+                "mds::resource_limit".into(),
+                "<label> page aggregate size exceeds maximum of 33554432 bytes".into(),
+            );
+            4
+        ]
+    );
+}
+
 // ── compile tests ─────────────────────────────────────────────────────────────
 
 #[wasm_bindgen_test]

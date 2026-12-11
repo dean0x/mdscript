@@ -75,19 +75,6 @@ mod pool;
 /// when the caller passes a string, so the limit must be re-enforced here.
 const MAX_SOURCE_SIZE: usize = mds::MAX_FILE_SIZE as usize;
 
-/// Maximum number of module entries accepted by `lintVirtual`.
-///
-/// Mirrors the WASM and Python bindings: the entry plus 256 other modules.
-/// This input-size bound counts unused entries too. The core separately bounds
-/// the resolved graph, including modules still being resolved. Data file keys
-/// ([`mds::is_data_path`]) are counted apart, against [`mds::MAX_DATA_FILES`].
-const MAX_MODULE_COUNT: usize = 256 + 1;
-
-/// Maximum aggregate byte size of all `lintVirtual` module values combined
-/// (same ceiling as a single source input). Data file values are counted apart,
-/// against [`mds::MAX_DATA_BYTES`].
-const MAX_MODULES_AGGREGATE_SIZE: usize = MAX_SOURCE_SIZE;
-
 // ── Return types ──────────────────────────────────────────────────────────────
 
 /// Result returned by `check` and `checkFile`.
@@ -1209,64 +1196,12 @@ pub fn lint_virtual(
         ));
     };
 
-    // Convert and validate, enforcing the same count and size caps the WASM and
-    // Python bindings apply — the virtual-FS path bypasses the file layer's own
-    // size guard, so it must be re-enforced here (defense-in-depth, cross-binding parity).
-    // Data file keys have their own count and byte aggregate (#405).
-    let data_count = mods_map.keys().filter(|key| mds::is_data_path(key)).count();
-    let module_count = mods_map.len() - data_count;
-    if module_count > MAX_MODULE_COUNT {
-        return Err(throw_resource_limit(
-            &env,
-            &format!(
-                "modules exceeds maximum module count of {MAX_MODULE_COUNT} ({module_count} provided)"
-            ),
-        ));
-    }
-    if data_count > mds::MAX_DATA_FILES {
-        return Err(throw_resource_limit(
-            &env,
-            &format!(
-                "modules exceeds maximum data file count of {} ({data_count} provided)",
-                mds::MAX_DATA_FILES
-            ),
-        ));
-    }
-    let mut mods: HashMap<String, String> = HashMap::with_capacity(mods_map.len());
-    let mut module_bytes: usize = 0;
-    let mut data_bytes: usize = 0;
-    for (key, val) in mods_map {
-        // A key is caller input, escaped wherever a message names it (#265).
-        let shown = mds::escape_path_for_message(&key);
-        let serde_json::Value::String(s) = val else {
-            return Err(throw_options_error(
-                &env,
-                &format!("modules[\"{shown}\"] must be a string source"),
-            ));
-        };
-        if s.len() > MAX_SOURCE_SIZE {
-            return Err(throw_resource_limit(
-                &env,
-                &format!(
-                    "modules[\"{shown}\"] exceeds maximum size of {MAX_SOURCE_SIZE} bytes ({} bytes provided)",
-                    s.len()
-                ),
-            ));
-        }
-        let (total, cap, kind) = if mds::is_data_path(&key) {
-            (&mut data_bytes, mds::MAX_DATA_BYTES, " data")
-        } else {
-            (&mut module_bytes, MAX_MODULES_AGGREGATE_SIZE, "")
-        };
-        *total = total.saturating_add(s.len());
-        if *total > cap {
-            return Err(throw_resource_limit(
-                &env,
-                &format!("modules{kind} aggregate size exceeds maximum of {cap} bytes"),
-            ));
-        }
-        mods.insert(key, s);
-    }
+    let mods = mds::virtual_modules::parse(
+        mods_map,
+        "modules",
+        |msg| throw_resource_limit(&env, msg),
+        |key, _| throw_options_error(&env, &format!("modules[\"{key}\"] must be a string source")),
+    )?;
 
     let (vars, lint_config, lint_warnings) = parse_lint_virtual_opts(&env, opts)?;
 

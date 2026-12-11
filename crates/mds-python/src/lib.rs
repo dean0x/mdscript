@@ -80,19 +80,6 @@ pub mod net;
 /// included.
 const MAX_SOURCE_SIZE: usize = mds::MAX_FILE_SIZE as usize;
 
-/// Maximum number of entries in a virtual `modules` map.
-///
-/// Mirrors the WASM and napi bindings: the entry plus 256 other modules.
-/// This input-size bound counts unused entries too. The core separately bounds
-/// the resolved graph, including modules still being resolved. Data file keys
-/// ([`mds::is_data_path`]) are counted apart, against [`mds::MAX_DATA_FILES`].
-const MAX_MODULE_COUNT: usize = 256 + 1;
-
-/// Maximum aggregate byte size of all module values combined (same ceiling as a
-/// single source input). Data file values are counted apart, against
-/// [`mds::MAX_DATA_BYTES`].
-const MAX_MODULES_AGGREGATE_SIZE: usize = MAX_SOURCE_SIZE;
-
 // ── Native exception ───────────────────────────────────────────────────────────
 
 create_exception!(
@@ -1235,66 +1222,28 @@ fn extract_vars(
     })
 }
 
-/// `mds::resource_limit` for a `modules` mapping past its module count or its data
-/// file count (#405), else `Ok`.
-///
-/// Shared by `parse_modules`'s pre-`depythonize` `PyDict` fast-path and its
-/// post-`depythonize` backstop so both independent checks raise a
-/// byte-identical message, the message of the WASM and napi bindings.
-fn check_map_counts(py: Python<'_>, modules: usize, data: usize) -> PyResult<()> {
-    if modules > MAX_MODULE_COUNT {
-        return Err(resource_limit_error(
-            py,
-            &format!(
-                "modules exceeds maximum module count of {MAX_MODULE_COUNT} ({modules} provided)"
-            ),
-        ));
-    }
-    if data > mds::MAX_DATA_FILES {
-        return Err(resource_limit_error(
-            py,
-            &format!(
-                "modules exceeds maximum data file count of {} ({data} provided)",
-                mds::MAX_DATA_FILES
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Parse and validate a virtual `modules` mapping (`str -> str`).
-///
-/// Enforces `MAX_MODULE_COUNT`, `mds::MAX_DATA_FILES` and the module and data
-/// aggregate size ceilings (each → `mds::resource_limit`); non-mapping input and
-/// non-string values → `mds::invalid_options`. A key with a data extension
-/// ([`mds::is_data_path`]) is a data file. Mirrors the WASM binding's module parsing.
+/// Parse a virtual `modules` map with the same limits as WASM and napi.
 fn parse_modules(py: Python<'_>, modules: &Bound<'_, PyAny>) -> PyResult<HashMap<String, String>> {
-    // Cheap pre-check against the live Python object: `dict.__len__` doesn't
-    // touch any key or value, so an oversized mapping is rejected *before*
-    // `depythonize` below copies every key/value into Rust. Scoped to `PyDict`
-    // specifically rather than the broader `PyMapping` protocol: CPython's
-    // `list` also satisfies `PyMapping_Check` (it fills `mp_subscript` for
-    // slicing), so downcasting to `PyMapping` would silently reinterpret an
-    // oversized `list` as a "mapping" and misreport it as `mds::resource_limit`
-    // instead of the `mds::invalid_options` the type check below raises for it.
-    // Non-`dict` mapping-like input (rare) skips this pre-check and falls
-    // through to the post-`depythonize` count check, which stays as a
-    // defense-in-depth backstop for that case.
+    use mds::virtual_modules::{self, FileKind};
+
+    // Check large dicts before conversion copies their entries. Do not use the
+    // broader PyMapping check: it also accepts lists.
     if let Ok(dict) = modules.cast::<PyDict>() {
-        // Past both counts together, so past one of them: count the data keys to
-        // name it, with no copy of any value. A key that is not a `str` counts as a
-        // module key.
-        if dict.len() > MAX_MODULE_COUNT + mds::MAX_DATA_FILES {
-            let data = dict
-                .iter()
-                .filter(|(key, _)| {
-                    key.cast::<PyString>()
+        if dict.len() > virtual_modules::MODULE_AND_DATA_COUNT {
+            let kinds = dict.iter().map(|(key, value)| {
+                let key = key
+                    .cast::<PyString>()
+                    .ok()
+                    .and_then(|key| key.to_str().ok());
+                FileKind::classify(key.unwrap_or_default(), || {
+                    value
+                        .cast::<PyString>()
                         .ok()
-                        .and_then(|key| key.to_str().ok())
-                        .is_some_and(mds::is_data_path)
+                        .and_then(|value| value.to_str().ok())
                 })
-                .count();
-            check_map_counts(py, dict.len() - data, data)?;
+            });
+            virtual_modules::checked_kinds("modules", kinds)
+                .map_err(|msg| resource_limit_error(py, &msg))?;
         }
     }
 
@@ -1309,49 +1258,17 @@ fn parse_modules(py: Python<'_>, modules: &Bound<'_, PyAny>) -> PyResult<HashMap
             ),
         ));
     };
-    let data_count = map.keys().filter(|key| mds::is_data_path(key)).count();
-    check_map_counts(py, map.len() - data_count, data_count)?;
-
-    let mut result = HashMap::with_capacity(map.len());
-    let mut module_bytes: usize = 0;
-    let mut data_bytes: usize = 0;
-    for (key, val) in map {
-        // A key is caller input, escaped wherever a message names it — the same
-        // six-character escapes as the napi and WASM bindings (#265).
-        let shown = mds::escape_path_for_message(&key);
-        let serde_json::Value::String(s) = val else {
-            return Err(options_error(
+    virtual_modules::parse(
+        map,
+        "modules",
+        |msg| resource_limit_error(py, msg),
+        |key, kind| {
+            options_error(
                 py,
-                &format!(
-                    "modules[\"{shown}\"] must be a string, got {}",
-                    json_type_name(&val)
-                ),
-            ));
-        };
-        if s.len() > MAX_SOURCE_SIZE {
-            return Err(resource_limit_error(
-                py,
-                &format!(
-                    "modules[\"{shown}\"] exceeds maximum size of {MAX_SOURCE_SIZE} bytes ({} bytes provided)",
-                    s.len()
-                ),
-            ));
-        }
-        let (total, cap, kind) = if mds::is_data_path(&key) {
-            (&mut data_bytes, mds::MAX_DATA_BYTES, " data")
-        } else {
-            (&mut module_bytes, MAX_MODULES_AGGREGATE_SIZE, "")
-        };
-        *total = total.saturating_add(s.len());
-        if *total > cap {
-            return Err(resource_limit_error(
-                py,
-                &format!("modules{kind} aggregate size exceeds maximum of {cap} bytes"),
-            ));
-        }
-        result.insert(key, s);
-    }
-    Ok(result)
+                &format!("modules[\"{key}\"] must be a string, got {kind}"),
+            )
+        },
+    )
 }
 
 /// Parse and validate the `rules` keyword argument into a [`mds::LintConfig`] and warning list.

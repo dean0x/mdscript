@@ -115,7 +115,7 @@ The rule applies to entry modules, imported modules, and `@extends` bases, in Ma
 | `MAX_OUTPUT_SIZE` | 50 MiB per evaluation output buffer. The compiler reports the output limit at the first byte that crosses it. |
 | `MAX_COMPILE_MEMORY` | 209,715,200 bytes (four times `MAX_OUTPUT_SIZE`) per compile. One budget counts output buffers by capacity, values that evaluation makes, an estimate of the syntax tree of each module, the compiler's copy of the runtime variables, retained module text and frontmatter trees (the merged trees of `@extends` bases included), kept source-map segments, warnings, messages and the finalize output. Exactly the budget passes. Above it the compile fails with `resource limit exceeded: compile memory exceeds maximum of 209715200 bytes`. §5 "Compile memory budget" names what the budget does not count. |
 | Frontmatter byte allowance | 50 MiB (52,428,800 bytes) per frontmatter parse, or the rest of the compile budget when that is smaller. Each YAML node spends 192 bytes plus its string or key bytes before it is built, so an alias of a long scalar spends the scalar again at each use. The one exception is the bytes of a `!tag`: the parser spends them after it copies the tag. Past 50 MiB the parse fails with `resource limit exceeded: frontmatter YAML expands beyond maximum of 52428800 bytes`; past a smaller rest of the budget, with the compile memory message. Lint and the import scans parse with the 50 MiB allowance. |
-| `MAX_MODULE_COUNT` | 256; counts every distinct module besides the entry, even before its resolution completes. Binding virtual module maps accept at most 257 entries and use their own message above that bound. |
+| `MAX_MODULE_COUNT` | 256; counts every distinct module besides the entry, even before its resolution completes. Binding virtual maps accept at most 257 module entries, with separate caps for data and pages. |
 
 Exceeding one of these returns `mds::resource_limit` (exit 3). YAML the parser
 itself refuses — syntax errors, duplicate keys, nesting deeper than 128 levels,
@@ -2356,25 +2356,29 @@ For `@mdscript/mds`, `checkFile` on the WASM backend gives the same result as th
 #### Virtual module maps
 
 `compile_virtual`, `check_virtual` and `lint_virtual` in Python, the WASM `options.modules` map, and
-the napi `lintVirtual` map hold module text and data text. A key is a data file when
-`mds::is_data_path` accepts it: the key ends in exactly `.json`, `.yaml` or `.yml`
-(`data_paths_are_named_by_their_exact_extension` in `api_surface.rs`). Every other key is a module.
-The bindings check the map in this order, with `mds::resource_limit`:
+the napi `lintVirtual` map hold module, data and page text. A key is a data file when
+`mds::is_data_path` accepts it: the key ends in exactly `.json`, `.yaml` or `.yml`.
+A `.md` key without a module marker (§10.2) counts as a page file. This count includes unused keys
+and bundle indexes. Other keys count as modules. The bindings check the map in this order:
 
-1. More than 257 module keys, the entry included:
+1. More than 1,537 entries in total:
+   `<field> exceeds maximum entry count of 1537 (<n> provided)`.
+2. More than 257 module keys, the entry included:
    `<field> exceeds maximum module count of 257 (<n> provided)`.
-2. More than 256 data keys (`mds::MAX_DATA_FILES`), counted before any value check:
+3. More than 256 data keys (`mds::MAX_DATA_FILES`):
    `<field> exceeds maximum data file count of 256 (<n> provided)`.
-3. Each value, one at a time: at most 10 MiB
-   (`<field>["<key>"] exceeds maximum size of 10485760 bytes (<n> bytes provided)`).
-   MDS then adds the value to the total of its kind. The module text is at most 10 MiB in total
-   (`<field> aggregate size exceeds maximum of 10485760 bytes`). The data text is at most 32 MiB in
-   total (`mds::MAX_DATA_BYTES`, `<field> data aggregate size exceeds maximum of 33554432 bytes`).
+4. More than 1,024 page keys (`mds::MAX_PAGE_FILES`):
+   `<field> exceeds maximum page file count of 1024 (<n> provided)`.
+5. Each value: at most 10 MiB (`<field>["<key>"] exceeds maximum size of 10485760 bytes
+   (<n> bytes provided)`). MDS counts UTF-8 bytes. The module total is at most 10 MiB
+   (`<field> aggregate size exceeds maximum of 10485760 bytes`). Data and pages each have a 32 MiB
+   total (`<field> data aggregate size exceeds maximum of 33554432 bytes` and
+   `<field> page aggregate size exceeds maximum of 33554432 bytes`).
 
-`<field>` is `options.modules` for the WASM compile and check calls, and `modules` for the napi
-`lintVirtual`, the WASM `lintVirtual` and the Python calls. A Python `dict` with more than 513 keys
-gets the count error before MDS converts any value
-(`test_d17_a_large_dict_is_refused_before_any_value_is_converted`).
+A cap refusal gives `mds::resource_limit`. `<field>` is `options.modules` for WASM calls that take
+modules in options. It is `modules` for napi `lintVirtual`, WASM `lintVirtual` and the Python calls.
+For a Python `dict` with more than 513 keys, MDS checks counts before it converts the mapping.
+The count check examines `.md` text only to classify it.
 Tests: `virtual_map_counts_modules_and_data_files_apart` and
 `virtual_map_bounds_module_and_data_bytes_apart` in `crates/mds-wasm/tests/web.rs`;
 'lintVirtual counts modules and data files apart (#405)' and
