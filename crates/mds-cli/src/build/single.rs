@@ -27,7 +27,7 @@ use super::stdio::write_output;
 use super::tokens::TokenCheck;
 use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs, RuntimeVars};
 use super::{
-    build_runtime_vars, compile_to_content, emit_duplicate_var_warnings, run_variants,
+    build_runtime_vars, compile_to_content, emit_duplicate_var_warnings, run_variants, BuildPass,
     VariantSelection,
 };
 use crate::output::{
@@ -125,7 +125,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
             let base = variant_dir
                 .as_ref()
                 .map(|dir| variant_output_base(dir, name));
-            build(name, vars, base.as_ref(), Some(net))
+            build(name, vars, base.as_ref(), Some(net)).map(BuildPass::Finished)
         })?
     } else {
         build(DEFAULT_VARIANT, vars, None, None)?

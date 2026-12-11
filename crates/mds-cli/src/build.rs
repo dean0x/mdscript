@@ -518,30 +518,38 @@ impl VariantSelection {
     }
 }
 
+enum BuildPass {
+    Finished(i32),
+    Stop(MdsError),
+}
+
 fn run_variants(
     selected: SelectedVariants<'_>,
     vars: vars::RuntimeVars,
     run: &single::BuildRun,
     config: Option<&ProjectConfig>,
-    mut build: impl FnMut(&str, vars::RuntimeVars, Option<&NetRun>) -> Result<i32>,
+    mut build: impl FnMut(&str, vars::RuntimeVars, Option<&NetRun>) -> Result<BuildPass>,
 ) -> Result<i32> {
-    use crate::output::{eprint_error, higher_ranked_exit_code};
+    use crate::output::{eprint_file_failure, higher_ranked_exit_code};
 
     let net = NetRun::from_flags(&run.net, config, true, run.locked)?;
-    let mut verdict = 0;
-    for (name, variant) in selected {
-        let code = match build(name, vars.with_variant(&variant.vars)?, net.as_ref()) {
-            Ok(code) => code,
-            Err(error) => {
-                let code = exit_code(&error);
-                eprint_error(error);
-                code
-            }
-        };
-        verdict = higher_ranked_exit_code(verdict, code);
-    }
+    let verdict = selected
+        .into_iter()
+        .try_fold(0, |verdict, (name, variant)| {
+            let code = match build(name, vars.with_variant(&variant.vars)?, net.as_ref()) {
+                Ok(BuildPass::Finished(code)) => code,
+                Ok(BuildPass::Stop(error)) => return Err(error.into()),
+                Err(error) => {
+                    let code = exit_code(&error);
+                    // Retain the exit rank even if a later pass stops the run.
+                    eprint_file_failure(error);
+                    code
+                }
+            };
+            Ok(higher_ranked_exit_code(verdict, code))
+        });
     NetRun::print_cache_notes(net.as_ref(), run.quiet);
-    Ok(verdict)
+    verdict
 }
 
 /// Compile every non-partial `.mds` file under `dir`, streaming one at a time
@@ -580,7 +588,7 @@ fn run_build_directory(
     embed_sources: bool,
     net: Option<&NetRun>,
     name: &str,
-) -> Result<i32> {
+) -> Result<BuildPass> {
     use crate::output::{higher_ranked_exit_code, is_partial, output_base_no_ext};
     use directory::{write_file, WriteOutcome};
 
@@ -683,7 +691,7 @@ fn run_build_directory(
                     );
                 }
             }
-            WriteOutcome::Stop(error) => return Err(error.into()),
+            WriteOutcome::Stop(error) => return Ok(BuildPass::Stop(error)),
         }
     }
 
@@ -702,7 +710,7 @@ fn run_build_directory(
     if stale_error {
         verdict = higher_ranked_exit_code(verdict, 2);
     }
-    Ok(verdict)
+    Ok(BuildPass::Finished(verdict))
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────

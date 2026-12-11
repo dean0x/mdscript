@@ -3920,10 +3920,11 @@ See `directory_record_stops_at_the_output_count_limit`,
 `directory_record_checks_template_bytes_before_insert`.
 
 Before `mds` adds the output and any sidecar, it checks a lower bound on the manifest size.
-If this bound exceeds 10 MiB, `mds` stops the run and leaves any prior manifest unchanged.
+If this bound exceeds 10 MiB, `mds` skips all remaining files and variants and leaves any prior manifest unchanged.
 The final file size check still includes JSON escapes and white space.
-See `directory_record_refuses_a_batch_that_exceeds_the_size_budget` and
-`directory_manifest_size_limit_stops_the_run_and_keeps_the_report`.
+See `directory_record_refuses_a_batch_that_exceeds_the_size_budget`,
+`directory_manifest_size_limit_stops_the_run_and_keeps_the_report`, and
+`directory_manifest_size_limit_skips_later_variants`.
 
 **Recorded value limit.** A recorded value can have up to 60 nested array or object levels.
 For a deeper value, `mds` reports `mds::resource_limit` (exit 3) before it compiles, sends any requests, or writes any files.

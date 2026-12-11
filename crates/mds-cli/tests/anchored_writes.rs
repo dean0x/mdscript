@@ -711,45 +711,6 @@ fn watch_never_removes_an_output_through_an_out_dir_replaced_by_a_symlink() {
 
 // ── A directory swapped for a link while a rewrite runs ─────────────────────
 
-/// A pipe filled to the brim, and its ends: a child given the write end as a stream
-/// blocks on its first write to it, until the read end is drained.
-///
-/// Unix-only: it fills the pipe through `fcntl`'s `O_NONBLOCK`, which Windows lacks.
-#[cfg(unix)]
-fn a_full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
-    use std::io::Write as _;
-    use std::os::fd::AsRawFd as _;
-
-    let (reader, mut writer) = std::io::pipe().expect("create a pipe");
-    let fd = writer.as_raw_fd();
-    // SAFETY: `fd` is the open write end this function owns; F_GETFL/F_SETFL only read
-    // and set its status flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    assert!(flags >= 0, "read the pipe's flags");
-    // SAFETY: as above.
-    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    assert_eq!(set, 0, "make the pipe non-blocking");
-    // Bounded: a pipe buffer holds at most a few hundred KiB, and each loop has a cap.
-    let mut full = false;
-    for chunk in [&[b'.'; 4096][..], b"."] {
-        for _ in 0..(1 << 16) {
-            match writer.write(chunk) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    full = true;
-                    break;
-                }
-                Err(e) => panic!("fill the pipe: {e}"),
-            }
-        }
-    }
-    assert!(full, "the pipe filled");
-    // SAFETY: as above; restores the flags read first, so the child blocks.
-    let restored = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
-    assert_eq!(restored, 0, "make the pipe blocking again");
-    (reader, writer)
-}
-
 /// Sources for a directory rewrite: the first file, the second one (in `sub/`), and the
 /// file of the same name in the directory the link will point at — each as written, and
 /// the first as rewritten.
@@ -769,7 +730,7 @@ struct Rewrite {
 /// it there until the swap is done. Returns the scratch directory, the exit code and
 /// stderr.
 ///
-/// Unix-only: it holds the run on [`a_full_pipe`] and links with the unix call.
+/// Unix-only: it holds the run on [`common::a_full_pipe`] and links with the unix call.
 #[cfg(unix)]
 fn rewrite_with_sub_swapped(
     args: &[&str],
@@ -781,7 +742,7 @@ fn rewrite_with_sub_swapped(
     let second = put(root, "src/sub/b.mds", files.second);
     put(root, "victim/b.mds", files.victim);
 
-    let (reader, writer) = a_full_pipe();
+    let (reader, writer) = common::a_full_pipe();
     let child = mds_bin()
         .current_dir(root)
         .args(args)

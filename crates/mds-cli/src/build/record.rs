@@ -534,6 +534,50 @@ mod tests {
     }
 
     #[test]
+    fn directory_output_count_spans_variant_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut first = directory_record(&mut run);
+        let mut record = compile_record();
+        // Seed the count without reaching the independent byte limit first.
+        for n in 0..limits::MAX_OUTPUTS - 3 {
+            first
+                .variant
+                .outputs
+                .insert(format!("{n}.md"), record.artifact("old.mds", "old"));
+        }
+        record_artifacts(&mut first, &record, None).unwrap();
+        first.finish("first");
+
+        let mut second = directory_record(&mut run);
+        record_artifacts(&mut second, &record, Some("map")).unwrap();
+        assert_eq!(
+            second.run.output_count + second.variant.outputs.len(),
+            limits::MAX_OUTPUTS
+        );
+        let floor = second.run.encoded_size_floor;
+        let file = second.target().base.join("refused.mds");
+        let target = WriteTarget::as_typed(file.with_extension("md"));
+        record.files.insert(file.clone(), Sha256([0; 32]));
+        let Err(ArtifactError::File(error)) =
+            second.artifacts(&record, &file, &target, "output", None, &[])
+        else {
+            panic!("the next output must exceed the run's output count limit");
+        };
+        assert_limit_error(Err(error.into()), "output count");
+        assert_eq!(second.run.encoded_size_floor, floor);
+        assert!(!second.run.digests.contains_key(&file));
+        assert!(!second.run.protected.contains(&target.path));
+        second.finish("second");
+        assert_eq!(run.output_count, limits::MAX_OUTPUTS);
+        assert_eq!(
+            run.target.manifest.variants["first"].outputs.len(),
+            limits::MAX_OUTPUTS - 2
+        );
+        assert_eq!(run.target.manifest.variants["second"].outputs.len(), 2);
+    }
+
+    #[test]
     fn directory_record_refuses_an_output_over_the_input_count_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let mut run = run_record(&tmp.path().canonicalize().unwrap());

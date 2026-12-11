@@ -19,7 +19,7 @@ use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
 use super::tokens::{CheckedOutput, TokenCheck};
 use super::vars::{RuntimeVarArgs, RuntimeVars};
-use super::{run_build_directory, run_variants, CompileOutput};
+use super::{run_build_directory, run_variants, BuildPass, CompileOutput};
 use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
     stale_output, OutputBase, RootPaths, WalkResult, WriteTarget,
@@ -138,9 +138,12 @@ pub(super) fn build_directory_mode(
     } else {
         // One grant covers every source. The shared driver sends an unchanged effect once.
         let net = NetRun::from_flags(&run.net, config.as_ref(), true, run.locked)?;
-        let verdict = build(DEFAULT_VARIANT, &output_base, vars, net.as_ref());
+        let pass = build(DEFAULT_VARIANT, &output_base, vars, net.as_ref());
         NetRun::print_cache_notes(net.as_ref(), run.quiet);
-        verdict?
+        match pass? {
+            BuildPass::Finished(verdict) => verdict,
+            BuildPass::Stop(error) => return Err(error.into()),
+        }
     };
     let verdict = if let Some(record) = record {
         record.finish_run(lock, verdict, run.quiet)?
