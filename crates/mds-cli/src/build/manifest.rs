@@ -29,6 +29,24 @@ pub(super) mod limits {
 }
 
 pub(super) const MANIFEST_VERSION: u32 = 1;
+pub(super) const DEFAULT_VARIANT: &str = "default";
+
+pub(super) fn check_variant_names<T>(
+    named: bool,
+    variants: &BTreeMap<String, T>,
+) -> Result<(), (&'static str, &'static str)> {
+    if variants.len() > super::config::MAX_VARIANTS {
+        return Err(("variants", "exceeds the entry count limit"));
+    }
+    if named
+        && !variants
+            .keys()
+            .all(|name| super::config::valid_variant_name(name))
+    {
+        return Err(("variants", "invalid variant name"));
+    }
+    Ok(())
+}
 
 /// Destination and canonical base of an opted-in run.
 pub(super) struct ManifestTarget {
@@ -44,6 +62,7 @@ impl ManifestTarget {
         config: Option<&ProjectConfig>,
         entry: Option<&Path>,
         to_stream: bool,
+        variants: bool,
     ) -> miette::Result<Option<Self>> {
         let Some(target) = Self::select_target(path, config, to_stream)? else {
             return Ok(None);
@@ -66,13 +85,16 @@ impl ManifestTarget {
         } else {
             RunMode::Stdin
         };
-        Ok(Some(Self::new(target, base, base_kind, mode, config)))
+        Ok(Some(Self::new(
+            target, base, base_kind, mode, config, variants,
+        )))
     }
 
     pub(super) fn for_directory(
         path: Option<&Path>,
         config: Option<&ProjectConfig>,
         canonical_dir: &Path,
+        variants: bool,
     ) -> Result<Option<Self>, MdsError> {
         let Some(target) = Self::select_target(path, config, false)? else {
             return Ok(None);
@@ -87,6 +109,7 @@ impl ManifestTarget {
             base_kind,
             RunMode::Directory,
             config,
+            variants,
         )))
     }
 
@@ -122,11 +145,12 @@ impl ManifestTarget {
         base_kind: RunBase,
         mode: RunMode,
         config: Option<&ProjectConfig>,
+        variants: bool,
     ) -> Self {
         let mut manifest = Manifest::new(Run {
             base: base_kind,
             mode,
-            variants: false,
+            variants,
         });
         manifest.config = config.map(|config| ConfigRecord {
             path: "mds.json".into(),
@@ -250,22 +274,54 @@ struct PriorManifest<'a> {
     manifest_version: u32,
     #[serde(rename = "mds_version")]
     _mds_version: &'a str,
-    #[serde(rename = "run")]
-    _run: Run,
-    #[serde(rename = "variants")]
-    _variants: PriorVariants,
+    run: Run,
+    #[serde(deserialize_with = "prior_variants")]
+    variants: BTreeMap<String, IgnoredAny>,
 }
 
-#[derive(Deserialize)]
-struct PriorVariants {
-    #[serde(rename = "default")]
-    _default: IgnoredAny,
+fn prior_variants<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, IgnoredAny>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Names;
+    impl<'de> Visitor<'de> for Names {
+        type Value = BTreeMap<String, IgnoredAny>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of variant names")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut names = BTreeMap::new();
+            for _ in 0..super::config::MAX_VARIANTS {
+                let Some(name) = map.next_key::<String>()? else {
+                    return Ok(names);
+                };
+                if !super::config::valid_variant_name(&name) || names.contains_key(&name) {
+                    return Err(A::Error::custom("invalid or duplicate variant name"));
+                }
+                names.insert(name, map.next_value()?);
+            }
+            if map.next_key::<IgnoredAny>()?.is_some() {
+                return Err(A::Error::custom("too many variants"));
+            }
+            Ok(names)
+        }
+    }
+
+    d.deserialize_map(Names)
 }
 
 fn is_prior_manifest(bytes: &[u8]) -> bool {
     bytes.trim_ascii_start().first() == Some(&b'{')
-        && serde_json::from_slice::<PriorManifest<'_>>(bytes)
-            .is_ok_and(|manifest| manifest.manifest_version == MANIFEST_VERSION)
+        && serde_json::from_slice::<PriorManifest<'_>>(bytes).is_ok_and(|manifest| {
+            manifest.manifest_version == MANIFEST_VERSION
+                && !manifest.variants.is_empty()
+                && (manifest.run.variants
+                    || (manifest.variants.len() == 1
+                        && manifest.variants.contains_key(DEFAULT_VARIANT)))
+        })
 }
 
 pub(super) fn check_distinct<'a>(
@@ -527,6 +583,8 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
     if let Some(config) = &manifest.config {
         check_relative_key(&config.path)?;
     }
+    check_variant_names(manifest.run.variants, &manifest.variants)
+        .map_err(|(_, reason)| io(reason))?;
     let mut output_count = 0usize;
     for (name, variant) in &manifest.variants {
         check_key_bytes(name)?;

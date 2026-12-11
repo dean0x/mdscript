@@ -623,10 +623,8 @@ fn diff_prints_unified_diff_to_stdout_writes_nothing() {
         stdout.contains("@@"),
         "expected unified diff @@ hunk header, got: {stdout:?}"
     );
-    assert!(
-        stdout.lines().any(|l| l.starts_with('-')) || stdout.lines().any(|l| l.starts_with('+')),
-        "expected +/- diff lines, got: {stdout:?}"
-    );
+    assert!(stdout.lines().any(|line| line == "-@if name:   "));
+    assert!(stdout.lines().any(|line| line == "+@if name:"));
 
     assert_eq!(
         fs::read_to_string(&target).unwrap(),

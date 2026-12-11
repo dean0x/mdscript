@@ -9,7 +9,7 @@ use super::config::ProjectConfig;
 #[cfg(doc)]
 use super::stdio::write_output;
 use super::EntryPaths;
-use crate::output::WriteTarget;
+use crate::output::{OutputBase, WriteTarget};
 use mds::{effective_parent, CompiledOutput};
 use miette::Result;
 
@@ -200,6 +200,45 @@ pub(crate) fn resolve_output_path_for_kind(
         }
         // Should not reach here (auto-detect always sets Some), but stdout as safe fallback.
         None => Ok(None),
+    }
+}
+
+pub(super) struct VariantOutputDir<'a> {
+    canonical: &'a Path,
+    shown: &'a Path,
+    below_anchor: usize,
+}
+
+impl<'a> VariantOutputDir<'a> {
+    pub(super) fn require(base: &'a OutputBase, can_use_output_file: bool) -> Result<Self> {
+        match base {
+            OutputBase::Dir {
+                canonical,
+                shown,
+                below_anchor,
+            } => Ok(Self {
+                canonical,
+                shown,
+                below_anchor: *below_anchor,
+            }),
+            OutputBase::NextToSource => {
+                Err(mds::MdsError::invalid_options(if can_use_output_file {
+                    "variant builds need --out-dir <folder>, -o <file>, or build.output_dir"
+                } else {
+                    "variant builds need --out-dir <folder> or build.output_dir"
+                })
+                .into())
+            }
+        }
+    }
+}
+
+/// Add a validated variant name below the same write anchor as the base.
+pub(super) fn variant_output_base(base: &VariantOutputDir<'_>, name: &str) -> OutputBase {
+    OutputBase::Dir {
+        canonical: base.canonical.join(name),
+        shown: base.shown.join(name),
+        below_anchor: base.below_anchor + 1,
     }
 }
 

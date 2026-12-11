@@ -2276,6 +2276,10 @@ const LABEL_TABLE: &[&[&str]] = &[
     ],
     &["a_config_output_dir_names_the_map_written_and_the_stale_map_removed"],
     &["manifest_status_names_the_path_as_typed_or_below_the_config_as_reached"],
+    &[
+        "changed_outputs_print_a_labeled_diff_in_flag_order_without_writes",
+        "labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes",
+    ],
     &["missing_manifest_is_refused_before_compile_in_both_routes"],
     &["directory_lock_lists_each_kind_of_drift_and_keeps_stale_files"],
     &["directory_lock_lists_each_kind_of_drift_and_keeps_stale_files"],

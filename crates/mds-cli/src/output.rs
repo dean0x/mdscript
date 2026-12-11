@@ -476,14 +476,14 @@ pub(crate) enum ExitPolicy {
 
 const IO_FAILURE_EXIT: i32 = 2;
 const RESOURCE_LIMIT_EXIT: i32 = 3;
-pub(crate) const LOCK_MISMATCH_EXIT: i32 = 4;
+pub(crate) const DIFFERENCE_EXIT: i32 = 4;
 pub(crate) const TOKEN_BUDGET_EXIT: i32 = 5;
 
 /// Exit codes in order from lowest to highest rank. Failures outrank findings.
 const EXIT_CODES_BY_RANK: [i32; 7] = [
     0,
     TOKEN_BUDGET_EXIT,
-    LOCK_MISMATCH_EXIT,
+    DIFFERENCE_EXIT,
     1,
     IO_FAILURE_EXIT,
     RESOURCE_LIMIT_EXIT,
@@ -2675,8 +2675,8 @@ pub(crate) fn eprint_warning(w: &str) {
 ///
 /// **`--diff` only.** `--check` on its own emits no preview text — just `Would fix:` /
 /// `Would reformat:` status lines, which are sanitized unconditionally via
-/// [`safe_path`] and never reach this function. The only caller is
-/// [`render_unified_diff`], shared by `mds fmt --diff` and `mds lint --fix --diff`.
+/// [`safe_path`] and never reach this function. The shared diff renderer uses this
+/// helper for `mds diff`, `mds fmt --diff`, and `mds lint --fix --diff`.
 ///
 /// When `writer_is_tty` is `true`, returns [`neutralize_source_for_render`]`(text)` —
 /// a byte-length-preserving substitution that maps C0/DEL/C1 controls and the widened
@@ -2718,23 +2718,58 @@ pub(crate) fn preview_text_for(writer_is_tty: bool, text: &str) -> Cow<'_, str> 
 
 /// Render a unified diff between `original` and `modified` with optional colorization.
 ///
-/// The single shared implementation used by both `fmt --diff` and `lint --diff`.
-///
-/// When stdout is a TTY, both strings are neutralized via [`preview_text_for`] before
-/// diffing so hostile ESC/control bytes in template source cannot inject ANSI commands
-/// into the rendered diff (CWE-150, security-11). When piped, the strings pass through
-/// unchanged so redirected diff output remains byte-faithful and applicable by
-/// `patch`/tooling.
+/// `fmt --diff` and `lint --diff` use one escaped label and no time bound.
 #[must_use]
 pub(crate) fn render_unified_diff(original: &str, modified: &str, label: &str) -> String {
     let is_tty = std::io::stdout().is_terminal();
-    let original = preview_text_for(is_tty, original);
-    let modified = preview_text_for(is_tty, modified);
-    let diff = similar::TextDiff::from_lines(original.as_ref(), modified.as_ref());
+    // Formatting previews compare the text as displayed. Variant diffs compare the bytes built.
+    render_unified_diff_in_mode(
+        &preview_text_for(is_tty, original),
+        &preview_text_for(is_tty, modified),
+        (label, label),
+        is_tty,
+        None,
+    )
+}
+
+/// Use two escaped labels. After five seconds of search, Myers falls back to an
+/// approximate edit sequence. The input and output can still take time to process.
+#[must_use]
+pub(crate) fn render_unified_diff_labeled(
+    original: &str,
+    modified: &str,
+    old_label: &str,
+    new_label: &str,
+) -> String {
+    render_unified_diff_in_mode(
+        original,
+        modified,
+        (old_label, new_label),
+        std::io::stdout().is_terminal(),
+        Some(std::time::Instant::now()),
+    )
+}
+
+pub(crate) fn variant_diff_label(entry: &Path, name: &str) -> String {
+    format!("{} ({})", safe_path(entry), safe_inline(name))
+}
+
+fn render_unified_diff_in_mode(
+    original: &str,
+    modified: &str,
+    (old_label, new_label): (&str, &str),
+    is_tty: bool,
+    search_start: Option<std::time::Instant>,
+) -> String {
+    let mut config = similar::TextDiff::configure();
+    if let Some(start) = search_start {
+        config.deadline(start + std::time::Duration::from_secs(5));
+    }
+    let diff = config.diff_lines(original, modified);
     let unified = diff
         .unified_diff()
         .context_radius(3)
-        .header(label, label)
+        .header(old_label, new_label)
         .to_string();
 
     if unified.is_empty() || !is_tty {
@@ -2770,6 +2805,13 @@ pub(crate) fn colorize_unified_diff(unified: &str) -> String {
         } else {
             ""
         };
+        // Only hunk content comes from the source. Keep the labels and color codes separate.
+        let body = if in_hunk && line.starts_with(['+', '-', ' ']) {
+            preview_text_for(true, line)
+        } else {
+            Cow::Borrowed(line)
+        };
+        let line = body.as_ref();
         if color.is_empty() {
             out.push_str(line);
             continue;
@@ -4642,6 +4684,62 @@ mod tests {
         assert!(rendered.contains("+++"));
         assert!(rendered.contains("-a"));
         assert!(rendered.contains("+b"));
+    }
+
+    #[test]
+    fn labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes() {
+        let old_path = PathBuf::from("old\x1b[2J.mds");
+        let old = variant_diff_label(&old_path, "first\x1b[3J");
+        let new = variant_diff_label(Path::new("main.mds"), "second");
+        let escaped = format!("old\\u{:04X}[2J.mds (first\\u{:04X}[3J)", 0x1b, 0x1b);
+        for is_tty in [false, true] {
+            let diff = render_unified_diff_in_mode("one\n", "two\n", (&old, &new), is_tty, None);
+            assert!(!diff.contains("\x1b[2J"));
+            assert!(!diff.contains("\x1b[3J"));
+            let headers = format!("--- {escaped}\n+++ main.mds (second)\n");
+            let headers = if is_tty {
+                colorize_unified_diff(&headers)
+            } else {
+                headers
+            };
+            assert!(
+                diff.starts_with(&headers),
+                "the two labels must stay distinct"
+            );
+        }
+    }
+
+    #[test]
+    fn labeled_diff_shows_changes_with_the_same_terminal_display() {
+        let labels = ("main.mds (first)", "main.mds (second)");
+        let old = "common\x1c\nline\x1b\n";
+        let new = "common\x1c\nline\x07\n";
+        let patch =
+            render_unified_diff_in_mode(old, new, labels, true, Some(std::time::Instant::now()));
+        assert!(patch.contains(" common?\n"));
+        assert!(patch.contains("\x1b[31m-line?\x1b[0m\n"));
+        assert!(patch.contains("\x1b[32m+line?\x1b[0m\n"));
+        let patch =
+            render_unified_diff_in_mode(old, new, labels, false, Some(std::time::Instant::now()));
+        assert!(patch.contains(" common\x1c\n-line\x1b\n+line\x07\n"));
+    }
+
+    #[test]
+    fn labeled_diff_has_a_time_bound_for_large_different_outputs() {
+        let fixture = |line: &str| {
+            let block = line.repeat(4096);
+            format!("{block}shared\n{block}")
+        };
+        let old = fixture("one\n");
+        let new = fixture("two\n");
+        let render = |start| render_unified_diff_in_mode(&old, &new, ("old", "new"), false, start);
+        // An unbounded search keeps the common line. An expired search replaces it.
+        assert!(render(None).contains("\n shared\n"));
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let diff = render(Some(expired));
+        assert!(diff.starts_with("--- old\n+++ new\n@@ "));
+        assert!(diff.contains("\n-shared\n"));
+        assert!(diff.contains("\n+shared\n"));
     }
 
     #[test]

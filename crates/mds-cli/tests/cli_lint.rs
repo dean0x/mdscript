@@ -7018,15 +7018,10 @@ fn lint_fix_diff_format_json_diff_precedes_json_envelope() {
         )
     });
 
-    // At least one line preceding the envelope must be a unified-diff marker.
-    let diff_present = lines[..lines.len().saturating_sub(1)]
-        .iter()
-        .any(|l| l.starts_with("@@") || l.starts_with("--- ") || l.starts_with("+++ "));
-    assert!(
-        diff_present,
-        "unified diff must precede the JSON envelope on stdout (spec §7.5, \
-         `run_lint_directory`'s doc); full stdout: {stdout:?}"
-    );
+    // The patch must remove one duplicate and keep the other as context.
+    let patch = &lines[..lines.len() - 1];
+    assert!(patch.contains(&"-@export greet"));
+    assert!(patch.contains(&" @export greet"));
 
     // Stdout as a whole must NOT parse as JSON — the diff header breaks the shape.
     assert!(

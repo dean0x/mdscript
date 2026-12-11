@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use miette::Result;
 
 mod build;
+mod diff;
 mod fmt;
 mod input;
 mod lint;
@@ -72,6 +73,12 @@ enum Commands {
         /// Report an approximate token count for each output on stderr.
         #[arg(long)]
         tokens: bool,
+        /// Build a named variant from mds.json (repeatable).
+        #[arg(long = "variant", value_name = "NAME", conflicts_with = "all_variants")]
+        variant_names: Vec<String>,
+        /// Build every variant from mds.json.
+        #[arg(long)]
+        all_variants: bool,
         /// JSON file with runtime variable overrides (a repeated key warns; the last value wins)
         #[arg(long)]
         vars: Option<PathBuf>,
@@ -128,10 +135,9 @@ enum Commands {
             requires = "allow_net"
         )]
         allow_methods: Vec<String>,
-        /// Let a directory build send the methods of --allow-methods. A directory build
-        /// compiles more than one template, so an effect method needs this second grant
-        /// there, and the run sends an unchanged effect request once. It has no effect on
-        /// a single-file build. Requires --allow-methods
+        /// Let a directory or variant build send the methods of --allow-methods.
+        /// A variant build needs this grant even for one file and one variant.
+        /// The run sends an unchanged effect request once. Requires --allow-methods
         #[arg(long = "allow-repeated-methods", requires = "allow_methods")]
         allow_repeated_methods: bool,
         /// Refuse a request with a secret header or an effect method that references a
@@ -149,6 +155,29 @@ enum Commands {
         offline: bool,
         /// Use this folder for cache entries instead of the per-user folder. Requires --cache
         #[arg(long, value_name = "DIR", requires = "cache")]
+        cache_dir: Option<PathBuf>,
+    },
+    /// Compare the compiled output of two variants without writing files
+    Diff {
+        /// Input .mds file
+        entry: PathBuf,
+        /// Variant from mds.json. Give this option twice, in comparison order.
+        #[arg(long = "variant", value_name = "NAME", required = true)]
+        variant_names: Vec<String>,
+        /// JSON file with runtime variable overrides
+        #[arg(long)]
+        vars: Option<PathBuf>,
+        /// Set a runtime variable (repeatable)
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_key_value)]
+        set_vars: Vec<(String, String)>,
+        /// Set a runtime variable as a string (repeatable)
+        #[arg(long = "set-string", value_name = "KEY=VALUE", value_parser = parse_key_value)]
+        set_string_vars: Vec<(String, String)>,
+        /// Read cached URL data for these origins (comma-separated or repeatable). Send no requests.
+        #[arg(long, value_name = "ORIGINS", value_delimiter = ',')]
+        from_cache: Vec<String>,
+        /// Read from this cache folder instead of the per-user folder
+        #[arg(long, value_name = "DIR", requires = "from_cache")]
         cache_dir: Option<PathBuf>,
     },
     /// Manage the disk response cache
@@ -634,6 +663,8 @@ fn run(cli: Cli) -> Result<()> {
             manifest,
             locked,
             tokens,
+            variant_names,
+            all_variants,
             vars,
             set_vars,
             set_string_vars,
@@ -659,6 +690,8 @@ fn run(cli: Cli) -> Result<()> {
             manifest,
             locked,
             tokens,
+            variant_names,
+            all_variants,
             vars,
             set_vars,
             set_string_vars,
@@ -681,6 +714,32 @@ fn run(cli: Cli) -> Result<()> {
                 cache_dir,
             },
         }),
+        Commands::Diff {
+            entry,
+            variant_names,
+            vars,
+            set_vars,
+            set_string_vars,
+            from_cache,
+            cache_dir,
+        } => {
+            let variants = variant_names.try_into().map_err(|_| {
+                mds::MdsError::invalid_options("diff requires exactly two --variant flags")
+            })?;
+            let verdict = diff::run_diff(diff::DiffArgs {
+                entry,
+                variants,
+                vars: RuntimeVarArgs {
+                    vars,
+                    set_vars,
+                    set_string_vars,
+                },
+                from_cache,
+                cache_dir,
+                quiet,
+            })?;
+            output::exit(verdict)
+        }
         Commands::Cache {
             command: CacheCommand::Clear { cache_dir },
         } => build::run_cache_clear(cache_dir.as_deref(), quiet),

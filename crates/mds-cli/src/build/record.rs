@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use mds::{MdsError, Request, Response};
 
+use super::lock::LockCheck;
 use super::manifest::{
     check_distinct, check_output_count, check_output_size, check_value_depth, hash_bytes, limits,
     output_size_floor, relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath,
@@ -215,14 +216,86 @@ impl CompileRecord {
     }
 }
 
-/// Collect records for a directory run without retaining compiled output text.
-pub(super) struct DirectoryRecord {
+/// Keep the whole run's file identities until the final write or lock comparison.
+pub(super) struct RunRecord {
     pub(super) target: ManifestTarget,
+    protected: BTreeSet<PathBuf>,
+    digests: BTreeMap<PathBuf, Sha256>,
+    encoded_size_floor: usize,
+    output_count: usize,
+}
+
+impl RunRecord {
+    pub(super) fn new(target: ManifestTarget) -> Self {
+        Self {
+            target,
+            protected: BTreeSet::new(),
+            digests: BTreeMap::new(),
+            encoded_size_floor: 0,
+            output_count: 0,
+        }
+    }
+
+    pub(super) fn protect(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.protected.extend(paths);
+    }
+
+    pub(super) fn check_compile(&self, record: &CompileRecord) -> Result<(), MdsError> {
+        self.target.check_distinct(
+            record.files().map(PathBuf::as_path),
+            "manifest path conflicts with a file this compile reads",
+        )?;
+        for (path, digest) in &record.files {
+            if self.digests.get(path).is_some_and(|known| known != digest) {
+                return Err(MdsError::Io {
+                    message: if self.target.manifest.run.variants {
+                        "a file changed between variant compiles"
+                    } else {
+                        "a file changed between directory compiles"
+                    }
+                    .into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remember_compile(&mut self, record: &CompileRecord) {
+        self.digests.extend(
+            record
+                .files
+                .iter()
+                .map(|(path, digest)| (path.clone(), *digest)),
+        );
+    }
+
+    pub(super) fn finish_run(
+        self,
+        lock: Option<LockCheck>,
+        verdict: i32,
+        quiet: bool,
+    ) -> miette::Result<i32> {
+        if let Some(lock) = lock {
+            if let Some(mismatch) = lock.finish(&self.target.manifest)? {
+                if crate::output::higher_ranked_exit_code(verdict, crate::output::DIFFERENCE_EXIT)
+                    == crate::output::DIFFERENCE_EXIT
+                {
+                    return Err(mismatch.into());
+                }
+            }
+        } else if verdict == 0 {
+            let inputs = Inputs::new(self.protected.into_iter().chain(self.digests.into_keys()));
+            self.target.write(&inputs, quiet)?;
+        }
+        Ok(verdict)
+    }
+}
+
+/// Collect records for one directory pass without retaining compiled output text.
+pub(super) struct DirectoryRecord<'a> {
+    run: &'a mut RunRecord,
     pub(super) vars_file: Option<PathBuf>,
     variant: Variant,
-    encoded_size_floor: usize,
-    digests: BTreeMap<PathBuf, Sha256>,
-    protected: BTreeSet<PathBuf>,
 }
 
 pub(super) enum ArtifactError {
@@ -236,12 +309,11 @@ impl From<MdsError> for ArtifactError {
     }
 }
 
-impl DirectoryRecord {
+impl<'a> DirectoryRecord<'a> {
     pub(super) fn new(
-        target: ManifestTarget,
+        run: &'a mut RunRecord,
         vars: &RuntimeVars,
         allow: &[String],
-        reads: &[PathBuf],
     ) -> Result<Self, MdsError> {
         let variant = variables(vars, allow)?;
         let vars_file = vars
@@ -249,14 +321,10 @@ impl DirectoryRecord {
             .as_ref()
             .and_then(|vars| vars.file.as_ref())
             .map(|file| file.path.clone());
-        let protected = reads.iter().chain(vars_file.iter()).cloned().collect();
         Ok(Self {
-            target,
+            run,
             vars_file,
             variant,
-            encoded_size_floor: 0,
-            digests: BTreeMap::new(),
-            protected,
         })
     }
 
@@ -265,18 +333,8 @@ impl DirectoryRecord {
         capture: CompileCapture,
         bound: &[mds::RemoteInput],
     ) -> Result<CompileRecord, MdsError> {
-        let record = capture.finish(bound, &self.target.base, self.vars_file.as_deref())?;
-        self.target.check_distinct(
-            record.files().map(PathBuf::as_path),
-            "manifest path conflicts with a file this compile reads",
-        )?;
-        for (path, digest) in &record.files {
-            if self.digests.get(path).is_some_and(|known| known != digest) {
-                return Err(MdsError::Io {
-                    message: "a file changed between directory compiles".into(),
-                });
-            }
-        }
+        let record = capture.finish(bound, &self.target().base, self.vars_file.as_deref())?;
+        self.run.check_compile(&record)?;
         Ok(record)
     }
 
@@ -289,14 +347,15 @@ impl DirectoryRecord {
         sidecar: Option<&str>,
         cache_reads: &[PathBuf],
     ) -> Result<(String, Option<String>), ArtifactError> {
-        self.target.check_distinct(
+        self.run.target.check_distinct(
             cache_reads.iter().map(PathBuf::as_path),
             "manifest path conflicts with a file this compile reads",
         )?;
         check_output_size(content.len() as u64)?;
-        let key = self.target.output_key(target)?;
+        let key = self.run.target.output_key(target)?;
         self.check_new_output_key(&key)?;
         let entry = self
+            .run
             .target
             .file_key(file, "entry is outside the manifest base")?;
         let map = sidecar
@@ -304,6 +363,7 @@ impl DirectoryRecord {
                 check_output_size(json.len() as u64)?;
                 let map = target.sibling(map_path_for);
                 let map_key = self
+                    .run
                     .target
                     .file_key(&map.path, "source map is outside the manifest base")?;
                 self.check_new_output_key(&map_key)?;
@@ -314,24 +374,22 @@ impl DirectoryRecord {
             })
             .transpose()?;
         let copies = 1 + usize::from(map.is_some());
-        check_output_count(self.variant.outputs.len() + copies)?;
+        check_output_count(self.run.output_count + self.variant.outputs.len() + copies)?;
         let per_output = output_size_floor(&entry, &record.inputs, &record.remote)?;
         let added =
             per_output * copies + key.len() + map.as_ref().map_or(0, |(_, key, _)| key.len());
-        self.encoded_size_floor = next_size_floor(self.encoded_size_floor, added)?;
+        self.run.encoded_size_floor = next_size_floor(self.run.encoded_size_floor, added)?;
 
-        for (path, digest) in &record.files {
-            self.digests.entry(path.clone()).or_insert(*digest);
-        }
+        self.run.remember_compile(record);
         let map_key = map.map(|(map, map_key, json)| {
-            self.protected.insert(map.path);
+            self.run.protected.insert(map.path);
             self.variant
                 .outputs
                 .insert(map_key.clone(), record.artifact(&entry, json));
             map_key
         });
-        self.protected.insert(target.path.clone());
-        self.protected.extend(cache_reads.iter().cloned());
+        self.run.protected.insert(target.path.clone());
+        self.run.protected.extend(cache_reads.iter().cloned());
         self.variant
             .outputs
             .insert(key.clone(), record.artifact(&entry, content));
@@ -345,15 +403,17 @@ impl DirectoryRecord {
         Ok(())
     }
 
-    pub(super) fn into_parts(mut self) -> (ManifestTarget, Inputs) {
-        self.target
+    pub(super) fn target(&self) -> &ManifestTarget {
+        &self.run.target
+    }
+
+    pub(super) fn finish(self, name: &str) {
+        self.run.output_count += self.variant.outputs.len();
+        self.run
+            .target
             .manifest
             .variants
-            .insert("default".into(), self.variant);
-        (
-            self.target,
-            Inputs::new(self.protected.into_iter().chain(self.digests.into_keys())),
-        )
+            .insert(name.to_owned(), self.variant);
     }
 }
 
@@ -406,16 +466,19 @@ mod tests {
     use super::super::manifest::size_error;
     use super::*;
 
-    fn directory_record(base: &Path) -> DirectoryRecord {
-        DirectoryRecord {
-            target: ManifestTarget::for_directory(Some(&base.join("ship.json")), None, base)
+    fn run_record(base: &Path) -> RunRecord {
+        RunRecord::new(
+            ManifestTarget::for_directory(Some(&base.join("ship.json")), None, base, false)
                 .unwrap()
                 .unwrap(),
+        )
+    }
+
+    fn directory_record(run: &mut RunRecord) -> DirectoryRecord<'_> {
+        DirectoryRecord {
+            run,
             vars_file: None,
             variant: Variant::default(),
-            encoded_size_floor: 0,
-            digests: BTreeMap::new(),
-            protected: BTreeSet::new(),
         }
     }
 
@@ -429,11 +492,11 @@ mod tests {
     }
 
     fn record_artifacts(
-        dir: &mut DirectoryRecord,
+        dir: &mut DirectoryRecord<'_>,
         record: &CompileRecord,
         sidecar: Option<&str>,
     ) -> miette::Result<()> {
-        let file = dir.target.base.join("new.mds");
+        let file = dir.target().base.join("new.mds");
         let target = WriteTarget::as_typed(file.with_extension("md"));
         dir.artifacts(record, &file, &target, "output", sidecar, &[])
             .map(|_| ())
@@ -453,7 +516,8 @@ mod tests {
     #[test]
     fn directory_record_stops_at_the_output_count_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
         let record = compile_record();
         for n in 0..limits::MAX_OUTPUTS - 1 {
             dir.variant
@@ -470,9 +534,54 @@ mod tests {
     }
 
     #[test]
+    fn directory_output_count_spans_variant_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut first = directory_record(&mut run);
+        let mut record = compile_record();
+        // Seed the count without reaching the independent byte limit first.
+        for n in 0..limits::MAX_OUTPUTS - 3 {
+            first
+                .variant
+                .outputs
+                .insert(format!("{n}.md"), record.artifact("old.mds", "old"));
+        }
+        record_artifacts(&mut first, &record, None).unwrap();
+        first.finish("first");
+
+        let mut second = directory_record(&mut run);
+        record_artifacts(&mut second, &record, Some("map")).unwrap();
+        assert_eq!(
+            second.run.output_count + second.variant.outputs.len(),
+            limits::MAX_OUTPUTS
+        );
+        let floor = second.run.encoded_size_floor;
+        let file = second.target().base.join("refused.mds");
+        let target = WriteTarget::as_typed(file.with_extension("md"));
+        record.files.insert(file.clone(), Sha256([0; 32]));
+        let Err(ArtifactError::File(error)) =
+            second.artifacts(&record, &file, &target, "output", None, &[])
+        else {
+            panic!("the next output must exceed the run's output count limit");
+        };
+        assert_limit_error(Err(error.into()), "output count");
+        assert_eq!(second.run.encoded_size_floor, floor);
+        assert!(!second.run.digests.contains_key(&file));
+        assert!(!second.run.protected.contains(&target.path));
+        second.finish("second");
+        assert_eq!(run.output_count, limits::MAX_OUTPUTS);
+        assert_eq!(
+            run.target.manifest.variants["first"].outputs.len(),
+            limits::MAX_OUTPUTS - 2
+        );
+        assert_eq!(run.target.manifest.variants["second"].outputs.len(), 2);
+    }
+
+    #[test]
     fn directory_record_refuses_an_output_over_the_input_count_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
         let mut record = compile_record();
         for n in 0..limits::MAX_INPUTS_PER_OUTPUT {
             record.inputs.insert(format!("{n}.mds"), Sha256([0; 32]));
@@ -497,7 +606,8 @@ mod tests {
     #[test]
     fn directory_record_refuses_a_batch_that_exceeds_the_size_budget() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
         let mut record = compile_record();
         for n in 0..1_300 {
             let key = format!("{n:04}{}", "a".repeat(limits::MAX_KEY_BYTES - 4));
@@ -512,8 +622,8 @@ mod tests {
             "manifest exceeds maximum size",
         );
         assert!(dir.variant.outputs.is_empty());
-        assert!(dir.digests.is_empty());
-        assert!(dir.protected.is_empty());
+        assert!(dir.run.digests.is_empty());
+        assert!(dir.run.protected.is_empty());
         record_artifacts(&mut dir, &record, None).unwrap();
         assert_eq!(dir.variant.outputs.len(), 1);
     }
@@ -521,7 +631,8 @@ mod tests {
     #[test]
     fn directory_record_checks_input_key_bytes_before_insert() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
         let mut record = compile_record();
         record
             .inputs
@@ -541,7 +652,8 @@ mod tests {
     #[test]
     fn directory_record_checks_template_bytes_before_insert() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
         let mut record = compile_record();
         record.remote.push(RemoteRecord {
             body: DigestRecord::Hidden(Unrecorded::Unrecorded),
@@ -562,7 +674,8 @@ mod tests {
     #[test]
     fn directory_record_refuses_an_output_over_the_remote_count_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut dir = directory_record(&tmp.path().canonicalize().unwrap());
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
         let mut record = compile_record();
         record.remote = vec![
             RemoteRecord {

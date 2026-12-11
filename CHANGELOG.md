@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mds build --variant <NAME>` selects a named set of variables from `mds.json`.
+  Use `--all-variants` to build every variant and to record or check a variant manifest.
+  See `repeatable_flags_build_each_selected_variant_below_the_cli_output_dir`,
+  `all_variants_record_each_output_and_refresh_the_configured_manifest`, and
+  `named_variants_refuse_manifest_and_lock_modes_before_any_compile` in
+  [`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs).
+- `mds diff <FILE> --variant <OLD> --variant <NEW>` compares compiled outputs without a build output write.
+  It writes a unified diff to stdout and exits 4 on a difference. A match exits 0 with no patch.
+  See `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` and
+  `equal_outputs_exit_zero_without_a_patch` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+
 ## [0.10.0] — 2026-12-11
 
 ### Added

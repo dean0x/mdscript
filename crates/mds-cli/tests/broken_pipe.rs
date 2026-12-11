@@ -247,10 +247,16 @@ const LINT_FIXABLE_SOURCE: &str = "@if \"x\" == \"y\":\nhidden\n@end\nHello\n";
 /// - `warn.mds` and `lints/` (a clean file and a warning one) lint with warnings, exit 1;
 ///   `fix.mds` and both files in `fixes/` hold a fix, so `mds lint --fix --diff fixes`
 ///   writes two diffs.
+/// - `diff.mds` uses the two variants in `mds.json` to produce different outputs.
 fn fixture_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
-    let files: [(&str, &str); 15] = [
+    let files: [(&str, &str); 17] = [
+        (
+            "mds.json",
+            r#"{"variants":{"old":{"vars":{"name":"old"}},"new":{"vars":{"name":"new"}}}}"#,
+        ),
+        ("diff.mds", "{{name}}\n"),
         ("ok.mds", "Hello\n"),
         ("bad.mds", "@if flag:\nunterminated\n"),
         ("d/ok.mds", "Hello\n"),
@@ -686,6 +692,32 @@ fn fmt_check_diff_on_a_directory_with_stdout_closed_exits_1() {
     });
 }
 
+// ── diff ─────────────────────────────────────────────────────────────────────
+
+const DIFF_ARGS: &[&str] = &["diff", "diff.mds", "--variant", "old", "--variant", "new"];
+
+#[test]
+fn diff_with_stdout_closed_exits_4() {
+    assert_closing_keeps_the_verdict(&Row {
+        args: DIFF_ARGS,
+        stdin: "",
+        verdict: 4,
+        closed: Stream::Stdout,
+        open_contains: "-old\n+new\n",
+    });
+}
+
+#[test]
+fn diff_with_stderr_closed_exits_4() {
+    assert_closing_keeps_the_verdict(&Row {
+        args: DIFF_ARGS,
+        stdin: "",
+        verdict: 4,
+        closed: Stream::Stderr,
+        open_contains: "Differences: diff.mds",
+    });
+}
+
 // ── lint ─────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -951,6 +983,18 @@ const TABLE: &[Cell] = &[
         stream: Stream::Stderr,
         file: "broken_pipe.rs",
         test: "fmt_a_file_with_stderr_closed_exits_0_and_rewrites_it",
+    },
+    Cell {
+        subcommand: "diff",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "diff_with_stdout_closed_exits_4",
+    },
+    Cell {
+        subcommand: "diff",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "diff_with_stderr_closed_exits_4",
     },
     Cell {
         subcommand: "lint",

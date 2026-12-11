@@ -654,6 +654,103 @@ mod default_output {
         );
     }
 
+    fn variant_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".mdsroot"), "").expect("write .mdsroot");
+        std::fs::write(dir.path().join("main.mds"), "{{name}}\n").expect("write main.mds");
+        std::fs::write(
+            dir.path().join("mds.json"),
+            r#"{"variants":{"first":{"vars":{"name":"one"}},"second":{"vars":{"name":"two"}}}}"#,
+        )
+        .expect("write mds.json");
+        dir
+    }
+
+    fn assert_two_variant_panics(dir: &Path, args: &[&str]) {
+        let run = run_args(
+            dir,
+            args,
+            Some("compile:main"),
+            Backtrace::Unset,
+            Stderr::Piped,
+        );
+        for needle in payload_needles(dir) {
+            assert!(
+                !run.stdout.contains(&needle),
+                "stdout must not show the panic payload"
+            );
+            assert!(
+                !run.stderr.contains(&needle),
+                "stderr must not show the panic payload"
+            );
+        }
+        assert_eq!(run.code, Some(101), "a compile panic must exit 101");
+        assert_eq!(
+            count_occurrences(&run.stderr, ICE_TEXT),
+            2,
+            "each variant compile panic must print the internal compiler error once"
+        );
+        assert!(
+            run.stdout.is_empty(),
+            "a compile panic must not write to stdout"
+        );
+    }
+
+    #[test]
+    fn variant_build_panics_do_not_publish_outputs_or_a_manifest() {
+        let dir = variant_fixture();
+        let args = [
+            "build",
+            "main.mds",
+            "--all-variants",
+            "--out-dir",
+            "dist",
+            "--manifest",
+            "lock.json",
+        ];
+        assert_two_variant_panics(dir.path(), &args);
+        let first = dir.path().join("dist/first/main.md");
+        let second = dir.path().join("dist/second/main.md");
+        let lock = dir.path().join("lock.json");
+        assert!(!first.exists(), "the first output must not exist");
+        assert!(!second.exists(), "the second output must not exist");
+        assert!(!lock.exists(), "the manifest must not exist");
+
+        let control = run_args(dir.path(), &args, None, Backtrace::Unset, Stderr::Piped);
+        assert_eq!(control.code, Some(0), "the control build must succeed");
+        assert!(
+            read(&first) == "one\n",
+            "the control must write the first output"
+        );
+        assert!(
+            read(&second) == "two\n",
+            "the control must write the second output"
+        );
+        assert!(lock.is_file(), "the control must write the manifest");
+    }
+
+    #[test]
+    fn diff_compile_panics_do_not_print_a_patch() {
+        let dir = variant_fixture();
+        let args = [
+            "diff",
+            "main.mds",
+            "--variant",
+            "first",
+            "--variant",
+            "second",
+        ];
+        assert_two_variant_panics(dir.path(), &args);
+
+        let control = run_args(dir.path(), &args, None, Backtrace::Unset, Stderr::Piped);
+        assert_eq!(control.code, Some(4), "the control must find a difference");
+        assert!(
+            control.stdout
+                == "--- main.mds (first)\n+++ main.mds (second)\n@@ -1 +1 @@\n-one\n+two\n",
+            "the control must print the patch"
+        );
+    }
+
     /// `mds check <dir>` goes on past a file whose check panics (#389): the other two are
     /// checked, the one that panicked counts as failed, and the text is the panic's one
     /// report.
@@ -2714,10 +2811,12 @@ fn machinery_findings(sources: &[(String, String)], allowed: &[(&str, &str, &str
     found
 }
 
-/// Where each per-file catch sits in mds-cli's sources, as (file, the `fn` it is in): the
-/// compile of one file of a batch — a directory run, or a watch session (#389).
+/// Where each per-file catch sits in mds-cli's sources, as (file, the `fn` it is in).
+/// Each catches one compile in a directory run, variant run, or watch session (#389).
 const COMPILE_CATCHES: &[(&str, &str)] = &[
     ("build.rs", "run_build_directory"),
+    ("build/single.rs", "build_single"),
+    ("diff.rs", "compile_variant"),
     ("fmt.rs", "format_one_file"),
     ("lint.rs", "lint_dir_entry"),
     ("lint.rs", "lint_input"),

@@ -33,8 +33,7 @@ pub(crate) use config::{compile_inputs, load_config, run_reads, source_inputs, P
 #[cfg(test)]
 pub(crate) use config::{BuildConfig, MdsConfig};
 pub(crate) use entry::{auto_detect_mds_file, resolve_input};
-pub(crate) use net::NetFlags;
-use net::NetRun;
+pub(crate) use net::{NetFlags, NetRun};
 pub(crate) use out_paths::{
     reject_forbidden_output_flags, resolve_output_path_for_kind, OutputKind,
 };
@@ -43,9 +42,9 @@ pub(crate) use source_map::map_path_for;
 pub(crate) use stdio::{read_stdin, write_output};
 pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
-    build_runtime_vars, build_runtime_vars_logged, emit_duplicate_var_warnings,
-    emit_duplicate_vars_file_warnings, parse_key_value, vars_file_error, RuntimeVarArgs,
-    RuntimeVars,
+    build_runtime_vars, build_runtime_vars_for_variants, build_runtime_vars_logged,
+    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value,
+    vars_file_error, RuntimeVarArgs, RuntimeVars,
 };
 
 /// The current build does not match the lock manifest.
@@ -106,7 +105,7 @@ impl miette::Diagnostic for TokenBudget {
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     if err.downcast_ref::<LockMismatch>().is_some() {
-        return crate::output::LOCK_MISMATCH_EXIT;
+        return crate::output::DIFFERENCE_EXIT;
     }
     if err.downcast_ref::<TokenBudget>().is_some() {
         return crate::output::TOKEN_BUDGET_EXIT;
@@ -352,6 +351,8 @@ pub(crate) struct BuildArgs {
     pub(crate) manifest: Option<PathBuf>,
     pub(crate) locked: bool,
     pub(crate) tokens: bool,
+    pub(crate) variant_names: Vec<String>,
+    pub(crate) all_variants: bool,
     pub(crate) vars: Option<PathBuf>,
     pub(crate) set_vars: Vec<(String, String)>,
     pub(crate) set_string_vars: Vec<(String, String)>,
@@ -377,6 +378,8 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         manifest,
         locked,
         tokens,
+        variant_names,
+        all_variants,
         vars,
         set_vars,
         set_string_vars,
@@ -406,7 +409,18 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         crate::output::ewriteln!("Building {}", crate::output::safe_path(&input));
     }
 
+    let variants = if all_variants {
+        Some(VariantSelection::All)
+    } else if variant_names.is_empty() {
+        None
+    } else {
+        Some(VariantSelection::Named(variant_names))
+    };
+    if variants.is_some() && input == Path::new("-") {
+        return Err(MdsError::invalid_options("variant builds do not support stdin").into());
+    }
     let run = single::BuildRun {
+        variants,
         output,
         out_dir,
         manifest,
@@ -426,6 +440,116 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     }
 
     single::run_build_single(input, vars, &run)
+}
+
+enum VariantSelection {
+    Named(Vec<String>),
+    All,
+}
+
+type SelectedVariants<'a> = Vec<(&'a str, &'a config::VariantConfig)>;
+
+pub(crate) fn named_variant<'a>(
+    config: Option<&'a ProjectConfig>,
+    name: &str,
+) -> Result<(&'a str, &'a config::VariantConfig), MdsError> {
+    config
+        .and_then(|config| config.config.variants.get_key_value(name))
+        .map(|(name, variant)| (name.as_str(), variant))
+        .ok_or_else(|| {
+            MdsError::invalid_options(&format!(
+                "unknown variant '{}'",
+                crate::output::safe_inline(name)
+            ))
+        })
+}
+
+impl VariantSelection {
+    fn resolve<'a>(
+        &self,
+        run: &single::BuildRun,
+        config: Option<&'a ProjectConfig>,
+    ) -> Result<SelectedVariants<'a>> {
+        if matches!(self, Self::Named(_))
+            && (run.locked
+                || run.manifest.is_some()
+                || config.is_some_and(|c| c.config.build.manifest.is_some()))
+        {
+            return Err(MdsError::invalid_options(
+                "variant builds require --all-variants with a manifest or --locked",
+            )
+            .into());
+        }
+        let variants = config.map(|c| &c.config.variants);
+        let selected = match self {
+            Self::All => variants
+                .into_iter()
+                .flatten()
+                .map(|(name, variant)| (name.as_str(), variant))
+                .collect::<Vec<_>>(),
+            Self::Named(names) => {
+                if names.len() > config::MAX_VARIANTS {
+                    return Err(MdsError::invalid_options("select at most 32 variants").into());
+                }
+                let mut selected = Vec::with_capacity(names.len());
+                let mut seen = std::collections::HashSet::with_capacity(names.len());
+                for name in names {
+                    let (name, variant) = named_variant(config, name)?;
+                    if seen.insert(name) {
+                        selected.push((name, variant));
+                    }
+                }
+                selected
+            }
+        };
+        // A lock still compares the recorded set when the last variant is removed.
+        if selected.is_empty() && !run.locked {
+            return Err(MdsError::invalid_options("no variants are defined in mds.json").into());
+        }
+        if run.output.is_some() && selected.len() != 1 {
+            return Err(MdsError::invalid_options(if selected.is_empty() {
+                "-o/--output needs one selected variant; use --out-dir <folder> or build.output_dir"
+            } else {
+                "multiple variants do not support -o/--output"
+            })
+            .into());
+        }
+        Ok(selected)
+    }
+}
+
+enum BuildPass {
+    Finished(i32),
+    Stop(MdsError),
+}
+
+fn run_variants(
+    selected: SelectedVariants<'_>,
+    vars: vars::RuntimeVars,
+    run: &single::BuildRun,
+    config: Option<&ProjectConfig>,
+    mut build: impl FnMut(&str, vars::RuntimeVars, Option<&NetRun>) -> Result<BuildPass>,
+) -> Result<i32> {
+    use crate::output::{eprint_file_failure, higher_ranked_exit_code};
+
+    let net = NetRun::from_flags(&run.net, config, true, run.locked)?;
+    let verdict = selected
+        .into_iter()
+        .try_fold(0, |verdict, (name, variant)| {
+            let code = match build(name, vars.with_variant(&variant.vars)?, net.as_ref()) {
+                Ok(BuildPass::Finished(code)) => code,
+                Ok(BuildPass::Stop(error)) => return Err(error.into()),
+                Err(error) => {
+                    let code = exit_code(&error);
+                    // Retain the exit rank even if a later pass stops the run.
+                    eprint_file_failure(error);
+                    code
+                }
+            };
+            Ok(higher_ranked_exit_code(verdict, code))
+        });
+    NetRun::print_cache_notes(net.as_ref(), run.quiet);
+    verdict
 }
 
 /// Compile every non-partial `.mds` file under `dir`, streaming one at a time
@@ -460,13 +584,12 @@ fn run_build_directory(
     dir: &Path,
     setup: &directory::DirectoryWalk,
     runtime_vars: Option<HashMap<String, mds::Value>>,
-    mut writer: directory::DirectoryWriter,
+    mut writer: directory::DirectoryWriter<'_>,
     embed_sources: bool,
     net: Option<&NetRun>,
-) -> Result<i32> {
-    use crate::output::{
-        higher_ranked_exit_code, is_partial, output_base_no_ext, LOCK_MISMATCH_EXIT,
-    };
+    name: &str,
+) -> Result<BuildPass> {
+    use crate::output::{higher_ranked_exit_code, is_partial, output_base_no_ext};
     use directory::{write_file, WriteOutcome};
 
     let quiet = writer.quiet;
@@ -480,7 +603,7 @@ fn run_build_directory(
         if is_partial(file) {
             continue;
         }
-        let base_no_ext = output_base_no_ext(file, dir, &setup.output_base);
+        let base_no_ext = output_base_no_ext(file, dir, writer.output_base);
         let opts = mds::CompileOptions::default()
             .with_source_map(writer.source_map)
             .with_include_sources_content(embed_sources)
@@ -524,7 +647,7 @@ fn run_build_directory(
                     manifest.finish_compile(capture, bound)
                 })
                 .transpose()?;
-            let (checked, target) = writer.prepare_file(compiled?, file, dir, &setup.output_base);
+            let (checked, target) = writer.prepare_file(compiled?, file, dir, writer.output_base);
             Ok((checked, target, record))
         });
         NetRun::finish_cache_compile(net, compiled.as_ref(), |(checked, _, _)| &checked.budget);
@@ -564,11 +687,11 @@ fn run_build_directory(
                     let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
                     lock.note_failed_entry(
                         &setup.canonical_dir.join(relative),
-                        &record.target.base,
+                        &record.target().base,
                     );
                 }
             }
-            WriteOutcome::Stop(error) => return Err(error.into()),
+            WriteOutcome::Stop(error) => return Ok(BuildPass::Stop(error)),
         }
     }
 
@@ -582,19 +705,12 @@ fn run_build_directory(
     }
 
     if let Some(record) = writer.manifest {
-        if let Some(lock) = writer.lock {
-            let (target, _) = record.into_parts();
-            if let Some(mismatch) = lock.finish(&target.manifest)? {
-                if higher_ranked_exit_code(verdict, LOCK_MISMATCH_EXIT) == LOCK_MISMATCH_EXIT {
-                    return Err(mismatch.into());
-                }
-            }
-        } else if fail_count == 0 && !stale_error {
-            let (target, inputs) = record.into_parts();
-            target.write(&inputs, quiet)?;
-        }
+        record.finish(name);
     }
-    Ok(verdict)
+    if stale_error {
+        verdict = higher_ranked_exit_code(verdict, 2);
+    }
+    Ok(BuildPass::Finished(verdict))
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
