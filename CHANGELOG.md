@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It requires Git 2.45 or later and leaves the working tree and index as they are.
   See `revision_diff_reads_tree_sources_without_writes` in [`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs).
 
+### Changed
+
+- `compile_virtual_fs` now accepts `impl FileSystem + 'static`. Existing calls with `VirtualFs` still compile.
+
 ## [0.10.0] — 2026-12-11
 
 ### Added
