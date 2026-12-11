@@ -1486,6 +1486,57 @@ fn config_manifest_keeps_unrelated_json() {
 }
 
 #[test]
+fn config_manifest_keeps_reports_with_invalid_variant_maps() {
+    let config = TWO_VARIANTS.replacen('{', r#"{"build":{"manifest":{"path":"ship.json"}},"#, 1);
+    let dir = project(&[("main.mds", SOURCE), ("mds.json", &config)]);
+    let args = ["main.mds", "--all-variants", "--out-dir", "dist"];
+    success(&build(dir.path(), &args));
+    let prior = manifest(dir.path());
+    let first = &prior["variants"]["first"];
+    let path = dir.path().join(REPORT);
+
+    let mut singleton = prior.clone();
+    singleton["variants"] = serde_json::json!({"first": first});
+    let mut plain_with_named_variant = singleton.clone();
+    plain_with_named_variant["run"]["variants"] = Value::Bool(false);
+    let mut invalid_name = singleton.clone();
+    invalid_name["variants"] = serde_json::json!({"invalid.name": first});
+    let prior_with_count = |count| {
+        let mut report = prior.clone();
+        report["variants"] = Value::Object(
+            (0..count)
+                .map(|n| (format!("variant-{n}"), first.clone()))
+                .collect(),
+        );
+        report
+    };
+
+    for (invalid, valid) in [
+        (plain_with_named_variant, singleton.clone()),
+        (invalid_name, singleton),
+        (prior_with_count(33), prior_with_count(32)),
+    ] {
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let out = build(dir.path(), &args);
+        refused(
+            &out,
+            "the configured manifest target is not a prior MDS manifest",
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        success(&build(dir.path(), &args));
+        assert_ne!(
+            valid, prior,
+            "the control must start with a different report"
+        );
+        assert_eq!(manifest(dir.path()), prior);
+    }
+}
+
+#[test]
 fn config_manifest_accepts_only_json_names() {
     let dir = project(&[
         ("main.mds", SOURCE),
