@@ -1721,8 +1721,7 @@ fn fixture_with_unreadable_source() -> Option<tempfile::TempDir> {
     Some(dir)
 }
 
-/// Assert a directory run that could not read one of its sources: exit 2, the failure
-/// reported as `mds::io`, and `summary` on stderr — the other file was processed.
+/// Assert exit 2, `mds::io`, the unreadable file name and the summary on stderr.
 #[cfg(unix)]
 fn assert_unreadable_source_exits_2(run: &Run, what: &str, summary: &str) {
     assert_exit_and_code(run, what, 2, "mds::io");
@@ -1733,8 +1732,7 @@ fn assert_unreadable_source_exits_2(run: &Run, what: &str, summary: &str) {
     );
     assert!(
         run.stderr.contains(summary),
-        "`mds {what}` must process the other file and count the failed one: {summary:?}; \
-         stderr: {:?}",
+        "`mds {what}` must report {summary:?}; stderr: {:?}",
         run.stderr
     );
 }
@@ -1746,13 +1744,11 @@ fn a_directory_build_with_an_unreadable_source_exits_2() {
         return;
     };
     let run = run_in(dir.path(), &["build", "u"]);
-    assert_unreadable_source_exits_2(&run, "build u", "1 built, 1 failed");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("u/a.md"))
-            .ok()
-            .as_deref(),
-        Some("A\n"),
-        "the source that can be read must still be built"
+    // Rule 2: One unreadable source stops all writes before any compile.
+    assert_unreadable_source_exits_2(&run, "build u", "0 built, 1 failed");
+    assert!(
+        !dir.path().join("u/a.md").try_exists().expect("stat u/a.md"),
+        "the build must not write the output of the readable source"
     );
 }
 
@@ -1789,7 +1785,8 @@ fn a_directory_fmt_with_an_unreadable_source_exits_2() {
 #[test]
 fn a_directory_build_or_check_with_a_missing_import_exits_2() {
     for (args, summary) in [
-        (&["build", "i"][..], "1 built, 1 failed"),
+        // Rule 2: A missing import stops the build before any write.
+        (&["build", "i"][..], "0 built, 1 failed"),
         (&["check", "i"][..], "1 passed, 1 failed"),
     ] {
         let what = args.join(" ");
@@ -1803,8 +1800,7 @@ fn a_directory_build_or_check_with_a_missing_import_exits_2() {
         assert_exit_and_code(&run, &what, 2, "mds::file_not_found");
         assert!(
             run.stderr.contains(summary),
-            "`mds {what}` must process the other file and count the failed one: \
-             {summary:?}; stderr: {:?}",
+            "`mds {what}` must report {summary:?}; stderr: {:?}",
             run.stderr
         );
     }
@@ -1817,7 +1813,8 @@ fn a_directory_build_or_check_with_a_missing_import_exits_2() {
 fn a_directory_run_whose_failures_are_a_template_error_and_a_resource_limit_exits_3() {
     let over_cap = "x".repeat(STDIN_CAP + 1);
     for (args, summary) in [
-        (&["build", "t"][..], "1 built, 2 failed"),
+        // Rule 2: The preflight parse and file size failures stop all writes.
+        (&["build", "t"][..], "0 built, 2 failed"),
         (&["check", "t"][..], "1 passed, 2 failed"),
         (&["fmt", "t"][..], "0 formatted, 1 unchanged, 2 failed"),
     ] {
