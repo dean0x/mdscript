@@ -278,7 +278,7 @@ enum Probe {
 #[derive(Default)]
 pub(super) struct PageRegistry {
     inputs: IndexMap<String, Input>,
-    probes: HashMap<String, Probe>,
+    probes: IndexMap<String, Probe>,
     bytes: usize,
     charge: usize,
 }
@@ -514,10 +514,6 @@ impl PageRegistry {
         next_page_bytes(self.inputs.len(), self.bytes, key, len)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Used by the page read-set stage")
-    )]
     pub(super) fn read_inputs(&self) -> impl Iterator<Item = (&str, usize)> {
         self.inputs.iter().map(|(key, input)| {
             let bytes = match input {
@@ -528,10 +524,6 @@ impl PageRegistry {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Used by the page read-set stage")
-    )]
     pub(super) fn absent_paths(&self) -> impl Iterator<Item = &str> {
         self.probes.values().filter_map(|probe| match probe {
             Probe::Absent(path) => Some(path.as_str()),
@@ -539,10 +531,6 @@ impl PageRegistry {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Used by the page records stage")
-    )]
     pub(super) fn records(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
         self.inputs.iter().filter_map(|(key, input)| {
             let Input::Page(file) = input else {

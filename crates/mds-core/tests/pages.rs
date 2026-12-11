@@ -63,6 +63,100 @@ fn page_alias_renders_literal_body_with_data_preflight() {
 }
 
 #[test]
+fn dependencies_list_modules_then_data_then_page_reads_once() {
+    let inputs = files([
+        (
+            "main.mds",
+            "---\ndata: {item: ./item.json}\n---\n@import \"./z.mds\" as z\n@import \"./a.mds\" as a\n{{item}}",
+        ),
+        ("z.mds", "@import \"./k/rules/second.md\" as note\n{{note.id}}"),
+        (
+            "a.mds",
+            "@import \"./k/rules/second.md\" as note\n@import \"./a/first.md\" as first\n{{note.id}} {{first.id}}",
+        ),
+        ("item.json", "7"),
+        ("k/rules/second.md", PAGE),
+        ("k/rules/index.md", "No bundle marker.\n"),
+        ("k/index.md", "---\n"),
+        ("a/first.md", "---\ntype: Guide\nstatus: review\n---\n"),
+    ]);
+    let result = compile_virtual(inputs, "main.mds", None).unwrap();
+    assert_eq!(
+        result.dependencies,
+        [
+            "z.mds",
+            "a.mds",
+            "item.json",
+            "k/rules/second.md",
+            "k/rules/index.md",
+            "k/index.md",
+            "a/first.md",
+        ]
+    );
+    assert_eq!(
+        result.to_canonical_json()["pages"],
+        serde_json::json!([
+            {"path": "k/rules/second.md", "id": "rules/second", "type": "Rule", "status": "stable"},
+            {"path": "a/first.md", "id": "a/first", "type": "Guide", "status": "review"},
+        ])
+    );
+}
+
+#[test]
+fn an_index_that_is_also_a_module_is_listed_only_with_modules() {
+    let inputs = files([
+        (
+            "main.mds",
+            "@import \"./index.md\" as index\n@import \"./note.md\" as note\n{{note.id}}",
+        ),
+        ("index.md", MODULE),
+        ("note.md", PAGE),
+    ]);
+    let result = compile_virtual(inputs, "main.mds", None).unwrap();
+    assert_eq!(result.dependencies, ["index.md", "note.md"]);
+}
+
+#[test]
+fn native_pages_keep_read_log_keys_and_watch_only_absent_probes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("k/rules")).unwrap();
+    let source = "@import \"./k/rules/note.md\" as note\n{{note.id}}";
+    for (key, text) in [
+        (".mdsroot", ""),
+        ("k/index.md", "---\n"),
+        ("k/rules/note.md", PAGE),
+    ] {
+        fs::write(dir.path().join(key), text).unwrap();
+    }
+    let log = std::sync::Arc::new(mds::ReadLog::with_digest(|_| [0; 32]));
+    let result = mds::compile_str_native_fs(
+        mds::NativeFs::new().with_read_log(log.clone()),
+        source,
+        Some(dir.path()),
+        None,
+        mds::CompileOptions::default(),
+    )
+    .unwrap();
+    let [page] = result.pages.as_slice() else {
+        panic!("expected one record for the page, not the index");
+    };
+    let rules = dir.path().canonicalize().unwrap().join("k").join("rules");
+    let key = rules.join("note.md");
+    let probe = rules.join("index.md");
+    assert_eq!(page.path, result.dependencies[0]);
+    assert_eq!(page.path, mds::display_native_path(&key).to_str().unwrap());
+    assert_eq!(page.id, "rules/note");
+    assert_eq!(page.read_key(), key.to_str().unwrap());
+    assert!(log
+        .digests()
+        .contains(&(page.read_key().to_owned(), Some([0; 32]))));
+    assert_eq!(
+        result.watch_paths,
+        [mds::display_native_path(&probe).to_str().unwrap()]
+    );
+}
+
+#[test]
 fn page_alias_keeps_the_okf_appendix_body_with_data_preflight() {
     // Body from Appendix A of OKF v0.2 by Google, Apache-2.0.
     // https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/8a8ff87bfd3847c34c9ddd4fbfd9296be2aee4a3/SPEC.md#appendix-a-worked-example-an-income-statement

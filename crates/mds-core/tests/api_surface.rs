@@ -1317,6 +1317,70 @@ fn compile_result_to_json() {
 }
 
 #[test]
+fn canonical_json_includes_pages_only_when_read() {
+    let no_page = mds::compile_str("@message user:\nHello!\n@end\n")
+        .unwrap()
+        .to_canonical_json();
+    assert!(no_page.get("pages").is_none());
+
+    let modules = HashMap::from([
+        (
+            "main.mds".into(),
+            "@import \"./note.md\" as note\n@message user:\n{{note.body}}\n@end\n".into(),
+        ),
+        (
+            "note.md".into(),
+            "---\ntype: \"Rule\\nname\"\nstatus: \"draft\\nname\"\n---\nHello!\n".into(),
+        ),
+    ]);
+    let with_page = mds::compile_virtual(modules, "main.mds", None)
+        .unwrap()
+        .to_canonical_json();
+    assert_eq!(with_page["kind"], "messages");
+    assert_eq!(
+        with_page["pages"],
+        serde_json::json!([
+            {"path": "note.md", "id": "note", "type": r"Rule\u000Aname", "status": r"draft\u000Aname"},
+        ])
+    );
+}
+
+#[test]
+fn canonical_page_paths_stay_verbatim_but_labels_are_wire_escaped() {
+    // Construct the wire fixture directly: built-in backends refuse this path at input.
+    let mut result = mds::compile_str("Hello!").unwrap();
+    let path = "a\nb.md";
+    let read_key = "internal/a\nb.md";
+    let record = mds::PageRecord::new(
+        path.into(),
+        "a\nb".into(),
+        "Ru\nle".into(),
+        "re\nview".into(),
+        read_key.into(),
+    );
+    assert_eq!(record.read_key(), read_key);
+    result.dependencies.push(path.into());
+    result.pages.push(record);
+    result.watch_paths.push("index.md".into());
+    let serialized = serde_json::to_value(&result).unwrap();
+    assert!(serialized.get("watch_paths").is_none());
+    assert_eq!(
+        serialized["pages"],
+        serde_json::json!([{"path": path, "id": "a\nb", "type": "Ru\nle", "status": "re\nview"}])
+    );
+    let wire = result.to_canonical_json();
+    assert_eq!(wire["pages"][0]["path"], wire["dependencies"][0]);
+    assert_eq!(
+        wire["pages"],
+        serde_json::json!([
+            {"path": path, "id": r"a\u000Ab", "type": r"Ru\u000Ale", "status": r"re\u000Aview"},
+        ])
+    );
+    assert!(wire.get("watch_paths").is_none());
+    assert!(wire.get("watchPaths").is_none());
+}
+
+#[test]
 fn compile_with_deps_exists() {
     // compile_with_deps is callable (will error on nonexistent file, which is fine).
     let _ = mds::compile_with_deps(Path::new("nonexistent.mds"), None);

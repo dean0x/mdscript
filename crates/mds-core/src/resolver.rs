@@ -382,27 +382,42 @@ impl ModuleCache {
         self.fs.normalize_in_dir(ctx.base_dir, path)
     }
 
-    /// Returns normalized keys of all modules resolved during compilation,
-    /// in first-resolution order (depth-first traversal), then the keys of the
-    /// local data files the compile read, in first-read order.
+    /// Return resolved module keys in depth-first resolution order. Next list local
+    /// data files in first-read order, then pages and index files in first-read order.
     ///
-    /// This includes the entry module itself. Use this after a successful
-    /// `resolve_path` / `resolve_key` / `resolve_source` call to obtain the
-    /// dependency graph. Callers that want to exclude the entry point should
-    /// filter it out themselves (see `compile_virtual_with_deps`).
+    /// This includes the entry module if it is in the cache. Use this after a
+    /// successful `resolve_path` / `resolve_key` / `resolve_source` call.
     ///
-    /// A key occurs once: a data file that a module import also names is listed
-    /// with the modules. Only a compile entry point reads data files, so a cache
-    /// from [`ModuleCache::new`], [`ModuleCache::native`], [`ModuleCache::virtual_fs`]
-    /// or [`ModuleCache::with_fs`] lists modules only. A data entry that a runtime
-    /// variable replaces reads no file, and no URL is ever listed.
+    /// A key occurs once, in the first group that contains it. Only a compile entry
+    /// point reads local data files. A runtime variable that replaces a data entry
+    /// adds no dependency, and no URL or absent probe is listed.
     pub fn dependencies(&self) -> Vec<String> {
+        self.dependency_keys().map(str::to_owned).collect()
+    }
+
+    pub(crate) fn dependency_keys(&self) -> impl Iterator<Item = &str> {
         let data = self
             .data
             .files
             .keys()
             .filter(|key| !self.modules.contains_key(*key));
-        self.modules.keys().chain(data).cloned().collect()
+        let page_inputs =
+            self.pages.read_inputs().map(|(key, _)| key).filter(|key| {
+                !self.modules.contains_key(*key) && !self.data.files.contains_key(*key)
+            });
+        self.modules
+            .keys()
+            .chain(data)
+            .map(String::as_str)
+            .chain(page_inputs)
+    }
+
+    pub(crate) fn page_records(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+        self.pages.records()
+    }
+
+    pub(crate) fn absent_page_probes(&self) -> impl Iterator<Item = &str> {
+        self.pages.absent_paths()
     }
 
     fn commit_retained(&mut self, kept: usize) {

@@ -151,12 +151,54 @@ pub enum CompiledOutput {
     Messages(Vec<Message>),
 }
 
+/// One OKF page that the compile read. This record holds no page body or metadata mapping.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PageRecord {
+    /// Functional path reference in the same form as [`CompileResult::dependencies`].
+    pub path: String,
+    /// Bundle-relative ID of the first use, with no `.md` suffix.
+    pub id: String,
+    /// The value of `type` in the page header.
+    #[serde(rename = "type")]
+    pub page_type: String,
+    /// The normalized status. The default is `stable`.
+    pub status: String,
+    #[serde(skip)]
+    read_key: String,
+}
+
+impl PageRecord {
+    /// Create a record from its four public values and its canonical read key.
+    #[must_use]
+    pub fn new(
+        path: String,
+        id: String,
+        page_type: String,
+        status: String,
+        read_key: String,
+    ) -> Self {
+        Self {
+            path,
+            id,
+            page_type,
+            status,
+            read_key,
+        }
+    }
+
+    /// The resolved file key, in the same form as [`ReadLog::digests`] for native reads.
+    #[must_use]
+    pub fn read_key(&self) -> &str {
+        &self.read_key
+    }
+}
+
 /// The result of compiling an MDS template with full dependency tracking.
 ///
 /// Returned by every `compile*` entry point. The `output` is intrinsic to the
-/// template (Markdown or Messages). The `dependencies` list holds the modules
-/// that the entry imports (transitively), in depth-first resolution order, then
-/// the local data files that the compile read. It excludes the entry module.
+/// template (Markdown or Messages). See [`CompileResult::dependencies`] for
+/// the files that the compile uses.
 ///
 /// This type is `#[non_exhaustive]`: new fields may be added in minor releases.
 /// Obtain values from the compile API; do not construct via struct literal in
@@ -168,13 +210,13 @@ pub struct CompileResult {
     pub output: CompiledOutput,
     /// Warnings emitted during compilation (e.g. empty `@include`).
     pub warnings: Vec<String>,
-    /// The modules imported during compilation, in first-resolution (depth-first)
-    /// order, then the local data files that the compile read, in first-read order.
-    /// Excludes the entry module. Each file occurs once, also when several modules
-    /// name it. A data entry that a runtime variable replaces reads no file, so it
-    /// adds nothing, and no URL is ever listed.
+    /// Imported modules in depth-first resolution order, then local data files in
+    /// first-read order, then pages and index files in first-read order. The entry
+    /// module is not listed. Each file occurs once, even with multiple imports.
+    /// A runtime variable that replaces a data entry adds no dependency. No URL
+    /// or absent probe is listed.
     ///
-    /// A virtual compile reports module and data file keys. A native compile reports the
+    /// A virtual compile reports file keys. A native compile reports the
     /// absolute path of each file, spelled as it is on disk; on Windows the
     /// verbatim `\\?\` prefix that canonicalization adds is dropped (`C:\…`,
     /// `\\server\share\…`) wherever the conventional form names the same file,
@@ -199,9 +241,50 @@ pub struct CompileResult {
     /// step compile and for an entry that a runtime variable replays.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remote_inputs: Vec<RemoteInput>,
+    /// One record for each page read, in first-read order. Index files are not pages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageRecord>,
+    /// Absent bundle-root `index.md` probes, in the same path form as `dependencies`.
+    /// Watchers can use these paths to detect a new bundle root. Not serialized.
+    #[serde(skip)]
+    pub watch_paths: Vec<String>,
 }
 
 impl CompileResult {
+    fn from_cache(
+        cache: &ModuleCache,
+        output: CompiledOutput,
+        warnings: Vec<String>,
+        source_map: Option<SourceMap>,
+        entry: Option<&str>,
+        path_form: fn(&str) -> String,
+    ) -> Self {
+        Self {
+            output,
+            warnings,
+            dependencies: cache
+                .dependency_keys()
+                .filter(|key| Some(*key) != entry)
+                .map(path_form)
+                .collect(),
+            source_map,
+            remote_inputs: Vec::new(),
+            pages: cache
+                .page_records()
+                .map(|(key, id, page_type, status)| {
+                    PageRecord::new(
+                        path_form(key),
+                        id.to_owned(),
+                        page_type.to_owned(),
+                        status.to_owned(),
+                        key.to_owned(),
+                    )
+                })
+                .collect(),
+            watch_paths: cache.absent_page_probes().map(path_form).collect(),
+        }
+    }
+
     /// Extract the Markdown string, consuming `self`.
     /// Returns `Err(MdsError::ExpectedMarkdown)` when the output is `Messages`.
     pub fn into_markdown(self) -> Result<String, MdsError> {
@@ -245,6 +328,8 @@ impl CompileResult {
     /// [`crate::SourceMap`]; consumers that display those paths must escape them.
     /// `remoteInputs` (present only when not empty) is display text: each field of each
     /// `{module, entry, template, origin}` item is WIRE-escaped.
+    /// `pages` is present only when not empty. Its `path` stays verbatim like a
+    /// dependency, and `id`, `type` and `status` are WIRE-escaped.
     pub fn to_canonical_json(self) -> serde_json::Value {
         // Sanitize warnings at the serialization boundary (issue #176 / CWE-150):
         // warning strings may embed a hostile filename.  WIRE mode — this value is
@@ -318,6 +403,21 @@ impl CompileResult {
         }
         if let Some(inputs) = remote_inputs {
             obj["remoteInputs"] = inputs;
+        }
+        if !self.pages.is_empty() {
+            obj["pages"] = self
+                .pages
+                .into_iter()
+                .map(|page| {
+                    serde_json::json!({
+                        "path": page.path,
+                        "id": wire(&page.id),
+                        "type": wire(&page.page_type),
+                        "status": wire(&page.status),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into();
         }
         obj
     }
@@ -772,25 +872,14 @@ fn path_to_str(path: &Path) -> Result<&str, MdsError> {
         .ok_or_else(|| MdsError::io("path is not valid UTF-8"))
 }
 
-/// The user-visible form of a native compile's module keys (#409).
-///
-/// A native key is a canonical path, which on Windows is a verbatim `\\?\` path;
-/// each is rewritten to its conventional form where that is lossless. Keys stay
-/// verbatim inside the resolver, where containment compares canonical paths.
-/// Virtual keys never come through here: they are the caller's own module names.
-fn native_dependencies(keys: impl IntoIterator<Item = String>) -> Vec<String> {
-    keys.into_iter().map(|key| user_visible_key(&key)).collect()
-}
-
-/// The user-visible form of one native module key ([`native_dependencies`]): on Windows
-/// the conventional form of a verbatim path, where that is lossless.
+/// The user-visible form of one native path: on Windows the conventional form
+/// of a verbatim path, where that is lossless.
 #[cfg(windows)]
 pub(crate) fn user_visible_key(key: &str) -> String {
     verbatim::simplify_verbatim(key).unwrap_or_else(|| key.to_owned())
 }
 
-/// The user-visible form of one native module key: off Windows a canonical path is
-/// never verbatim, so the key is as it is.
+/// The user-visible form of one native path: off Windows the path does not change.
 #[cfg(not(windows))]
 pub(crate) fn user_visible_key(key: &str) -> String {
     key.to_owned()
@@ -811,10 +900,8 @@ pub(crate) fn user_visible_key(key: &str) -> String {
 ///
 /// This is the single, documented entry point for a caller — a CLI status line,
 /// an error message, a binding's own diagnostics — that wants to *display* a
-/// path to a user. It is deliberately separate from [`native_dependencies`]
-/// (used only at the `CompileResult.dependencies` boundary): internal
-/// comparisons (containment, module-cache keys, cycle detection) keep comparing
-/// the canonical/verbatim form as-is, never this simplified one.
+/// path to a user. Compile results use the same spelling for their functional
+/// paths. Internal comparisons keep the canonical form, not the simplified one.
 #[must_use]
 #[cfg(windows)]
 pub fn display_native_path(path: &Path) -> std::borrow::Cow<'_, Path> {
@@ -885,19 +972,14 @@ pub fn compile_collecting_warnings(
     let canonical_entry = NativeFs::check_symlink(path)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| path_str.to_owned());
-    let dependencies = native_dependencies(
-        cache
-            .dependencies()
-            .into_iter()
-            .filter(|k| k != &canonical_entry),
-    );
-    Ok(CompileResult {
+    Ok(CompileResult::from_cache(
+        &cache,
         output,
         warnings,
-        dependencies,
-        source_map: None,
-        remote_inputs: Vec::new(),
-    })
+        None,
+        Some(&canonical_entry),
+        user_visible_key,
+    ))
 }
 
 /// Compile MDS source from a string and return a [`CompileResult`].
@@ -926,14 +1008,14 @@ fn compile_source_in_dir(
     let output = cache.resolve_source_intrinsic(source, dir, &vars, &mut warnings)?;
     // resolve_source_intrinsic does not insert the inline source into the modules cache,
     // so cache.dependencies() contains only imported files — no entry-key filtering needed.
-    let dependencies = native_dependencies(cache.dependencies());
-    Ok(CompileResult {
+    Ok(CompileResult::from_cache(
+        &cache,
         output,
         warnings,
-        dependencies,
-        source_map: None,
-        remote_inputs: Vec::new(),
-    })
+        None,
+        None,
+        user_visible_key,
+    ))
 }
 
 /// The formatter and lint fix can compare only output that tooling can evaluate.
@@ -1545,18 +1627,14 @@ pub fn compile_virtual_collecting_warnings(
     let mut cache = ModuleCache::compiling(Box::new(VirtualFs::new(modules)));
     let mut warnings = vec![];
     let output = cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
-    let dependencies = cache
-        .dependencies()
-        .into_iter()
-        .filter(|k| k != entry)
-        .collect();
-    Ok(CompileResult {
+    Ok(CompileResult::from_cache(
+        &cache,
         output,
         warnings,
-        dependencies,
-        source_map: None,
-        remote_inputs: Vec::new(),
-    })
+        None,
+        Some(entry),
+        str::to_owned,
+    ))
 }
 
 /// Compile an MDS file and return a [`CompileResult`] with dependency tracking.
@@ -1739,19 +1817,14 @@ fn compile_native_in(
     let canonical_entry = NativeFs::check_symlink(path)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| path_str.to_owned());
-    let dependencies = native_dependencies(
-        cache
-            .dependencies()
-            .into_iter()
-            .filter(|k| k != &canonical_entry),
-    );
-    Ok(CompileResult {
+    Ok(CompileResult::from_cache(
+        cache,
         output,
         warnings,
-        dependencies,
         source_map,
-        remote_inputs: Vec::new(),
-    })
+        Some(&canonical_entry),
+        user_visible_key,
+    ))
 }
 
 /// Compile MDS source from a string with optional source-map generation.
@@ -1850,14 +1923,14 @@ fn compile_str_in(
     let mut warnings = vec![];
     let (output, source_map) =
         cache.resolve_source_intrinsic_opts(source, dir, &vars, &opts, &mut warnings)?;
-    let dependencies = native_dependencies(cache.dependencies());
-    Ok(CompileResult {
+    Ok(CompileResult::from_cache(
+        cache,
         output,
         warnings,
-        dependencies,
         source_map,
-        remote_inputs: Vec::new(),
-    })
+        None,
+        user_visible_key,
+    ))
 }
 
 /// Compile a virtual-filesystem module with optional source-map generation.
@@ -1985,18 +2058,14 @@ fn compile_virtual_in(
     let mut warnings = vec![];
     let (output, source_map) =
         cache.resolve_virtual_intrinsic_opts(entry, &vars, &opts, &mut warnings)?;
-    let dependencies = cache
-        .dependencies()
-        .into_iter()
-        .filter(|k| k != entry)
-        .collect();
-    Ok(CompileResult {
+    Ok(CompileResult::from_cache(
+        cache,
         output,
         warnings,
-        dependencies,
         source_map,
-        remote_inputs: Vec::new(),
-    })
+        Some(entry),
+        str::to_owned,
+    ))
 }
 
 /// Check (validate) a module from an in-memory virtual filesystem without rendering output.

@@ -2300,15 +2300,20 @@ A literal role passes. Tests in
 
 #### Dependencies and import records
 
-`CompileResult.dependencies` lists the imported modules first, in the order they first resolve.
-Then it lists the data files that the compile read, in first-read order. The entry binds its own
-entries before it resolves its imports. Each file occurs once. A replayed entry and a URL entry
-add nothing. A virtual compile lists keys, and a native compile lists absolute paths. For example:
+`CompileResult.dependencies` lists imported modules first, in depth-first resolution order.
+Then it lists local data files in first-read order, followed by pages and read `index.md` files in first-read order.
+Each file occurs once, in the first group that contains it. A replayed entry and a URL entry add nothing.
+A virtual compile lists keys. A native compile lists absolute paths. For example:
 `["a.mds", "b.mds", "shared.json", "own.yml", "parts/a.json"]`
 (`dependencies_list_modules_then_data_files_in_first_read_order` in `data_resolve.rs`,
 `native_dependencies_list_data_files_after_modules` in `crates/mds-core/tests/api_surface.rs`,
 `test_d8_dependencies_list_modules_then_data_files_in_first_read_order` in
 `crates/mds-python/tests/test_data.py`).
+
+`CompileResult.pages` lists each page once, in first-read order. A record holds `path`, `id`,
+`type` and `status`. The `path` is in the same form as `dependencies`. The `id` is from the first use.
+An `index.md` probe is not a page record. Canonical JSON omits `pages` if it is empty.
+Rust also gives `watch_paths` for absent `index.md` probes. These paths and the internal read keys stay out of the JSON.
 
 `scan_import_records` lists data files as records of the kind `ImportKind::Data`
 (`name()` is `"data"`). The data records come last, in both `ResolveAs` orders. Each record is the
@@ -3377,7 +3382,8 @@ Applied, that means:
 | `io::Error` / `MdsError` causes interpolated into a CLI status or warning line, and the conversion error a binding's `mds::invalid_options` message wraps (`invalid options.rules: …`, Python's `invalid vars: …`) | WIRE on every surface that renders one | Single-line, and they embed paths of their own — or, for a conversion error, text of the caller's own (a symbol description, a class name) |
 | A path, identifier or cause interpolated into a diagnostic **message body** | HUMAN on terminal surfaces, WIRE on the JSON wire | Follows the message row above — it is part of prose. This is the **residual** below: it is not covered by the WIRE rows. Exception: `mds.json` rule names and config values that appear inside a warning body are governed by the WIRE row above, not this residual — the more specific row takes precedence. |
 | Compiled template output (`mds build -o -`) | not escaped | It is the command's product, not a diagnostic; redirects must stay byte-faithful |
-| Source-map `file` / `sources` / `sourcesContent`, and `CompileResult.dependencies` | not escaped | Functional references, not display text; escaping would break resolution. This is the **carve-out** below |
+| Source-map `file` / `sources` / `sourcesContent`, `CompileResult.dependencies`, and `pages[].path` | not escaped | Functional references, not display text; escaping would break resolution. This is the **carve-out** below |
+| Compile result `pages[].id`, `pages[].type`, `pages[].status` | WIRE in canonical JSON | Page labels, not functional paths |
 
 Source excerpts embedded in a rendered diagnostic frame are neutralized
 byte-length-preservingly instead of escaped, so span offsets and caret columns stay
@@ -3426,16 +3432,15 @@ gap someone forgot.
 
 ##### Carve-out: functional path references (source maps, `dependencies`)
 
-Source-map documents and `CompileResult.dependencies` are **explicitly outside** the
-per-field rule. The paths they carry are emitted **verbatim** — no escaping, no
-neutralization — in every one of these positions:
+Source-map documents, `CompileResult.dependencies` and `pages[].path` are outside the
+per-field rule. These positions get their values verbatim, with no escape or replacement:
 
 - the sidecar written by `mds build --source-map` (`<output>.map`): its `file` key,
   every entry of `sources`, and every entry of `sourcesContent`;
 - the `sourceMap` object embedded in `CompileResult::to_canonical_json()`, and hence in
   the napi / WASM / Python compile results;
-- the `dependencies` array of `CompileResult::to_canonical_json()`, which lists the imported
-  modules and then the data files that the compile read (§4.12).
+- the `dependencies` array of `CompileResult::to_canonical_json()` (§4.12);
+- the `path` in each canonical JSON `pages` record.
 
 Emitted verbatim means not escaped. It does not mean byte-identical to the internal
 module key: on Windows a native `dependencies` entry is the conventional spelling of the
