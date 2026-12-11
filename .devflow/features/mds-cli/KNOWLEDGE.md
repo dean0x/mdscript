@@ -1,7 +1,7 @@
 ---
 feature: mds-cli
 name: MDS CLI (mds-cli)
-description: "Use when you change build, diff, check, watch, init or cache clear, mds.json, variants, exit codes, the build manifest, mds build --locked or a CLI gate table. Keywords: --variant, mds diff, --manifest, --locked."
+description: "Use when you change build, diff (variants or --rev), check, watch, init, mds.json, exit codes, the manifest, --locked, Git reads or a CLI gate table. Keywords: --variant, --rev, git.rs, --locked, GitRunner."
 category: component-patterns
 directories: ["crates/mds-cli/"]
 referencedFiles:
@@ -30,6 +30,9 @@ referencedFiles:
   - crates/mds-cli/tests/common/mod.rs
   - crates/mds-cli/tests/print_discipline.rs
   - crates/mds-cli/src/diff.rs
+  - crates/mds-cli/src/git.rs
+  - crates/mds-cli/tests/cli_diff_rev.rs
+  - crates/mds-cli/tests/git_fixture/mod.rs
   - crates/mds-cli/src/build/vars.rs
   - crates/mds-cli/src/build/config.rs
   - crates/mds-cli/src/build/out_paths.rs
@@ -79,12 +82,14 @@ updated: 2026-12-11
 - **KB-INV-20** `valid_variant_name` and `MAX_VARIANTS` in `build/config.rs` own the variant name rules and the variant count limit. The config loader, the manifest writer and the lock decoder all call them. A name is also a folder name, so never relax the rule without the path checks.
 - **KB-INV-21** Use `--all-variants` with a manifest path (`--manifest` or `build.manifest`) or `--locked`. A named selection in that case gives exit 2 before a compile. A variant build needs `--out-dir` or `build.output_dir`. Only a file input with one selected variant can use `-o <file>` or `-o -` instead. Invalid output options give exit 2 before a compile, a network request, or a write.
 - **KB-INV-22** A lock run decodes the recorded `run` (`mode`, `base`, `variants`) and compares it with the current run first. A mismatch is exit 2 (`mds::io`), never a lock difference. A plain manifest holds the one variant `default`; a variant named `default` never matches it.
-- **KB-INV-23** `mds diff` compares the compiled text as built and writes nothing: no output, sidecar, manifest or cache file. Exit 0 is equal, exit 4 is different. Only the terminal display escapes the text; a pipe gets the original lines.
+- **KB-INV-23** `mds diff` (variants or `--rev`) compares the compiled text as built and writes nothing: no output, sidecar, manifest or cache file. Exit 0 is equal, exit 4 is different. Only the terminal display escapes the text; a pipe gets the original lines.
 - **KB-INV-24** `mds diff --from-cache` opens an existing cache read-only and never creates a folder or a key. It sends no request and takes no `--allow-net` flag. A cache miss is exit 2.
+- **KB-INV-25** Every Git call of `mds diff --rev` goes through `GitRunner` (no shell) after `validate_revision` has passed both revisions, and under one phase deadline with output and count caps. A failed call kills and reaps the direct child, then waits a short reader grace and detaches the reader (see Revision diff).
+- **KB-AP-12** Never trust a green local sweep for CI: the CI Rust jobs float on stable, so a lint added after the local compiler (for example `byte_char_slices`) fails CI only. Update stable and run clippy with `-D warnings` before a push.
 
 ## Overview
 
-The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff`.
+The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff --variant`. Only `mds diff --rev` runs `git`, and only to read.
 
 The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary.
 
@@ -95,7 +100,7 @@ Two cross-cutting refusal systems now live at the front of every code path, both
 ## Core Responsibilities
 
 - Subcommand dispatch: `main.rs` parses args (clap) and calls `run_build` (build.rs), `run_check` (defined in `main.rs`, not build.rs), `run_watch` (watch.rs); `run_init` (main.rs) handles `mds init`
-- `diff.rs`: `run_diff` for `mds diff` (two variants, no writes); `main.rs` parses its flags and checks that there are exactly two `--variant` flags
+- `diff.rs`: `run_diff` for `mds diff` (two variants or two revisions, no writes); `main.rs` parses its flags and checks for exactly two `--variant` or two `--rev` flags. `git.rs`: the Git plumbing for `--rev`
 - `input.rs`: the one directory-argument resolver shared by `build`/`check`/`fmt`/`lint`/`watch` (#413)
 - `build.rs`: build dispatch, the directory compile loop, and shared helpers (`compile_to_content`, `ensure_existing_mds_file`). The `build/` children handle each input mode, config, variables, output paths and source maps.
 - `output.rs`: directory-mode shared machinery (`OutputBase`, `output_path_for`, `collect_mds_files`, `is_partial`, `probe_and_remove_stale`, `canonicalize_out_dir`), forbidden-path-character refusals, atomic writes, display/escape helpers
@@ -206,23 +211,34 @@ The flag fields are in `main.rs` (`Commands::Build`). `NetFlags` keeps them as t
 
 ### `mds diff` (`diff.rs`)
 
-`mds diff FILE --variant OLD --variant NEW` compiles one file twice and prints a unified diff. `main.rs` checks for exactly two `--variant` flags (`invalid_options`).
+`mds diff FILE --variant OLD --variant NEW` (or `--rev OLD --rev NEW`, see Revision diff) compiles one file twice and prints a unified diff. The two flag kinds conflict in clap. `main.rs` checks for exactly two of the chosen kind (`invalid_options`).
 
-- **Inputs.** `run_diff` refuses stdin and a directory (`diff requires a file entry`). It merges variables like a build (`build_runtime_vars_for_variants(args, false)`, then `with_variant` per side). Both names must exist in `mds.json`.
+- **Inputs.** `run_diff` refuses stdin and a directory (`diff requires a file entry`). It merges variables like a build (`build_runtime_vars_for_variants(args, false)`); the variant route then calls `with_variant` per side and needs both names in `mds.json`.
 - **No writes (KB-INV-23).** It calls `compile_to_content` with default options and no capture. The only stdout is the patch (`write_stdout`). The status line (`No differences:` or `Differences:`, entry through `safe_path`) goes to stderr, and `--quiet` hides it.
 - **Exit codes.** 0 equal, `DIFFERENCE_EXIT` (4) different. Both compiles always run. A compile failure prints no patch; if both fail, `higher_ranked_exit_code` picks the higher (`two_failed_compiles_return_the_higher_exit_code_in_either_order`). A closed pipe does not change the code.
 - **Text and display.** `render_unified_diff_labeled` diffs the original lines. Only `colorize_unified_diff` escapes, and only hunk lines on a terminal, so two lines that differ in bytes but look the same still show as a changed pair (`labeled_diff_shows_changes_with_the_same_terminal_display`). `render_unified_diff` (`fmt --diff`, `lint --diff`) escapes before it diffs and has no time bound: never use it here. Labels are `<entry> (<variant>)` from `variant_diff_label`, each field escaped.
 - **Time bound.** The labeled render sets a search deadline in `render_unified_diff_in_mode`. After it the result is an approximate edit sequence (`labeled_diff_has_a_time_bound_for_large_different_outputs`). The bound does not cover the compile or the output.
 - **`--from-cache` (KB-INV-24).** `--from-cache ORIGINS` becomes the allow list of a `NetFlags` with `cache` and `offline` on; `--cache-dir` needs it. `NetRun::from_flags(.., repeated = true, read_only = true)` opens `DiskCache` read-only: a missing folder or key is `None` and nothing is created. With no `--from-cache` there is no `NetRun` and URL data is refused. A request with no fresh entry is the `--offline` refusal (exit 2). A secret header is refused: there is no `--secret`. `finish_cache_compile` and `take_cache_reads` run after each compile, also after a failure. Tests: `cli_diff.rs` (`a_cache_hit_supplies_both_variants_without_a_new_connection`, `a_cache_miss_refuses_the_url_without_a_connection`, `offline_diff_refuses_a_secret_header_without_a_connection`).
 
+### Revision diff (`git.rs`, `diff.rs`; KB-INV-25)
+
+`mds diff FILE --rev OLD --rev NEW` compares the entry as each revision holds it. It needs no checkout and reads no working-tree source. Labels are `diff_label(entry, rev)`; exits, display and `--from-cache` work as for variants. `GitRunner::read_revisions` returns `RevisionTrees` (repo root and one path-to-text map per revision).
+
+- **Check, then spawn.** `compare_revisions` runs `validate_revision` on both texts (non-empty, no leading `-`, no control or forbidden character, length cap `MAX_REVISION_BYTES`; the error shows an escaped bounded preview) before any other work. A dash is refused here, not by clap (`allow_hyphen_values`). Pinned by `a_dash_revision_in_either_position_is_refused_before_git`, which empties `PATH` so a spawn would show a different error.
+- **Command shape.** `GitRunner::run_git` starts the program directly (no shell) with `--no-lazy-fetch` first and `-C <dir>`. It sets `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_REPLACE_OBJECTS`, `GIT_NO_LAZY_FETCH` and the `GIT_TRACE*` switches to 0. It removes `GIT_REDIRECT_*` and every `GIT_TRACE_*` name (any case), so Git opens no trace file and keeps its handles. Stderr is null, so Git text never reaches the terminal. The first call is a `git version` probe with `--no-lazy-fetch`: it refuses Git older than 2.45. Then come `rev-parse --verify --end-of-options <rev>^{commit}` per side, `rev-parse --show-toplevel`, and per side `ls-tree -r -z --full-tree` and `cat-file --batch`. A missing blob in a partial clone is an error, never a fetch (`revision_diff_does_not_fetch_a_missing_partial_clone_blob`). Tests need Git 2.45 or later; a CI step checks the version.
+- **Bounds.** One `GitRunner` has one deadline, `GIT_PHASE_BOUND`, for all calls. `collect_child` reads stdout in a worker thread and the caller waits with `recv_timeout`. On any failure it kills the direct child and waits for it, then `finish_reader` waits at most `READER_GRACE` for the worker and detaches it: a helper process can keep the pipe open after the child exits. Caps: `MAX_SHORT_OUTPUT_BYTES`, `MAX_TREE_BYTES` (tree listing), `MAX_BLOB_BYTES` (equals `mds::MAX_FILE_SIZE`), `MAX_TOTAL_BLOB_BYTES` and `MAX_BLOB_COUNT`. Every refusal is a fixed `MdsError::Io` text (exit 2). Pinned by `git_timeout_kills_and_reaps_child_with_or_without_stdout`, `git_timeout_bounds_reader_cleanup`, `git_batch_header_checks_object_and_byte_caps` and, in `cli_diff_rev.rs`, `a_blob_over_the_limit_fails_without_leaving_a_git_child` and `revision_diff_refuses_a_tree_over_its_file_or_listing_limit`.
+- **Tree filter.** `parse_tree` keeps regular files whose name ends in `.mds`, `.md`, `.json`, `.yaml` or `.yml`; it skips symlinks and submodules. Each name passes `check_relative_key`; a bad name is refused with escaped text (`a_bidi_tree_name_is_refused_with_escaped_text`). A blob that is not UTF-8 is left out. Blobs are raw bytes, so eol attributes change nothing (`revision_diff_uses_raw_blobs_with_different_eol_attributes`).
+- **Compile route.** `revision_location` takes the nearest existing parent directory, so the entry need not exist in the working tree. `revision_entry_key` makes the entry key from the typed path below the repo root; a directory link in the working tree cannot move it (`a_working_tree_directory_link_does_not_redirect_the_revision_entry`). `compile_revision` calls `compile_virtual_to_content`, then `mds::compile_virtual_fs` over `VirtualFs` with that revision's map: imports and data files come from that tree only. `compile_revision` is the one catch of this route. Pinned by `revision_diff_reads_tree_sources_without_writes`.
+- **Config per tree.** `revision_net` looks for `mds.json` from the entry's folder up to the tree root in that revision's map. `parse_config(bytes, shown)` in `build/config.rs` parses bytes and opens no path (`shown` is an escaped label, not a path; same size cap and errors as `load_config`). Only its `network` section goes to `NetRun::from_network_config`; other keys have no effect, but an invalid file is still refused. So each side has its own network policy and cache replay (`cache_replay_uses_each_tree_config_without_a_new_request`).
+
 ### Gate tables for a new subcommand (KB-AP-11)
 
 Four tests in `crates/mds-cli/tests/` scan the crate. A new subcommand fails each until it has its row, so add the rows in the same change:
 
-- **`broken_pipe.rs`.** `every_subcommand_has_a_row_for_each_closed_stream` reads the subcommands from `main.rs`. The `Cell` table needs a stdout row and a stderr row for each, with a test that uses `assert_closing_keeps_the_verdict` and an open-stream control (`open_contains`). The `diff` rows use a two-variant fixture and expect 4.
-- **`panic_hook.rs`.** `COMPILE_CATCHES` lists (file, `fn`) of each catch; `each_catch_wraps_one_compile_call_and_nothing_else` checks that a catch holds one compile call and that nothing it reaches writes. `diff.rs` has `compile_variant`. The walk follows calls by name (KB-AP-10).
-- **`path_labels.rs`.** `LABEL_TABLE` has one row per row of the spec §7.10 table, in order, with the tests that row cites; `the_spec_s_path_label_table_cites_exactly_these_tests` compares both. The `mds diff` row cites the two label tests.
-- **`print_discipline.rs`.** `SITE_FLOORS` has a floor of print sites for each printing file (`diff.rs` has one). A new printing file needs a floor, or a reason in `FLOORS_PENDING`.
+- **`broken_pipe.rs`.** `every_subcommand_has_a_row_for_each_closed_stream` reads the subcommands from `main.rs`. The `Cell` table needs a stdout row and a stderr row for each, with a test that uses `assert_closing_keeps_the_verdict` and an open-stream control (`open_contains`). The `diff` rows expect 4 and have a variant fixture and a revision fixture (`DIFF_REV_ARGS`, built with `git_fixture::Repo`).
+- **`panic_hook.rs`.** `COMPILE_CATCHES` lists (file, `fn`) of each catch; `each_catch_wraps_one_compile_call_and_nothing_else` checks that a catch holds one compile call and that nothing it reaches writes. `diff.rs` has `compile_variant` and `compile_revision`; `revision_diff_compile_panics_do_not_print_a_patch` is the matching run test. The walk follows calls by name (KB-AP-10).
+- **`path_labels.rs`.** `LABEL_TABLE` has one row per row of the spec §7.10 table, in order, with the tests that row cites; `the_spec_s_path_label_table_cites_exactly_these_tests` compares both. The `mds diff` rows cite the label tests; the revision rows cite `revision_diff_reads_tree_sources_without_writes` and the raw-blob test.
+- **`print_discipline.rs`.** `SITE_FLOORS` has a floor of print sites for each printing file (`diff.rs` has one; `git.rs` prints nothing and has a floor of 0). A new printing file needs a floor, or a reason in `FLOORS_PENDING`.
 
 ### Resource limits and bounded reads
 
@@ -257,7 +273,7 @@ File-mode build uses `mds::compile_with_deps`; stdin uses `mds::compile_str_with
 Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks the result):
 - 0: success. A `--locked` match, or a change only to `mds_version` (a warning), exits 0 if no error applies. `mds diff` exits 0 when the two outputs are equal.
 - 1: compile/logic error, and `mds::var_conflict` (`--set` and `--set-string` with one key) on every subcommand that takes the flags. A directory build ranks file failures via `higher_ranked_exit_code` (KB-INV-13). `eprint_file_failure` also records I/O, resource-limit and internal failures in the output state.
-- 2: a clap usage error (a flag with no `requires` partner, a network flag on a command that has none, `--locked` with `--allow-methods`); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal, and `--locked` with `--cache` and no `--offline`); I/O or filesystem error (`Io`, `FileNotFound`, `NotMdsFile`), including (#265) a forbidden path character in an output value (typed or resolved), a `build.output_dir` with `..`, a directory argument that is a symlink or the filesystem root (#413), the #425 entry-overwrite refusal, and every `--locked` manifest read refusal (missing file, wrong shape, invalid JSON, a run shape that differs from the current build) or unreadable output. Every variant refusal is exit 2 too: an invalid `variants` config, an unknown name, stdin, a named selection with a manifest or `--locked`, and `mds diff` with stdin, a directory, or a cache miss.
+- 2: a clap usage error (a flag with no `requires` partner, a network flag on a command that has none, `--locked` with `--allow-methods`); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal, and `--locked` with `--cache` and no `--offline`); I/O or filesystem error (`Io`, `FileNotFound`, `NotMdsFile`), including (#265) a forbidden path character in an output value (typed or resolved), a `build.output_dir` with `..`, a directory argument that is a symlink or the filesystem root (#413), the #425 entry-overwrite refusal, and every `--locked` manifest read refusal (missing file, wrong shape, invalid JSON, a run shape that differs from the current build) or unreadable output. Every variant refusal is exit 2 too: an invalid `variants` config, an unknown name, stdin, a named selection with a manifest or `--locked`, and `mds diff` with stdin, a directory, a cache miss, or any Git failure (bad revision, no Git, time limit, cap).
 - 3: `MdsError::ResourceLimit`, including every manifest count, key, template, size and value-depth limit (KB-INV-8). A manifest path conflict, a config the manifest cannot resolve and a target that is not a prior manifest are exit 2 (`mds::io`).
 - 4: `LockMismatch` (`mds::lock_mismatch`): the `--locked` build differs from the manifest (KB-INV-13). `mds diff` also uses 4 (`DIFFERENCE_EXIT`) when the two outputs differ.
 - 5: `TokenBudget` (`mds::token_budget`): the final main output estimate exceeds `build.token_budget`. A lock difference outranks the breach. See `locked_budget_breach_exits_five_unless_the_lock_differs`. `mds watch` does not give this code (KB-INV-18). An invalid `build.token_budget` fails config load with exit 2 for each command that loads `mds.json` (`build`, `watch`, `lint`, `fmt <dir>`); `cli_tokens.rs` has one `*_rejects_an_invalid_token_budget` test for each.
@@ -289,6 +305,7 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 - KB-INV-17: on Windows, `open_regular` in `write.rs` checks the symlink status, then calls `open_regular_no_follow` (reparse-point flag, symlink refused in the opened metadata). The capped read and `write_proven_output` share that helper. `read_opened_capped` takes any reader and confirms end of file at the cap with `mds::read_at_most(.., 1, 0)` (the bounded retry of the data read): a file that grows after the size check gives `TooLarge`. `a_capped_read_checks_the_end_of_the_file` and `a_capped_read_retries_an_interruption_at_the_cap` pin it.
 - KB-INV-19: `var_conflict` is typed (`MdsError::VarConflict`) and its check runs before the vars file is read, so a conflict reads no file. `lint` has its own carve-out for it in `do_lint`.
 - KB-INV-21: the subset rule tests a named selection only. `--variant` that names every variant is still refused. A config with `build.manifest` forces `--all-variants` on every variant build.
+- KB-AP-12: the Rust clippy and test jobs in `.github/workflows/ci.yml` use `toolchain: stable`, so they take each new compiler release; a local toolchain that lags passes the same code. The `byte_char_slices` lint (a byte-character array where a byte string fits) failed CI on the Git delimiter in `git.rs` and not locally, and the fix was a byte string. Some jobs pin a toolchain on purpose (the wasm job, the lowest supported version), so a green pinned job says nothing about stable. A cfg-gated test arm is compiled out of the other platform's job in the same way.
 - KB-INV-22: a lock of a variant build against a plain manifest (or the reverse) stops in `decode_manifest` with a refusal and no difference lines.
 - `probe_and_remove_stale` is fire-and-forget (soft-warn on failure): a stale sibling is no correctness bug.
 - `canonicalize_out_dir` must run BEFORE `resolve_output_base` so later `starts_with` checks hold.
@@ -316,11 +333,12 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 ## Key Files
 
 - `crates/mds-cli/src/main.rs` — clap parsing; `run_check`/`run_check_directory`/`run_init`; `verdict_of`; dispatch to `build::run_build`, `diff::run_diff` and `watch::run_watch`
-- `crates/mds-cli/src/diff.rs` — `DiffArgs`, `run_diff`, `compile_variant` (the one catch of `mds diff`)
+- `crates/mds-cli/src/diff.rs` — `DiffArgs`, `DiffSides`, `run_diff`, `compile_variant`, `compile_revision` (the two catches of `mds diff`), `revision_net`
+- `crates/mds-cli/src/git.rs` — `validate_revision`, `GitRunner`, `parse_tree`, `read_blobs`; `tests/cli_diff_rev.rs` and `tests/git_fixture/mod.rs` — revision diff tests and the temporary repo
 - `crates/mds-cli/src/input.rs` — `resolve_directory_argument` (#413)
 - `crates/mds-cli/src/build.rs` — `run_build`, `run_build_directory`, `compile_to_content`, `exit_code`, `LockMismatch`, `ensure_existing_mds_file` (fmt, lint and diff), `CompileOutput`, `VariantSelection`, `named_variant`, `run_variants`
 - `crates/mds-cli/src/build/admit.rs` — `EntryPaths`, `file_identity`, `resolve_dir_as_created`, `refuse_output_over_entry`, `admit_output` (#425)
-- `crates/mds-cli/src/build/config.rs` — `load_config`, config types, `VariantConfig`, `valid_variant_name`, `MAX_VARIANTS`
+- `crates/mds-cli/src/build/config.rs` — `load_config`, `parse_config(bytes, shown)`, config types, `VariantConfig`, `valid_variant_name`, `MAX_VARIANTS`
 - `crates/mds-cli/src/build/vars.rs`, `out_paths.rs` — `RuntimeVars::with_variant`, `VarSource`, `build_runtime_vars_for_variants`; `variant_output_base`
 - `crates/mds-cli/tests/cli_variants.rs`, `cli_diff.rs` — variant build, manifest and lock tests; `mds diff` tests (labels, exits, cache modes)
 - `crates/mds-cli/tests/broken_pipe.rs`, `path_labels.rs` — the closed-stream `Cell` table; `LABEL_TABLE` against spec §7.10
