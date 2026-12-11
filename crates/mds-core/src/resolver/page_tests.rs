@@ -1,6 +1,8 @@
 use super::{read_page, PageRegistry};
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::limits::{MAX_FILE_SIZE, MAX_PAGE_BYTES_PER_COMPILE, MAX_PAGE_FILES};
+use crate::resolver::read_set::PageReadSet;
+use crate::resolver::{runtime_layer, ModuleCache, ModuleCtx};
 use crate::{FileSystem, MdsError, ModuleRef, NativeFs, Value, VirtualFs};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -11,7 +13,7 @@ struct ProbeFs {
     files: VirtualFs,
     root: Option<&'static str>,
     fault: bool,
-    reads: Mutex<Vec<String>>,
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 impl ProbeFs {
@@ -20,7 +22,7 @@ impl ProbeFs {
             files: VirtualFs::new(files),
             root: None,
             fault: false,
-            reads: Mutex::default(),
+            reads: Arc::default(),
         }
     }
 }
@@ -42,12 +44,193 @@ impl FileSystem for ProbeFs {
         self.reads.lock().unwrap().push(key.to_owned());
         self.files.read(key)
     }
+    fn read_data(&self, key: &str) -> Result<String, MdsError> {
+        self.reads.lock().unwrap().push(key.to_owned());
+        self.files.read_data(key)
+    }
     fn is_markdown(&self, key: &str) -> bool {
         self.files.is_markdown(key)
     }
     fn source_root(&self) -> Option<String> {
         self.root.map(str::to_owned)
     }
+}
+
+fn root_ctx<'a>(source: &'a str, runtime: &'a Arc<crate::scope::VarLayer>) -> ModuleCtx<'a> {
+    ModuleCtx {
+        key: "main.mds",
+        file_str: "main.mds",
+        source,
+        base_dir: "",
+        runtime_vars: runtime,
+        origin: std::cell::OnceCell::new(),
+    }
+}
+
+#[test]
+fn graph_reads_each_page_and_index_once_and_records_no_data_file() {
+    let main = "---\ndata: {local: ./local.json}\n---\n@import \"./docs/sub/a.md\" as a\n@import \"./docs/sub/a.md\" as b\n{{a.id}} {{b.type}}\n";
+    let fs = ProbeFs::new(HashMap::from([
+        (
+            "docs/sub/a.md".into(),
+            format!("{PAGE}@import \"./absent.mds\"\n"),
+        ),
+        ("docs/index.md".into(), "---\n".into()),
+        ("local.json".into(), "true".into()),
+    ]));
+    let reads = Arc::clone(&fs.reads);
+    let mut cache = ModuleCache::compiling(Box::new(fs));
+    let mut set = PageReadSet::default();
+    let runtime = runtime_layer(&HashMap::new());
+    let root = root_ctx(main, &runtime);
+    let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+    ready.unwrap();
+    let preflight = cache.collect_data_preflight(&root, Some(&mut set)).unwrap();
+    assert!(preflight.has_pending());
+    assert!(preflight.snapshot.source("docs/sub/a.md").is_none());
+    assert!(set.modules.iter().map(String::as_str).eq(["main.mds"]));
+    assert!(set.pages.iter().map(String::as_str).eq(["docs/sub/a.md"]));
+    assert!(set.indexes.iter().map(String::as_str).eq(["docs/index.md"]));
+    assert!(set
+        .absent_probes
+        .iter()
+        .map(String::as_str)
+        .eq(["docs/sub/index.md"]));
+    assert!(set.failed_attempt.is_none());
+
+    let expected_reads = ["docs/sub/a.md", "docs/sub/index.md", "docs/index.md"];
+    assert_eq!(*reads.lock().unwrap(), expected_reads);
+    cache.source_snapshot = Some(preflight.snapshot);
+    let output = cache
+        .process_module_intrinsic(&root, false, &mut Vec::new())
+        .unwrap();
+    assert_eq!(
+        output,
+        crate::CompiledOutput::Markdown("sub/a Rule\n".into())
+    );
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [expected_reads.as_slice(), &["local.json"]].concat()
+    );
+    cache.close_module(mark);
+    cache.pop_resolving(root.key).unwrap();
+}
+
+#[test]
+fn late_lookup_refusal_keeps_attempts_but_drops_the_page_registry() {
+    let main = "---\ndata: {local: ./local.json}\n---\n@import \"./docs/a.md\" as a\n@import \"./absent.mds\"\n";
+    let fs = ProbeFs::new(HashMap::from([("docs/a.md".into(), PAGE.into())]));
+    let reads = Arc::clone(&fs.reads);
+    let mut cache = ModuleCache::compiling(Box::new(fs));
+    let mut set = PageReadSet::default();
+    let runtime = runtime_layer(&HashMap::new());
+    let root = root_ctx(main, &runtime);
+    let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+    ready.unwrap();
+    let before = cache.budget.mem.buffers;
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set)) else {
+        panic!("expected the late lookup to fail");
+    };
+    let serialized = err.serialize();
+    assert_eq!(serialized.code, "mds::module_not_found");
+    assert_eq!(serialized.span.unwrap().line, Some(5));
+    assert!(set.pages.iter().map(String::as_str).eq(["docs/a.md"]));
+    assert_eq!(set.failed_attempt.as_deref(), Some("absent.mds"));
+    assert_eq!(cache.pages.retained_bytes(), 0);
+    assert!(!cache.pages.contains_page("docs/a.md"));
+    assert_eq!(cache.budget.mem.buffers, before);
+    cache.close_module(mark);
+    cache.pop_resolving(root.key).unwrap();
+
+    let err = cache
+        .resolve_source_intrinsic(main, "", &HashMap::new(), &mut Vec::new())
+        .unwrap_err()
+        .serialize();
+    assert_eq!(err.code, serialized.code);
+    assert_eq!(err.message, serialized.message);
+    assert!(!reads.lock().unwrap().iter().any(|key| key == "local.json"));
+}
+
+#[test]
+fn broken_marked_header_stops_the_graph_before_any_child_lookup() {
+    let main = "@import \"./part.md\" as part\n";
+    let body = "@import \"./absent.mds\"\n";
+    for (metadata, code) in [
+        ("title: [broken\n", "mds::yaml"),
+        ("", "mds::module_not_found"),
+    ] {
+        let fs = ProbeFs::new(HashMap::from([(
+            "part.md".into(),
+            format!("---\ntype: mds\n{metadata}---\n{body}"),
+        )]));
+        let reads = Arc::clone(&fs.reads);
+        let err = ModuleCache::compiling(Box::new(fs))
+            .resolve_source_intrinsic(main, "", &HashMap::new(), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(err.serialize().code, code);
+        assert_eq!(
+            reads.lock().unwrap().iter().any(|key| key == "absent.mds"),
+            metadata.is_empty()
+        );
+    }
+}
+
+#[test]
+fn an_index_lookup_fault_is_not_recorded_as_absence() {
+    let main = "@import \"./docs/a.md\" as a\n";
+    let mut fs = ProbeFs::new(HashMap::from([("docs/a.md".into(), PAGE.into())]));
+    fs.fault = true;
+    let mut cache = ModuleCache::compiling(Box::new(fs));
+    let mut set = PageReadSet::default();
+    let runtime = runtime_layer(&HashMap::new());
+    let root = root_ctx(main, &runtime);
+    let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+    ready.unwrap();
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set)) else {
+        panic!("expected index lookup to fail");
+    };
+    assert_eq!(err.serialize().code, "mds::io");
+    assert!(set.pages.contains("docs/a.md"));
+    assert_eq!(set.failed_attempt.as_deref(), Some("docs/index.md"));
+    assert!(set.absent_probes.is_empty());
+    cache.close_module(mark);
+    cache.pop_resolving(root.key).unwrap();
+}
+
+#[test]
+fn replay_refuses_a_page_copy_that_would_exceed_live_headroom() {
+    let key = "a.md";
+    let main = "@import \"./a.md\" as a\n{{a.type}}\n";
+    let fs = ProbeFs::new(HashMap::from([(
+        key.into(),
+        format!("{PAGE}{}", "x".repeat(64 * 1024)),
+    )]));
+    let mut cache = ModuleCache::compiling(Box::new(fs));
+    let runtime = runtime_layer(&HashMap::new());
+    let root = root_ctx(main, &runtime);
+    let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+    ready.unwrap();
+    let before = cache.budget.mem.buffers;
+    cache.prepare_data(&root, &mut Vec::new()).unwrap();
+    let snapshot = cache.source_snapshot.as_ref().unwrap().charge;
+    let mem = &mut cache.budget.mem;
+    assert_eq!(
+        mem.buffers - before - snapshot,
+        cache.pages.retained_bytes()
+    );
+    let headroom = mem.headroom;
+    mem.headroom = mem.buffers + 48 * 1024;
+    let err = cache
+        .process_module_intrinsic(&root, false, &mut Vec::new())
+        .unwrap_err();
+    assert_eq!(err.serialize().code, "mds::resource_limit");
+    cache.budget.mem.headroom = headroom;
+    let output = cache
+        .process_module_intrinsic(&root, false, &mut Vec::new())
+        .unwrap();
+    assert_eq!(output, crate::CompiledOutput::Markdown("Rule\n".into()));
+    cache.close_module(mark);
+    cache.pop_resolving(root.key).unwrap();
 }
 
 fn field<'a>(page: &'a Value, key: &str) -> &'a Value {

@@ -65,6 +65,7 @@ impl ModuleCache {
             self.budget = EvalBudget::default();
             self.data.entries = 0;
             self.data.pending = false;
+            self.data.bound_external = false;
             self.kept = 0;
             self.commit_retained(0);
             #[cfg(test)]

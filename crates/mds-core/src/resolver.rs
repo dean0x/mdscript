@@ -37,6 +37,7 @@ mod module;
 mod module_scope;
 mod page;
 mod process;
+mod read_set;
 
 use page::{is_page_target, ImportForm};
 
@@ -345,8 +346,7 @@ impl ModuleCache {
         }
         let (source, read_bytes) = self.read_module(key)?;
         if is_page_target(module, &source, form).map_err(attach)? {
-            // Only a fresh read can reach this branch. A preflight must keep
-            // page bytes in the registry, not the module snapshot.
+            // A page can come from a fresh read only, not a module snapshot.
             let source = Arc::try_unwrap(source).map_err(|_| MdsError::internal())?;
             self.pages
                 .remember_page(&*self.fs, module, source, &mut self.budget.mem)
@@ -531,6 +531,7 @@ impl ModuleCache {
                 .bundle_root(&*self.fs, key, mem)
                 .and_then(|root| self.pages.replay(key, &root, mem))
                 .map_err(|err| attach_target_error(import_site.as_ref(), err))?;
+            self.data.bound_external = true;
             return Ok(ImportTarget::Page(value));
         };
         let is_md = self.fs.is_markdown(key);

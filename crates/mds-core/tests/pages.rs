@@ -28,39 +28,199 @@ fn files<const N: usize>(items: [(&str, &str); N]) -> HashMap<String, String> {
 }
 
 #[test]
-fn page_alias_renders_title_and_literal_body_on_virtual_and_native_inputs() {
-    let main = format!("{ALIAS}{{{{note.meta.title}}}}\n{{{{note.body}}}}");
-    let expected = "Approve\n@if x:\n@import \"./absent.mds\"\n{{x}}\n";
-    let virtual_output = ModuleCache::virtual_fs(files([("note.md", PAGE)]))
-        .resolve_source_intrinsic(&main, "", &HashMap::new(), &mut Vec::new())
-        .unwrap();
-    assert_eq!(
-        virtual_output,
-        mds::CompiledOutput::Markdown(expected.to_owned())
+fn page_alias_renders_literal_body_with_data_preflight() {
+    let main = format!(
+        "---\ndata: {{local: ./local.yaml}}\n---\n{ALIAS}{{{{local}}}} {{{{note.meta.title}}}}\n{{{{note.body}}}}"
     );
+    let expected = "Local Approve\n@if x:\n@import \"./absent.mds\"\n{{x}}\n";
+    let inputs = [
+        ("main.mds", main.as_str()),
+        ("note.md", PAGE),
+        ("local.yaml", "Local"),
+    ];
+    let virtual_output = compile_virtual(files(inputs), "main.mds", None)
+        .unwrap()
+        .into_markdown()
+        .unwrap();
+    assert_eq!(virtual_output, expected);
 
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".mdsroot"), "").unwrap();
-    fs::write(dir.path().join("note.md"), PAGE).unwrap();
+    for (key, text) in inputs {
+        fs::write(dir.path().join(key), text).unwrap();
+    }
     let entry = dir.path().join("main.mds");
-    fs::write(&entry, &main).unwrap();
-    let native_output = ModuleCache::native()
-        .resolve_path_intrinsic(entry.to_str().unwrap(), &HashMap::new(), &mut Vec::new())
-        .unwrap();
-    assert_eq!(
-        native_output,
-        mds::CompiledOutput::Markdown(expected.to_owned())
-    );
+    let native_output = mds::compile(&entry, None).unwrap().into_markdown().unwrap();
+    assert_eq!(native_output, expected);
 
-    let module = PAGE.replacen("type: Rule", "type: mds", 1);
-    let err = compile_virtual(
-        files([("main.mds", &main), ("note.md", &module)]),
-        "main.mds",
+    let module = dir.path().join("note.mds");
+    fs::write(&module, PAGE.split_once("title: Approve\n---\n").unwrap().1).unwrap();
+    fs::write(&entry, main.replace("note.md", "note.mds")).unwrap();
+    assert_eq!(
+        mds::compile(&entry, None).unwrap_err().serialize().code,
+        "mds::syntax"
+    );
+}
+
+#[test]
+fn page_alias_keeps_the_okf_appendix_body_with_data_preflight() {
+    // Body from Appendix A of OKF v0.2 by Google, Apache-2.0.
+    // https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/8a8ff87bfd3847c34c9ddd4fbfd9296be2aee4a3/SPEC.md#appendix-a-worked-example-an-income-statement
+    let page = include_str!("fixtures/okf/appendix-a-revenue.md");
+    let expected_body = page.split_once("\n---\n").unwrap().1;
+    let main =
+        format!("---\ndata: {{local: ./local.json}}\n---\n{ALIAS}{{{{local}}}}{{{{note.body}}}}");
+    let inputs = files([
+        ("main.mds", &main),
+        ("note.md", page),
+        ("local.json", "true"),
+    ]);
+    let output = compile_virtual(inputs, "main.mds", None)
+        .unwrap()
+        .into_markdown()
+        .unwrap();
+    assert_eq!(output, format!("true{expected_body}"));
+}
+
+#[test]
+fn native_walk_follows_import_text_only_in_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.mds");
+    let note = dir.path().join("note.md");
+    fs::write(dir.path().join(".mdsroot"), "").unwrap();
+    fs::write(&entry, format!("{ALIAS}{{{{note.body}}}}")).unwrap();
+    let body = "@import \"./absent.mds\"\n";
+    fs::write(&note, format!("---\ntype: Rule\n---\n{body}")).unwrap();
+    assert_eq!(
+        mds::compile(&entry, None).unwrap().into_markdown().unwrap(),
+        body
+    );
+    fs::write(&note, format!("---\ntype: mds\n---\n{body}")).unwrap();
+    assert_eq!(
+        mds::compile(&entry, None).unwrap_err().serialize().code,
+        "mds::file_not_found"
+    );
+}
+
+#[test]
+fn page_inputs_do_not_count_as_modules_and_stop_at_the_page_file_cap() {
+    for count in [1_024, 1_025] {
+        let mut main = String::new();
+        let mut inputs = HashMap::new();
+        for i in 0..count {
+            use std::fmt::Write;
+            writeln!(main, "@import \"./note{i}.md\" as note{i}").unwrap();
+            inputs.insert(format!("note{i}.md"), PAGE.to_owned());
+        }
+        main.push_str("{{note1023.meta.title}}\n");
+        inputs.insert("main.mds".to_owned(), main);
+        let result = compile_virtual(inputs, "main.mds", None);
+        if count == 1_024 {
+            assert_eq!(result.unwrap().into_markdown().unwrap(), "Approve\n");
+        } else {
+            let err = result.unwrap_err().serialize();
+            assert_eq!(err.code, "mds::resource_limit");
+            assert!(err.message.contains("too many OKF page inputs"));
+        }
+    }
+}
+
+#[test]
+fn page_input_bytes_stop_at_the_compile_cap() {
+    let header = "---\ntype: Rule\n---\n";
+    let chunk = 8 * 1024 * 1024;
+    let full = format!("{header}{}", "a".repeat(chunk - header.len()));
+    let main = "@import \"./a.md\" as a\n@import \"./b.md\" as b\n@import \"./c.md\" as c\n@import \"./d.md\" as d\n{{d.type}}\n";
+    for last in [&full, &format!("{full}b")] {
+        let result = compile_virtual(
+            files([
+                ("main.mds", main),
+                ("a.md", &full),
+                ("b.md", &full),
+                ("c.md", &full),
+                ("d.md", last),
+            ]),
+            "main.mds",
+            None,
+        );
+        if last.len() == chunk {
+            assert_eq!(result.unwrap().into_markdown().unwrap(), "Rule\n");
+        } else {
+            let err = result.unwrap_err().serialize();
+            assert_eq!(err.code, "mds::resource_limit");
+            assert!(err.message.contains("OKF page inputs exceed"));
+        }
+    }
+}
+
+fn compile_page_markdown(main: &str, page: &str) -> Result<String, mds::MdsError> {
+    compile_virtual(
+        files([("main.md", main), ("note.md", page)]),
+        "main.md",
         None,
-    )
-    .unwrap_err()
-    .serialize();
-    assert_eq!(err.code, "mds::syntax");
+    )?
+    .into_markdown()
+}
+
+#[test]
+fn final_markdown_refuses_a_module_header_from_a_page_body() {
+    let main = format!("{ALIAS}{{{{note.body}}}}\n");
+    let page_header = "---\ntype: Rule\n---\n";
+    for (body, is_module) in [
+        ("Plain text.\n", false),
+        ("---\r\ntype: mds\r\n---\r\nText.\r\n", true),
+    ] {
+        let page = format!("{page_header}{body}");
+        let result = compile_virtual(
+            files([("main.mds", &main), ("note.md", &page)]),
+            "main.mds",
+            None,
+        );
+        if is_module {
+            assert_eq!(result.unwrap_err().serialize().code, "mds::data");
+        } else {
+            assert_eq!(result.unwrap().into_markdown().unwrap(), body);
+        }
+    }
+}
+
+#[test]
+fn final_markdown_checks_the_result_after_stripping_the_template_marker() {
+    let main = format!("---\ntype: mds\n---\n{ALIAS}");
+    let control = format!("{main}Plain text.\n");
+    assert_eq!(
+        compile_page_markdown(&control, PAGE).unwrap(),
+        "Plain text.\n"
+    );
+    let marked = format!("{main}{MODULE}");
+    assert_eq!(
+        compile_page_markdown(&marked, PAGE)
+            .unwrap_err()
+            .serialize()
+            .code,
+        "mds::data"
+    );
+}
+
+#[test]
+fn final_markdown_checks_a_rendered_header_after_the_import_line() {
+    let main = format!("{ALIAS}---\ntype: Rule\ntitle: {{{{note.meta.title}}}}\n---\n");
+    for (title, is_module) in [("x", false), (r"x\ntype: mds", true)] {
+        let page = format!("---\ntype: Rule\ntitle: \"{title}\"\n---\n");
+        let result = compile_virtual(
+            files([("main.mds", &main), ("note.md", &page)]),
+            "main.mds",
+            None,
+        );
+        if is_module {
+            assert_eq!(result.unwrap_err().serialize().code, "mds::data");
+        } else {
+            assert_eq!(
+                result.unwrap().into_markdown().unwrap(),
+                "---\ntype: Rule\ntitle: x\n---\n"
+            );
+        }
+    }
 }
 
 #[test]

@@ -396,6 +396,7 @@ impl ModuleCache {
                             match bound {
                                 step::Bound::Value(value) => {
                                     bind_entry(name, value, vars, mem)?;
+                                    data.bound_external = true;
                                 }
                                 step::Bound::Pending => {
                                     mem.charge(
@@ -429,6 +430,7 @@ impl ModuleCache {
                         value
                     };
                     bind_entry(&node.entry.name, value, vars, mem)?;
+                    data.bound_external = true;
                 }
                 Ok((names, pending))
             },

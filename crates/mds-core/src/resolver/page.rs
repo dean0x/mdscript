@@ -9,6 +9,7 @@ use serde_yaml_ng::Value as Yaml;
 
 use super::frontmatter::{parse_frontmatter_yaml, parse_frontmatter_yaml_with, Allowance};
 use super::module::{has_type_mds_frontmatter, key_extension, key_filename, ModuleRef};
+use super::read_set::{PageReadSet, ReadClass};
 use crate::data::DataLabel;
 use crate::error::MdsError;
 use crate::evaluator::budget::{table_bytes, value_bytes, MemBudget, Part};
@@ -283,6 +284,12 @@ pub(super) struct PageRegistry {
 }
 
 impl PageRegistry {
+    pub(super) fn has_page_inputs(&self) -> bool {
+        self.inputs
+            .values()
+            .any(|input| matches!(input, Input::Page(_)))
+    }
+
     /// Check the memo before import dispatch starts a read.
     pub(super) fn contains_page(&self, key: &str) -> bool {
         matches!(self.inputs.get(key), Some(Input::Page(_)))
@@ -374,6 +381,16 @@ impl PageRegistry {
         key: &str,
         mem: &mut MemBudget,
     ) -> Result<String, MdsError> {
+        self.bundle_root_recorded(fs, key, mem, None)
+    }
+
+    pub(super) fn bundle_root_recorded(
+        &mut self,
+        fs: &dyn FileSystem,
+        key: &str,
+        mem: &mut MemBudget,
+        mut read_set: Option<&mut PageReadSet>,
+    ) -> Result<String, MdsError> {
         let root = fs.source_root();
         if let Some(root) = &root {
             if relative_under(key, root).is_none() {
@@ -392,7 +409,7 @@ impl PageRegistry {
                     return Err(MdsError::internal());
                 }
             }
-            if self.probe(fs, &dir, mem)? || at_root {
+            if self.probe(fs, &dir, mem, read_set.as_deref_mut())? || at_root {
                 return Ok(dir);
             }
             let parent = fs.parent_dir(&dir);
@@ -411,6 +428,7 @@ impl PageRegistry {
         fs: &dyn FileSystem,
         dir: &str,
         mem: &mut MemBudget,
+        mut read_set: Option<&mut PageReadSet>,
     ) -> Result<bool, MdsError> {
         if let Some(probe) = self.probes.get(dir) {
             return Ok(matches!(probe, Probe::Fence));
@@ -426,13 +444,20 @@ impl PageRegistry {
         } else {
             format!("{dir}/index.md")
         };
+        if let Some(set) = &mut read_set {
+            set.start(&path, mem)?;
+        }
         let read = fs
             .normalize_in_dir(dir, "index.md")
-            .and_then(|key| self.first_read(fs, key, mem));
+            .and_then(|key| self.first_read(fs, key, mem, read_set.as_deref_mut()));
         let (probe, path_bytes) = match read {
             Ok(true) => (Probe::Fence, 0),
             Ok(false) => (Probe::Plain, 0),
             Err(MdsError::FileNotFound { .. } | MdsError::ModuleNotFound { .. }) => {
+                if let Some(set) = read_set {
+                    set.start(&path, mem)?;
+                    set.complete(ReadClass::AbsentProbe)?;
+                }
                 let len = path.capacity();
                 (Probe::Absent(path), len)
             }
@@ -454,13 +479,24 @@ impl PageRegistry {
         fs: &dyn FileSystem,
         key: String,
         mem: &mut MemBudget,
+        mut read_set: Option<&mut PageReadSet>,
     ) -> Result<bool, MdsError> {
-        match self.inputs.get(&key) {
-            Some(Input::Index { fence, .. }) => return Ok(*fence),
-            Some(Input::Page(_)) => return Err(MdsError::internal()),
-            None => {}
+        if let Some(set) = &mut read_set {
+            set.start(&key, mem)?;
+        }
+        if let Some(input) = self.inputs.get(&key) {
+            let Input::Index { fence, .. } = input else {
+                return Err(MdsError::internal());
+            };
+            if let Some(set) = read_set {
+                set.complete(ReadClass::Index)?;
+            }
+            return Ok(*fence);
         }
         let source = fs.read(&key)?;
+        if let Some(set) = read_set {
+            set.complete(ReadClass::Index)?;
+        }
         let len = source.len();
         let bytes = self.next_bytes(&key, len)?;
         let mark = mem.mark();
@@ -533,10 +569,6 @@ impl PageRegistry {
     }
 
     /// Drop the memo and its charge together. Call before values escape on a refused graph.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Used by the page preflight stage")
-    )]
     pub(super) fn clear(&mut self, mem: &mut MemBudget) {
         let charge = self.charge;
         *self = Self::default();

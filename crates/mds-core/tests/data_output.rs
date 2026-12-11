@@ -1,4 +1,9 @@
-use mds::{compile_virtual, MdsError};
+use mds::{
+    compile_step_str, compile_virtual, AllowItem, FetchContext, FetchState, MdsError,
+    NetworkPolicy, Response, RunKey, Step, Value,
+};
+
+const MODULE_OUTPUT: &str = "---\ntype: mds\n---\nText.\n";
 
 const MARKER: &str = "./fixture-marker.yml";
 const BODY: &str = "Body\n";
@@ -93,4 +98,81 @@ fn extends_merges_info_but_omits_both_data_headers() {
     assert!(output.ends_with("Local Local\n"), "{output}");
     assert!(!output.contains("data:"), "{output}");
     assert!(!output.contains(MARKER), "{output}");
+}
+
+#[test]
+fn file_data_cannot_make_the_final_markdown_a_module() {
+    let main = "---\ndata: {local: ./value.json}\n---\n{{local}}";
+    let files = || {
+        [
+            ("main.mds".into(), main.into()),
+            (
+                "value.json".into(),
+                serde_json::to_string(MODULE_OUTPUT).unwrap(),
+            ),
+        ]
+        .into()
+    };
+    let control = [("local".into(), Value::String(MODULE_OUTPUT.into()))].into();
+    let output = compile_virtual(
+        [("main.mds".into(), main.into())].into(),
+        "main.mds",
+        Some(control),
+    )
+    .unwrap()
+    .into_markdown()
+    .unwrap();
+    assert_eq!(output, MODULE_OUTPUT);
+    let err = compile_virtual(files(), "main.mds", None)
+        .unwrap_err()
+        .serialize();
+    assert_eq!(err.code, "mds::data");
+    assert!(err.span.is_none());
+}
+
+#[test]
+fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
+    let main = "---\ndata: {remote: 'https://fixture.example/value'}\n---\n{{remote}}";
+    let policy = NetworkPolicy::new(vec![AllowItem::parse("fixture.example").unwrap()]).unwrap();
+    let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
+    let run =
+        |state: &FetchState| compile_step_str(main, None, None, Default::default(), &ctx, state);
+    let Step::Need(requests) = run(&FetchState::new()).unwrap() else {
+        panic!("expected the URL request");
+    };
+    let answer = |value| {
+        FetchState::new()
+            .with_response(
+                requests[0].id(),
+                Response::http(200, Vec::new(), serde_json::to_vec(value).unwrap()),
+            )
+            .unwrap()
+    };
+    let Step::Done(result) = run(&answer("Plain text.")).unwrap() else {
+        panic!("expected a finished compile");
+    };
+    assert_eq!(result.into_markdown().unwrap(), "Plain text.\n");
+    let err = run(&answer(MODULE_OUTPUT)).unwrap_err().serialize();
+    assert_eq!(err.code, "mds::data");
+}
+
+#[test]
+fn module_text_in_a_message_or_an_import_is_not_a_root_markdown_output() {
+    let main = "@import \"./part.mds\" as part\n@message user:\n@include part\n@end\n";
+    let part = format!("---\ndata: {{local: {MARKER}}}\n---\n{MODULE_OUTPUT}");
+    let result = compile_virtual(
+        [
+            ("main.mds".into(), main.into()),
+            ("part.mds".into(), part),
+            ("fixture-marker.yml".into(), "Local".into()),
+        ]
+        .into(),
+        "main.mds",
+        None,
+    )
+    .unwrap();
+    let mds::CompiledOutput::Messages(messages) = result.output else {
+        panic!("expected messages output");
+    };
+    assert_eq!(messages[0].content, MODULE_OUTPUT.trim_end());
 }

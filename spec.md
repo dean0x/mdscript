@@ -2672,6 +2672,8 @@ See `reserved_strip_preserves_kept_line_bytes` and `frontmatter_without_reserved
 - For `@extends`, MDS emits the [deep-merged mapping](#411-template-inheritance-extends--block) instead. See `f4_extends_emits_deep_merged_frontmatter`.
 - A `data` header never reaches the output: not in a standalone module, not in a `.md` file with `type: mds`, and not in a merged `@extends` mapping. A column-0 comment in its block stays, as for the other reserved keys. See `plain_data_headers_do_not_reach_output`, `markdown_with_mds_type_strips_data` and `extends_merges_info_but_omits_both_data_headers` in `crates/mds-core/tests/data_output.rs`.
 
+A data value can no longer turn an output into a module.
+
 ### Error Format
 
 ```
