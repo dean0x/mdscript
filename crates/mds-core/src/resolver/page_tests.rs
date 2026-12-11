@@ -693,13 +693,24 @@ fn page_shape_refusals_name_the_reason() {
 
 #[test]
 fn reserved_bundle_filenames_are_not_pages() {
-    let source = "---\ntype: Rule\n---\n";
+    let fs = VirtualFs::new(HashMap::new());
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
     for key in ["knowledge/index.md", "knowledge/log.md"] {
-        let err = read(key, source).unwrap_err().serialize();
+        let err = remember(&mut registry, &fs, key, PAGE.into(), &mut mem)
+            .unwrap_err()
+            .serialize();
         assert_eq!(err.code, "mds::import");
         assert!(err.message.contains("index.md and log.md are not pages"));
     }
-    assert!(read("knowledge/Index.md", source).is_ok());
+    remember(
+        &mut registry,
+        &fs,
+        "knowledge/Index.md",
+        PAGE.into(),
+        &mut mem,
+    )
+    .unwrap();
 }
 
 #[test]

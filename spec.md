@@ -676,6 +676,7 @@ A runtime variable with the same name also gives `mds::name_collision`.
 
 MDS starts at the page's directory and uses the nearest ancestor whose `index.md` first line is exactly `---`.
 It accepts LF, CRLF or end of file after that line. It tests only the first line, not the index YAML.
+If the file system ignores case, the probe can find a page such as `Index.md`. The file can serve both roles.
 It checks up to and includes the [project root](#project-root). If no index qualifies, it uses the project root.
 For a native file with no `.git` or `.mdsroot` marker, that is the entry file's directory.
 Each directory's index probe runs at most once per compile.

@@ -60,6 +60,39 @@ fn build_renders_page_title_and_normalizes_body_for_markdown() {
 }
 
 #[test]
+fn a_case_variant_can_serve_as_a_page_and_an_index() {
+    const INDEX_IMPORT: &str = "@import \"./kb/Index.md\" as index\n";
+    const RULE_IMPORT: &str = "@import \"./kb/rule.md\" as rule\n";
+    let dir = project(&[("kb/Index.md", PAGE), ("kb/rule.md", PAGE)]);
+    let root = dir.path();
+    match fs::metadata(root.join("kb/index.md")) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skip: temp directory has case-sensitive file names");
+            return;
+        }
+        Err(err) => panic!("cannot check file name case: {err}"),
+    }
+
+    for imports in [[INDEX_IMPORT, RULE_IMPORT], [RULE_IMPORT, INDEX_IMPORT]] {
+        fs::write(
+            root.join("main.mds"),
+            format!(
+                "{}{}{{{{index.id}}}}: {{{{index.meta.title}}}}, {{{{rule.id}}}}\n",
+                imports[0], imports[1]
+            ),
+        )
+        .unwrap();
+        expect_success(&run(root, &["check", "main.mds"]));
+        expect_success(&run(root, &["build", "main.mds"]));
+        assert_eq!(
+            fs::read(root.join("main.md")).unwrap(),
+            b"Index: Approve, rule\n"
+        );
+    }
+}
+
+#[test]
 fn a_deleted_page_reports_the_import_line_on_build_and_check() {
     let source = format!("# Title\n{IMPORT}{{{{rule.meta.title}}}}\n");
     let dir = project(&[("main.mds", &source), ("rule.md", PAGE)]);

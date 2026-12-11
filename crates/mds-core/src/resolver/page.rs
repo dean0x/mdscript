@@ -307,12 +307,19 @@ impl PageRegistry {
                 crate::escape_path_for_message(&path),
             )));
         }
-        match self.inputs.get(module.key) {
+        // On a case-insensitive volume an index probe can resolve to a page
+        // such as Index.md. Replace that memo without counting the file twice.
+        let index_bytes = match self.inputs.get(module.key) {
             Some(Input::Page(_)) => return Ok(()),
-            Some(Input::Index { .. }) => return Err(MdsError::internal()),
-            None => {}
-        }
-        let bytes = self.next_bytes(module.key, source.len())?;
+            Some(Input::Index { bytes, .. }) => Some(*bytes),
+            None => None,
+        };
+        let bytes = next_page_bytes(
+            self.inputs.len() - usize::from(index_bytes.is_some()),
+            self.bytes - index_bytes.unwrap_or_default(),
+            module.key,
+            source.len(),
+        )?;
         let mark = mem.mark();
         mem.charge(Part::Temp, Some(source.capacity()))?;
         let content = read_page(fs, module, &source, mem);
@@ -323,22 +330,29 @@ impl PageRegistry {
         let payload_bytes = content
             .payload_bytes()
             .ok_or_else(MdsError::compile_memory_exceeded)?;
+        let slot_bytes = if index_bytes.is_some() {
+            Some(0)
+        } else {
+            input_bytes(module.key)
+        };
         self.charge += mem.charge(
             Part::Buffers,
-            input_bytes(module.key).and_then(|n| {
+            slot_bytes.and_then(|n| {
                 n.checked_add(size_of::<PageFile>())?
                     .checked_add(payload_bytes)
             }),
         )?;
-        self.inputs.insert(
-            module.key.to_owned(),
-            Input::Page(Box::new(PageFile {
-                content,
-                payload_bytes,
-                bytes: len,
-                values: IndexMap::new(),
-            })),
-        );
+        let input = Input::Page(Box::new(PageFile {
+            content,
+            payload_bytes,
+            bytes: len,
+            values: IndexMap::new(),
+        }));
+        if let Some(slot) = self.inputs.get_mut(module.key) {
+            *slot = input;
+        } else {
+            self.inputs.insert(module.key.to_owned(), input);
+        }
         self.bytes = bytes;
         Ok(())
     }
@@ -491,13 +505,14 @@ impl PageRegistry {
             set.start(&key, mem)?;
         }
         if let Some(input) = self.inputs.get(&key) {
-            let Input::Index { fence, .. } = input else {
-                return Err(MdsError::internal());
-            };
             if let Some(set) = read_set {
                 set.complete(ReadClass::Index)?;
             }
-            return Ok(*fence);
+            // A valid page already proves the opening fence.
+            return Ok(match input {
+                Input::Page(_) => true,
+                Input::Index { fence, .. } => *fence,
+            });
         }
         let source = read_text(&key)?;
         if let Some(set) = read_set {
