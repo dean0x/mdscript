@@ -4,6 +4,7 @@ mod common;
 #[allow(dead_code)] // Each integration target uses a subset of this shared harness.
 mod net_listener;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Output;
@@ -82,6 +83,7 @@ fn file_routes_record_exact_output_and_raw_entry_bytes() {
         assert_eq!(artifact["entry"], "main.mds");
         assert_eq!(artifact["inputs"]["main.mds"], sri(b"Hello\r\n"));
         assert_ne!(artifact["inputs"]["main.mds"], sri(SOURCE.as_bytes()));
+        assert!(artifact.get("pages").is_none());
     }
 }
 
@@ -97,16 +99,28 @@ fn manifest_pages_use_input_keys_and_keep_only_page_labels() {
     fs::write(dir.path().join("kb/index.md"), index).unwrap();
     fs::write(dir.path().join("kb/rule.md"), page).unwrap();
 
-    success(&build(dir.path(), &["main.mds", "--manifest", REPORT]));
-    let report = manifest(dir.path());
-    let artifact = &report["variants"]["default"]["outputs"]["main.md"];
-    assert_eq!(report["manifest_version"], 1);
-    assert_eq!(artifact["inputs"]["kb/rule.md"], sri(page));
-    assert_eq!(artifact["inputs"]["kb/index.md"], sri(index));
-    assert_eq!(
-        artifact["pages"],
-        serde_json::json!({"kb/rule.md": {"id": "rule", "status": "2", "type": "Rule"}})
-    );
+    let output = dir.path().join("main.md");
+    for input in ["main.mds", "."] {
+        success(&build(dir.path(), &[input]));
+        let plain = fs::read(&output).unwrap();
+        assert_eq!(plain, b"rule\n");
+        fs::remove_file(&output).unwrap();
+
+        success(&build(dir.path(), &[input, "--manifest", REPORT]));
+        let report = manifest(dir.path());
+        let artifact = &report["variants"]["default"]["outputs"]["main.md"];
+        assert_eq!(report["manifest_version"], 1);
+        assert_eq!(artifact["inputs"]["kb/rule.md"], sri(page));
+        assert_eq!(artifact["inputs"]["kb/index.md"], sri(index));
+        assert_eq!(
+            artifact["pages"],
+            serde_json::json!({"kb/rule.md": {"id": "rule", "status": "2", "type": "Rule"}})
+        );
+        assert_eq!(fs::read(&output).unwrap(), plain);
+        assert_artifact(artifact, &plain);
+        fs::remove_file(&output).unwrap();
+        fs::remove_file(dir.path().join(REPORT)).unwrap();
+    }
 }
 
 #[test]
@@ -180,6 +194,26 @@ fn an_input_outside_the_manifest_base_is_counted_only() {
         serde_json::json!({"main.mds": sri(source.as_bytes())})
     );
     assert_eq!(artifact["inputs_outside_base"], 1);
+}
+
+#[test]
+fn a_page_outside_the_manifest_base_is_counted_only() {
+    let source = "@import \"../rule.md\" as rule\n{{rule.id}}\n";
+    let dir = project(&[("rule.md", "---\ntype: Rule\n---\n")]);
+    let sub = dir.path().join("src");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("main.mds"), source).unwrap();
+
+    success(&build(dir.path(), &["src/main.mds", "--manifest", REPORT]));
+    assert_eq!(fs::read(sub.join("main.md")).unwrap(), b"rule\n");
+    let report = manifest(dir.path());
+    let artifact = &report["variants"]["default"]["outputs"]["main.md"];
+    assert_eq!(
+        artifact["inputs"],
+        serde_json::json!({"main.mds": sri(source.as_bytes())})
+    );
+    assert_eq!(artifact["inputs_outside_base"], 1);
+    assert!(artifact.get("pages").is_none());
 }
 
 #[test]
@@ -545,6 +579,62 @@ fn directory_manifest_size_limit_stops_the_run_and_keeps_the_report() {
 }
 
 #[test]
+fn directory_manifest_page_records_stop_the_run_and_keep_the_report() {
+    const PAGE_COUNT: usize = 128;
+    const ENTRY_COUNT: usize = 22;
+    let dir = project(&[("zz-last.mds", SOURCE)]);
+    let root = dir.path();
+    let mut source = String::new();
+    for n in 0..PAGE_COUNT {
+        fs::write(root.join(format!("rule{n}.md")), "---\ntype: Rule\n---\n").unwrap();
+        writeln!(source, "@import \"./rule{n}.md\" as rule{n}").unwrap();
+    }
+    source.push_str("{{rule0.id}}\n");
+    for n in 0..ENTRY_COUNT {
+        fs::write(root.join(format!("entry{n:02}.mds")), &source).unwrap();
+    }
+    let args = [
+        ".",
+        "--source-map",
+        "--manifest",
+        REPORT,
+        "--quiet",
+        "--out-dir",
+    ];
+
+    // Keep the same key lengths, digest lengths and record counts in both runs.
+    success(&build(root, &[&args[..], &["control"]].concat()));
+    assert_eq!(
+        fs::read(root.join("control/zz-last.md")).unwrap(),
+        b"Hello\n"
+    );
+    let report = root.join(REPORT);
+    let previous = fs::read(&report).unwrap();
+    assert_eq!(
+        manifest(root)["variants"]["default"]["outputs"]["control/entry00.md"]["pages"]
+            .as_object()
+            .unwrap()
+            .len(),
+        PAGE_COUNT
+    );
+
+    // Two 1,024-byte labels per page make the records cross 10 MiB with the sidecars.
+    let label = "x".repeat(1_024);
+    let page = format!("---\ntype: {label}\nstatus: {label}\n---\n");
+    for n in 0..PAGE_COUNT {
+        fs::write(root.join(format!("rule{n}.md")), &page).unwrap();
+    }
+    let out = build(root, &[&args[..], &["refusal"]].concat());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("mds::resource_limit"), "{stderr}");
+    assert!(stderr.contains("manifest exceeds maximum size"), "{stderr}");
+    assert!(root.join("refusal/entry00.md.map").is_file());
+    assert!(!root.join("refusal/zz-last.md").exists());
+    assert_eq!(fs::read(report).unwrap(), previous);
+}
+
+#[test]
 fn directory_refuses_different_source_digests_for_one_input() {
     let entry = "---\ndata:\n  cfg: ./data.json\n---\n{{cfg.n}}\n";
     let dir = project(&[
@@ -580,6 +670,54 @@ fn directory_refuses_different_source_digests_for_one_input() {
         assert_eq!(outputs[key]["inputs"]["data.json"], sri(br#"{"n":2}"#));
     }
     assert_eq!(outputs["b.md"]["remote"][0]["body"], sri(br#"{"n":7}"#));
+}
+
+#[test]
+fn directory_refuses_a_page_edit_between_compiles_and_keeps_the_report() {
+    const ENTRY: &str = "@import \"./rule.md\" as rule\n{{rule.meta.title}}\n";
+    const BEFORE: &str = "---\ntype: Rule\ntitle: Before\n---\n";
+    const AFTER: &str = "---\ntype: Rule\ntitle: After\n---\n";
+    let dir = project(&[("a.mds", ENTRY), ("c.mds", ENTRY), ("rule.md", BEFORE)]);
+    let root = dir.path();
+    let args = [".", "--manifest", REPORT];
+    success(&build(root, &args));
+    let report = root.join(REPORT);
+    let previous = fs::read(&report).unwrap();
+    fs::remove_file(root.join("a.md")).unwrap();
+
+    // The request from b.mds changes the page after a.mds but before c.mds.
+    let page = root.join("rule.md");
+    let server = Server::plain(move |_| {
+        fs::write(&page, AFTER).unwrap();
+        Some(answer("200 OK", "", r#"{"n":7}"#))
+    });
+    let remote = net_listener::entry_module(&http_url(&server, "/answer"));
+    fs::write(root.join("b.mds"), remote).unwrap();
+    let allow = http_item(&server);
+    let args = [&args[..], &["--allow-net", &allow]].concat();
+    let out = build(root, &args);
+
+    refused(&out, "a file changed between directory compiles");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+    assert_eq!(server.connections(), 1);
+    assert_eq!(fs::read(root.join("rule.md")).unwrap(), AFTER.as_bytes());
+    for key in ["a.md", "c.md"] {
+        assert_eq!(fs::read(root.join(key)).unwrap(), b"Before\n");
+    }
+    assert_eq!(fs::read(&report).unwrap(), previous);
+
+    // With both compiles on the new bytes, the same run succeeds.
+    success(&build(root, &args));
+    assert_eq!(server.stop().connections, 2);
+    let current = manifest(root);
+    for key in ["a.md", "c.md"] {
+        assert_eq!(fs::read(root.join(key)).unwrap(), b"After\n");
+        assert_eq!(
+            current["variants"]["default"]["outputs"][key]["inputs"]["rule.md"],
+            sri(AFTER.as_bytes())
+        );
+    }
+    assert_ne!(fs::read(report).unwrap(), previous);
 }
 
 #[test]
