@@ -1377,7 +1377,7 @@ host secrets. The core checks each request against it before the request leaves 
   `crates/mds-python/tests/test_net.py`). A secret header of such a module fails with `mds::data`
   ("Step compiles" below).
 - **Repeated builds.** A host marks its policy as the policy of a repeated build when it
-  compiles the same templates more than once: a directory build of `mds build` (§7.2), and a
+  runs a directory or variant build of `mds build` (§7.2), or starts a
   compile of `@mdscript/mds` with a network session ("Binding hosts" below), which the bundler
   plugins use in each build that is not a proven one-time build. A step host sets the mark with
   `repeatedBuild: true`. In a repeated build, an effect method also needs the separate grant
@@ -2751,6 +2751,11 @@ that is not valid UTF-8, a relative output location with no working directory to
 resolve it against, and a working directory that auto-detection cannot list, are `mds::io`
 (exit 2) instead (#390).
 
+In `mds build`, an invalid `variants` config or an unknown variant name gives `mds::invalid_options` (exit 2).
+See §7.8 and `stdin_and_unknown_variant_names_fail_before_any_compile`.
+For `mds diff`, exit 4 means that the outputs differ. It is not an `mds::lock_mismatch` diagnostic.
+See `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` (§7.13).
+
 Other manifest errors in `mds build` (§7.12):
 
 - `mds::invalid_options`: `--manifest -` or a config-only manifest path with `-o -`.
@@ -2888,7 +2893,8 @@ by the bindings and do not exist in `mds-core`.
 
 | Command | Purpose |
 |---------|---------|
-| `mds build [FILE\|DIR]` | Compile a template or directory. Use `--manifest` to record the build or `--locked` to check it (§7.12). |
+| `mds build [FILE\|DIR]` | Compile a template or directory. Select named variants with `--variant` or `--all-variants` (§7.2). Use `--manifest` to record the build or `--locked` to check it (§7.12). |
+| `mds diff <FILE> --variant <OLD> --variant <NEW>` | Compare the compiled outputs of two named variants (§7.13). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
@@ -2915,7 +2921,35 @@ mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dis
 mds build template.mds --manifest ship.json
 mds build . --out-dir dist --manifest ship.json
 mds build template.mds -o - --manifest ship.json
+mds build template.mds --variant baseline
+mds build template.mds --all-variants --out-dir dist --manifest ship.json
 ```
+
+**Variants.** Use `--variant <NAME>` to select variants from `mds.json` (§7.8).
+Repeat the flag to select more than one. Use `--all-variants` instead to select every variant.
+A plain build does not apply variant values. See `plain_build_uses_the_base_output_and_ignores_variant_values`.
+
+The build puts each variant below `<out>/<variant>/` and keeps the source subtree in directory mode.
+More than one variant needs `--out-dir` or `build.output_dir` and forbids `-o`, including `-o -`.
+For one variant without an out-dir, the variant folder is under the source folder or directory argument.
+An explicit `-o` for one file and one variant uses the path as given. See
+`all_variants_build_below_the_configured_output_dir`,
+`repeatable_flags_build_each_selected_variant_below_the_cli_output_dir`,
+`multiple_variants_require_a_directory_and_refuse_an_explicit_file`, and
+`variant_values_override_the_file_and_each_flag_overrides_the_variant`.
+
+The variable order, from lowest to highest priority, is `--vars`, variant `vars`, `--set`, then `--set-string`.
+See `variant_values_override_the_file_and_each_flag_overrides_the_variant`.
+Stdin with either variant flag and an unknown variant name give exit 2 before a compile.
+`--all-variants` with no variants gives exit 2, except that `--locked` checks for removed variants (§7.12).
+See `stdin_and_unknown_variant_names_fail_before_any_compile`, `all_variants_needs_at_least_one_variant`,
+and `lock_reports_added_and_removed_variants_without_writes`.
+
+**Subset rule.** For a variant build with `--manifest`, a configured `build.manifest.path`, or `--locked`,
+use `--all-variants`. In these cases `--variant` gives exit 2 before a compile, even if it names every variant.
+See `named_variants_refuse_manifest_and_lock_modes_before_any_compile` and
+`all_variants_record_each_output_and_refresh_the_configured_manifest`.
+These build tests are in [`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs).
 
 **Directory mode** (`mds build <dir>`):
 
@@ -2945,6 +2979,8 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 | `--out-dir <DIR>` | Output directory. Mirrors subtree (dir mode) or writes `<stem>.<ext>` inside it (file mode). Created if absent, when the output is written — never for an output refused as the entry file itself (#425). A path carrying a forbidden path character (§4.6) is refused before any input is read (`mds::io`, exit 2), as is a path that is not valid UTF-8 (`--out-dir is not valid UTF-8: "<value>"`, #390) and a relative path when the working directory cannot be determined (`cannot determine current directory: <reason>`, #390) — never resolved against `.` instead. |
 | `--manifest <PATH>` | Set the manifest path instead of `build.manifest.path` (§7.12). Write the manifest, or read it with `--locked`. Use a file path, not `-`. For stdin or `-o -`, use the flag to select a manifest. See `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached`, `refuses_dash_and_a_config_only_path_for_stdout`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, and `locked_reads_the_configured_manifest_unless_the_flag_sets_the_path`. |
 | `--locked` | Check the build and its outputs against the manifest (§7.12). Do not write build output, sidecars, the manifest or cache files. Do not use `--allow-methods`. If you use `--cache`, also use `--offline`. See `cached_lock_keeps_all_bytes_and_times`, `locked_stdout_compares_the_rebuild_without_writing_stdout`, and `lock_refuses_effect_methods_and_cache_without_offline`. |
+| `--variant <NAME>` | Build a named variant from `mds.json`. Repeat the flag to select more than one. Do not use it with `--all-variants`. See **Variants** and **Subset rule** above. |
+| `--all-variants` | Build every variant from `mds.json`. Use this option for a variant manifest or lock check. See **Subset rule** above. |
 | `--tokens` | Report an approximate token count for each output on stderr. See **Token estimates** below. |
 | `--vars <FILE>` | JSON file with runtime variable overrides. A key repeated at any depth warns with its dotted/bracketed path (e.g. `x.a`, `x[2].a`); the last value wins. |
 | `--set KEY=VALUE` | Set a single variable. Repeatable. Values are coerced to boolean, number, null, or array when possible. Repeating a key emits a warning; the last value wins. |
@@ -2959,7 +2995,7 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 | `--secret NAME=env:VAR@ORIGIN` | Give the host secret `NAME` with the value of the environment variable `VAR`, for requests to the `https` origin `ORIGIN` only (§4.12 "Network access"). Repeatable, at most 16. Requires `--allow-net`. A message names the index, `NAME` and `VAR`, never the value or the flag text: for example `--secret[0] "TOKEN": the environment variable API_TOKEN is not set` (`mds::invalid_options`, exit 2). In a directory build, each `.mds` file of the tree that is not a partial compiles as its own entry module with the same network flags, so each such file can use the secret header form (`{secret: NAME, prefix: …}`). |
 | `--tls-root <FILE>` | Add the certificates of a PEM file to the trust roots. Repeatable. Requires `--allow-net`. A forbidden path character and a final symlink are refused, and the file must be a regular file of at most 1 MiB (`mds::io`, exit 2; a larger file is `mds::resource_limit`, exit 3). A file that is not PEM, holds no certificate or holds a root that is not a valid trust anchor fails with `mds::invalid_options` (exit 2) and names the file. |
 | `--allow-methods <METHODS>` | The method grant (§4.12 "Network access", "Methods"): let the URL entries of the entry module send these effect methods. A comma-separated or repeated list of 1 to 5 of `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, each named once, in upper case. `GET` and `HEAD` need no grant. Requires `--allow-net`. A refused list fails with `mds::invalid_options` (exit 2) before the compile starts, and the message names the flag and at most one item: for example `--allow-methods item "TRACE": expected POST, PUT, PATCH, DELETE or OPTIONS` or `--allow-methods: GET and HEAD need no method grant`. |
-| `--allow-repeated-methods` | The separate grant of a repeated build: let a directory build send the methods of `--allow-methods`. It has no effect on a single-file build or a stdin build. Requires `--allow-methods`. |
+| `--allow-repeated-methods` | Let a directory or variant build send the methods of `--allow-methods`. The flag has no effect on a plain single-file or stdin build. Requires `--allow-methods`. See **Network access** below. |
 | `--strict-origins` | The strict origin option (§4.12 "Network access", "Strict origins"): refuse a request with a secret header or an effect method that references a runtime value or a URL entry of another origin. Requires `--allow-net`. |
 | `--cache` | Use the disk response cache for eligible URL entries with a cache rule (§4.12). Off by default. Requires `--allow-net`. |
 | `--refresh` | Skip cache entries from before this run. Requires `--cache`. Conflicts with `--offline`. |
@@ -2995,11 +3031,13 @@ in `crates/mds-cli/tests/cli_tokens.rs`.
   network work of a compile from its first send, and one run sends at most 512 requests over all
   of its files (§4.1 "Network limits"). A directory build uses one grant and one count for all of
   its files. Stdin builds send too.
-- A directory build is a repeated build (§4.12 "Network access", "Repeated builds"). Without
-  `--allow-repeated-methods`, each file with an effect request fails at `repeated-build`, and
-  the run sends no effect request. With it, the run keeps one session record for all of its
-  files, so an unchanged effect request goes out once per run
-  (`a_directory_build_sends_an_unchanged_effect_request_once_with_the_separate_grant`).
+- A directory or variant build is a repeated build (§4.12 "Network access", "Repeated builds").
+  This includes a build of one variant. Without `--allow-repeated-methods`, an effect request
+  fails at `repeated-build` and the run does not send it. With the grant, one session serves all files
+  and variants, so the run sends an unchanged effect request once. For variants, see
+  `all_variants_share_one_effect_send_and_need_the_separate_grant` in `crates/mds-cli/tests/cli_variants.rs`.
+  Each compile handles its own cache entries. A budget breach does not store that compile's response.
+  See `a_budget_breach_discards_its_cache_response_and_the_next_variant_can_store_it`.
 - The sender ignores the proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
   `NO_PROXY`, in upper or lower case). It uses TLS 1.2 or 1.3 and always checks the certificate. The
   trust roots are the Mozilla list and the `--tls-root` files, never the roots of the system or
@@ -3557,6 +3595,7 @@ Place `mds.json` in the repository root or any ancestor directory of the input f
 | `build.embed_sources` | bool | Embed source file contents in `sourcesContent[]` (equivalent to `--embed-sources`). Has no effect when `build.source_map` is `false`. Default: `false`. |
 | `build.manifest` | object | Write a manifest for `mds build` (§7.12). Set `path` to a relative file path below `mds.json`. Do not use `..` or forbidden path characters. A stdin build does not read `mds.json`, so it ignores `build.manifest.path`. Use `--manifest <PATH>` for stdin. See `stdin_without_a_manifest_flag_stays_plain`. Optional `record_values` lists up to 256 variable names. Each name has a limit of 128 bytes. The object rejects unknown fields. See `config_route_records_each_file_read_and_the_config`, `manifest_config_rejects_unknown_fields_and_invalid_types`, `manifest_config_caps_the_count_and_byte_length_of_names`, and `refuses_forbidden_and_non_relative_config_paths_before_write`. |
 | `build.token_budget` | integer | Maximum token estimate for each main output of a file or directory build (§7.2). `mds watch` writes outputs over the budget and warns after each such write, unless `--quiet` is set. Use an integer from 1 to 18446744073709551615. If this key is absent, there is no budget. If `mds build`, `mds watch`, `mds lint`, or `mds fmt <dir>` loads an invalid value, it exits 2. See `token_budget_config_accepts_positive_integers_and_old_configs` and `token_budget_config_refuses_invalid_values_with_exit_2`. |
+| `variants` | object | Named sets of runtime variables for `mds build` and `mds diff`. See **Variant config** below. |
 | `lint.rules` | object | Per-rule severity overrides for `mds lint`. Keys are rule names; values are `"off"`, `"info"`, `"warn"`, or `"error"`. Any other value fails config loading (exit 1; under `mds lint` an `mds::io` error, exit 2, §5), naming the rule and the value as the bindings name a `rules` value — `lint.rules["<name>"]: unknown severity "<value>"; expected "off", "info", "warn", or "error"`, or `lint.rules["<name>"] must be a severity string, got <type>` for a value that is not a string — each WIRE-escaped (§7.5). An unknown rule name emits a warning naming it and listing the rules this build recognises, the config still loads, and lint continues — the unknown rule is not enforced (forward compat: a config naming a rule added in a newer release warns instead of failing on an older binary). Under `mds lint`, the warning goes to stderr, names `mds.json` as the run reached it (`warning: in ./mds.json: …`, `sub/../mds.json`, as a config error names it) and is suppressed by `--quiet`; `mds build`, `mds watch` and directory-mode `mds fmt` also read this file but do not emit the unknown-rule warning, and `mds check` does not read it. On the `lint` API surfaces it is returned in `lint_warnings`. |
 | `fmt.sort_frontmatter_keys` | bool | **Reserved — accepted, currently inert.** The key is parsed and type-checked (a non-boolean value is a hard config-load error, like any other field) so that `{"fmt": {"sort_frontmatter_keys": true}}` is valid today, but it drives no formatting behaviour in this version: `mds fmt` does not sort frontmatter keys and there is no matching CLI flag. Frontmatter key sorting is deferred to a future version; when it ships, this key will control it without a breaking `mds.json` schema change. Default: `true`. Pinned by `fmt_config_valid_section_loads_cleanly` and `fmt_config_malformed_bool_field_fails_loading` in `crates/mds-cli/src/build/config.rs`. |
 | `network.allow` | array of strings | A narrower allow list for `mds build --allow-net` (§7.2). Each item has the grammar of `--allow-net` and is parsed when the config loads; a refused item fails config loading (exit 1, `network.allow[<index>]: <reason>`). Each item must permit no request that the `--allow-net` list refuses; else `mds build` fails with `mds::invalid_options`, exit 2, before the compile starts (`./mds.json network.allow[<index>]: the item permits a request that the --allow-net list refuses`). Default: the `--allow-net` list. |
@@ -3567,6 +3606,14 @@ whatever the section holds. Another key in `network` fails config loading (exit 
 section has no key for the method grant, its separate grant or the strict origin option: only
 the flags set them (§7.2). `mds watch`,
 `mds check`, `mds lint` and `mds fmt` send nothing, so the section has no effect on them.
+
+**Variant config.** `variants` maps up to 32 unique names to objects of the form `{"vars": {"name": "value"}}`.
+Each variant needs a `vars` object of MDS values. Use `{}` for no overrides. A variant does not take a vars file.
+The variant object accepts no other keys. A name must match `[a-z0-9][a-z0-9_-]{0,63}`.
+The names `con`, `prn`, `aux`, `nul`, `com0` through `com9` and `lpt0` through `lpt9` are reserved.
+If the config has no `variants` key, it defines no variants. An invalid variant config gives `mds::invalid_options` (exit 2).
+See `variants_config_refuses_invalid_names_and_caps_the_count` and
+`variants_config_requires_strict_variant_objects_and_object_vars` in `crates/mds-cli/src/build/config.rs`.
 
 **Token budget.** `mds build` checks each main output's estimate before it writes that output.
 It checks the budget even without `--tokens`. An estimate equal to the budget passes.
@@ -3636,7 +3683,7 @@ A network flag of `mds build`, or a `network` key of `mds.json`, that the policy
 An output refused over a data file that the run reads is `mds::io`, exit 2 (§7.2, `build_never_writes_over_a_data_file_it_reads`).
 A cache setup error, a cache read refusal or an offline miss is `mds::io`, exit 2 (§4.12).
 For build manifest errors and tests, see §5 "Error Codes" and §7.12.
-For `mds cache clear`, see §7.11.
+For `mds cache clear`, see §7.11. For `mds diff`, see §7.13.
 
 A closed stdout or stderr pipe never changes any of these codes (§5 "Streams and I/O failures").
 
@@ -3654,7 +3701,7 @@ The code-by-code classification behind these tables is the "Error Codes" registr
 
 ### 7.10 Path labels
 
-The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` and `mds init` that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the lock warning and help line, which name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
+The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` and `mds init` that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the diff headers and the lock warning and help line. The warning and help line name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
 
 The forms:
 
@@ -3677,6 +3724,7 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds build` | `Source map written to` | as its output is named, with `.map`: `./x.md.map`, `out/sub/page.md.map`, `./dist/page.md.map` | `source_map_lines_under_an_out_dir_name_the_out_dir_as_typed`, `a_config_output_dir_names_the_map_written_and_the_stale_map_removed`, `no_listed_build_check_or_lint_run_names_the_working_directory` |
 | `mds build` | `Removed stale map` | as its output is named, with `.map`: `./dist/page.md.map` | `a_config_output_dir_names_the_map_written_and_the_stale_map_removed` |
 | `mds build` | `Manifest written to <path>` | The flag path as typed, or the configured path below `mds.json` as reached: `src/../ship.json`. The line goes to stderr. `--quiet` suppresses it. | `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached` |
+| `mds diff` | Unified diff headers on stdout (§7.13) | The entry path as typed, then the variant name in parentheses. The command escapes each field. | `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`, `labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes` |
 | `mds build --locked` | `manifest not found: <path>` | The flag path as typed: `lock.json`. | `missing_manifest_is_refused_before_compile_in_both_routes` |
 | `mds build --locked` | Output difference lines, for example `output missing <key>: …` | A key relative to the manifest base, with `/` on each platform: `out/missing.md`. | `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files` |
 | `mds build --locked` | `help: run the build without --locked to refresh the outputs and manifest` | No path. | `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files` |
@@ -3799,8 +3847,8 @@ See `canonical_manifest_matches_golden_bytes` and
 |---|---|---|
 | `mds_version` | Version of `mds` that wrote the file. | `canonical_manifest_matches_golden_bytes` |
 | `config` | If a config applies, its `path` (`mds.json`) and `sha256`. | `config_route_records_each_file_read_and_the_config` |
-| `run` | `mode` is `file`, `directory` or `stdin`. `base` is `config` if a config applies. Otherwise it is `entry` (source folder), `directory` (directory argument) or `cwd` (stdin). `variants` is `false`. | `canonical_manifest_matches_golden_bytes`, `config_route_records_each_file_read_and_the_config`, `file_routes_record_exact_output_and_raw_entry_bytes`, `directory_records_exact_artifacts_and_each_sources_inputs`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads` |
-| `variants.default` | `outputs`, `variables` and, if the build uses `--vars`, `vars_file`. | `canonical_manifest_matches_golden_bytes`, `hidden_vars_have_no_value_or_hash_unless_named_in_config` |
+| `run` | `mode` is `file`, `directory` or `stdin`. `base` is `config` if a config applies. Otherwise it is `entry` (source folder), `directory` (directory argument) or `cwd` (stdin). `variants` is `true` for `--all-variants` and `false` for a plain build. | `canonical_manifest_matches_golden_bytes`, `config_route_records_each_file_read_and_the_config`, `file_routes_record_exact_output_and_raw_entry_bytes`, `directory_records_exact_artifacts_and_each_sources_inputs`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `all_variants_record_each_output_and_refresh_the_configured_manifest` |
+| `variants` | A plain build has only `default`. A variant manifest has one entry for each name from `mds.json`. Each entry has `outputs`, `variables` and, if the build uses `--vars`, `vars_file`. | `canonical_manifest_matches_golden_bytes`, `hidden_vars_have_no_value_or_hash_unless_named_in_config`, `all_variants_record_each_output_and_refresh_the_configured_manifest`, `a_variant_override_does_not_allow_a_vars_file_hash` |
 | `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
 | `inputs` | Relative paths and raw file hashes for each output's compile. The stdin key is `stdin`. Each input outside the base only adds to `inputs_outside_base`. | `config_route_records_each_file_read_and_the_config`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `an_input_outside_the_manifest_base_is_counted_only` |
 | `remote` | HTTP answer records with the declared URL `template`, `method`, `status` and `body` hash. A cache replay of the same answer gives the same record. | `remote_records_keep_templates_and_match_cache_replay` |
@@ -3826,10 +3874,15 @@ that `mds` reads. CRLF and LF give different input hashes. For consistent Git ch
 add `*.mds text eol=lf` to `.gitattributes`. See
 `canonical_manifest_matches_golden_bytes` and `file_routes_record_exact_output_and_raw_entry_bytes`.
 
-**Values.** `variables` records runtime variable names. If `record_values` names a
-variable, its record is `{"value": ...}`. Otherwise its record is `"unrecorded"`, with
-no hash. `vars_file` gives a hash only if `record_values` names every key in that file.
-Otherwise `vars_file` is `"unrecorded"`. The vars file has no entry in `inputs`.
+**Values.** `variables` records runtime variable names. If the effective value comes from
+variant `vars` or `record_values` names the variable, its record is `{"value": ...}`.
+Otherwise its record is `"unrecorded"`, with no hash. A flag override of a variant value
+uses `"unrecorded"` unless `record_values` names it. See
+`a_flag_override_is_hidden_but_an_unoverridden_variant_value_is_clear`.
+
+`vars_file` gives a hash only if `record_values` names every key in that file.
+This rule includes keys with overrides from a variant. Otherwise `vars_file` is `"unrecorded"`.
+The vars file has no entry in `inputs`. See `a_variant_override_does_not_allow_a_vars_file_hash`.
 If the vars file resolves to `mds.json`, `mds` exits 2 before the compile.
 If a compile reads the vars file, `mds` exits 2 and writes no output from that compile.
 Neither refusal writes a manifest. The rules also apply if `record_values` names every key.
@@ -3884,6 +3937,14 @@ See `applies_file_byte_limit_before_the_json_prepass`, `refuses_unknown_manifest
 `refuses_unknown_fields_at_each_record_level`, `refuses_bad_hashes_in_each_hash_field`, and
 `refuses_bad_path_keys_without_echo`.
 
+A plain lock check refuses a variant manifest, and `--all-variants --locked` refuses a plain manifest.
+This also applies to a variant named `default`. See `a_variant_named_default_does_not_match_a_plain_lock_in_either_direction`.
+For a variant manifest, the lock compares variants by name. An added or removed variant is a difference (exit 4).
+The lock reports removals even if the current config defines no variants. See
+`lock_reports_added_and_removed_variants_without_writes`. If one variant fails to compile, the lock still
+checks variants that succeed. See `lock_keeps_checks_for_a_successful_variant_if_another_fails`.
+A failed build of a variant does not replace the manifest. See `a_failed_variant_cannot_replace_the_manifest_of_a_successful_run`.
+
 `mds` recompiles in memory and compares the output records, input records, HTTP answer records and variable records.
 It also compares the bytes on disk at the current build's output paths with the rebuilt bytes.
 A path found only in the old manifest is a label, not a file to open.
@@ -3924,8 +3985,53 @@ See `remote_records_keep_templates_and_match_cache_replay`, `cached_lock_keeps_a
 
 The manifest tests are in `crates/mds-cli/tests/cli_manifest.rs` and `crates/mds-cli/tests/cli_watch.rs`.
 The lock integration tests are in `crates/mds-cli/tests/cli_lock.rs`.
+The variant manifest and lock tests are in `crates/mds-cli/tests/cli_variants.rs`.
 The format and reader unit tests are in `crates/mds-cli/src/build/manifest.rs` and `crates/mds-cli/src/build/lock.rs`.
 The record limit tests are in `crates/mds-cli/src/build/record.rs`. The exit code tests are in `crates/mds-cli/src/build.rs`.
+
+### 7.13 `mds diff`
+
+```bash
+mds diff template.mds --variant baseline --variant candidate
+```
+
+Give a file entry and exactly two `--variant` flags. Do not use stdin or a directory.
+The first flag names the old output and the second names the new output.
+Both compiles use the variable order from §7.2. The command writes no build output or manifest.
+See `exactly_two_variant_flags_are_required`, `diff_rejects_stdin_and_directories`, and
+`changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`.
+
+If the compiled bytes differ, `mds diff` writes a unified diff to stdout.
+The `---` and `+++` labels use `<file> (<variant>)` and escape each field.
+Use `--quiet` to omit the status on stderr, not the patch or errors. See
+`changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`,
+`a_compile_error_does_not_print_a_patch`, and
+`labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes`.
+
+The diff search has a five-second limit and can return an approximate edit sequence.
+The limit does not cover the compile, input preparation, or patch output.
+See `labeled_diff_has_a_time_bound_for_large_different_outputs`.
+
+For URL data, use `--from-cache <ORIGINS>` with the origin syntax of `--allow-net` (§7.2).
+Use `--cache-dir <DIR>` to select a cache folder instead of the per-user folder.
+This mode reads fresh entries from an existing response cache and sends no requests.
+It does not create a cache folder on a miss. `--allow-net` and `--allow-methods` are not valid diff flags.
+See `clap_refuses_flags_that_grant_network_sends`, `a_cache_hit_supplies_both_variants_without_a_new_connection`,
+and `a_cache_miss_refuses_the_url_without_a_connection`.
+
+| Code | Meaning | Test |
+|---|---|---|
+| `0` | The compiled bytes match. No patch. | `equal_outputs_exit_zero_without_a_patch` |
+| `1` | Template error. No patch. | `a_compile_error_does_not_print_a_patch` |
+| `2` | Usage or I/O error, including an offline cache miss. | `exactly_two_variant_flags_are_required`, `a_cache_miss_refuses_the_url_without_a_connection`, `a_batch_run_ignores_a_closed_stdout_and_reports_any_other_failure` |
+| `3` | Compile resource limit. | Shared exit mapping: `exit_code_distinguishes_data_network_and_limit_failures` |
+| `4` | The compiled bytes differ. | `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` |
+| `101` | Internal compiler error. | Shared exit mapping: `exit_code_maps_internal_failures_to_101` |
+
+If both compiles fail, the higher rank in §7.9 wins. See the shared test `each_pair_of_exit_codes_gives_the_higher_rank`.
+The diff integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+The renderer and stream tests are in [`output.rs`](crates/mds-cli/src/output.rs).
+The shared compiler exit tests are in [`build.rs`](crates/mds-cli/src/build.rs).
 
 ---
 

@@ -112,9 +112,11 @@ input. The compiler enforces several defense-in-depth controls:
     module", lists.
   - A build that compiles the same templates again refuses each effect method unless the host
     also gives the separate grant (`--allow-repeated-methods`, `allowRepeatedMethods`). A
-    directory build of `mds build` and each bundler build that is not a proven one-time build
-    are such builds. With the separate grant, a session sends an unchanged effect request once
-    and gives its recorded answer to the later compiles. A session records at most 64 effect
+    directory or variant build of `mds build` and each bundler build that is not a proven one-time
+    build are such builds. For variants, see `all_variants_share_one_effect_send_and_need_the_separate_grant`
+    in [`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs). With the separate grant,
+    a session sends an unchanged effect request once. It gives the recorded answer to later compiles.
+    A session records at most 64 effect
     requests and 10 MiB of answers. `mds watch` sends no request. See the tests that spec §4.12
     lists under "Network access" ("Repeated builds" and "Session record") and under "Binding
     hosts" ("Bundler build modes").
@@ -422,15 +424,20 @@ is private. See `file_routes_record_exact_output_and_raw_entry_bytes`.
 On a difference, `mds build --locked` can show output, input, and HTTP body and header hashes on stderr.
 Share the log of a locked build only with people who may see the manifest.
 
-The manifest records runtime variable names, not their values, by default. For a
-name in `build.manifest.record_values`, it records the effective value. This can
-include a value from `--set` or `--set-string`. The `unrecorded` marker contains
-no hash and cannot show a change to that value. A change to the output bytes still
-changes the output hash. See `hidden_vars_have_no_value_or_hash_unless_named_in_config`
-and `directory_config_records_vars_once_and_omits_the_vars_file_from_inputs`.
+The manifest records runtime variable names. It includes the effective value if it comes
+from variant `vars` in `mds.json` or if `build.manifest.record_values` names the variable.
+If `--set` or `--set-string` overrides a variant value, the flag value needs `record_values`.
+The `unrecorded` marker contains no hash and cannot show a change to that value.
+A change to the output bytes still changes the output hash.
+See `a_flag_override_is_hidden_but_an_unoverridden_variant_value_is_clear` in
+[`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs), and
+`hidden_vars_have_no_value_or_hash_unless_named_in_config` and
+`directory_config_records_vars_once_and_omits_the_vars_file_from_inputs` in `cli_manifest.rs`.
 
 The manifest keeps the vars file out of the input map. It records the file's hash
-separately only if `record_values` names every key in the file. A manifest build
+separately only if `record_values` names every key in the file. A variant override does not
+change this rule. See `a_variant_override_does_not_allow_a_vars_file_hash` in `cli_variants.rs`.
+A manifest build
 refuses the vars file if it resolves to `mds.json` or to a file the compile reads.
 This rule also applies if `record_values` names every key. See
 `manifest_refuses_the_config_as_a_vars_file` and `manifest_refuses_the_vars_file_as_a_compile_input`.
@@ -443,6 +450,12 @@ See `remote_digests_hide_secret_requests_and_answers`,
 
 These tests are in [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
 See the [manifest specification](spec.md#712-build-manifest) for the format.
+
+### Variant comparison
+
+`mds diff --from-cache` reads the existing response cache and sends no requests.
+It does not create a cache folder on a miss. See `a_cache_hit_supplies_both_variants_without_a_new_connection`
+and `a_cache_miss_refuses_the_url_without_a_connection` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
 
 ### Resource limits
 
