@@ -3085,6 +3085,8 @@ The key location and checks are in §4.12 "Response cache".
 
 **Data files in `mds watch`.** A data file that a compile reads (§4.12) is in its `dependencies`, and `mds watch` watches it as it watches an imported module. One edit of it gives one rebuild of each source that reads it, and a data file has no output of its own (`watch_rebuilds_once_when_a_data_file_changes` in `crates/mds-cli/tests/cli_watch.rs`).
 
+**OKF pages in `mds watch`.** Watch tracks each imported page and each `index.md` that the compile checks for a bundle root. An edit to a page or the creation of an absent `index.md` rebuilds the importer. After watch arms the directories, it compares each file with what that importer read or found absent. Thus a change before the arm can cause a rebuild even without a file event. An edit that keeps both the modification time and size can escape this comparison.
+
 ### 7.3 `mds check`
 
 ```bash

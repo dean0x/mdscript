@@ -202,7 +202,8 @@ pub(crate) struct CompileOutput {
     /// Source map if `opts.source_map` was `true` and the compilation produced one.
     pub(crate) source_map: Option<mds::SourceMap>,
     remote_inputs: Vec<mds::RemoteInput>,
-    pages: Vec<mds::PageRecord>,
+    pub(crate) pages: Vec<mds::PageRecord>,
+    pub(crate) watch_paths: Vec<String>,
 }
 
 /// Serialize `CompiledOutput` to the CLI wire format.
@@ -341,6 +342,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
         source_map,
         remote_inputs: result.remote_inputs,
         pages: result.pages,
+        watch_paths: result.watch_paths,
     })
 }
 

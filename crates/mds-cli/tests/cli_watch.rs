@@ -8936,6 +8936,278 @@ fn assert_one_rebuild(args: &[&str], stderr: &str) {
     );
 }
 
+const PAGE_IMPORT: &str =
+    "@import \"../bundle/pages/rule.md\" as rule\nID: {{rule.id}}\n{{rule.body}}\n";
+const WATCH_PAGE: &str = "---\ntype: Rule\n---\nFirst body\n";
+
+fn page_watch_fixture(source: &str) -> tempfile::TempDir {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::create_dir(base.path().join("src")).unwrap();
+    std::fs::create_dir_all(base.path().join("bundle/pages")).unwrap();
+    std::fs::write(base.path().join(".mdsroot"), "").unwrap();
+    std::fs::write(base.path().join("src/a.mds"), source).unwrap();
+    std::fs::write(base.path().join("bundle/pages/rule.md"), WATCH_PAGE).unwrap();
+    base
+}
+
+#[test]
+fn watch_rebuilds_once_when_an_imported_page_changes() {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let stderr = one_edit(
+            base.path(),
+            args,
+            &base.path().join("bundle/pages/rule.md"),
+            "---\ntype: Rule\n---\nSecond body\n",
+            ("First body", "Second body"),
+        );
+        assert_one_rebuild(args, &stderr);
+    }
+}
+
+#[test]
+fn watch_rebuilds_when_a_probed_index_appears_or_changes() {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let stderr = one_edit(
+            base.path(),
+            args,
+            &base.path().join("bundle/index.md"),
+            "---\ntitle: Bundle\n---\n",
+            ("ID: bundle/pages/rule", "ID: pages/rule"),
+        );
+        assert_one_rebuild(args, &stderr);
+
+        std::fs::write(base.path().join("src/a.mds"), PAGE_IMPORT).unwrap();
+        let stderr = one_edit(
+            base.path(),
+            args,
+            &base.path().join("bundle/index.md"),
+            "# No fence\n",
+            ("ID: pages/rule", "ID: bundle/pages/rule"),
+        );
+        assert_one_rebuild(args, &stderr);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[track_caller]
+fn assert_reconciles_after_new_page_read(changed: &str, text: &str, expected: &str) {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture("No imports yet\n");
+        let root = base.path();
+        let output = root.join("src/a.md");
+        let release = root.join("go");
+        let (mut child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "0", "--poll-interval", "0"])
+                .env(READ_PAUSE, &release)
+                .stdout(Stdio::null()),
+        );
+        assert_eq!(text_of(&output).as_deref(), Some("No imports yet\n"));
+
+        write_atomic(&root.join("src/a.mds"), PAGE_IMPORT);
+        wait_paused(&root.join("go.paused"), &mut child, &tap, "page read");
+        // No rename. This directory has no watch when this compile first finds the page.
+        std::fs::write(root.join(changed), text).unwrap();
+        std::fs::write(release, "").unwrap();
+        assert!(
+            wait_for_file_contains(&output, expected, TIMEOUT),
+            "{args:?}: the rebuild must see the change to {changed}; stderr: {}",
+            tap.text()
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_reconciles_an_in_place_page_edit_after_read() {
+    assert_reconciles_after_new_page_read(
+        "bundle/pages/rule.md",
+        "---\ntype: Rule\n---\nEdited after the read\n",
+        "ID: bundle/pages/rule\nEdited after the read",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_reconciles_an_index_created_after_a_rebuild_probe() {
+    assert_reconciles_after_new_page_read(
+        "bundle/index.md",
+        "---\ntitle: Bundle\n---\n",
+        "ID: pages/rule\nFirst body",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_does_not_rebuild_for_an_unchanged_absent_index() {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let root = base.path();
+        let release = root.join("go");
+        let paused = root.join("go.paused");
+        std::fs::write(&release, "").unwrap();
+        let (_child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "0", "--poll-interval", "100"])
+                .env(READ_PAUSE, &release)
+                .stdout(Stdio::null()),
+        );
+        let stamp = || {
+            std::fs::metadata(&paused)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        let startup = stamp();
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(
+            stamp(),
+            startup,
+            "{args:?}: no compile while the index stays absent"
+        );
+
+        std::fs::write(root.join("bundle/index.md"), "---\ntitle: Bundle\n---\n").unwrap();
+        wait_for_tap(&tap, "Recompiled ", TIMEOUT);
+        assert_ne!(
+            stamp(),
+            startup,
+            "{args:?}: the marker detects an actual rebuild"
+        );
+    }
+}
+
+#[cfg(feature = "startup-race-probe")]
+#[test]
+fn watch_reconciles_an_index_created_in_the_startup_arm_window() {
+    let base = page_watch_fixture(PAGE_IMPORT);
+    let root = base.path();
+    let output = root.join("src/a.md");
+    let (_child, tap) = spawn_unsynchronized(
+        mds_bin()
+            .current_dir(root)
+            .args(["watch", "src", "--debounce", "0", "--poll-interval", "0"])
+            .stdout(Stdio::null()),
+    );
+    assert!(wait_for_file_contains_tight(
+        &output,
+        "ID: bundle/pages/rule",
+        STARTUP_WINDOW_TIMEOUT
+    ));
+    std::fs::write(root.join("bundle/index.md"), "---\ntitle: Bundle\n---\n").unwrap();
+    assert!(
+        wait_for_file_contains(&output, "ID: pages/rule", TIMEOUT),
+        "the creation precedes the watch and must still rebuild; stderr: {}",
+        tap.text()
+    );
+}
+
+#[cfg(all(debug_assertions, feature = "startup-race-probe"))]
+#[test]
+fn watch_reconciles_each_startup_reader_against_its_own_stamp() {
+    let base = page_watch_fixture(PAGE_IMPORT);
+    let root = base.path();
+    std::fs::write(root.join("src/b.mds"), PAGE_IMPORT).unwrap();
+    let page = root.join("bundle/pages/rule.md");
+    let original_time = std::fs::metadata(&page).unwrap().modified().unwrap();
+    let release = root.join("go");
+    let (mut child, tap) = spawn_unsynchronized(
+        mds_bin()
+            .current_dir(root)
+            .args(["watch", "src", "--debounce", "0", "--poll-interval", "0"])
+            .env(READ_PAUSE, &release)
+            .stdout(Stdio::null()),
+    );
+    wait_paused(
+        &root.join("go.paused"),
+        &mut child,
+        &tap,
+        "first source read",
+    );
+    std::fs::write(&page, "---\ntype: Rule\n---\nSecond version\n").unwrap();
+    std::fs::write(release, "").unwrap();
+    assert!(wait_for_file_contains_tight(
+        &root.join("src/b.md"),
+        "Second version",
+        STARTUP_WINDOW_TIMEOUT
+    ));
+    // Restore both bytes and mtime. Only b's read now differs from the file.
+    std::fs::write(&page, WATCH_PAGE).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&page)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    assert!(wait_for_file_contains(
+        &root.join("src/b.md"),
+        "First body",
+        TIMEOUT
+    ));
+    wait_for_tap(&tap, "Recompiled ", TIMEOUT);
+    assert_eq!(
+        lines_starting(&tap.finish_text(&mut child), "Recompiled ").len(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_reports_a_persistent_page_lookup_fault_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid reads the effective user id and takes no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let root = base.path();
+        let blocked = root.join("bundle/pages");
+        let perms = std::fs::metadata(&blocked).unwrap().permissions();
+        let (mut child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "0", "--poll-interval", "100"])
+                .stdout(Stdio::null()),
+        );
+        assert!(text_of(&root.join("src/a.md"))
+            .unwrap()
+            .contains("First body"));
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let report = poll_tap_until(&tap, TIMEOUT, |text| text.contains("mds::io"));
+        if args[1] == "src" {
+            write_atomic(&root.join("src/b.mds"), "Unrelated source\n");
+            assert!(wait_for_file_contains(
+                &root.join("src/b.md"),
+                "Unrelated source",
+                TIMEOUT
+            ));
+        }
+        // Let three more polls run while the fault stays. Restore access before assertions.
+        std::thread::sleep(Duration::from_millis(350));
+        let stderr = tap.finish_text(&mut child);
+        std::fs::set_permissions(&blocked, perms).unwrap();
+        assert!(
+            report.is_ok(),
+            "{args:?}: lookup fault must be reported; {stderr}"
+        );
+        assert_eq!(
+            count_occurrences(&stderr, "mds::io"),
+            1,
+            "{args:?}: {stderr}"
+        );
+        assert!(text_of(&root.join("src/a.md"))
+            .unwrap()
+            .contains("First body"));
+    }
+}
+
 /// A dependency reached through a symlinked directory is keyed by the path the compile
 /// reports for it — the link's target — and notify reports the edit under the same path:
 /// one edit, one rebuild. The target lies outside the directory argument, so directory

@@ -1,0 +1,240 @@
+//! Read-time observations for page inputs. The session's merged baseline is not proof
+//! that each importer read the version on disk when its directory watch was armed.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use super::{graph_key, graph_keys, FileStamp, StampMap};
+use crate::build::CompileOutput;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observation {
+    Absent,
+    Present(FileStamp),
+    OtherFileType,
+    Fault(ErrorKind),
+}
+
+impl Observation {
+    fn look(path: &Path) -> Self {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Self::Present((meta.modified().ok(), Some(meta.len()))),
+            Ok(_) => Self::OtherFileType,
+            Err(e) => match e.kind() {
+                ErrorKind::NotFound | ErrorKind::NotADirectory => Self::Absent,
+                kind => Self::Fault(kind),
+            },
+        }
+    }
+}
+
+/// The dependencies and absent probes of one successful native compile, as watch keys.
+#[derive(Debug, Default)]
+pub(super) struct WatchInputs {
+    pub(super) deps: Vec<PathBuf>,
+    pub(super) pages: PageWatch,
+}
+
+impl WatchInputs {
+    pub(super) fn from_compile(compiled: &CompileOutput, reads: &mds::ReadLog) -> Self {
+        if compiled.pages.is_empty() && compiled.watch_paths.is_empty() {
+            return Self {
+                deps: graph_keys(&compiled.dependencies),
+                pages: PageWatch::default(),
+            };
+        }
+        let pages: HashSet<&str> = compiled
+            .pages
+            .iter()
+            .map(|page| page.path.as_str())
+            .collect();
+        let mut result = Self::default();
+        result
+            .deps
+            .reserve(compiled.dependencies.len() + compiled.watch_paths.len());
+        for dep in &compiled.dependencies {
+            let path = Path::new(dep);
+            if pages.contains(dep.as_str())
+                || (!pages.is_empty()
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("index.md")))
+            {
+                let key = page_key(dep);
+                if let Some((mtime, size)) = key.to_str().and_then(|key| reads.stamp(key)) {
+                    result.pages.paths.insert(
+                        key.clone(),
+                        TrackedInput::new(Observation::Present((mtime, Some(size)))),
+                    );
+                }
+                result.deps.push(key);
+            } else {
+                result.deps.push(graph_key(path));
+            }
+        }
+        for probe in &compiled.watch_paths {
+            let key = page_key(probe);
+            result
+                .pages
+                .paths
+                .entry(key.clone())
+                .or_insert_with(|| TrackedInput::new(Observation::Absent));
+            result.deps.push(key);
+        }
+        result
+    }
+}
+
+// The compiler already resolved the parent. Do not resolve the path again: it can now
+// name a different file, or no file. Restore the Windows prefix of the read-log key.
+#[cfg(not(windows))]
+fn page_key(path: &str) -> PathBuf {
+    PathBuf::from(path)
+}
+
+#[cfg(windows)]
+fn page_key(path: &str) -> PathBuf {
+    use std::path::{Component, Prefix};
+
+    match Path::new(path).components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => PathBuf::from(format!(r"\\?\{path}")),
+            Prefix::UNC(..) => PathBuf::from(format!(r"\\?\UNC\{}", &path[2..])),
+            _ => PathBuf::from(path),
+        },
+        _ => PathBuf::from(path),
+    }
+}
+
+#[derive(Debug)]
+struct TrackedInput {
+    read: Observation,
+    seen: Observation,
+}
+
+impl TrackedInput {
+    fn new(read: Observation) -> Self {
+        Self { read, seen: read }
+    }
+}
+
+/// One importer's last read observations, and the states already reconciled since that
+/// read. Keep them on failure so edits can still reach the importer.
+#[derive(Debug, Default)]
+pub(super) struct PageWatch {
+    paths: BTreeMap<PathBuf, TrackedInput>,
+    reported_fault: Option<String>,
+}
+
+impl PageWatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.paths.contains_key(path)
+    }
+
+    pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.paths.keys()
+    }
+
+    pub(super) fn seed(&self, baseline: &mut StampMap) {
+        for (path, observed) in &self.paths {
+            let stamp = match observed.read {
+                Observation::Absent => (None, None),
+                Observation::Present(stamp) => stamp,
+                Observation::OtherFileType | Observation::Fault(_) => continue,
+            };
+            baseline.entry(path.clone()).or_insert(stamp);
+        }
+    }
+
+    /// Compare like states after arming. Consume each change once, including a fault.
+    /// A failed compile will retain these states rather than schedule itself again.
+    pub(super) fn reconcile(&mut self) -> bool {
+        let mut changed = false;
+        for (path, observed) in &mut self.paths {
+            let now = Observation::look(path);
+            if observed.seen != now {
+                if matches!(observed.seen, Observation::Fault(_)) {
+                    self.reported_fault = None;
+                }
+                observed.seen = now;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(super) fn has_reported_fault(&self) -> bool {
+        self.reported_fault.is_some()
+            && self.paths.iter().any(|(path, input)| {
+                matches!(input.seen, Observation::Fault(_)) && input.seen == Observation::look(path)
+            })
+    }
+
+    /// Keep the compiler's diagnostic and its path formatting. If a known input has a
+    /// lookup fault, report the same I/O refusal only once while that fault persists.
+    pub(super) fn report_failure(
+        &mut self,
+        failure: Option<miette::Report>,
+    ) -> Option<miette::Report> {
+        let failure = failure?;
+        if !matches!(
+            failure.downcast_ref::<mds::MdsError>(),
+            Some(mds::MdsError::Io { .. })
+        ) {
+            return Some(failure);
+        }
+        let mut fault = false;
+        for (path, observed) in &mut self.paths {
+            let now = Observation::look(path);
+            if matches!(observed.seen, Observation::Fault(_)) && observed.seen != now {
+                self.reported_fault = None;
+            }
+            if matches!(now, Observation::Fault(_)) {
+                if observed.seen != now {
+                    self.reported_fault = None;
+                    observed.seen = now;
+                }
+                fault = true;
+            }
+        }
+        if fault {
+            let message = failure.to_string();
+            if self.reported_fault.as_deref() == Some(&message) {
+                return None;
+            }
+            self.reported_fault = Some(message);
+        } else {
+            self.reported_fault = None;
+        }
+        Some(failure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_probes_schedule_only_after_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.md");
+        let mut watch = PageWatch::default();
+        watch
+            .paths
+            .insert(path.clone(), TrackedInput::new(Observation::Absent));
+        for _ in 0..3 {
+            assert!(!watch.reconcile());
+        }
+        std::fs::write(&path, "---\n").unwrap();
+        assert!(watch.reconcile());
+        assert!(!watch.reconcile());
+        std::fs::remove_file(path).unwrap();
+        assert!(watch.reconcile());
+        assert!(!watch.reconcile());
+    }
+}
