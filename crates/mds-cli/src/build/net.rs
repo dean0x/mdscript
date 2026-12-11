@@ -125,6 +125,19 @@ impl NetRun {
         Ok(Self { driver, cache })
     }
 
+    /// Enable cache writes after the directory generator proof. Keep the same driver
+    /// and its recorded effects from the generator compiles.
+    pub(super) fn enable_directory_cache(mut self, flags: &NetFlags) -> Result<Self, MdsError> {
+        if flags.cache {
+            let cache = DiskCache::open(flags.cache_dir.as_deref(), flags.refresh, false)?
+                .ok_or(MdsError::Internal)?;
+            let cache = Arc::new(cache);
+            self.driver = self.driver.with_store(cache.clone());
+            self.cache = Some(cache);
+        }
+        Ok(self)
+    }
+
     /// Discard held responses if the compile fails, panics, or exceeds its output budget.
     pub(super) fn finish_cache_compile<T>(
         net: Option<&Self>,

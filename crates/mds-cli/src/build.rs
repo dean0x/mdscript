@@ -12,6 +12,7 @@ mod lock;
 mod manifest;
 mod net;
 mod out_paths;
+pub(crate) mod readset;
 pub(crate) mod record;
 mod single;
 mod source_map;
@@ -466,99 +467,32 @@ fn run_build_directory(
     runtime_vars: Option<HashMap<String, mds::Value>>,
     mut writer: directory::DirectoryWriter,
     embed_sources: bool,
-    net: Option<&NetRun>,
+    (net_flags, config): (&NetFlags, Option<&ProjectConfig>),
 ) -> Result<i32> {
-    use crate::output::{
-        higher_ranked_exit_code, is_partial, output_base_no_ext, LOCK_MISMATCH_EXIT,
+    use crate::output::is_partial;
+
+    let run = DirectoryCompile {
+        dir,
+        setup,
+        vars: runtime_vars,
+        embed_sources,
     };
-    use directory::{write_file, WriteOutcome};
-
+    let sources: Vec<&Path> = setup
+        .walk
+        .files
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|file| !is_partial(file))
+        .collect();
+    let mut summary = DirectorySummary::default();
     let quiet = writer.quiet;
-    let mut ok_count: usize = 0;
-    let mut fail_count: usize = 0;
-    let mut verdict = 0;
-    let mut stale_error = false;
 
-    for file in &setup.walk.files {
-        // Skip partials: they contribute to imports but produce no standalone output.
-        if is_partial(file) {
-            continue;
-        }
-        let base_no_ext = output_base_no_ext(file, dir, &setup.output_base);
-        let opts = mds::CompileOptions::default()
-            .with_source_map(writer.source_map)
-            .with_include_sources_content(embed_sources)
-            .with_source_map_base(base_no_ext.parent().map(Path::to_path_buf));
-        let mut capture = writer
-            .manifest
-            .as_ref()
-            .map(|_| record::CompileCapture::new());
-        let log = capture.as_ref().map(|capture| capture.log.clone());
-        // Each round of this source shares its read log and walk pin. A missing pin
-        // fails this file alone.
-        let fs = || {
-            let pin = crate::output::walked_pin(&setup.walk, file, dir, &setup.canonical_dir)?;
-            let fs = mds::NativeFs::new().with_entry_pin(pin);
-            Ok(match &log {
-                Some(log) => fs.with_read_log(log.clone()),
-                None => fs,
-            })
-        };
-        let compiled = crate::output::catch_compile(
-            file,
-            AssertUnwindSafe(|| {
-                compile_pinned_to_content(
-                    fs,
-                    file,
-                    runtime_vars.clone(),
-                    quiet,
-                    opts,
-                    net,
-                    capture.as_mut(),
-                )
-            }),
-        )
-        .map(|compiled| {
-            let record = capture
-                .zip(writer.manifest.as_ref())
-                .map(|(capture, manifest)| manifest.finish_compile(capture, compiled.as_ref().ok()))
-                .transpose()?;
-            let (checked, target) = writer.prepare_file(compiled?, file, dir, &setup.output_base);
-            Ok((checked, target, record))
-        });
-        NetRun::finish_cache_compile(net, compiled.as_ref(), |(checked, _, _)| &checked.budget);
-        let cache_reads = NetRun::take_cache_reads(net)?;
-        let outcome = match compiled {
-            Ok(Ok((checked, target, record))) => write_file(
-                checked,
-                file,
-                target,
-                setup,
-                &mut writer,
-                cache_reads,
-                record.as_ref(),
-            ),
-            Ok(Err(e)) => {
-                crate::output::eprint_file_failure(e);
-                WriteOutcome::Failed
-            }
-            // The panic hook reported it, and the run will exit 101.
-            Err(crate::output::Panicked) => WriteOutcome::Failed,
-        };
-        match outcome {
-            WriteOutcome::Built => ok_count += 1,
-            WriteOutcome::BuiltWithStaleError => {
-                ok_count += 1;
-                stale_error = true;
-            }
-            WriteOutcome::BudgetBreach(error) => {
-                verdict = higher_ranked_exit_code(verdict, exit_code(&error));
-                crate::output::eprint_error(error);
-                fail_count += 1;
-            }
-            WriteOutcome::Failed => {
-                verdict = higher_ranked_exit_code(verdict, 1);
-                fail_count += 1;
+    if writer.lock.is_some() {
+        let net = NetRun::from_flags(net_flags, config, true, true)?;
+        for &file in &sources {
+            let result = run.compile_directory_file(file, &mut writer, net.as_ref(), None)?;
+            let outcome = result.map_or_else(|outcome| outcome, |_| directory::WriteOutcome::Built);
+            if matches!(outcome, directory::WriteOutcome::Failed) {
                 if let Some((lock, record)) = writer.lock.as_mut().zip(writer.manifest.as_ref()) {
                     let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
                     lock.note_failed_entry(
@@ -567,9 +501,91 @@ fn run_build_directory(
                     );
                 }
             }
-            WriteOutcome::Stop(error) => return Err(error.into()),
+            summary.add_outcome(outcome)?;
         }
+        NetRun::print_cache_notes(net.as_ref(), quiet);
+    } else {
+        let mut reads = match run.preflight_directory(&sources) {
+            Ok(reads) => reads,
+            Err(verdict) => return Ok(verdict),
+        };
+        let generators = match run.admit_directory_targets(&sources, &reads, &writer) {
+            Ok(generators) => generators,
+            Err(errors) => return Ok(refuse_directory_run(errors)),
+        };
+        crate::output::pause_after_admission();
+
+        // No writable cache setup before admission and the generator proof.
+        let mut net = NetRun::from_flags(net_flags, config, true, !generators.is_empty())?;
+        let mut held = readset::HeldModules::default();
+        let mut outputs = Vec::with_capacity(generators.len());
+        if !generators.is_empty() {
+            let initial = std::sync::Arc::new(reads);
+            for &file in &sources {
+                let Some(key) = generators.get(file) else {
+                    continue;
+                };
+                match run.compile_directory_file(file, &mut writer, net.as_ref(), Some(&initial))? {
+                    Ok((output, text)) => {
+                        if let Err(error) = held.hold_module(
+                            key.clone(),
+                            &output.target,
+                            text,
+                            output.sidecar_bytes(),
+                        ) {
+                            return Ok(refuse_directory_run([error]));
+                        }
+                        outputs.push((key.as_str(), output));
+                    }
+                    Err(outcome) => summary.add_outcome(outcome)?,
+                }
+            }
+            reads = std::sync::Arc::try_unwrap(initial).map_err(|_| MdsError::Internal)?;
+            match held.prove_modules(
+                &mut reads,
+                outputs.iter().map(|(key, out)| (*key, &out.target)),
+                run.vars.as_ref(),
+            ) {
+                Ok(()) => {}
+                Err(readset::ProofFailure::Refused(error)) => {
+                    return Ok(refuse_directory_run([error]));
+                }
+                Err(readset::ProofFailure::Panicked(_)) => {
+                    readset::incomplete_read_set(1);
+                    return Ok(101);
+                }
+            }
+            net = net
+                .map(|net| net.enable_directory_cache(net_flags))
+                .transpose()?;
+        }
+        let reads = std::sync::Arc::new(reads);
+        for (key, output) in outputs {
+            let text = held.take_module_text(key).ok_or(MdsError::Internal)?;
+            summary.add_outcome(directory::publish_output(output, text, &mut writer))?;
+        }
+        for file in sources {
+            if generators.contains_key(file) {
+                continue;
+            }
+            let result =
+                run.compile_directory_file(file, &mut writer, net.as_ref(), Some(&reads))?;
+            let outcome = match result {
+                Ok((output, text)) => directory::publish_output(output, text, &mut writer),
+                Err(outcome) => outcome,
+            };
+            summary.add_outcome(outcome)?;
+        }
+        NetRun::print_cache_notes(net.as_ref(), quiet);
     }
+
+    let DirectorySummary {
+        ok_count,
+        fail_count,
+        verdict,
+        stale_error,
+    } = summary;
+    use crate::output::{higher_ranked_exit_code, LOCK_MISMATCH_EXIT};
 
     let empty_count = writer.empty_count;
     if (!quiet && writer.lock.is_none()) || fail_count > 0 {
@@ -596,11 +612,277 @@ fn run_build_directory(
     Ok(verdict)
 }
 
+fn refuse_directory_run(errors: impl IntoIterator<Item = MdsError>) -> i32 {
+    let mut verdict = 0;
+    let mut failures = 0;
+    for error in errors {
+        let report = miette::Report::new(error);
+        verdict = crate::output::higher_ranked_exit_code(verdict, exit_code(&report));
+        crate::output::eprint_file_failure(report);
+        failures += 1;
+    }
+    readset::incomplete_read_set(failures);
+    verdict
+}
+
+#[derive(Default)]
+struct DirectorySummary {
+    ok_count: usize,
+    fail_count: usize,
+    verdict: i32,
+    stale_error: bool,
+}
+
+impl DirectorySummary {
+    fn add_outcome(&mut self, outcome: directory::WriteOutcome) -> Result<()> {
+        use crate::output::higher_ranked_exit_code;
+        use directory::WriteOutcome;
+        match outcome {
+            WriteOutcome::Built => self.ok_count += 1,
+            WriteOutcome::BuiltWithStaleError => {
+                self.ok_count += 1;
+                self.stale_error = true;
+            }
+            WriteOutcome::BudgetBreach(error) => {
+                self.verdict = higher_ranked_exit_code(self.verdict, exit_code(&error));
+                crate::output::eprint_error(error);
+                self.fail_count += 1;
+            }
+            WriteOutcome::Failed => {
+                self.verdict = higher_ranked_exit_code(self.verdict, 1);
+                self.fail_count += 1;
+            }
+            WriteOutcome::Stop(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
+struct DirectoryCompile<'a> {
+    dir: &'a Path,
+    setup: &'a directory::DirectoryWalk,
+    vars: Option<HashMap<String, mds::Value>>,
+    embed_sources: bool,
+}
+
+type RecordedFile =
+    std::result::Result<(directory::RecordedOutput, String), directory::WriteOutcome>;
+
+impl DirectoryCompile<'_> {
+    fn pinned_directory_fs(&self, file: &Path) -> Result<mds::NativeFs, MdsError> {
+        crate::output::walked_pin(&self.setup.walk, file, self.dir, &self.setup.canonical_dir)
+            .map(|pin| mds::NativeFs::new().with_entry_pin(pin))
+    }
+
+    fn preflight_directory(&self, sources: &[&Path]) -> Result<mds::PageReadSet, i32> {
+        Self::preflight_directory_with(sources, |file| {
+            let fs = self.pinned_directory_fs(file)?;
+            Ok(readset::walk_read_set(fs, file, self.vars.as_ref(), None))
+        })
+    }
+
+    fn preflight_directory_with(
+        sources: &[&Path],
+        mut preflight: impl FnMut(
+            &Path,
+        ) -> Result<
+            Result<readset::ReadSetWalk, crate::output::Panicked>,
+            MdsError,
+        >,
+    ) -> Result<mds::PageReadSet, i32> {
+        let mut reads = mds::PageReadSet::new();
+        let mut failures = 0;
+        let mut verdict = 0;
+        for &file in sources {
+            let result = match preflight(file) {
+                Ok(Ok((record, result))) => {
+                    result.and_then(|()| readset::merge_run_reads(&mut reads, &record))
+                }
+                Ok(Err(crate::output::Panicked)) => {
+                    failures += 1;
+                    verdict = crate::output::higher_ranked_exit_code(verdict, 101);
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                failures += 1;
+                let report = miette::Report::new(error);
+                verdict = crate::output::higher_ranked_exit_code(verdict, exit_code(&report));
+                crate::output::eprint_file_failure(report);
+            }
+        }
+        if failures > 0 {
+            readset::incomplete_read_set(failures);
+            return Err(verdict);
+        }
+        Ok(reads)
+    }
+
+    fn admit_directory_targets<'a>(
+        &self,
+        sources: &[&'a Path],
+        reads: &mds::PageReadSet,
+        writer: &directory::DirectoryWriter,
+    ) -> Result<HashMap<&'a Path, String>, Vec<MdsError>> {
+        use crate::output::{output_path_for, RootPaths};
+        use std::collections::hash_map::Entry;
+
+        let boundary = readset::ProtectedPaths::from_run_reads(reads).map_err(|e| vec![e])?;
+        let modules: std::collections::HashSet<&str> = reads.modules().collect();
+        let mut generators = HashMap::new();
+        let mut checked = HashMap::new();
+        let mut errors = Vec::new();
+        let mut check = |target: &crate::output::WriteTarget, can_generate| {
+            let key = match checked.entry(target.path.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(match boundary.check_run_target(target) {
+                    Ok(key) => key.to_str().and_then(|key| modules.get(key)).copied(),
+                    Err(error) => {
+                        errors.push(error);
+                        None
+                    }
+                }),
+            };
+            if can_generate {
+                *key
+            } else {
+                None
+            }
+        };
+        for &file in sources {
+            for kind in [OutputKind::Markdown, OutputKind::Messages] {
+                let target = output_path_for(
+                    file,
+                    RootPaths::as_typed(self.dir),
+                    &self.setup.output_base,
+                    kind.extension(),
+                );
+                if let Some(key) = check(&target, kind == OutputKind::Markdown) {
+                    generators.insert(file, key.to_owned());
+                }
+                if writer.writes_sidecar() {
+                    check(&target.sibling(source_map::map_path_for), false);
+                }
+            }
+        }
+        if let Some(manifest) = &writer.manifest {
+            check(&manifest.target.target, false);
+        }
+        if errors.is_empty() {
+            Ok(generators)
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn compile_directory_file(
+        &self,
+        file: &Path,
+        writer: &mut directory::DirectoryWriter,
+        net: Option<&NetRun>,
+        admission: Option<&std::sync::Arc<mds::PageReadSet>>,
+    ) -> Result<RecordedFile> {
+        use directory::WriteOutcome;
+        let base = crate::output::output_base_no_ext(file, self.dir, &self.setup.output_base);
+        let opts = mds::CompileOptions::default()
+            .with_source_map(writer.source_map)
+            .with_include_sources_content(self.embed_sources)
+            .with_source_map_base(base.parent().map(Path::to_path_buf));
+        let mut capture = writer
+            .manifest
+            .as_ref()
+            .map(|_| record::CompileCapture::new());
+        let log = capture.as_ref().map(|capture| capture.log.clone());
+        let runtime_vars = self.vars.clone();
+        let quiet = writer.quiet;
+        // Each round shares the source's pin, log, and admission. The log contains
+        // compile reads only, never the earlier walk or the overlay proof.
+        let fs = || {
+            let mut fs = self.pinned_directory_fs(file)?;
+            if let Some(log) = &log {
+                fs = fs.with_read_log(log.clone());
+            }
+            if let Some(admission) = admission {
+                fs = fs.with_read_admission(admission.clone());
+            }
+            Ok(fs)
+        };
+        let compiled = crate::output::catch_compile(
+            file,
+            AssertUnwindSafe(|| {
+                compile_pinned_to_content(
+                    fs,
+                    file,
+                    runtime_vars,
+                    quiet,
+                    opts,
+                    net,
+                    capture.as_mut(),
+                )
+            }),
+        )
+        .map(|compiled| {
+            let record = capture
+                .zip(writer.manifest.as_ref())
+                .map(|(capture, manifest)| manifest.finish_compile(capture, compiled.as_ref().ok()))
+                .transpose()?;
+            let (checked, target) =
+                writer.prepare_file(compiled?, file, self.dir, &self.setup.output_base);
+            Ok((checked, target, record))
+        });
+        NetRun::finish_cache_compile(net, compiled.as_ref(), |(checked, _, _)| &checked.budget);
+        let cache_reads = NetRun::take_cache_reads(net)?;
+        Ok(match compiled {
+            Ok(Ok((checked, target, record))) => directory::record_output(
+                checked,
+                file,
+                target,
+                self.setup,
+                writer,
+                cache_reads,
+                record.as_ref(),
+            ),
+            Ok(Err(error)) => {
+                crate::output::eprint_file_failure(error);
+                Err(WriteOutcome::Failed)
+            }
+            // The hook already reported the panic.
+            Err(crate::output::Panicked) => Err(WriteOutcome::Failed),
+        })
+    }
+}
+
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_preflight_refuses_a_missing_read_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("hello.mds");
+        std::fs::write(&source, "Hello\n").unwrap();
+        let sources = [source.as_path()];
+        let control = DirectoryCompile::preflight_directory_with(&sources, |file| {
+            Ok(readset::walk_read_set(
+                mds::NativeFs::new(),
+                file,
+                None,
+                None,
+            ))
+        })
+        .unwrap();
+        assert_eq!(control.modules().count(), 1);
+        let refused = DirectoryCompile::preflight_directory_with(&sources, |file| {
+            let log = mds::ReadLog::with_digest(|_| panic!("read record not returned"));
+            let fs = mds::NativeFs::new().with_read_log(std::sync::Arc::new(log));
+            Ok(readset::walk_read_set(fs, file, None, None))
+        });
+        assert_eq!(refused.unwrap_err(), 101);
+        assert!(!source.with_extension("md").exists());
+    }
 
     #[test]
     fn lock_mismatch_has_a_diagnostic_code_and_exits_with_4() {

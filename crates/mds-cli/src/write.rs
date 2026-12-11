@@ -1475,7 +1475,7 @@ fn is_mds_module(file: &mut std::fs::File) -> std::io::Result<bool> {
 /// as mds-core's own check takes one ([`mds::check_module_type`], #425). The check is given
 /// a constant `.md` key — mds-core judges a `.md` key by the text alone — so no path
 /// becomes text.
-fn declares_a_module(text: &str) -> bool {
+pub(crate) fn declares_a_module(text: &str) -> bool {
     const MARKDOWN_KEY: &str = "module.md";
     let key = mds::ModuleRef::keyed(MARKDOWN_KEY).typed(MARKDOWN_KEY);
     mds::check_module_type(key, text).is_ok()

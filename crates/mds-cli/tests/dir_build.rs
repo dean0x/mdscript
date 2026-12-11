@@ -104,13 +104,11 @@ fn dir_build_refuses_a_file_replaced_after_walk() {
         stderr.contains("mds::io") && stderr.contains("file changed"),
         "{stderr}"
     );
-    assert!(stderr.contains("1 built, 1 failed"), "{stderr}");
+    // Rule 2: the invalid walk pin leaves the run's read set incomplete.
+    assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
     assert!(!out.path().join("page.md").exists());
     assert!(!out.path().join("page.md.map").exists());
-    assert_eq!(
-        fs::read_to_string(out.path().join("good.md")).unwrap(),
-        "Hello, world!\n"
-    );
+    assert!(!out.path().join("good.md").exists());
 }
 
 #[test]
@@ -428,10 +426,10 @@ fn dir_build_symlinked_entry_root_rejected() {
     );
 }
 
-// ── T-CLI-17 (FUNC-21): oversized file fails, others succeed ─────────────────
+// ── T-CLI-17 (FUNC-21): an oversized input stops the run ───────────────────────
 
 #[test]
-fn dir_build_oversized_file_fails_others_succeed() {
+fn dir_build_oversized_file_stops_the_run() {
     let src = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
 
@@ -450,19 +448,10 @@ fn dir_build_oversized_file_fails_others_succeed() {
         "dir build with an oversized file must exit non-zero"
     );
 
-    // good.mds MUST still be written.
-    let good_out = out.path().join("good.md");
-    assert!(
-        good_out.exists(),
-        "good.md should still be created despite the oversized file"
-    );
-
-    // Summary must mention the failure.
+    // Rule 2: the size refusal leaves the run's read set incomplete.
+    assert!(!out.path().join("good.md").exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("failed"),
-        "stderr must mention failure in summary; got: {stderr}"
-    );
+    assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
 }
 
 // ── #157: a resource-limited file exits a directory run with 3 ───────────────

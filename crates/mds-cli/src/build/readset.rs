@@ -1,0 +1,429 @@
+//! Prove a directory run's page and module reads before it can publish outputs.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use mds::{MdsError, NativeFs, PageReadSet, Value};
+
+use crate::output::{safe_path, Panicked, WriteTarget};
+
+pub(crate) type ReadSetWalk = (PageReadSet, Result<(), MdsError>);
+
+const MAX_RUN_READ_PATHS: usize = 100_000;
+const MAX_RUN_READ_PATH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RUN_HELD_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Keep the result and the observations separate. A panic returns neither.
+pub(crate) fn walk_read_set(
+    fs: NativeFs,
+    path: &Path,
+    vars: Option<&HashMap<String, Value>>,
+    overlay: Option<&HashMap<String, String>>,
+) -> Result<ReadSetWalk, Panicked> {
+    crate::output::catch_panic(std::panic::AssertUnwindSafe(|| {
+        mds::page_read_set_native_fs(fs, path, vars, overlay)
+    }))
+}
+
+pub(crate) fn merge_run_reads(run: &mut PageReadSet, source: &PageReadSet) -> Result<(), MdsError> {
+    run.merge_capped(source, MAX_RUN_READ_PATHS, MAX_RUN_READ_PATH_BYTES)
+}
+
+/// Report a refused run even when its only failure was already reported by the panic hook.
+pub(super) fn incomplete_read_set(failures: usize) {
+    crate::output::ewriteln!("note: no output written: the read set of the run is incomplete");
+    crate::output::ewriteln!("0 built, {failures} failed");
+}
+
+/// Paths and, on Unix, file identities that a run may not replace or remove.
+/// Module-only keys do not belong to this set. The writer checks its own inputs again.
+pub(crate) struct ProtectedPaths {
+    names: HashSet<OutputName>,
+    #[cfg(unix)]
+    identities: HashSet<(u64, u64)>,
+}
+
+impl ProtectedPaths {
+    pub(crate) fn from_run_reads(reads: &PageReadSet) -> Result<Self, MdsError> {
+        Self::look_up_run_reads(reads, look_up_path)
+    }
+
+    fn look_up_run_reads(
+        reads: &PageReadSet,
+        mut look: impl FnMut(&Path) -> std::io::Result<PathLook>,
+    ) -> Result<Self, MdsError> {
+        let mut protected = Self {
+            names: HashSet::new(),
+            #[cfg(unix)]
+            identities: HashSet::new(),
+        };
+        let mut seen = HashSet::new();
+        for key in reads
+            .pages()
+            .chain(reads.indexes())
+            .chain(reads.absent_probes())
+            .chain(reads.failed_attempts())
+        {
+            if !seen.insert(key) {
+                continue;
+            }
+            let path = Path::new(key);
+            let found = look(path).map_err(|error| look_error(path, &error))?;
+            protected.names.insert(OutputName::of(path));
+            protected.names.insert(OutputName::of(&found.path));
+            #[cfg(unix)]
+            if let Some(id) = found.identity {
+                protected.identities.insert(id);
+            }
+        }
+        Ok(protected)
+    }
+
+    /// Check the target before any output is written. Return the resolved key so the
+    /// caller can also detect a generator without a second target lookup.
+    pub(crate) fn check_run_target(&self, target: &WriteTarget) -> Result<PathBuf, MdsError> {
+        self.check_target_with(target, look_up_path)
+    }
+
+    fn check_target_with(
+        &self,
+        target: &WriteTarget,
+        look: impl FnOnce(&Path) -> std::io::Result<PathLook>,
+    ) -> Result<PathBuf, MdsError> {
+        let found = look(&target.path).map_err(|error| look_error(&target.shown, &error))?;
+        let name_matches = self.names.contains(&OutputName::of(&found.path));
+        #[cfg(unix)]
+        let name_matches = name_matches
+            || found
+                .identity
+                .is_some_and(|id| self.identities.contains(&id));
+        if name_matches {
+            return Err(target_error(
+                target,
+                "refusing to replace a file this run reads",
+            ));
+        }
+        Ok(found.path)
+    }
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct OutputName {
+    parent: PathBuf,
+    name: std::ffi::OsString,
+}
+
+impl OutputName {
+    fn of(path: &Path) -> Self {
+        Self {
+            parent: mds::effective_parent(path).to_path_buf(),
+            name: path.file_name().unwrap_or_default().to_ascii_lowercase(),
+        }
+    }
+}
+
+struct PathLook {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+fn look_up_path(path: &Path) -> std::io::Result<PathLook> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let parent =
+        super::admit::resolve_dir_as_created(mds::effective_parent(path)).ok_or_else(invalid)?;
+    let path = parent.join(path.file_name().ok_or_else(invalid)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Some((meta.dev(), meta.ino())),
+            Ok(_) => None,
+            Err(error) if absent_path(&error) => None,
+            Err(error) => return Err(error),
+        };
+        // Keep one stat per file. Canonicalize an existing name to match the
+        // module key's on-disk spelling on case-insensitive volumes.
+        let path = if identity.is_some() {
+            match path.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(error) if absent_path(&error) => path,
+                Err(error) => return Err(error),
+            }
+        } else {
+            path
+        };
+        Ok(PathLook { path, identity })
+    }
+    #[cfg(windows)]
+    {
+        let path = match path.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) if absent_path(&error) => path,
+            Err(error) => return Err(error),
+        };
+        Ok(PathLook { path })
+    }
+}
+
+fn absent_path(error: &std::io::Error) -> bool {
+    // A name the filesystem cannot hold names no file. The live writer still
+    // reports it if the compile actually selects that target.
+    #[cfg(unix)]
+    let too_long = error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error());
+    #[cfg(windows)]
+    let too_long = error.raw_os_error() == Some(206); // ERROR_FILENAME_EXCED_RANGE
+    too_long
+        || matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+}
+
+fn look_error(shown: &Path, error: &std::io::Error) -> MdsError {
+    MdsError::Io {
+        message: format!(
+            "cannot check {}: {}",
+            safe_path(shown),
+            crate::output::io_cause(error)
+        ),
+    }
+}
+
+pub(super) fn target_error(target: &WriteTarget, cause: &'static str) -> MdsError {
+    MdsError::Io {
+        message: format!("cannot write {}: {cause}", safe_path(&target.shown)),
+    }
+}
+
+/// Hold the final text once. Proof walks borrow this map as the module overlay.
+#[derive(Default)]
+pub(crate) struct HeldModules {
+    texts: HashMap<String, String>,
+    bytes: usize,
+}
+
+impl HeldModules {
+    pub(crate) fn hold_module(
+        &mut self,
+        key: String,
+        target: &WriteTarget,
+        text: String,
+        sidecar_bytes: usize,
+    ) -> Result<(), MdsError> {
+        if !crate::write::declares_a_module(&text) {
+            return Err(target_error(target, "a generated module is not a module"));
+        }
+        let bytes = charge_held_bytes(self.bytes, text.len(), MAX_RUN_HELD_OUTPUT_BYTES)?;
+        let bytes = charge_held_bytes(bytes, sidecar_bytes, MAX_RUN_HELD_OUTPUT_BYTES)?;
+        let std::collections::hash_map::Entry::Vacant(entry) = self.texts.entry(key) else {
+            return Err(target_error(
+                target,
+                "more than one source generates this module",
+            ));
+        };
+        entry.insert(text);
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    pub(crate) fn take_module_text(&mut self, key: &str) -> Option<String> {
+        // This is a run-wide charge. A publish does not grant a new hold.
+        self.texts.remove(key)
+    }
+
+    /// Prove all held texts against the same preflight boundary. Only new module
+    /// keys may expand the admission. Failed walks cannot supply a proof.
+    pub(crate) fn prove_modules<'a>(
+        &self,
+        run: &mut PageReadSet,
+        targets: impl IntoIterator<Item = (&'a str, &'a WriteTarget)>,
+        vars: Option<&HashMap<String, Value>>,
+    ) -> Result<(), ProofFailure> {
+        let boundary = ProofBoundary::from_run_reads(run);
+        let mut proved = PageReadSet::new();
+        for (key, target) in targets {
+            let proof = walk_read_set(NativeFs::new(), Path::new(key), vars, Some(&self.texts))
+                .map_err(ProofFailure::Panicked)?;
+            boundary.check_proof(&proof).map_err(|()| {
+                ProofFailure::Refused(target_error(
+                    target,
+                    "a regenerated module reads a page that the run did not check",
+                ))
+            })?;
+            merge_run_reads(&mut proved, &proof.0).map_err(ProofFailure::Refused)?;
+        }
+        merge_run_reads(run, &proved).map_err(ProofFailure::Refused)
+    }
+}
+
+pub(crate) enum ProofFailure {
+    Refused(MdsError),
+    Panicked(Panicked),
+}
+
+fn charge_held_bytes(used: usize, next: usize, cap: usize) -> Result<usize, MdsError> {
+    used.checked_add(next)
+        .filter(|&bytes| bytes <= cap)
+        .ok_or_else(|| MdsError::ResourceLimit {
+            message: "held module outputs exceed the run byte limit".into(),
+        })
+}
+
+struct ProofBoundary<'a> {
+    pages: HashSet<&'a str>,
+    indexes: HashSet<&'a str>,
+    absent: HashSet<&'a str>,
+    attempts: HashSet<&'a str>,
+}
+
+impl<'a> ProofBoundary<'a> {
+    fn from_run_reads(run: &'a PageReadSet) -> Self {
+        Self {
+            pages: run.pages().collect(),
+            indexes: run.indexes().collect(),
+            absent: run.absent_probes().collect(),
+            attempts: run.failed_attempts().collect(),
+        }
+    }
+
+    fn check_proof(&self, (seen, result): &ReadSetWalk) -> Result<(), ()> {
+        if result.is_ok()
+            && seen.pages().all(|path| self.pages.contains(path))
+            && seen.indexes().all(|path| self.indexes.contains(path))
+            && seen.absent_probes().all(|path| self.absent.contains(path))
+            && seen
+                .failed_attempts()
+                .all(|path| self.attempts.contains(path))
+        {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk(path: &Path) -> ReadSetWalk {
+        walk_read_set(NativeFs::new(), path, None, None).unwrap()
+    }
+
+    #[test]
+    fn a_panicked_walk_returns_no_read_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.mds");
+        std::fs::write(&source, "Hello\n").unwrap();
+        assert!(walk(&source).1.is_ok(), "control: the source is readable");
+        let log = mds::ReadLog::with_digest(|_| panic!("digest failed"));
+        let fs = NativeFs::new().with_read_log(std::sync::Arc::new(log));
+        assert!(walk_read_set(fs, &source, None, None).is_err());
+    }
+
+    #[test]
+    fn a_refused_union_keeps_its_old_paths_at_either_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = ["one.mds", "two.mds"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "Hello\n").unwrap();
+            let (set, result) = walk(&path);
+            result.unwrap();
+            set
+        });
+        let bytes: usize = records[0].modules().map(str::len).sum();
+        for (count_cap, byte_cap) in [(1, 2 * bytes), (2, 2 * bytes - 1)] {
+            let mut run = PageReadSet::new();
+            run.merge_capped(&records[0], count_cap, byte_cap).unwrap();
+            let error = run
+                .merge_capped(&records[1], count_cap, byte_cap)
+                .unwrap_err();
+            assert_eq!(error.serialize().code, "mds::resource_limit");
+            assert!(run.modules().eq(records[0].modules()));
+        }
+        let mut run = PageReadSet::new();
+        for record in &records {
+            run.merge_capped(record, 2, 2 * bytes).unwrap();
+        }
+        assert_eq!(run.modules().count(), 2);
+    }
+
+    #[test]
+    fn held_bytes_pass_at_the_cap_and_fail_one_byte_over() {
+        let text = "---\ntype: mds\n---\nGenerated\n";
+        let target = WriteTarget::as_typed(PathBuf::from("generated.md"));
+        let mut held = HeldModules::default();
+        let remaining = MAX_RUN_HELD_OUTPUT_BYTES - text.len();
+        let hold = |held: &mut HeldModules, sidecar_bytes| {
+            held.hold_module("generated.md".into(), &target, text.into(), sidecar_bytes)
+        };
+        let error = hold(&mut held, remaining + 1).unwrap_err();
+        assert_eq!(error.serialize().code, "mds::resource_limit");
+        assert!(held.take_module_text("generated.md").is_none());
+        hold(&mut held, remaining).unwrap();
+        assert_eq!(held.take_module_text("generated.md").as_deref(), Some(text));
+    }
+
+    #[test]
+    fn rule_three_checks_each_path_once_even_when_two_sources_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.mds");
+        let page = dir.path().join("page.md");
+        std::fs::write(dir.path().join(".mdsroot"), "").unwrap();
+        std::fs::write(&source, "@import \"./page.md\" as p\n").unwrap();
+        std::fs::write(&page, "---\ntype: Rule\n---\nText\n").unwrap();
+        let (reads, result) = walk(&source);
+        result.unwrap();
+        let mut run = PageReadSet::new();
+        merge_run_reads(&mut run, &reads).unwrap();
+        merge_run_reads(&mut run, &reads).unwrap();
+        let mut looked = HashSet::new();
+        let protected = ProtectedPaths::look_up_run_reads(&run, |path| {
+            assert!(
+                looked.insert(path.to_path_buf()),
+                "looked twice at {path:?}"
+            );
+            look_up_path(path)
+        })
+        .unwrap();
+        assert_eq!(looked.len(), 2, "the page and the absent root index");
+        let mut count = 0;
+        let outcome = protected.check_target_with(&WriteTarget::as_typed(page), |path| {
+            count += 1;
+            look_up_path(path)
+        });
+        assert_eq!(count, 1);
+        assert_eq!(outcome.unwrap_err().serialize().code, "mds::io");
+    }
+
+    #[test]
+    fn proof_needs_each_absent_probe_and_refuses_a_failed_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.mds");
+        std::fs::write(dir.path().join(".mdsroot"), "").unwrap();
+        std::fs::write(dir.path().join("page.md"), "---\ntype: Rule\n---\nText\n").unwrap();
+        std::fs::write(&source, "@import \"./page.md\" as p\n").unwrap();
+        let proof = walk(&source);
+        proof.1.as_ref().unwrap();
+        assert_eq!(proof.0.absent_probes().count(), 1);
+        assert!(ProofBoundary::from_run_reads(&proof.0)
+            .check_proof(&proof)
+            .is_ok());
+        let mut boundary = ProofBoundary::from_run_reads(&proof.0);
+        boundary.absent.clear();
+        assert!(
+            boundary.check_proof(&proof).is_err(),
+            "only the absent probe is unproved"
+        );
+        std::fs::write(&source, "@import \"./missing.mds\" as m\n").unwrap();
+        let failed = walk(&source);
+        assert_eq!(failed.0.failed_attempts().count(), 1);
+        assert!(ProofBoundary::from_run_reads(&failed.0)
+            .check_proof(&failed)
+            .is_err());
+        let attempt_only = (failed.0, Ok(()));
+        let boundary = ProofBoundary::from_run_reads(&proof.0);
+        assert!(boundary.check_proof(&attempt_only).is_err());
+    }
+}

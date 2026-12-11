@@ -10,7 +10,6 @@ use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
 use super::lock::LockCheck;
 use super::manifest::{check_vars_config, manifest_config_path, size_error, ManifestTarget};
-use super::net::NetRun;
 use super::out_paths::OutputKind;
 use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
 use super::single::BuildRun;
@@ -22,7 +21,7 @@ use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
     stale_output, OutputBase, RootPaths, WalkResult, WriteTarget,
 };
-use crate::write::{write_compiled, write_compiled_and_look, Beside};
+use crate::write::{write_compiled, write_compiled_and_look, Beside, Inputs};
 
 pub(super) fn build_directory_mode(
     input: PathBuf,
@@ -100,9 +99,6 @@ pub(super) fn build_directory_mode(
             Ok::<_, mds::MdsError>(manifest)
         })
         .transpose()?;
-    // One grant covers every source. The run needs the repeated-effect grant, and
-    // the shared driver sends an unchanged effect request once.
-    let net = NetRun::from_flags(&net_flags, dir_config.as_ref(), true, locked)?;
     let writer = DirectoryWriter {
         quiet,
         source_map: flags.use_source_map,
@@ -118,10 +114,8 @@ pub(super) fn build_directory_mode(
         vars.vars,
         writer,
         flags.use_embed_sources,
-        net.as_ref(),
-    );
-    NetRun::print_cache_notes(net.as_ref(), quiet);
-    let verdict = verdict?;
+        (&net_flags, dir_config.as_ref()),
+    )?;
     if verdict != 0 {
         crate::output::exit(verdict);
     }
@@ -260,6 +254,10 @@ pub(super) struct DirectoryWriter {
 }
 
 impl DirectoryWriter {
+    pub(super) fn writes_sidecar(&self) -> bool {
+        self.source_map && !self.inline
+    }
+
     pub(super) fn prepare_file(
         &self,
         compiled: CompileOutput,
@@ -291,7 +289,22 @@ pub(super) enum WriteOutcome {
     Stop(mds::MdsError),
 }
 
-/// Write a successful directory compile and report its outcome.
+/// An output whose record and token budget check are complete.
+pub(super) struct RecordedOutput {
+    pub(super) target: WriteTarget,
+    kind: OutputKind,
+    sidecar: Option<String>,
+    stale: Option<WriteTarget>,
+    inputs: Inputs,
+}
+
+impl RecordedOutput {
+    pub(super) fn sidecar_bytes(&self) -> usize {
+        self.sidecar.as_ref().map_or(0, String::len)
+    }
+}
+
+/// Record a successful directory compile. A lock check also reads the existing outputs.
 ///
 /// **I/O failures (#157):** an output directory that cannot be created, an output or
 /// `.map` sidecar that cannot be written, and a stale sibling that cannot be read or
@@ -333,7 +346,7 @@ pub(super) enum WriteOutcome {
 /// the user wrote or an output from a different source. For example, `a.b.mds` and `a.mds` both
 /// name their output `a.md` or `a.json` there. Skip cleanup when the write found nothing to remove.
 /// If removal fails, count the file as built but record the I/O error for the exit code (#157).
-pub(super) fn write_file(
+pub(super) fn record_output(
     checked: CheckedOutput,
     file: &Path,
     target: WriteTarget,
@@ -341,12 +354,9 @@ pub(super) fn write_file(
     writer: &mut DirectoryWriter,
     cache_reads: Vec<PathBuf>,
     record: Option<&CompileRecord>,
-) -> WriteOutcome {
+) -> Result<(RecordedOutput, String), WriteOutcome> {
     let DirectoryWriter {
-        quiet,
-        source_map,
-        inline,
-        ..
+        source_map, inline, ..
     } = *writer;
     let output_base = &setup.output_base;
     let CheckedOutput { compiled, budget } = checked;
@@ -361,7 +371,7 @@ pub(super) fn write_file(
         matches!(output_base, OutputBase::Dir { .. }).then(|| stale_output(&target, compiled.kind));
     let recording = writer.manifest.as_mut().zip(record);
     if writer.lock.is_some() && recording.is_none() {
-        return WriteOutcome::Stop(mds::MdsError::Internal);
+        return Err(WriteOutcome::Stop(mds::MdsError::Internal));
     }
     if let Some((manifest, record)) = recording {
         let recorded = (|| {
@@ -389,19 +399,43 @@ pub(super) fn write_file(
             }
             Err(ArtifactError::File(error)) => {
                 crate::output::eprint_file_failure(error.into());
-                return WriteOutcome::Failed;
+                return Err(WriteOutcome::Failed);
             }
-            Err(ArtifactError::SizeLimit) => return WriteOutcome::Stop(size_error()),
+            Err(ArtifactError::SizeLimit) => return Err(WriteOutcome::Stop(size_error())),
         }
         inputs = inputs.with_files(record.files().cloned().collect());
     }
     if let Err(breach) = budget {
-        return WriteOutcome::BudgetBreach(breach);
+        return Err(WriteOutcome::BudgetBreach(breach));
     }
+    Ok((
+        RecordedOutput {
+            target,
+            kind: compiled.kind,
+            sidecar,
+            stale,
+            inputs: inputs.with_files(cache_reads),
+        },
+        final_content,
+    ))
+}
+
+pub(super) fn publish_output(
+    recorded: RecordedOutput,
+    final_content: String,
+    writer: &mut DirectoryWriter,
+) -> WriteOutcome {
     if writer.lock.is_some() {
-        return WriteOutcome::Built;
+        return WriteOutcome::Stop(mds::MdsError::Internal);
     }
-    let inputs = inputs.with_files(cache_reads);
+    let RecordedOutput {
+        target,
+        kind,
+        sidecar,
+        stale,
+        inputs,
+    } = recorded;
+    let quiet = writer.quiet;
     let written = match &stale {
         Some(stale) => write_compiled_and_look(&target, &final_content, &inputs, stale).map(Some),
         None => write_compiled(&target, &final_content, &inputs).map(|()| None),
@@ -423,7 +457,7 @@ pub(super) fn write_file(
             }
 
             if beside == Some(Beside::Something) {
-                if let Err(e) = probe_and_remove_stale(&target, compiled.kind, quiet) {
+                if let Err(e) = probe_and_remove_stale(&target, kind, quiet) {
                     crate::output::eprint_io_failure(e);
                     return WriteOutcome::BuiltWithStaleError;
                 }
