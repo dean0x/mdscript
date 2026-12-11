@@ -1,5 +1,6 @@
 //! Build one file or read a source from stdin.
 
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use miette::Result;
@@ -128,7 +129,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     let verdict = if let Some(record) = record.filter(|_| {
         !stdout_closed && (run.all_variants() || matches!(verdict, 0 | TOKEN_BUDGET_EXIT))
     }) {
-        record.finish(lock, verdict, run.quiet)?
+        record.finish_run(lock, verdict, run.quiet)?
     } else {
         verdict
     };
@@ -151,7 +152,7 @@ fn build_single(
     input: &Path,
     run: &BuildRun,
     config: &Option<ProjectConfig>,
-    mut vars: RuntimeVars,
+    vars: RuntimeVars,
     pass: SinglePass<'_>,
 ) -> Result<i32> {
     let stdin = input == Path::new("-");
@@ -262,20 +263,23 @@ fn build_single(
         None
     };
     let net = shared_net.unwrap_or(owned_net.as_ref());
-    let compile = || {
-        compile_to_content(
+    let runtime_vars = vars.vars;
+    let compiled = if shared_net.is_some() {
+        crate::output::catch_compile(
             input,
-            vars.vars.take(),
+            AssertUnwindSafe(|| {
+                compile_to_content(input, runtime_vars, run.quiet, opts, net, capture.as_mut())
+            }),
+        )
+    } else {
+        Ok(compile_to_content(
+            input,
+            runtime_vars,
             run.quiet,
             opts,
             net,
             capture.as_mut(),
-        )
-    };
-    let compiled = if shared_net.is_some() {
-        crate::output::catch_compile(input, std::panic::AssertUnwindSafe(compile))
-    } else {
-        Ok(compile())
+        ))
     };
     let compiled = compiled.map(|compiled| {
         (|| {

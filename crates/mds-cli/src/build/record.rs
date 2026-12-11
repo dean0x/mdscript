@@ -269,7 +269,7 @@ impl RunRecord {
         );
     }
 
-    pub(super) fn finish(
+    pub(super) fn finish_run(
         self,
         lock: Option<LockCheck>,
         verdict: i32,

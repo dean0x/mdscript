@@ -2714,10 +2714,12 @@ fn machinery_findings(sources: &[(String, String)], allowed: &[(&str, &str, &str
     found
 }
 
-/// Where each per-file catch sits in mds-cli's sources, as (file, the `fn` it is in): the
-/// compile of one file of a batch — a directory run, or a watch session (#389).
+/// Where each per-file catch sits in mds-cli's sources, as (file, the `fn` it is in).
+/// Each catches one compile in a directory run, variant run, or watch session (#389).
 const COMPILE_CATCHES: &[(&str, &str)] = &[
     ("build.rs", "run_build_directory"),
+    ("build/single.rs", "build_single"),
+    ("diff.rs", "compile_variant"),
     ("fmt.rs", "format_one_file"),
     ("lint.rs", "lint_dir_entry"),
     ("lint.rs", "lint_input"),

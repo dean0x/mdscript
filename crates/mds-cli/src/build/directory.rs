@@ -145,7 +145,7 @@ pub(super) fn build_directory_mode(
         verdict?
     };
     let verdict = if let Some(record) = record {
-        record.finish(lock, verdict, run.quiet)?
+        record.finish_run(lock, verdict, run.quiet)?
     } else {
         verdict
     };
