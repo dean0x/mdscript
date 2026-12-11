@@ -2205,13 +2205,16 @@ pub fn lint_str_named(
     let dir = resolve_base_dir(base_dir)?;
     let vars = runtime_vars.unwrap_or_default();
     // Step 1: check gate — resolve+validate ONCE (AC-PERF-01).
-    {
-        let mut cache = ModuleCache::tooling(Box::new(NativeFs::new()));
-        let mut warnings = vec![];
-        cache.resolve_source_intrinsic(source, &dir, &vars, &mut warnings)?;
-    }
+    let mut cache = ModuleCache::linting(Box::new(NativeFs::new()));
+    let mut warnings = vec![];
+    cache.resolve_source_intrinsic(source, &dir, &vars, &mut warnings)?;
     // Step 2: lint the entry source under `name`.
-    lint::lint_source(source, name, config)
+    lint::lint_source(
+        source,
+        name,
+        config,
+        cache.into_lint_page_aliases().as_ref(),
+    )
 }
 
 /// Lint an MDS file.
@@ -2251,14 +2254,19 @@ pub fn lint_native_fs(
     let path = entry.as_ref();
     let path_str = path_to_str(path)?;
     let vars = runtime_vars.unwrap_or_default();
-    let mut cache = ModuleCache::tooling(Box::new(fs));
+    let mut cache = ModuleCache::linting(Box::new(fs));
     let mut warnings = vec![];
     let (_, source) = cache.resolve_path_intrinsic_source(path_str, &vars, &mut warnings)?;
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path_str);
-    lint::lint_source(&source, filename, config)
+    lint::lint_source(
+        &source,
+        filename,
+        config,
+        cache.into_lint_page_aliases().as_ref(),
+    )
 }
 
 /// Lint an entry module from a virtual filesystem.
@@ -2315,14 +2323,17 @@ pub fn lint_virtual_fs(
     // API) and reports a missing key as ModuleNotFound (R6), like compile_virtual.
     let source = fs.module(entry).map(str::to_owned);
     // Step 1: check gate — resolve+validate ONCE (AC-PERF-01).
-    {
-        let mut cache = ModuleCache::tooling(Box::new(fs));
-        let mut warnings = vec![];
-        cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
-    }
+    let mut cache = ModuleCache::linting(Box::new(fs));
+    let mut warnings = vec![];
+    cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
     let source = source.ok_or_else(|| MdsError::module_not_found(entry))?;
     // Step 2: lint the entry source.
-    lint::lint_source(&source, entry, config)
+    lint::lint_source(
+        &source,
+        entry,
+        config,
+        cache.into_lint_page_aliases().as_ref(),
+    )
 }
 
 /// Convenience wrapper around [`compile`] for callers who have a path as `&str`.

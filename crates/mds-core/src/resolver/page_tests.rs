@@ -117,6 +117,44 @@ fn graph_reads_each_page_and_index_once_and_records_no_data_file() {
 }
 
 #[test]
+fn graph_refuses_an_include_of_a_page_before_any_data_read() {
+    let main = "---\ndata: {local: ./local.json}\n---\n@import \"./a.md\" as a\n@if a.type:\n@include a\n@end\n";
+    let fs = ProbeFs::new(HashMap::from([
+        ("a.md".into(), format!("{PAGE}@if unclosed:\n")),
+        ("local.json".into(), "true".into()),
+    ]));
+    let reads = Arc::clone(&fs.reads);
+    let mut cache = ModuleCache::compiling(Box::new(fs));
+    let runtime = runtime_layer(&HashMap::new());
+    let root = root_ctx(main, &runtime);
+    let mut set = PageReadSet::default();
+    let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+    ready.unwrap();
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set)) else {
+        panic!("the static graph must refuse the page include");
+    };
+    let err = err.serialize();
+    assert_eq!(err.code, "mds::import");
+    assert_eq!(err.span.unwrap().line, Some(6));
+    assert_eq!(
+        err.help.as_deref(),
+        Some("a page is data; use @import \"<path>\" as <name>")
+    );
+    assert!(set.pages.contains("a.md"));
+    cache.close_module(mark);
+    cache.pop_resolving(root.key).unwrap();
+    reads.lock().unwrap().clear();
+
+    let err = cache
+        .resolve_source_intrinsic(main, "", &HashMap::new(), &mut Vec::new())
+        .unwrap_err()
+        .serialize();
+    assert_eq!(err.code, "mds::import");
+    assert_eq!(err.span.unwrap().line, Some(6));
+    assert_eq!(*reads.lock().unwrap(), ["a.md", "index.md"]);
+}
+
+#[test]
 fn late_lookup_refusal_keeps_attempts_but_drops_the_page_registry() {
     let main = "---\ndata: {local: ./local.json}\n---\n@import \"./docs/a.md\" as a\n@import \"./absent.mds\"\n";
     let fs = ProbeFs::new(HashMap::from([("docs/a.md".into(), PAGE.into())]));

@@ -783,6 +783,7 @@ Hello {{name}}!
 - Renders an imported module's compiled prompt body inline
 - Every module with text content has an implicit `prompt` export
 - `@include alias` renders that module's prompt body at the include site
+- For a page alias, use `{{alias.body}}`. `@include` accepts only module aliases.
 - Module must be imported first via `@import`
 - A module with only function definitions and no body text → `@include` produces empty string (warning)
 
@@ -3940,7 +3941,7 @@ Rules default to the severities shown below — **not all rules default to `warn
 | Rule | Default Severity | Fixable | Tier | Description |
 |------|-----------------|---------|------|-------------|
 | `unused-variable` | warn | no | C | A frontmatter variable or a data entry (§4.12) is defined but never referenced in the template body. |
-| `unused-import` | warn | suggestion¹ | B | An `@import` statement imports a name that is never used in the file. |
+| `unused-import` | warn | suggestion¹ | B | An `@import` statement imports a name that the file does not use. Use of a page member counts as use of its alias. |
 | `unused-function` | warn | suggestion¹ | B | A `@define` function is defined but never called in the file. |
 | `shadow-variable` | info (default-off²) | no | C | A variable declared in an inner scope (e.g. `@for`) shadows an outer-scope variable or data entry of the same name. |
 | `empty-block` | warn | yes (A)³ | A | A control-flow block (`@if`, `@elseif`, `@else`, `@for`, `@define`, `@message`) has an empty or whitespace-only body. |

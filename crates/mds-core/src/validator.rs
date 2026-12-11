@@ -1,7 +1,7 @@
 use crate::arity::check_arity;
 use crate::ast::{
     render_signature, required_param_count, Arg, BlockNode, Condition, Expr, ForBlock, IfBlock,
-    MessageBlock, Node,
+    IncludeDirective, MessageBlock, Node,
 };
 use crate::error::{MdsError, SourceLoc};
 use crate::scope::Scope;
@@ -47,6 +47,9 @@ fn validate_node(node: &Node, scope: &mut Scope, file: &str, source: &str) -> Re
             // Handled by resolver
             Ok(())
         }
+        Node::Include(inc) if scope.is_page_alias(&inc.alias) => {
+            Err(page_include_error(inc, file, source))
+        }
         Node::Include(inc) => scope
             .get_namespace(&inc.alias)
             .ok_or_else(|| {
@@ -56,6 +59,41 @@ fn validate_node(node: &Node, scope: &mut Scope, file: &str, source: &str) -> Re
         Node::Message(block) => validate_message_node(block, scope, file, source),
         Node::Block(block) => validate_block_node(block, scope, file, source),
     }
+}
+
+fn page_include_error(inc: &IncludeDirective, file: &str, source: &str) -> MdsError {
+    MdsError::page_import_form(&inc.alias).with_page_import_span(file, source, inc.offset)
+}
+
+/// Check only page includes in the static graph. Do not require values for any
+/// other semantic checks. The parser bounds the depth of these node slices.
+pub(crate) fn validate_page_includes(
+    nodes: &[Node],
+    is_page_alias: &impl Fn(&str) -> bool,
+    file: &str,
+    source: &str,
+) -> Result<(), MdsError> {
+    for node in nodes {
+        let body: &[Node] = match node {
+            Node::Include(inc) if is_page_alias(&inc.alias) => {
+                return Err(page_include_error(inc, file, source));
+            }
+            Node::If(block) => {
+                validate_page_includes(&block.then_body, is_page_alias, file, source)?;
+                for branch in &block.elseif_branches {
+                    validate_page_includes(&branch.body, is_page_alias, file, source)?;
+                }
+                block.else_body.as_deref().unwrap_or_default()
+            }
+            Node::For(block) => &block.body,
+            Node::Define(block) => &block.body,
+            Node::Message(block) => &block.body,
+            Node::Block(block) => &block.body,
+            _ => continue,
+        };
+        validate_page_includes(body, is_page_alias, file, source)?;
+    }
+    Ok(())
 }
 
 fn validate_message_node(

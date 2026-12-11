@@ -194,6 +194,8 @@ pub struct ModuleCache {
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
     pages: page::PageRegistry,
+    /// Resolved aliases of the lint entry. `None` means no lint consumer.
+    lint_page_aliases: Option<HashSet<String>>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
     /// then runs without a snapshot, so the fault that it meets first is reported.
     /// A data bind returns this refusal and reads nothing, and a compile that meets
@@ -269,6 +271,7 @@ impl ModuleCache {
             analyze_data: false,
             source_snapshot: None,
             pages: page::PageRegistry::default(),
+            lint_page_aliases: None,
             graph_refusal: None,
             budget: EvalBudget::default(),
             retained: 0,
@@ -309,6 +312,16 @@ impl ModuleCache {
         let mut cache = Self::with_fs(fs);
         cache.analyze_data = true;
         cache
+    }
+
+    pub(crate) fn linting(fs: Box<dyn FileSystem>) -> Self {
+        let mut cache = Self::tooling(fs);
+        cache.lint_page_aliases = Some(HashSet::new());
+        cache
+    }
+
+    pub(crate) fn into_lint_page_aliases(self) -> Option<HashSet<String>> {
+        self.lint_page_aliases
     }
 
     pub(crate) fn has_pending_data(&self) -> bool {

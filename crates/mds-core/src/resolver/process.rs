@@ -438,7 +438,47 @@ impl DataGraphWalk<'_> {
                 mem,
             )?)
         };
+        // An extends-only base does not pass body aliases to the leaf scope.
+        if !is_base && !merged && self.pages.has_page_inputs() {
+            self.check_page_includes(key, &module.body, &display, source, mem)?;
+        }
         Ok((chain, merged, labels))
+    }
+
+    fn check_page_includes(
+        &self,
+        key: &str,
+        nodes: &[Node],
+        file: &str,
+        source: &str,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        let mark = mem.mark();
+        let mut page_aliases = super::HashSet::new();
+        for node in nodes {
+            if let Node::Import(ImportDirective::Alias { path, alias, .. }) = node {
+                if self
+                    .snapshot
+                    .edge(key, path)
+                    .is_some_and(|target| self.pages.contains_page(target))
+                {
+                    mem.charge(Part::Temp, Some(2 * size_of::<&str>()))?;
+                    page_aliases.insert(alias.as_str());
+                }
+            }
+        }
+        let result = if page_aliases.is_empty() {
+            Ok(())
+        } else {
+            validator::validate_page_includes(
+                nodes,
+                &|alias| page_aliases.contains(alias),
+                file,
+                source,
+            )
+        };
+        mem.release_to(mark);
+        result
     }
 
     /// Sort by the declaring module (not the merged scope) and deduplicate.
@@ -727,6 +767,13 @@ impl ModuleCache {
         )
     }
 
+    // Move the alias names after validation. Evaluation uses their bound values.
+    fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
+        if let Some(aliases) = &mut self.lint_page_aliases {
+            *aliases = scope.take_page_aliases();
+        }
+    }
+
     // ── Standalone path ───────────────────────────────────────────────────
     fn intrinsic_standalone(
         &mut self,
@@ -755,6 +802,7 @@ impl ModuleCache {
         validate_exports(&explicit_exports, &functions)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        self.keep_lint_page_aliases(&mut scope);
 
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));

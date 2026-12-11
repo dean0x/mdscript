@@ -583,6 +583,10 @@ impl Scope {
             .is_some_and(|names| names.contains(name))
     }
 
+    pub(crate) fn take_page_aliases(&mut self) -> HashSet<String> {
+        self.page_aliases.take().unwrap_or_default()
+    }
+
     pub(crate) fn set_pending_data(&mut self, names: HashSet<String>) {
         self.pending_data = (!names.is_empty()).then(|| Arc::new(names));
     }

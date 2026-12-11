@@ -226,19 +226,96 @@ fn final_markdown_checks_a_rendered_header_after_the_import_line() {
 #[test]
 fn module_only_edges_refuse_pages_before_parsing_the_body() {
     for main in MODULE_FORMS {
-        let err = compile_virtual(
-            files([("main.mds", main), ("note.md", PAGE)]),
-            "main.mds",
-            None,
-        )
-        .unwrap_err()
-        .serialize();
-        assert_eq!(err.code, "mds::import", "{main}: {err:?}");
+        let inputs = || files([("main.mds", main), ("note.md", PAGE)]);
+        let with_walk = compile_virtual(inputs(), "main.mds", None).unwrap_err();
+        let without_walk = ModuleCache::virtual_fs(inputs())
+            .resolve_virtual_intrinsic("main.mds", &HashMap::new(), &mut Vec::new())
+            .unwrap_err();
+        for err in [with_walk, without_walk] {
+            let err = err.serialize();
+            assert_eq!(err.code, "mds::import", "{main}: {err:?}");
+            assert_eq!(
+                err.help.as_deref(),
+                Some("a page is data; use @import \"<path>\" as <name>")
+            );
+        }
+    }
+}
+
+#[test]
+fn including_a_page_alias_reports_the_include_site() {
+    let main = format!("{ALIAS}@include note\n");
+    let inputs = || files([("main.mds", main.as_str()), ("note.md", PAGE)]);
+    let err = compile_virtual(inputs(), "main.mds", None).unwrap_err();
+    let without_walk = ModuleCache::virtual_fs(inputs())
+        .resolve_virtual_intrinsic("main.mds", &HashMap::new(), &mut Vec::new())
+        .unwrap_err();
+    let check = mds::check_virtual(inputs(), "main.mds", None).unwrap_err();
+    let lint =
+        mds::lint_virtual(inputs(), "main.mds", None, &mds::LintConfig::default()).unwrap_err();
+    for err in [err, without_walk, check, lint] {
+        let err = err.serialize();
+        assert_eq!(err.code, "mds::import");
         assert_eq!(
             err.help.as_deref(),
             Some("a page is data; use @import \"<path>\" as <name>")
         );
+        assert_eq!(err.span.unwrap().line, Some(2));
     }
+    let module = compile_virtual(
+        files([("main.mds", &main), ("note.md", MODULE)]),
+        "main.mds",
+        None,
+    )
+    .unwrap()
+    .into_markdown()
+    .unwrap();
+    assert_eq!(module, "Module.\n");
+}
+
+#[test]
+fn lint_counts_page_member_access_without_reading_data_files() {
+    let head = format!("---\ndata: {{local: ./absent.json}}\n---\n{ALIAS}");
+    let config = mds::LintConfig::default();
+    for (body, expected) in [("{{note.meta.title}}\n", 0), ("Plain text.\n", 1)] {
+        let main = format!("{head}{body}");
+        let result = mds::lint_virtual(
+            files([("main.mds", &main), ("note.md", PAGE)]),
+            "main.mds",
+            None,
+            &config,
+        )
+        .unwrap();
+        let unused: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|diag| diag.rule == "unused-import")
+            .collect();
+        assert_eq!(unused.len(), expected, "{main}: {unused:?}");
+        if let Some(diag) = unused.first() {
+            assert!(diag.message.contains("'note'"));
+            assert!(diag.help.as_deref().unwrap().contains("alias.body"));
+        }
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|diag| diag.rule == "unused-variable"));
+    }
+}
+
+#[test]
+fn native_and_string_lint_use_the_resolved_alias_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.mds");
+    let main = format!("{ALIAS}{{{{note.body}}}}\n");
+    fs::write(dir.path().join(".mdsroot"), "").unwrap();
+    fs::write(dir.path().join("note.md"), PAGE).unwrap();
+    fs::write(&entry, &main).unwrap();
+    let config = mds::LintConfig::default();
+    let native = mds::lint(&entry, None, &config).unwrap();
+    let named = mds::lint_str_named(&main, Some(dir.path()), None, &config, "main.mds").unwrap();
+    assert!(native.diagnostics.is_empty(), "{:?}", native.diagnostics);
+    assert_eq!(native.to_canonical_json(), named.to_canonical_json());
 }
 
 #[test]
