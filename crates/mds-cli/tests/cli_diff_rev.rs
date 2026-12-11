@@ -1,80 +1,21 @@
 //! Revision diffs use only the two Git snapshots as source files.
 
 mod common;
+mod git_fixture;
 #[allow(dead_code)] // This target uses a subset of the shared harness.
 mod net_listener;
 
+use git_fixture::{git_stdout, Repo as Fixture};
 use net_listener::{
     assert_fails, cache_command, cached_module, code_and_stdout, http_item, stderr_of, Server,
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-struct Fixture {
-    _dir: tempfile::TempDir,
-    repo: PathBuf,
-    home: PathBuf,
-}
+use std::process::Command;
 
 impl Fixture {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let home = dir.path().join("home");
-        fs::create_dir(&repo).unwrap();
-        fs::create_dir(&home).unwrap();
-        let fixture = Self {
-            _dir: dir,
-            repo,
-            home,
-        };
-        fixture.git(&["init", "--quiet"]);
-        fixture.git(&["config", "user.name", "MDS Test"]);
-        fixture.git(&["config", "user.email", "mds-test@example.invalid"]);
-        fixture.git(&["config", "core.autocrlf", "false"]);
-        fixture
-    }
-
-    fn git_env(&self, cmd: &mut Command) {
-        for (key, _) in std::env::vars_os() {
-            if key
-                .as_encoded_bytes()
-                .get(..4)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"GIT_"))
-            {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.env("HOME", &self.home)
-            .env("GIT_CONFIG_GLOBAL", self.home.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0");
-    }
-
-    fn git_at(&self, dir: &Path, args: &[&str]) -> Output {
-        let mut cmd = Command::new("git");
-        self.git_env(&mut cmd);
-        cmd.current_dir(dir).args(args).output().unwrap()
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        git_stdout(self.git_at(&self.repo, args))
-    }
-
-    fn write(&self, key: &str, text: impl AsRef<[u8]>) {
-        let path = self.repo.join(key);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn commit(&self, tag: &str) {
-        self.git(&["add", "--all"]);
-        self.git(&["commit", "--quiet", "-m", tag]);
-        self.git(&["tag", tag]);
-    }
-
     fn diff_at(&self, dir: &Path, entry: &str, revs: [&str; 2]) -> Command {
         let mut cmd = cache_command(dir, &self.home, &["diff", entry]);
         self.git_env(&mut cmd);
@@ -87,11 +28,6 @@ impl Fixture {
     fn diff(&self, entry: &str, revs: [&str; 2]) -> Command {
         self.diff_at(&self.repo, entry, revs)
     }
-}
-
-fn git_stdout(output: Output) -> String {
-    assert!(output.status.success(), "{}", stderr_of(&output));
-    String::from_utf8(output.stdout).unwrap()
 }
 
 fn simple_repo() -> Fixture {
@@ -258,6 +194,9 @@ fn revision_diff_reads_tree_sources_without_writes() {
         patch,
         "--- deeper/main.mds (first)\n+++ deeper/main.mds (second)\n@@ -1 +1 @@\n-one\n+two\n"
     );
+    assert!(stderr_of(&out)
+        .lines()
+        .any(|line| line == "Differences: deeper/main.mds"));
     assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
     assert!(
         snapshot(&fixture.repo) == before,
@@ -326,6 +265,9 @@ fn revision_diff_uses_raw_blobs_with_different_eol_attributes() {
         "{}",
         stderr_of(&out)
     );
+    assert!(stderr_of(&out)
+        .lines()
+        .any(|line| line == "No differences: main.mds"));
 }
 
 #[test]
@@ -359,6 +301,58 @@ fn a_blob_over_the_limit_fails_without_leaving_a_git_child() {
             assert!(check.stdout.is_empty());
         }
     }
+}
+
+#[test]
+fn revision_diff_refuses_a_tree_over_its_file_or_listing_limit() {
+    let fixture = Fixture::two_commits("main.mds");
+    let blob = fixture.git(&["rev-parse", "first:main.mds"]);
+    let blob = blob.trim();
+    let make_tree = |rows: Vec<String>| {
+        let mut input = tempfile::tempfile().unwrap();
+        for row in rows {
+            writeln!(input, "{row}").unwrap();
+        }
+        input.rewind().unwrap();
+        let mut cmd = Command::new("git");
+        fixture.git_env(&mut cmd);
+        let out = cmd
+            .current_dir(&fixture.repo)
+            .arg("mktree")
+            .stdin(input)
+            .output()
+            .unwrap();
+        git_stdout(out).trim().to_owned()
+    };
+    let check = |tree: &str, message: &str| {
+        let rev = fixture.git(&["commit-tree", tree, "-m", "tree fixture"]);
+        let out = fixture
+            .diff("main.mds", ["first", rev.trim()])
+            .output()
+            .unwrap();
+        assert_fails(&out, "mds::io", message);
+    };
+    let entry = format!("100644 blob {blob}\tmain.mds");
+    let many_files = make_tree(
+        std::iter::once(entry.clone())
+            .chain((0..10_000).map(|i| format!("100644 blob {blob}\tfile-{i}.mds")))
+            .collect(),
+    );
+    check(&many_files, "git revision tree exceeds its file limit");
+
+    // Reuse one subtree to produce a listing above 16 MiB from small Git objects.
+    let name = "a".repeat(200);
+    let subtree = make_tree(
+        (0..10)
+            .map(|i| format!("100644 blob {blob}\t{name}-{i}.txt"))
+            .collect(),
+    );
+    let long_listing = make_tree(
+        std::iter::once(entry)
+            .chain((0..7_000).map(|i| format!("040000 tree {subtree}\tdir-{i}")))
+            .collect(),
+    );
+    check(&long_listing, "git output exceeds its byte limit");
 }
 
 #[cfg(unix)]

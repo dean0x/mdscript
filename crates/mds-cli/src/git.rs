@@ -154,9 +154,9 @@ impl GitRunner {
             &["cat-file", "--batch"],
             Stdio::piped(),
             BATCH_ERROR,
-            move |stdout, stdin| {
-                let stdin = stdin.ok_or_else(|| git_error(PIPE_ERROR))?;
-                read_blobs(stdin, BufReader::new(stdout), entries)
+            move |child_out, child_in| {
+                let child_in = child_in.ok_or_else(|| git_error(PIPE_ERROR))?;
+                read_blobs(child_in, BufReader::new(child_out), entries)
             },
         )
     }
@@ -168,17 +168,23 @@ impl GitRunner {
         cap: u64,
         status_error: &'static str,
     ) -> Result<Vec<u8>, MdsError> {
-        self.run_git(dir, args, Stdio::null(), status_error, move |stdout, _| {
-            let mut output = Vec::new();
-            stdout
-                .take(cap + 1)
-                .read_to_end(&mut output)
-                .map_err(|_| git_error(PIPE_ERROR))?;
-            if output.len() as u64 > cap {
-                return Err(git_error(OUTPUT_LIMIT));
-            }
-            Ok(output)
-        })
+        self.run_git(
+            dir,
+            args,
+            Stdio::null(),
+            status_error,
+            move |child_out, _| {
+                let mut output = Vec::new();
+                child_out
+                    .take(cap + 1)
+                    .read_to_end(&mut output)
+                    .map_err(|_| git_error(PIPE_ERROR))?;
+                if output.len() as u64 > cap {
+                    return Err(git_error(OUTPUT_LIMIT));
+                }
+                Ok(output)
+            },
+        )
     }
 
     fn run_git<T: Send + 'static>(
@@ -228,12 +234,12 @@ impl GitRunner {
         })?;
         let mut worker = None;
         let result = (|| {
-            let stdout = child.stdout.take().ok_or_else(|| git_error(PIPE_ERROR))?;
-            let stdin = child.stdin.take();
+            let child_out = child.stdout.take().ok_or_else(|| git_error(PIPE_ERROR))?;
+            let child_in = child.stdin.take();
             let (tx, rx) = mpsc::sync_channel(1);
             worker = Some(
                 thread::Builder::new()
-                    .spawn(move || tx.send(read(stdout, stdin)))
+                    .spawn(move || tx.send(read(child_out, child_in)))
                     .map_err(|_| git_error(PROCESS_ERROR))?,
             );
             let result = rx.recv_timeout(self.time_left()?).map_err(|error| {

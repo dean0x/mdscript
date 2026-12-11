@@ -309,8 +309,8 @@ const PRINT_MACROS: &[&str] = &[
     "ewrite!",
 ];
 
-/// Minimum print-site count per file, for the files whose prints go through the stderr
-/// writer macros.
+/// Minimum print-site count per file for the stderr writer macros.
+/// A zero entry requires the file to have no print sites.
 ///
 /// The crate-wide floor in [`cli_print_sites_sanitize_every_interpolated_value`] cannot
 /// see one file's sites leave the guard: a file whose prints move to a writer macro that
@@ -332,6 +332,8 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("vars.rs", 4),
     ("diff.rs", 2),
     ("fmt.rs", 11),
+    // The Git reader returns errors to the caller. It does not print.
+    ("git.rs", 0),
     ("lint.rs", 1),
     ("lint_sink.rs", 12),
     ("main.rs", 11),
@@ -685,6 +687,12 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// name or an extension, as text, with a fixed value, and show it nowhere. The rest are
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
+    (
+        "diff.rs",
+        "revision_entry_key",
+        1,
+        "Converts the path below the Git root to a checked tree key. The key is not a display label.",
+    ),
     (
         "manifest.rs",
         "relativize",
@@ -1063,8 +1071,8 @@ fn cli_print_sites_sanitize_every_interpolated_value() {
             .iter()
             .find(|(name, _)| name == file)
             .map(|(_, n)| *n);
-        if *file == "cache.rs" {
-            assert_eq!(found, Some(*floor), "response cache print site count");
+        if *floor == 0 || *file == "cache.rs" {
+            assert_eq!(found, Some(*floor), "exact print site count in {file}");
         }
         assert!(
             found.is_some_and(|n| n >= *floor),
@@ -1229,10 +1237,11 @@ fn every_printing_file_has_a_site_floor() {
             _ => {}
         }
     }
+    let min_printing =
+        SITE_FLOORS.iter().filter(|(_, floor)| *floor > 0).count() + FLOORS_PENDING.len();
     assert!(
-        printing >= SITE_FLOORS.len() + FLOORS_PENDING.len(),
-        "non-vacuity: expected at least {} printing files, found {printing}",
-        SITE_FLOORS.len() + FLOORS_PENDING.len()
+        printing >= min_printing,
+        "non-vacuity: expected at least {min_printing} printing files, found {printing}"
     );
     for (file, why) in FLOORS_PENDING {
         assert!(
@@ -1262,16 +1271,11 @@ fn every_printing_file_has_a_site_floor() {
 #[test]
 fn no_raw_print_macro_outside_the_writer() {
     let sources = crate_sources();
-    let mut found: Vec<String> = Vec::new();
-    let mut writer_calls = 0usize;
-    for (name, src) in &sources {
-        found.extend(
-            raw_print_mentions(src)
-                .into_iter()
-                .map(|line| format!("  {name}:{line}")),
-        );
-        writer_calls += find_invocations(&mask_comments(src), &["ewriteln!", "ewrite!"]).len();
-    }
+    let writer_calls: usize = sources
+        .iter()
+        .map(|(_, src)| find_invocations(&mask_comments(src), &["ewriteln!", "ewrite!"]).len())
+        .sum();
+    let result = check_raw_prints(&sources);
 
     // Non-vacuity only: the scan found the registered writer macros at all, so the ban
     // below cannot pass by reading nothing (a broken module walk, a masking bug, a
@@ -1285,14 +1289,51 @@ fn no_raw_print_macro_outside_the_writer() {
         "non-vacuity: expected at least 60 `ewriteln!` / `ewrite!` calls across \
          mds-cli/src, found {writer_calls}"
     );
-    assert!(
-        found.is_empty(),
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+}
+
+fn check_raw_prints(sources: &[(String, String)]) -> Result<(), String> {
+    let found: Vec<_> = sources
+        .iter()
+        .flat_map(|(name, src)| {
+            raw_print_mentions(src)
+                .into_iter()
+                .map(move |line| format!("  {name}:{line}"))
+        })
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
         "print-discipline violation: a std print macro ({RAW_PRINT_MACROS:?}) is named in \
          mds-cli/src:\n{}\n\nWrite status lines through `crate::output::ewriteln!` / \
          `ewrite!` and a command's product through `crate::output::write_stdout`; neither \
          panics when its stream fails.",
         found.join("\n")
-    );
+    ))
+}
+
+#[test]
+fn the_raw_print_gate_rejects_a_print_in_a_new_child_module() {
+    let root = tempfile::tempdir().expect("create a temporary crate");
+    let src = root.path();
+    std::fs::write(src.join("main.rs"), "mod git;\n").unwrap();
+    std::fs::write(src.join("git.rs"), "mod reader;\n").unwrap();
+    std::fs::create_dir(src.join("git")).unwrap();
+    let child = src.join("git/reader.rs");
+    std::fs::write(&child, "fn read() {}\n").unwrap();
+    assert!(check_raw_prints(&crate_sources_in(src, 3)).is_ok());
+
+    std::fs::write(
+        &child,
+        "fn read() {\n    eprintln!(\"planted print\");\n}\n",
+    )
+    .unwrap();
+    let error = check_raw_prints(&crate_sources_in(src, 3)).expect_err("reject the raw print");
+    assert!(error.contains("print-discipline violation:"));
+    assert!(error.lines().any(|line| line == "  reader.rs:2"));
 }
 
 /// Only the exit funnel ends the process: it applies the rule that an output failure
@@ -3261,8 +3302,11 @@ fn writer_macro_bodies(masked: &str) -> Vec<std::ops::RangeInclusive<usize>> {
 /// missing a file. A `#[path]` attribute, which that resolution does not model, fails it
 /// too.
 fn crate_sources() -> Vec<(String, String)> {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let files = rust_files(&src_dir);
+    crate_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), 7)
+}
+
+fn crate_sources_in(src_dir: &Path, min_declared: usize) -> Vec<(String, String)> {
+    let files = rust_files(src_dir);
     let sources: Vec<(String, String)> = files
         .iter()
         .map(|file| {
@@ -3274,9 +3318,9 @@ fn crate_sources() -> Vec<(String, String)> {
     let declared = declared_module_files(&src_dir.join("main.rs"));
     let unread: Vec<&PathBuf> = declared.iter().filter(|f| !files.contains(f)).collect();
     assert!(
-        declared.len() >= 7 && unread.is_empty(),
-        "non-vacuity: the scan must read every module the crate declares (main.rs and at \
-         least its 6 modules); declared {declared:?}, not read {unread:?}"
+        declared.len() >= min_declared && unread.is_empty(),
+        "non-vacuity: the scan must read every declared file (at least {min_declared}); \
+         declared {declared:?}, not read {unread:?}"
     );
     let with_path_attr: Vec<&str> = sources
         .iter()

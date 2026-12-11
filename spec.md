@@ -2895,6 +2895,7 @@ by the bindings and do not exist in `mds-core`.
 |---------|---------|
 | `mds build [FILE\|DIR]` | Compile a template or directory. Select named variants with `--variant` or `--all-variants` (§7.2). Use `--manifest` to record the build or `--locked` to check it (§7.12). |
 | `mds diff <FILE> --variant <OLD> --variant <NEW>` | Compare the compiled outputs of two named variants (§7.13). |
+| `mds diff <FILE> --rev <OLD> --rev <NEW>` | Compare the compiled outputs of two Git revisions (§7.13). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
@@ -3730,7 +3731,9 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds build` | `Source map written to` | as its output is named, with `.map`: `./x.md.map`, `out/sub/page.md.map`, `./dist/page.md.map` | `source_map_lines_under_an_out_dir_name_the_out_dir_as_typed`, `a_config_output_dir_names_the_map_written_and_the_stale_map_removed`, `no_listed_build_check_or_lint_run_names_the_working_directory` |
 | `mds build` | `Removed stale map` | as its output is named, with `.map`: `./dist/page.md.map` | `a_config_output_dir_names_the_map_written_and_the_stale_map_removed` |
 | `mds build` | `Manifest written to <path>` | The flag path as typed, or the configured path below `mds.json` as reached: `src/../ship.json`. The line goes to stderr. `--quiet` suppresses it. | `manifest_status_names_the_path_as_typed_or_below_the_config_as_reached` |
-| `mds diff` | Unified diff headers on stdout (§7.13) | The entry path as typed, then the variant name in parentheses. The command escapes each field. | `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`, `labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes` |
+| `mds diff --variant` | Unified diff headers on stdout (§7.13) | The entry path as typed, then the variant name in parentheses. The command escapes each field. | `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`, `labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes` |
+| `mds diff --rev` | Unified diff headers on stdout (§7.13) | The entry path and revision text as typed, with the revision in parentheses. The command escapes each field. | `revision_diff_reads_tree_sources_without_writes`, `labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes` |
+| `mds diff --rev` | `Differences: <file>` or `No differences: <file>` on stderr | The entry path as typed. | `revision_diff_reads_tree_sources_without_writes`, `revision_diff_uses_raw_blobs_with_different_eol_attributes` |
 | `mds build --locked` | `manifest not found: <path>` | The flag path as typed: `lock.json`. | `missing_manifest_is_refused_before_compile_in_both_routes` |
 | `mds build --locked` | Output difference lines, for example `output missing <key>: …` | A key relative to the manifest base, with `/` on each platform: `out/missing.md`. | `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files` |
 | `mds build --locked` | `help: run the build without --locked to refresh the outputs and manifest` | No path. | `directory_lock_lists_each_kind_of_drift_and_keeps_stale_files` |
@@ -4000,16 +4003,21 @@ The record limit tests are in `crates/mds-cli/src/build/record.rs`. The exit cod
 
 ```bash
 mds diff template.mds --variant baseline --variant candidate
+mds diff template.mds --rev HEAD~1 --rev HEAD
 ```
 
-Give a file entry and exactly two `--variant` flags. Do not use stdin or a directory.
+Give a file entry and exactly two `--variant` flags or exactly two `--rev` flags.
+Do not mix the flags. Do not use stdin or a directory.
 The first flag names the old output and the second names the new output.
-Both compiles use the variable order from §7.2. The command writes no build output or manifest.
-See `exactly_two_variant_flags_are_required`, `diff_rejects_stdin_and_directories`, and
-`changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`.
+Both compiles use the applicable variable order from §7.2. The command writes no build output or manifest.
+Use the comparison to detect drift, not to prove origin.
+See `exactly_two_variant_flags_are_required`, `diff_rejects_stdin_and_directories`,
+`changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`, and
+`exactly_two_revision_flags_are_required_and_conflict_with_variants`.
 
 If the compiled bytes differ, `mds diff` writes a unified diff to stdout.
-The `---` and `+++` labels use `<file> (<variant>)` and escape each field.
+The `---` and `+++` labels use `<file> (<variant>)` or `<file> (<revision>)`.
+The command escapes each field. See §7.10.
 A terminal shows each changed line even if two different bytes have the same display form.
 A pipe keeps the original line content. See `labeled_diff_shows_changes_with_the_same_terminal_display`.
 Use `--quiet` to omit the status on stderr, not the patch or errors. See
@@ -4029,6 +4037,47 @@ See `clap_refuses_flags_that_grant_network_sends`, `a_cache_hit_supplies_both_va
 and `a_cache_miss_refuses_the_url_without_a_connection`.
 The diff cannot supply a secret header. See `offline_diff_refuses_a_secret_header_without_a_connection`.
 
+#### Revision comparison
+
+`--rev` compares two Git revisions, not a revision and the working tree.
+Each side reads the entry, its dependencies, and the nearest `mds.json` from its own tree.
+The command reads raw blobs. It does not apply checkout filters.
+It does not write build files, change the working tree or index, or create a checkout in a temporary folder.
+See `revision_diff_reads_tree_sources_without_writes` and `revision_diff_uses_raw_blobs_with_different_eol_attributes`.
+For consistent line endings in working tree builds, add `*.mds text eol=lf` to `.gitattributes` (§7.12).
+
+Use Git 2.45 or later on `PATH`. The command uses read-only Git plumbing and does not start a shell.
+Git does not prompt or fetch missing objects. `mds` does not display Git stderr.
+See `git_probe_requires_lazy_fetch_switch` and `revision_diff_does_not_fetch_a_missing_partial_clone_blob`.
+The command refuses invalid revision text before it starts Git. A revision takes at most 256 bytes.
+See `git_revision_check_refuses_invalid_text_before_git` and `control_and_oversize_revisions_report_escaped_bounded_text`.
+
+Each revision has a 16 MiB tree listing limit, a 10,000-file limit, and a 64 MiB total blob limit.
+Each blob has a 10 MiB limit. The Git phase for both revisions has one 30-second limit.
+On a Git read failure, the command stops the child and waits for it to exit.
+See `revision_diff_refuses_a_tree_over_its_file_or_listing_limit`,
+`git_batch_header_checks_object_and_byte_caps`, `a_blob_over_the_limit_fails_without_leaving_a_git_child`,
+and `git_timeout_kills_and_reaps_child_with_or_without_stdout`.
+
+Git read errors give exit 2. These messages do not include Git output:
+
+| Condition | Message |
+|---|---|
+| Git executable is not on `PATH` | `git executable not found` |
+| Git does not accept the option that prevents fetches | `git 2.45 or later is required` |
+| A required blob is not present | `git object is missing` |
+| A tree listing exceeds the byte limit | `git output exceeds its byte limit` |
+| A tree has too many eligible files | `git revision tree exceeds its file limit` |
+| A blob exceeds the byte limit | `git blob exceeds its byte limit` |
+| The blobs exceed the total byte limit | `git revision blobs exceed their total byte limit` |
+| The Git phase exceeds its time limit | `git phase exceeded its time limit` |
+
+See `git_not_on_path_has_a_fixed_error` and the Git tests above.
+For URL data in revision mode, `--from-cache` uses each tree's network config.
+See `cache_replay_uses_each_tree_config_without_a_new_request`.
+
+#### Exit codes
+
 | Code | Meaning | Test |
 |---|---|---|
 | `0` | The compiled bytes match. No patch. | `equal_outputs_exit_zero_without_a_patch` |
@@ -4040,8 +4089,13 @@ The diff cannot supply a secret header. See `offline_diff_refuses_a_secret_heade
 
 If both compiles fail, the higher rank in §7.9 wins. See `two_failed_compiles_return_the_higher_exit_code_in_either_order`.
 A closed stdout or stderr pipe does not change the exit code. See
-`diff_with_stdout_closed_exits_4` and `diff_with_stderr_closed_exits_4`.
-The diff integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+`diff_with_stdout_closed_exits_4`, `diff_with_stderr_closed_exits_4`,
+`revision_diff_with_stdout_closed_exits_4`, and `revision_diff_with_stderr_closed_exits_4`
+in [`broken_pipe.rs`](crates/mds-cli/tests/broken_pipe.rs).
+The revision route returns 101 with no patch on a compile panic. See
+`revision_diff_compile_panics_do_not_print_a_patch` in [`panic_hook.rs`](crates/mds-cli/tests/panic_hook.rs).
+The integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs) and
+[`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs). The Git unit tests are in [`git.rs`](crates/mds-cli/src/git.rs).
 The renderer and stream tests are in [`output.rs`](crates/mds-cli/src/output.rs).
 The shared compiler exit tests are in [`build.rs`](crates/mds-cli/src/build.rs).
 

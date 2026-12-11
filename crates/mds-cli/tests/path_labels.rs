@@ -2280,6 +2280,14 @@ const LABEL_TABLE: &[&[&str]] = &[
         "changed_outputs_print_a_labeled_diff_in_flag_order_without_writes",
         "labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes",
     ],
+    &[
+        "revision_diff_reads_tree_sources_without_writes",
+        "labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes",
+    ],
+    &[
+        "revision_diff_reads_tree_sources_without_writes",
+        "revision_diff_uses_raw_blobs_with_different_eol_attributes",
+    ],
     &["missing_manifest_is_refused_before_compile_in_both_routes"],
     &["directory_lock_lists_each_kind_of_drift_and_keeps_stale_files"],
     &["directory_lock_lists_each_kind_of_drift_and_keeps_stale_files"],

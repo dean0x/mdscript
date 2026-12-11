@@ -147,7 +147,7 @@ fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     if text.ends_with(std::path::is_separator) || entry.file_name().is_none() {
         return Err(file_required());
     }
-    if entry.extension().and_then(|ext| ext.to_str()) != Some("mds") {
+    if entry.extension() != Some(std::ffi::OsStr::new("mds")) {
         return Err(MdsError::not_mds_file(safe_path(entry)));
     }
     let no_dir = || MdsError::Io {

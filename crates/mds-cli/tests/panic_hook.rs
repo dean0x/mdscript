@@ -31,6 +31,8 @@
 //! payload: the text the default tests look for is really in the panic they trigger.
 
 mod common;
+#[cfg(debug_assertions)]
+mod git_fixture;
 use common::{closed_pipe, mds_bin};
 
 use std::io::Read;
@@ -114,7 +116,17 @@ fn run_args(
     backtrace: Backtrace,
     stderr: Stderr,
 ) -> Run {
-    let mut cmd = mds_bin();
+    run_args_with(mds_bin(), dir, args, panic_at, backtrace, stderr)
+}
+
+fn run_args_with(
+    mut cmd: std::process::Command,
+    dir: &Path,
+    args: &[&str],
+    panic_at: Option<&str>,
+    backtrace: Backtrace,
+    stderr: Stderr,
+) -> Run {
     cmd.args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -674,6 +686,10 @@ mod default_output {
             Backtrace::Unset,
             Stderr::Piped,
         );
+        assert_two_compile_panics(&run, dir);
+    }
+
+    fn assert_two_compile_panics(run: &Run, dir: &Path) {
         for needle in payload_needles(dir) {
             assert!(
                 !run.stdout.contains(&needle),
@@ -688,7 +704,7 @@ mod default_output {
         assert_eq!(
             count_occurrences(&run.stderr, ICE_TEXT),
             2,
-            "each variant compile panic must print the internal compiler error once"
+            "each compile panic must print the internal compiler error once"
         );
         assert!(
             run.stdout.is_empty(),
@@ -749,6 +765,28 @@ mod default_output {
                 == "--- main.mds (first)\n+++ main.mds (second)\n@@ -1 +1 @@\n-one\n+two\n",
             "the control must print the patch"
         );
+    }
+
+    #[test]
+    fn revision_diff_compile_panics_do_not_print_a_patch() {
+        let fixture = git_fixture::Repo::two_commits("main.mds");
+        let run = |panic_at| {
+            let mut cmd = mds_bin();
+            fixture.git_env(&mut cmd);
+            run_args_with(
+                cmd,
+                &fixture.repo,
+                &["diff", "main.mds", "--rev", "first", "--rev", "second"],
+                panic_at,
+                Backtrace::Unset,
+                Stderr::Piped,
+            )
+        };
+
+        let control = run(None);
+        assert_eq!(control.code, Some(4), "the control must find a difference");
+        assert!(control.stdout.contains("-one\n+two\n"));
+        assert_two_compile_panics(&run(Some("compile:main")), &fixture.repo);
     }
 
     /// `mds check <dir>` goes on past a file whose check panics (#389): the other two are

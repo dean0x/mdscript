@@ -65,7 +65,9 @@
 //!   stream and reports as written.
 
 mod common;
+mod git_fixture;
 use common::{closed_pipe, mds_bin};
+use git_fixture::Repo;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -159,6 +161,16 @@ enum Input {
 /// Run `mds <args>` in `dir`, feeding `stdin`, with the stream `closed` (if any) a closed
 /// pipe from the start.
 fn run(dir: &Path, args: &[&str], stdin: &str, closed: Option<Stream>) -> Run {
+    run_with_closed(mds_bin(), dir, args, stdin, closed)
+}
+
+fn run_with_closed(
+    cmd: Command,
+    dir: &Path,
+    args: &[&str],
+    stdin: &str,
+    closed: Option<Stream>,
+) -> Run {
     let stdout = match closed {
         Some(Stream::Stdout) => Stdio::from(closed_pipe()),
         _ => Stdio::piped(),
@@ -167,7 +179,8 @@ fn run(dir: &Path, args: &[&str], stdin: &str, closed: Option<Stream>) -> Run {
         Some(Stream::Stderr) => Stdio::from(closed_pipe()),
         _ => Stdio::piped(),
     };
-    run_with(
+    run_command(
+        cmd,
         dir,
         args,
         Input::Bytes(stdin.as_bytes().to_vec()),
@@ -336,11 +349,22 @@ struct Row<'a> {
 ///
 /// Returns the file listing both runs left, for rows that also check what was written.
 fn assert_closing_keeps_the_verdict(row: &Row<'_>) -> Vec<(PathBuf, Vec<u8>)> {
+    let open_dir = fixture_dir();
+    let closed_dir = fixture_dir();
+    assert_closing_keeps_the_verdict_in(row, open_dir.path(), closed_dir.path(), |dir, closed| {
+        run(dir, row.args, row.stdin, closed)
+    })
+}
+
+fn assert_closing_keeps_the_verdict_in(
+    row: &Row<'_>,
+    open_dir: &Path,
+    closed_dir: &Path,
+    run: impl Fn(&Path, Option<Stream>) -> Run,
+) -> Vec<(PathBuf, Vec<u8>)> {
     let what = row.args.join(" ");
     let closed_name = format!("{:?}", row.closed).to_lowercase();
-
-    let open_dir = fixture_dir();
-    let open = run(open_dir.path(), row.args, row.stdin, None);
+    let open = run(open_dir, None);
     assert_eq!(
         open.code,
         Some(row.verdict),
@@ -354,7 +378,8 @@ fn assert_closing_keeps_the_verdict(row: &Row<'_>) -> Vec<(PathBuf, Vec<u8>)> {
         row.open_contains,
         open.text(row.closed)
     );
-    assert_the_closed_run_matches(row, &open, open_dir.path())
+    let closed = run(closed_dir, Some(row.closed));
+    assert_the_closed_run_matches(row, &open, open_dir, &closed, closed_dir)
 }
 
 /// [`assert_closing_keeps_the_verdict`] for a command that writes nothing to the stream
@@ -387,22 +412,22 @@ fn assert_closing_an_unused_stream_changes_nothing(
         closed,
         open_contains: "",
     };
-    assert_the_closed_run_matches(&row, &open, open_dir.path())
+    let closed_dir = fixture_dir();
+    let closed_run = run(closed_dir.path(), args, "", Some(closed));
+    assert_the_closed_run_matches(&row, &open, open_dir.path(), &closed_run, closed_dir.path())
 }
 
-/// The closed arm of a row: run it with `row.closed` closed in a fresh fixture directory
-/// and compare it with `open`, the open run made in `open_dir` (see the module doc).
+/// Compare runs from separate fixture directories.
 fn assert_the_closed_run_matches(
     row: &Row<'_>,
     open: &Run,
     open_dir: &Path,
+    closed: &Run,
+    closed_dir: &Path,
 ) -> Vec<(PathBuf, Vec<u8>)> {
     let what = row.args.join(" ");
     let closed_name = format!("{:?}", row.closed).to_lowercase();
     let kept = row.closed.other();
-
-    let closed_dir = fixture_dir();
-    let closed = run(closed_dir.path(), row.args, row.stdin, Some(row.closed));
     assert_eq!(
         closed.code,
         Some(row.verdict),
@@ -422,7 +447,7 @@ fn assert_the_closed_run_matches(
     );
 
     let open_files = files_under(open_dir);
-    let closed_files = files_under(closed_dir.path());
+    let closed_files = files_under(closed_dir);
     assert_eq!(
         closed_files, open_files,
         "`mds {what}`: closing {closed_name} must not change what is written to disk"
@@ -718,6 +743,45 @@ fn diff_with_stderr_closed_exits_4() {
     });
 }
 
+const DIFF_REV_ARGS: &[&str] = &["diff", "main.mds", "--rev", "first", "--rev", "second"];
+
+fn assert_closed_revision_diff(closed: Stream, open_contains: &str) {
+    let open = Repo::two_commits("work/main.mds");
+    let closed_repo = Repo::two_commits("work/main.mds");
+    // Keep the Git metadata outside the file comparison for the two runs.
+    assert_closing_keeps_the_verdict_in(
+        &Row {
+            args: DIFF_REV_ARGS,
+            stdin: "",
+            verdict: 4,
+            closed,
+            open_contains,
+        },
+        &open.repo.join("work"),
+        &closed_repo.repo.join("work"),
+        |dir, stream| {
+            let mut cmd = mds_bin();
+            if stream.is_some() {
+                &closed_repo
+            } else {
+                &open
+            }
+            .git_env(&mut cmd);
+            run_with_closed(cmd, dir, DIFF_REV_ARGS, "", stream)
+        },
+    );
+}
+
+#[test]
+fn revision_diff_with_stdout_closed_exits_4() {
+    assert_closed_revision_diff(Stream::Stdout, "-one\n+two\n");
+}
+
+#[test]
+fn revision_diff_with_stderr_closed_exits_4() {
+    assert_closed_revision_diff(Stream::Stderr, "Differences: main.mds");
+}
+
 // ── lint ─────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -995,6 +1059,18 @@ const TABLE: &[Cell] = &[
         stream: Stream::Stderr,
         file: "broken_pipe.rs",
         test: "diff_with_stderr_closed_exits_4",
+    },
+    Cell {
+        subcommand: "diff",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "revision_diff_with_stdout_closed_exits_4",
+    },
+    Cell {
+        subcommand: "diff",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "revision_diff_with_stderr_closed_exits_4",
     },
     Cell {
         subcommand: "lint",
