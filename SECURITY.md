@@ -457,6 +457,15 @@ See the [manifest specification](spec.md#712-build-manifest) for the format.
 It does not create a cache folder on a miss. See `a_cache_hit_supplies_both_variants_without_a_new_connection`
 and `a_cache_miss_refuses_the_url_without_a_connection` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
 
+### Git revision comparison
+
+`mds diff --rev` uses read-only Git commands. It does not change the working tree or index.
+It does not fetch missing objects. If a required blob is missing, the command stops with exit 2.
+See `revision_diff_reads_tree_sources_without_writes` and
+`revision_diff_does_not_fetch_a_missing_partial_clone_blob` in
+[`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs).
+See the [diff command rules](spec.md#713-mds-diff) for the Git version and limits.
+
 ### Resource limits
 
 | Limit | Value | Location |
