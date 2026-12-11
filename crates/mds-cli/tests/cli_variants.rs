@@ -91,6 +91,45 @@ fn repeatable_flags_build_each_selected_variant_below_the_cli_output_dir() {
 }
 
 #[test]
+fn build_refuses_more_than_32_variant_flags_before_any_write() {
+    let dir = project(&[("mds.json", ONE_VARIANT), ("main.mds", TEMPLATE)]);
+    let mut args = vec!["build", "main.mds", "--out-dir", "dist"];
+    // Each name exists. The cap counts flags before it removes duplicate names.
+    args.extend((0..33).flat_map(|_| ["--variant", "first"]));
+
+    let out = run(dir.path(), &args);
+    assert_invalid_options(&out, "select at most 32 variants");
+    assert!(out.stdout.is_empty());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+
+    let control = run(dir.path(), &args[..args.len() - 2]);
+    assert_code(&control, 0);
+    assert_output(dir.path(), "dist/first/main.md", "one\n");
+}
+
+#[test]
+fn duplicate_variant_flags_accept_one_explicit_output_file() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let out = run(
+        dir.path(),
+        &[
+            "build",
+            "main.mds",
+            "--variant",
+            "first",
+            "--variant",
+            "first",
+            "-o",
+            "out.md",
+        ],
+    );
+    assert_code(&out, 0);
+    assert_output(dir.path(), "out.md", "one\n");
+    assert_eq!(stderr_of(&out).matches("Compiled to ").count(), 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+#[test]
 fn one_variant_accepts_an_explicit_output_file() {
     let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
     let out = run(

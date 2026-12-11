@@ -102,8 +102,11 @@ fn equal_outputs_exit_zero_without_a_patch() {
 #[test]
 fn exactly_two_variant_flags_are_required() {
     let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{name}}\n")]);
+    let no_flags = command(dir.path(), &["diff", "main.mds"]).output().unwrap();
+    assert_eq!(code_and_stdout(&no_flags), (Some(2), String::new()));
+    assert!(stderr_of(&no_flags).contains("--variant"));
+
     for flags in [
-        &[][..],
         &["--variant", "first"][..],
         &[
             "--variant",
@@ -118,8 +121,11 @@ fn exactly_two_variant_flags_are_required() {
             .args(flags)
             .output()
             .unwrap();
-        assert_eq!(code_and_stdout(&out), (Some(2), String::new()));
-        assert!(stderr_of(&out).contains("--variant"));
+        assert_fails(
+            &out,
+            "mds::invalid_options",
+            "diff requires exactly two --variant flags",
+        );
     }
 }
 
