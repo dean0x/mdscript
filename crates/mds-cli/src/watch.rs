@@ -5947,23 +5947,19 @@ mod dir_startup {
             vars: super::BatchVars::of(&resolved),
             quiet,
         };
-        let run = match super::admission::collect_dir_reads(
-            &sources,
-            &BTreeSet::new(),
-            &ctx,
-            &mut state,
-            true,
-        ) {
-            super::WalkOutcome::Ready(reads) => super::DirAdmission::prepare_dir_run(
-                reads, &sources, &ctx, &mut state,
-            )
-            .map_err(|failure| {
-                failure
-                    .into_report()
-                    .into_iter()
-                    .map(|report| (watch_root.canonical.clone(), report))
-                    .collect()
-            }),
+        let gone = BTreeSet::new();
+        let run = match super::admission::collect_dir_reads(&sources, &gone, &ctx, &mut state, true)
+        {
+            super::WalkOutcome::Ready(reads) => {
+                super::DirAdmission::prepare_dir_run(reads, &sources, &gone, &ctx, &mut state)
+                    .map_err(|failure| {
+                        failure
+                            .into_report()
+                            .into_iter()
+                            .map(|report| (watch_root.canonical.clone(), report))
+                            .collect()
+                    })
+            }
             super::WalkOutcome::Refused(reports) => Err(reports),
             super::WalkOutcome::Held(_) => Err(vec![(
                 watch_root.canonical.clone(),
@@ -6401,8 +6397,10 @@ fn process_dir_batch(
     };
     let walked = sources.union(&deps).cloned().collect();
     let mut run = match admission::collect_dir_reads(&walked, &gone, ctx, state, false) {
-        WalkOutcome::Ready(reads) => DirAdmission::prepare_dir_run(reads, &sources, ctx, state)
-            .map_err(|failure| failure.into_report().into_iter().collect::<Vec<_>>()),
+        WalkOutcome::Ready(reads) => {
+            DirAdmission::prepare_dir_run(reads, &sources, &gone, ctx, state)
+                .map_err(|failure| failure.into_report().into_iter().collect::<Vec<_>>())
+        }
         WalkOutcome::Refused(reports) => {
             Err(reports.into_iter().map(|(_, report)| report).collect())
         }

@@ -3152,6 +3152,8 @@ Other directory builds, directory-watch startup, and each directory-watch batch 
    If the initial check did not select that generator, MDS refuses the run with `mds::io` (build exit 2).
    The run writes and removes nothing.
    Build that generator first, or build in two runs.
+   If a held module and one of its consumers have different project roots, MDS also refuses the run with `mds::io` (build exit 2).
+   The run writes and removes nothing. Use the same project root for both, or build the generator first.
 5. MDS publishes the checked generators first. The other sources compile against the modules then on disk.
    Each compile uses its own read set, not the run union. A consumer also uses the proofs of the generated modules that its graph check read.
    A compile refuses an unproved module, page or index path with `mds::io` before it reads the file. That compile writes no output.

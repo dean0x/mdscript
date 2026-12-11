@@ -9105,6 +9105,99 @@ fn watch_admission_refuses_a_late_generator_at_startup_and_in_a_batch() {
 }
 
 #[test]
+fn watch_admission_refuses_a_nested_root_generator_at_startup() {
+    assert_watch_generator_root_refusal(true, true);
+}
+
+#[test]
+fn watch_admission_refuses_a_nested_root_generator_in_a_batch() {
+    assert_watch_generator_root_refusal(true, false);
+}
+
+#[test]
+fn watch_admission_refuses_a_fallback_root_generator_at_startup() {
+    assert_watch_generator_root_refusal(false, true);
+}
+
+#[test]
+fn watch_admission_refuses_a_fallback_root_generator_in_a_batch() {
+    assert_watch_generator_root_refusal(false, false);
+}
+
+fn assert_watch_generator_root_refusal(nested_markers: bool, startup: bool) {
+    const OLD_MODULE: &str = "---\ntype: mds\n---\nOld body\n";
+    const NEW_MODULE: &str = "---\ntype: mds\n---\n@import \"./page.md\" as p\n{{p.body}}\n";
+    const CONSUMER: &str = "@import \"./inner/generator.md\" as g\n@include g\n";
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("inner")).unwrap();
+    let consumer = src.join("z-consumer.mds");
+    let vars = root.join("vars.json");
+    let conflict = serde_json::json!({"module": NEW_MODULE, "index": "New index"}).to_string();
+    let prior = serde_json::json!({"module": OLD_MODULE, "index": "Prior index"}).to_string();
+    for (name, text) in [
+        ("index.md", "Prior index\n"),
+        ("index.mds", "{{index}}\n"),
+        ("inner/page.md", WATCH_PAGE),
+        (
+            "inner/witness.mds",
+            "@import \"./page.md\" as p\n{{p.body}}\n",
+        ),
+        ("inner/generator.md", OLD_MODULE),
+        ("inner/generator.mds", "{{module}}\n"),
+    ] {
+        std::fs::write(src.join(name), text).unwrap();
+    }
+    if nested_markers {
+        std::fs::write(src.join(".mdsroot"), "").unwrap();
+        std::fs::write(src.join("inner/.mdsroot"), "").unwrap();
+    }
+    std::fs::write(&consumer, if startup { CONSUMER } else { "Old body\n" }).unwrap();
+    std::fs::write(&vars, if startup { &conflict } else { &prior }).unwrap();
+
+    let (mut child, tap) = spawn_ready(admission_watch(root).args(["--vars", "vars.json"]));
+    if !startup {
+        assert_eq!(
+            text_of(&src.join("z-consumer.md")).as_deref(),
+            Some("Old body\n")
+        );
+        write_atomic(&consumer, CONSUMER);
+        // A vars edit selects all sources, even if watch handles the consumer edit first.
+        write_atomic(&vars, &conflict);
+        wait_for_tap(&tap, "runs.", TIMEOUT);
+    }
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        text_of(&src.join("index.md")).as_deref(),
+        Some("Prior index\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        text_of(&src.join("inner/generator.md")).as_deref(),
+        Some(OLD_MODULE)
+    );
+    assert_eq!(
+        text_of(&src.join("z-consumer.md")).as_deref(),
+        (!startup).then_some("Old body\n")
+    );
+    assert_eq!(
+        text_of(&src.join("inner/witness.md")).as_deref(),
+        (!startup).then_some("First body\n")
+    );
+    assert!(stderr.contains("mds::io"), "{stderr}");
+    let shown = Path::new("src");
+    let expected = format!(
+        "{} and generated module {} have different project roots. Build the generator first, or build in two runs.",
+        shown.join("z-consumer.mds").display(),
+        shown.join("inner").join("generator.md").display(),
+    );
+    let message = stderr.replace('│', "");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words(&message).contains(&words(&expected)), "{stderr}");
+}
+
+#[test]
 fn watch_admission_publishes_proved_modules_before_consumers() {
     let base = page_watch_fixture("@import \"./z.md\" as z\n@include z\n");
     let root = base.path();

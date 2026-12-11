@@ -565,6 +565,7 @@ impl ModuleCache {
         crate::fs::validate_entry_path(path)?;
         set.start(path, &mut self.budget.mem)?;
         let key = self.fs.resolve_entry(path)?;
+        set.record_project_root(self.fs.source_root());
         set.start(&key, &mut self.budget.mem)?;
         let source = read_walk_text(&*self.fs, overlay, &key)?;
         let entry = super::ModuleRef::keyed(&key).typed(path);

@@ -14,7 +14,7 @@ use crate::build::{
     readset::{self, HeldModules, ProofFailure, ProtectedPaths},
     CompileOutput, OutputKind,
 };
-use crate::output::{is_partial, output_path_for, WriteTarget};
+use crate::output::{is_partial, output_path_for, RootPaths, WriteTarget};
 
 #[derive(Default)]
 pub(super) struct DirReadHistory(BTreeMap<PathBuf, SourceReads>);
@@ -34,9 +34,20 @@ impl DirReadHistory {
 
     // A proved module can add edges for a consumer outside this batch. Keep
     // those edges until that consumer's next walk can replace the record.
-    fn keep_proved_modules(&mut self, proofs: &HashMap<&str, PageReadSet>) -> Result<(), MdsError> {
-        for record in self.0.values_mut() {
-            readset::inherit_module_proofs(&mut record.paths, proofs)?;
+    fn keep_proved_modules(
+        &mut self,
+        proofs: &HashMap<&str, readset::ModuleProof<'_>>,
+        gone: &BTreeSet<PathBuf>,
+        roots: RootPaths<'_>,
+    ) -> Result<(), MdsError> {
+        let live_reads = self.0.iter().filter_map(|(source, record)| {
+            (!gone.contains(source)).then_some((source.as_path(), record.paths.as_ref()))
+        });
+        readset::check_module_proof_roots(proofs, live_reads, roots)?;
+        for (source, record) in &mut self.0 {
+            if !gone.contains(source) {
+                readset::inherit_module_proofs(&mut record.paths, proofs)?;
+            }
         }
         Ok(())
     }
@@ -192,6 +203,7 @@ impl DirAdmission {
     pub(super) fn prepare_dir_run(
         mut reads: PageReadSet,
         sources: &BTreeSet<PathBuf>,
+        gone: &BTreeSet<PathBuf>,
         ctx: &BatchCtx<'_>,
         state: &mut DirWatchState,
     ) -> Result<Self, CompileFailure> {
@@ -312,7 +324,7 @@ impl DirAdmission {
                 .map_err(miette::Report::new)?;
             state
                 .admission_reads
-                .keep_proved_modules(&proofs)
+                .keep_proved_modules(&proofs, gone, ctx.watch_root.root_paths())
                 .map_err(miette::Report::new)?;
         }
         Ok(Self {

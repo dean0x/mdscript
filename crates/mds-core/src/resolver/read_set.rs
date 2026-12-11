@@ -24,6 +24,7 @@ pub struct PageReadSet {
     paths: IndexMap<String, u8>,
     path_bytes: usize,
     pending: Option<String>,
+    project_root: Option<String>,
 }
 
 impl PageReadSet {
@@ -31,6 +32,17 @@ impl PageReadSet {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The canonical project root of this walk, if available.
+    /// Merges do not change this root.
+    #[must_use]
+    pub fn project_root(&self) -> Option<&str> {
+        self.project_root.as_deref()
+    }
+
+    pub(super) fn record_project_root(&mut self, root: Option<String>) {
+        self.project_root = root;
     }
 
     /// Canonical keys of the entry and the modules read by the walk.

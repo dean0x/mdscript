@@ -3144,6 +3144,105 @@ fn assert_late_generator_refusal(generator: &str, consumer: &str) {
 }
 
 #[test]
+fn dir_build_refuses_a_generator_under_a_nested_root() {
+    assert_generator_root_refusal(true);
+}
+
+#[test]
+fn dir_build_refuses_a_generator_under_a_different_fallback_root() {
+    assert_generator_root_refusal(false);
+}
+
+fn assert_generator_root_refusal(nested_markers: bool) {
+    const OLD_MODULE: &str = "---\ntype: mds\n---\nOld body\n";
+    const NEW_MODULE: &str = "---\ntype: mds\n---\n@import \"./page.md\" as p\n{{p.body}}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (path, text) in [
+        ("src/index.md", "Prior index\n"),
+        ("src/index.mds", MARKDOWN),
+        ("src/inner/page.md", OKF_PAGE),
+        (
+            "src/inner/witness.mds",
+            "@import \"./page.md\" as p\n{{p.body}}\n",
+        ),
+        ("src/inner/generator.md", OLD_MODULE),
+        ("src/inner/generator.mds", "{{module}}\n"),
+        (
+            "src/z-consumer.mds",
+            "@import \"./inner/generator.md\" as g\n@include g\n",
+        ),
+        ("src/z-consumer.md", "Prior consumer\n"),
+        ("src/index.json", MESSAGES_OUTPUT),
+        ("build.json", "Prior manifest\n"),
+    ] {
+        put(root, path, text);
+    }
+    if nested_markers {
+        put(root, "src/.mdsroot", "");
+        put(root, "src/inner/.mdsroot", "");
+    }
+    put(
+        root,
+        "vars.json",
+        &serde_json::json!({"module": NEW_MODULE}).to_string(),
+    );
+
+    let args = ["src", "--vars", "vars.json", "--manifest", "build.json"];
+    let (code, stderr) = build_in(root, &args);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(
+        read(root, "src/index.md").as_deref(),
+        Some("Prior index\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        read(root, "src/index.json").as_deref(),
+        Some(MESSAGES_OUTPUT)
+    );
+    assert_eq!(
+        read(root, "src/inner/generator.md").as_deref(),
+        Some(OLD_MODULE)
+    );
+    assert_eq!(
+        read(root, "src/z-consumer.md").as_deref(),
+        Some("Prior consumer\n")
+    );
+    assert_eq!(
+        read(root, "build.json").as_deref(),
+        Some("Prior manifest\n")
+    );
+    assert!(!root.join("src/inner/witness.md").exists());
+    assert!(stderr.contains("mds::io"), "{stderr}");
+    let src = Path::new("src");
+    let expected = format!(
+        "{} and generated module {} have different project roots. Build the generator first, or build in two runs.",
+        src.join("z-consumer.mds").display(),
+        src.join("inner").join("generator.md").display(),
+    );
+    assert!(diagnostic_contains(&stderr, &expected), "{stderr}");
+    assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
+
+    // Share the outer root. The inner index stops the probe before the output target.
+    put(root, "src/.mdsroot", "");
+    if nested_markers {
+        fs::remove_file(root.join("src/inner/.mdsroot")).unwrap();
+    }
+    put(root, "src/inner/index.md", "---\nname: Inner\n---\n");
+    let (code, stderr) = build_in(root, &args);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(read(root, "src/index.md").as_deref(), Some(MARKDOWN));
+    assert_eq!(
+        read(root, "src/inner/generator.md").as_deref(),
+        Some(NEW_MODULE)
+    );
+    assert_eq!(
+        read(root, "src/z-consumer.md").as_deref(),
+        Some("Original page\n")
+    );
+}
+
+#[test]
 fn dir_build_refuses_new_page_reads_in_generated_modules_before_any_output() {
     const OLD_MODULE: &str = "---\ntype: mds\n---\nOld body\n";
     for consumer in ["Consumer\n", "{{undefined_after_import}}\n"] {

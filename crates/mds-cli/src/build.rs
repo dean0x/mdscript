@@ -576,6 +576,16 @@ fn run_build_directory(
             ) {
                 return Ok(refuse_directory_run([error]));
             }
+            if let Err(error) = readset::check_module_proof_roots(
+                &proofs,
+                reads
+                    .by_source
+                    .iter()
+                    .map(|(&source, paths)| (source, paths.as_ref())),
+                crate::output::RootPaths::as_typed(dir),
+            ) {
+                return Ok(refuse_directory_run([error]));
+            }
             for admission in reads.by_source.values_mut() {
                 if let Err(error) = readset::inherit_module_proofs(admission, &proofs) {
                     return Ok(refuse_directory_run([error]));

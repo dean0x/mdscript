@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mds::{MdsError, NativeFs, PageReadSet, Value};
 
-use crate::output::{safe_path, Panicked, WriteTarget};
+use crate::output::{safe_path, Panicked, RootPaths, WriteTarget};
 
 pub(crate) type ReadSetWalk = (PageReadSet, Result<(), MdsError>);
 
@@ -63,7 +63,7 @@ impl<'a> UnprovedModuleTargets<'a> {
     /// Index the new conflicts once, then find an active source whose graph uses one.
     pub(crate) fn check_late_module_reads<'b>(
         &self,
-        proofs: &HashMap<&str, PageReadSet>,
+        proofs: &HashMap<&str, ModuleProof<'_>>,
         sources: impl IntoIterator<Item = (&'b Path, &'b PageReadSet)>,
     ) -> Result<(), MdsError> {
         if self.0.is_empty() {
@@ -72,6 +72,7 @@ impl<'a> UnprovedModuleTargets<'a> {
         let mut conflicts = HashMap::new();
         for (&key, proof) in proofs {
             let mut targets = proof
+                .paths
                 .modules()
                 .filter_map(|module| self.0.get(Path::new(module)));
             if let Some(first) = targets.next() {
@@ -108,10 +109,39 @@ impl<'a> UnprovedModuleTargets<'a> {
     }
 }
 
-/// Extend a source's admission only with proofs of modules it already imports.
+pub(crate) struct ModuleProof<'a> {
+    shown: &'a Path,
+    paths: PageReadSet,
+}
+
+/// The root bounds import resolution and ancestor index probes. Check it
+/// before a proof can change any consumer's admission.
+pub(crate) fn check_module_proof_roots<'a>(
+    proofs: &HashMap<&str, ModuleProof<'_>>,
+    sources: impl IntoIterator<Item = (&'a Path, &'a PageReadSet)>,
+    roots: RootPaths<'_>,
+) -> Result<(), MdsError> {
+    for (consumer, paths) in sources {
+        for proof in paths.modules().filter_map(|key| proofs.get(key)) {
+            let consumer_root = paths.project_root().ok_or(MdsError::Internal)?;
+            if proof.paths.project_root().ok_or(MdsError::Internal)? != consumer_root {
+                return Err(MdsError::Io {
+                    message: format!(
+                        "{} and generated module {} have different project roots. Build the generator first, or build in two runs.",
+                        safe_path(&roots.shown_below(consumer)),
+                        safe_path(proof.shown),
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extend a source's admission only with checked proofs of its imports.
 pub(crate) fn inherit_module_proofs(
     paths: &mut Arc<PageReadSet>,
-    proofs: &HashMap<&str, PageReadSet>,
+    proofs: &HashMap<&str, ModuleProof<'_>>,
 ) -> Result<(), MdsError> {
     let mut matching = paths.modules().filter_map(|key| proofs.get(key));
     let Some(first) = matching.next() else {
@@ -119,7 +149,7 @@ pub(crate) fn inherit_module_proofs(
     };
     let mut inherited = PageReadSet::new();
     for proof in std::iter::once(first).chain(matching) {
-        merge_run_reads(&mut inherited, proof)?;
+        merge_run_reads(&mut inherited, &proof.paths)?;
     }
     let paths = Arc::get_mut(paths).ok_or(MdsError::Internal)?;
     merge_run_reads(paths, &inherited)
@@ -345,7 +375,7 @@ impl HeldModules {
         run: &mut PageReadSet,
         targets: impl IntoIterator<Item = (&'a str, &'a WriteTarget)>,
         vars: Option<&HashMap<String, Value>>,
-        mut proved_module: impl FnMut(&'a str, PageReadSet),
+        mut proved_module: impl FnMut(&'a str, ModuleProof<'a>),
     ) -> Result<(), ProofFailure> {
         let boundary = ProofBoundary::from_run_reads(run);
         let mut proved = PageReadSet::new();
@@ -359,7 +389,13 @@ impl HeldModules {
                 ))
             })?;
             merge_run_reads(&mut proved, &proof.0).map_err(ProofFailure::Refused)?;
-            proved_module(key, proof.0);
+            proved_module(
+                key,
+                ModuleProof {
+                    shown: &target.shown,
+                    paths: proof.0,
+                },
+            );
         }
         merge_run_reads(run, &proved).map_err(ProofFailure::Refused)
     }
