@@ -3148,6 +3148,7 @@ Other directory builds, directory-watch startup, and each directory-watch batch 
    A held output that is not a module, a failed proof, or a new page, index read or index probe gives `mds::io` before any output write.
    The proof can add module paths, but it cannot extend the set of page and index inputs.
 5. MDS publishes the checked generators first. The other sources compile against the modules then on disk.
+   Each compile uses its own read set, not the run union. A consumer also uses the proofs of the generated modules that its graph check read.
    A compile refuses an unproved module, page or index path with `mds::io` before it reads the file. That compile writes no output.
 
 The merged read set can hold up to 100,000 paths and 32 MiB of path bytes.

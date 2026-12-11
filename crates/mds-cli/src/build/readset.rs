@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mds::{MdsError, NativeFs, PageReadSet, Value};
 
@@ -27,6 +28,23 @@ pub(crate) fn walk_read_set(
 
 pub(crate) fn merge_run_reads(run: &mut PageReadSet, source: &PageReadSet) -> Result<(), MdsError> {
     run.merge_capped(source, MAX_RUN_READ_PATHS, MAX_RUN_READ_PATH_BYTES)
+}
+
+/// Extend a source's admission only with proofs of modules it already imports.
+pub(crate) fn inherit_module_proofs(
+    paths: &mut Arc<PageReadSet>,
+    proofs: &HashMap<&str, PageReadSet>,
+) -> Result<(), MdsError> {
+    let mut matching = paths.modules().filter_map(|key| proofs.get(key));
+    let Some(first) = matching.next() else {
+        return Ok(());
+    };
+    let mut inherited = PageReadSet::new();
+    for proof in std::iter::once(first).chain(matching) {
+        merge_run_reads(&mut inherited, proof)?;
+    }
+    let paths = Arc::get_mut(paths).ok_or(MdsError::Internal)?;
+    merge_run_reads(paths, &inherited)
 }
 
 /// Report a refused run even when its only failure was already reported by the panic hook.
@@ -243,16 +261,7 @@ impl HeldModules {
     }
 
     /// Prove all held texts against the same preflight boundary. Only new module
-    /// keys may expand the admission. Failed walks cannot supply a proof.
-    pub(crate) fn prove_modules<'a>(
-        &self,
-        run: &mut PageReadSet,
-        targets: impl IntoIterator<Item = (&'a str, &'a WriteTarget)>,
-        vars: Option<&HashMap<String, Value>>,
-    ) -> Result<(), ProofFailure> {
-        self.prove_modules_with(run, targets, vars, |_, _| {})
-    }
-
+    /// keys may expand the run union. Failed walks cannot supply a proof.
     pub(crate) fn prove_modules_with<'a>(
         &self,
         run: &mut PageReadSet,

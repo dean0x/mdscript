@@ -3244,6 +3244,60 @@ fn dir_build_refuses_new_reads_after_admission_but_builds_other_sources() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn dir_build_admits_page_reads_only_for_the_source_that_proved_them() {
+    const IMPORT: &str = "@import \"./bundle/rule.md\" as rule\n{{rule.type}}\n";
+    for (owner, other) in [("a", "z"), ("z", "a")] {
+        let dir = net_listener::project(&[("mds.json", "{}")]);
+        let root = dir.path();
+        let owner_output = format!("out/{owner}.md");
+        let other_output = format!("out/{other}.md");
+        let other_stale = format!("out/{other}.json");
+        put(root, "src/bundle/rule.md", OKF_PAGE);
+        put(root, &format!("src/{owner}.mds"), IMPORT);
+        put(
+            root,
+            &format!("src/{other}.mds"),
+            "@import \"./_lib.mds\" as lib\n@include lib\n",
+        );
+        put(root, "src/_lib.mds", MARKDOWN);
+        put(root, &other_output, "Prior output\n");
+        put(root, &other_stale, MESSAGES_OUTPUT);
+
+        let out = common::run_after_admission(
+            mds_bin().current_dir(root).args([
+                "build",
+                "src",
+                "--out-dir",
+                "out",
+                "--manifest",
+                "build.json",
+            ]),
+            || put(root, "src/_lib.mds", IMPORT),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        assert!(
+            stderr.contains("the read set changed during the run"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("1 built, 1 failed"), "{stderr}");
+        assert_eq!(read(root, &owner_output).as_deref(), Some("Rule\n"));
+        assert_eq!(read(root, &other_output).as_deref(), Some("Prior output\n"));
+        assert_eq!(read(root, &other_stale).as_deref(), Some(MESSAGES_OUTPUT));
+        assert_eq!(read(root, "src/bundle/rule.md").as_deref(), Some(OKF_PAGE));
+        assert!(!root.join("build.json").exists());
+
+        // The next preflight sees the new edge, so both sources can read the page.
+        let (code, stderr) = build_in(root, &["src", "--out-dir", "out"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(read(root, &other_output).as_deref(), Some("Rule\n"));
+        assert!(!root.join(&other_stale).exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn dir_build_reads_local_data_and_requests_remote_data_only_after_admission() {
     let server = net_listener::Server::ok();
     let dir = net_listener::project(&[("mds.json", "{}")]);

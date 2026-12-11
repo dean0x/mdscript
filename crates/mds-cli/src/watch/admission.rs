@@ -36,16 +36,7 @@ impl DirReadHistory {
     // those edges until that consumer's next walk can replace the record.
     fn keep_proved_modules(&mut self, proofs: &HashMap<&str, PageReadSet>) -> Result<(), MdsError> {
         for record in self.0.values_mut() {
-            let mut matching = record.paths.modules().filter_map(|key| proofs.get(key));
-            let Some(first) = matching.next() else {
-                continue;
-            };
-            let mut inherited = PageReadSet::new();
-            for proof in std::iter::once(first).chain(matching) {
-                readset::merge_run_reads(&mut inherited, proof)?;
-            }
-            let paths = Arc::get_mut(&mut record.paths).ok_or(MdsError::Internal)?;
-            readset::merge_run_reads(paths, &inherited)?;
+            readset::inherit_module_proofs(&mut record.paths, proofs)?;
         }
         Ok(())
     }

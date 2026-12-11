@@ -25,6 +25,7 @@ use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mds::{CompiledOutput, MdsError};
 use miette::Result;
@@ -509,7 +510,7 @@ fn run_build_directory(
             Ok(reads) => reads,
             Err(verdict) => return Ok(verdict),
         };
-        let generators = match run.admit_directory_targets(&sources, &reads, &writer) {
+        let generators = match run.admit_directory_targets(&sources, &reads.union, &writer) {
             Ok(generators) => generators,
             Err(errors) => return Ok(refuse_directory_run(errors)),
         };
@@ -520,12 +521,17 @@ fn run_build_directory(
         let mut held = readset::HeldModules::default();
         let mut outputs = Vec::with_capacity(generators.len());
         if !generators.is_empty() {
-            let initial = std::sync::Arc::new(reads);
             for &file in &sources {
                 let Some(key) = generators.get(file) else {
                     continue;
                 };
-                match run.compile_directory_file(file, &mut writer, net.as_ref(), Some(&initial))? {
+                let admission = reads.build_source_admission(file)?;
+                match run.compile_directory_file(
+                    file,
+                    &mut writer,
+                    net.as_ref(),
+                    Some(admission),
+                )? {
                     Ok((output, text)) => {
                         if let Err(error) = held.hold_module(
                             key.clone(),
@@ -540,11 +546,14 @@ fn run_build_directory(
                     Err(outcome) => summary.add_outcome(outcome)?,
                 }
             }
-            reads = std::sync::Arc::try_unwrap(initial).map_err(|_| MdsError::Internal)?;
-            match held.prove_modules(
-                &mut reads,
+            let mut proofs = HashMap::new();
+            match held.prove_modules_with(
+                &mut reads.union,
                 outputs.iter().map(|(key, out)| (*key, &out.target)),
                 run.vars.as_ref(),
+                |key, paths| {
+                    proofs.insert(key, paths);
+                },
             ) {
                 Ok(()) => {}
                 Err(readset::ProofFailure::Refused(error)) => {
@@ -555,11 +564,15 @@ fn run_build_directory(
                     return Ok(101);
                 }
             }
+            for admission in reads.by_source.values_mut() {
+                if let Err(error) = readset::inherit_module_proofs(admission, &proofs) {
+                    return Ok(refuse_directory_run([error]));
+                }
+            }
             net = net
                 .map(|net| net.enable_directory_cache(net_flags))
                 .transpose()?;
         }
-        let reads = std::sync::Arc::new(reads);
         for (key, output) in outputs {
             let text = held.take_module_text(key).ok_or(MdsError::Internal)?;
             summary.add_outcome(directory::publish_output(output, text, &mut writer))?;
@@ -568,8 +581,9 @@ fn run_build_directory(
             if generators.contains_key(file) {
                 continue;
             }
+            let admission = reads.build_source_admission(file)?;
             let result =
-                run.compile_directory_file(file, &mut writer, net.as_ref(), Some(&reads))?;
+                run.compile_directory_file(file, &mut writer, net.as_ref(), Some(admission))?;
             let outcome = match result {
                 Ok((output, text)) => directory::publish_output(output, text, &mut writer),
                 Err(outcome) => outcome,
@@ -665,6 +679,18 @@ struct DirectoryCompile<'a> {
     embed_sources: bool,
 }
 
+#[derive(Debug, Default)]
+struct DirectoryReads<'a> {
+    union: mds::PageReadSet,
+    by_source: HashMap<&'a Path, Arc<mds::PageReadSet>>,
+}
+
+impl DirectoryReads<'_> {
+    fn build_source_admission(&self, file: &Path) -> Result<&Arc<mds::PageReadSet>, MdsError> {
+        self.by_source.get(file).ok_or(MdsError::Internal)
+    }
+}
+
 type RecordedFile =
     std::result::Result<(directory::RecordedOutput, String), directory::WriteOutcome>;
 
@@ -674,30 +700,32 @@ impl DirectoryCompile<'_> {
             .map(|pin| mds::NativeFs::new().with_entry_pin(pin))
     }
 
-    fn preflight_directory(&self, sources: &[&Path]) -> Result<mds::PageReadSet, i32> {
+    fn preflight_directory<'a>(&self, sources: &[&'a Path]) -> Result<DirectoryReads<'a>, i32> {
         Self::preflight_directory_with(sources, |file| {
             let fs = self.pinned_directory_fs(file)?;
             Ok(readset::walk_read_set(fs, file, self.vars.as_ref(), None))
         })
     }
 
-    fn preflight_directory_with(
-        sources: &[&Path],
+    fn preflight_directory_with<'a>(
+        sources: &[&'a Path],
         mut preflight: impl FnMut(
             &Path,
         ) -> Result<
             Result<readset::ReadSetWalk, crate::output::Panicked>,
             MdsError,
         >,
-    ) -> Result<mds::PageReadSet, i32> {
-        let mut reads = mds::PageReadSet::new();
+    ) -> Result<DirectoryReads<'a>, i32> {
+        let mut reads = DirectoryReads::default();
         let mut failures = 0;
         let mut verdict = 0;
         for &file in sources {
             let result = match preflight(file) {
-                Ok(Ok((record, result))) => {
-                    result.and_then(|()| readset::merge_run_reads(&mut reads, &record))
-                }
+                Ok(Ok((record, result))) => result.and_then(|()| {
+                    readset::merge_run_reads(&mut reads.union, &record)?;
+                    reads.by_source.insert(file, Arc::new(record));
+                    Ok(())
+                }),
                 Ok(Err(crate::output::Panicked)) => {
                     failures += 1;
                     verdict = crate::output::higher_ranked_exit_code(verdict, 101);
@@ -781,7 +809,7 @@ impl DirectoryCompile<'_> {
         file: &Path,
         writer: &mut directory::DirectoryWriter,
         net: Option<&NetRun>,
-        admission: Option<&std::sync::Arc<mds::PageReadSet>>,
+        admission: Option<&Arc<mds::PageReadSet>>,
     ) -> Result<RecordedFile> {
         use directory::WriteOutcome;
         let base = crate::output::output_base_no_ext(file, self.dir, &self.setup.output_base);
@@ -874,7 +902,15 @@ mod tests {
             ))
         })
         .unwrap();
-        assert_eq!(control.modules().count(), 1);
+        assert_eq!(control.union.modules().count(), 1);
+        assert_eq!(
+            control
+                .build_source_admission(&source)
+                .unwrap()
+                .modules()
+                .count(),
+            1
+        );
         let refused = DirectoryCompile::preflight_directory_with(&sources, |file| {
             let log = mds::ReadLog::with_digest(|_| panic!("read record not returned"));
             let fs = mds::NativeFs::new().with_read_log(std::sync::Arc::new(log));
