@@ -33,7 +33,7 @@ pub(super) fn build_directory_mode(
 ) -> Result<()> {
     if run.variants.is_none() && run.output.is_some() {
         return Err(miette::miette!(
-            "build directory mode does not support -o/--output; \\
+            "build directory mode does not support -o/--output; \
              use --out-dir to specify an output directory"
         ));
     }

@@ -527,6 +527,26 @@ fn build_out_dir_creates_directory() {
 }
 
 #[test]
+fn directory_build_refuses_an_explicit_output_file_with_the_full_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = mds_bin()
+        .current_dir(dir.path())
+        .env("NO_GRAPHICS", "1")
+        .args(["build", ".", "-o", "out.md"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "build directory mode does not support -o/--output; use --out-dir to specify an output directory"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn build_o_and_out_dir_mutually_exclusive() {
     // `-o` and `--out-dir` cannot be used together.
     let dir = tempfile::tempdir().unwrap();
