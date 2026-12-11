@@ -15,6 +15,8 @@
 //! - `--quiet` before the subcommand and after it give identical results (#216)
 
 mod common;
+#[allow(dead_code)] // This target uses a subset of the shared listener harness.
+mod net_listener;
 use common::{make_symlink, mds_bin};
 
 use std::fs;
@@ -2784,19 +2786,502 @@ fn build_in(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     )
 }
 
-/// Whether `stderr` refuses, as `mds::io`, a write of `shown` with `cause` — whitespace
-/// and miette's frame, which wraps a long message, set aside.
-fn refuses(stderr: &str, shown: &Path, cause: &str) -> bool {
+/// Match a diagnostic across the line breaks in its display frame.
+fn diagnostic_contains(stderr: &str, text: &str) -> bool {
     let squash = |text: &str| -> String {
         text.chars()
             .filter(|c| !c.is_whitespace() && *c != '\u{2502}')
             .collect()
     };
+    squash(stderr).contains(&squash(text))
+}
+
+/// Whether stderr refuses a write of `shown` with `cause` as `mds::io`.
+fn refuses(stderr: &str, shown: &Path, cause: &str) -> bool {
     stderr.contains("mds::io")
-        && squash(stderr).contains(&squash(&format!(
-            "cannot write {}: {cause}",
-            shown.display()
-        )))
+        && diagnostic_contains(
+            stderr,
+            &format!("cannot write {}: {cause}", shown.display()),
+        )
+}
+
+const OKF_PAGE: &str = "---\ntype: Rule\n---\nOriginal page\n";
+const IMPORT_PAGE: &str = "@import \"./a-page.md\" as p\n";
+const IMPORT_MISSING: &str = "@import \"./_missing.mds\" as m\n";
+const RUN_REFUSAL: &str = "refusing to replace a file this run reads";
+const INCOMPLETE_READS: &str = "note: no output written: the read set of the run is incomplete";
+
+fn assert_run_refusal(stderr: &str, target: &Path, reason: &str) {
+    assert!(refuses(stderr, target, reason), "{stderr}");
+    assert_eq!(stderr.matches(INCOMPLETE_READS).count(), 1, "{stderr}");
+    assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
+}
+
+#[test]
+fn dir_build_keeps_another_sources_page_in_both_source_orders() {
+    for reader in ["a-first-reader", "z-reader"] {
+        let dir = net_listener::project(&[("mds.json", "{}")]);
+        let root = dir.path();
+        let source = format!("src/{reader}.mds");
+        let output = root.join(format!("src/{reader}.md"));
+        put(root, "src/a-page.md", OKF_PAGE);
+        put(root, "src/a-page.mds", MARKDOWN);
+        put(root, &source, &format!("{IMPORT_PAGE}{{{{p.type}}}}\n"));
+
+        let args = ["src", "--manifest", "build.json", "--source-map"];
+        let (code, stderr) = build_in(root, &args);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert_run_refusal(&stderr, &Path::new("src").join("a-page.md"), RUN_REFUSAL);
+        assert_eq!(read(root, "src/a-page.md").as_deref(), Some(OKF_PAGE));
+        assert!(!output.exists());
+        assert!(!root.join("src/a-page.md.map").exists());
+        assert!(!root.join("build.json").exists());
+
+        // With the page unread, the same target can be replaced.
+        put(root, &source, "Unrelated\n");
+        let (code, stderr) = build_in(root, &args);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(read(root, "src/a-page.md").as_deref(), Some(MARKDOWN));
+        assert_eq!(fs::read_to_string(output).unwrap(), "Unrelated\n");
+        assert!(root.join("src/a-page.md.map").is_file());
+        assert!(root.join("build.json").is_file());
+    }
+}
+
+#[test]
+fn dir_build_keeps_present_and_absent_bundle_indexes_in_both_source_orders() {
+    const INDEX: &str = "---\ntitle: Bundle\n---\n";
+    for reader in ["a-first-reader", "z-reader"] {
+        for index in [None, Some(INDEX)] {
+            let dir = net_listener::project(&[("mds.json", "{}")]);
+            let root = dir.path();
+            let source = format!("src/bundle/{reader}.mds");
+            let output = root.join(format!("src/bundle/{reader}.md"));
+            put(root, "src/bundle/index.mds", MARKDOWN);
+            put(root, "src/bundle/rule.md", OKF_PAGE);
+            put(root, &source, "@import \"./rule.md\" as p\n{{p.id}}\n");
+            if let Some(index) = index {
+                put(root, "src/bundle/index.md", index);
+            }
+
+            let (code, stderr) = build_in(root, &["src"]);
+            assert_eq!(code, Some(2), "{stderr}");
+            let shown = Path::new("src").join("bundle").join("index.md");
+            assert_run_refusal(&stderr, &shown, RUN_REFUSAL);
+            assert_eq!(read(root, "src/bundle/index.md").as_deref(), index);
+            assert!(!output.exists());
+
+            put(root, &source, "Unrelated\n");
+            let (code, stderr) = build_in(root, &["src"]);
+            assert_eq!(code, Some(0), "{stderr}");
+            assert_eq!(read(root, "src/bundle/index.md").as_deref(), Some(MARKDOWN));
+            assert_eq!(fs::read_to_string(output).unwrap(), "Unrelated\n");
+        }
+    }
+}
+
+#[test]
+fn dir_build_checks_the_markdown_target_of_a_messages_source() {
+    let dir = net_listener::project(&[("mds.json", "{}")]);
+    let root = dir.path();
+    put(root, "src/a-page.md", OKF_PAGE);
+    put(root, "src/a-page.mds", MESSAGES);
+    put(root, "src/z-reader.mds", IMPORT_PAGE);
+
+    let (code, stderr) = build_in(root, &["src"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_run_refusal(&stderr, &Path::new("src").join("a-page.md"), RUN_REFUSAL);
+    assert_eq!(read(root, "src/a-page.md").as_deref(), Some(OKF_PAGE));
+    assert!(!root.join("src/a-page.json").exists());
+    assert!(!root.join("src/z-reader.md").exists());
+
+    put(root, "src/z-reader.mds", MARKDOWN);
+    let (code, stderr) = build_in(root, &["src"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        read(root, "src/a-page.json").as_deref(),
+        Some(MESSAGES_OUTPUT)
+    );
+    assert_eq!(read(root, "src/a-page.md").as_deref(), Some(OKF_PAGE));
+}
+
+#[test]
+fn dir_build_checks_the_manifest_target_before_publishing() {
+    let dir = net_listener::project(&[("mds.json", "{}"), ("a-page.md", OKF_PAGE)]);
+    let root = dir.path();
+    put(
+        root,
+        "src/a.mds",
+        "@import \"../a-page.md\" as p\n{{p.type}}\n",
+    );
+
+    let (code, stderr) = build_in(root, &["src", "--manifest", "a-page.md"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_run_refusal(&stderr, Path::new("a-page.md"), RUN_REFUSAL);
+    assert_eq!(read(root, "a-page.md").as_deref(), Some(OKF_PAGE));
+    assert!(!root.join("src/a.md").exists());
+
+    let (code, stderr) = build_in(root, &["src", "--manifest", "build.json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(read(root, "src/a.md").as_deref(), Some("Rule\n"));
+    assert!(root.join("build.json").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn dir_build_checks_stale_messages_and_sidecar_identities_before_publishing() {
+    for (target, content, flags) in [
+        ("out/a.json", MESSAGES_OUTPUT, &[][..]),
+        ("out/a.md.map", OKF_PAGE, &["--source-map"][..]),
+    ] {
+        let dir = net_listener::project(&[("mds.json", "{}")]);
+        let root = dir.path();
+        put(root, "src/a.mds", MARKDOWN);
+        put(
+            root,
+            "src/bundle/z.mds",
+            "@import \"./rule.md\" as p\n{{p.type}}\n",
+        );
+        put(root, "src/bundle/rule.md", OKF_PAGE);
+        put(root, target, content);
+        let index = root.join("src/bundle/index.md");
+        fs::hard_link(root.join(target), &index).unwrap();
+
+        let args = [&["src", "--out-dir", "out"][..], flags].concat();
+        let (code, stderr) = build_in(root, &args);
+        assert_eq!(code, Some(2), "{stderr}");
+        let name = Path::new(target).file_name().unwrap();
+        assert_run_refusal(&stderr, &Path::new("out").join(name), RUN_REFUSAL);
+        assert_eq!(read(root, target).as_deref(), Some(content));
+        assert_eq!(fs::read_to_string(&index).unwrap(), content);
+        assert!(!root.join("out/a.md").exists());
+        assert!(!root.join("out/bundle").exists());
+
+        fs::remove_file(index).unwrap();
+        let (code, stderr) = build_in(root, &args);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(read(root, "out/a.md").as_deref(), Some(MARKDOWN));
+        assert_eq!(read(root, "out/bundle/z.md").as_deref(), Some("Rule\n"));
+        if flags.is_empty() {
+            assert!(!root.join(target).exists(), "the stale JSON was removable");
+        } else {
+            let map: serde_json::Value =
+                serde_json::from_str(&read(root, target).unwrap()).unwrap();
+            assert_eq!(map["version"], 3);
+        }
+    }
+}
+
+#[test]
+fn dir_build_keeps_outputs_and_stale_messages_when_either_preflight_edge_fails_first() {
+    for reader in ["a-first-reader", "z-reader"] {
+        for imports in [[IMPORT_PAGE, IMPORT_MISSING], [IMPORT_MISSING, IMPORT_PAGE]] {
+            let dir =
+                net_listener::project(&[("mds.json", "{}"), ("build.json", "Prior report\n")]);
+            let root = dir.path();
+            let source = format!("src/{reader}.mds");
+            let output = root.join(format!("src/{reader}.md"));
+            put(root, "src/a-page.md", OKF_PAGE);
+            put(root, "src/a-page.mds", MARKDOWN);
+            put(root, "src/a-page.json", MESSAGES_OUTPUT);
+            put(
+                root,
+                &source,
+                &format!("{}{{{{p.type}}}}\n", imports.concat()),
+            );
+
+            let args = ["src", "--out-dir", "src", "--manifest", "build.json"];
+            let (code, stderr) = build_in(root, &args);
+            assert_eq!(code, Some(2), "{stderr}");
+            assert!(stderr.contains("mds::file_not_found"), "{stderr}");
+            assert!(stderr.contains("_missing.mds"), "{stderr}");
+            assert_eq!(stderr.matches(INCOMPLETE_READS).count(), 1, "{stderr}");
+            assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
+            assert_eq!(read(root, "src/a-page.md").as_deref(), Some(OKF_PAGE));
+            assert_eq!(
+                read(root, "src/a-page.json").as_deref(),
+                Some(MESSAGES_OUTPUT)
+            );
+            assert_eq!(read(root, "build.json").as_deref(), Some("Prior report\n"));
+            assert!(!output.exists());
+
+            // A separate output root removes the target conflict, not the failed edge.
+            put(root, "out/a-page.json", MESSAGES_OUTPUT);
+            let out = build_src_into_out(root, &["--manifest", "build.json"]);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("mds::file_not_found"));
+            assert_eq!(
+                read(root, "out/a-page.json").as_deref(),
+                Some(MESSAGES_OUTPUT)
+            );
+            assert!(!root.join("out/a-page.md").exists());
+
+            put(root, "src/_missing.mds", "Module\n");
+            let (code, stderr) = build_in(root, &args);
+            assert_eq!(code, Some(2), "{stderr}");
+            assert_run_refusal(&stderr, &Path::new("src").join("a-page.md"), RUN_REFUSAL);
+
+            // With the missing edge fixed, repeat the separate-output build unchanged.
+            let out = build_src_into_out(root, &["--manifest", "build.json"]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(read(root, "out/a-page.md").as_deref(), Some(MARKDOWN));
+            assert_eq!(
+                read(root, &format!("out/{reader}.md")).as_deref(),
+                Some("Rule\n")
+            );
+            assert!(!root.join("out/a-page.json").exists());
+        }
+    }
+}
+
+#[test]
+fn dir_build_publishes_a_proved_module_before_an_earlier_consumer() {
+    let dir = net_listener::project(&[("mds.json", "{}")]);
+    let root = dir.path();
+    let generated = "---\ntype: mds\n---\n@import \"./_new.mds\" as n\n@include n\n";
+    put(root, "src/z-gen.md", "---\ntype: mds\n---\nOld body\n");
+    put(root, "src/z-gen.mds", "{{generated}}\n");
+    put(
+        root,
+        "src/a-user.mds",
+        "@import \"./z-gen.md\" as g\n@include g\n",
+    );
+    put(root, "src/_new.mds", "New body\n");
+    put(
+        root,
+        "vars.json",
+        &serde_json::json!({"generated": generated}).to_string(),
+    );
+
+    let (code, stderr) = build_in(root, &["src", "--vars", "vars.json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(read(root, "src/z-gen.md").as_deref(), Some(generated));
+    assert_eq!(read(root, "src/a-user.md").as_deref(), Some("New body\n"));
+}
+
+#[test]
+fn dir_build_refuses_new_page_reads_in_generated_modules_before_any_output() {
+    const OLD_MODULE: &str = "---\ntype: mds\n---\nOld body\n";
+    for consumer in ["Consumer\n", "{{undefined_after_import}}\n"] {
+        let dir = net_listener::project(&[("mds.json", "{}")]);
+        let root = dir.path();
+        put(root, "src/a-page.md", OKF_PAGE);
+        put(root, "src/a-page.mds", MARKDOWN);
+        put(root, "src/b-gen.md", OLD_MODULE);
+        put(root, "src/b-gen.mds", "{{generated}}\n");
+        put(
+            root,
+            "src/z-user.mds",
+            &format!("@import \"./b-gen.md\" as g\n{consumer}"),
+        );
+        put(root, "src/z-user.md", "Prior consumer\n");
+        let generated = format!("---\ntype: mds\n---\n{IMPORT_PAGE}{{{{p.type}}}}\n");
+        put(
+            root,
+            "vars.json",
+            &serde_json::json!({"generated": generated}).to_string(),
+        );
+
+        let (code, stderr) = build_in(root, &["src", "--vars", "vars.json"]);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert_run_refusal(
+            &stderr,
+            &Path::new("src").join("b-gen.md"),
+            "a regenerated module reads a page that the run did not check",
+        );
+        assert!(!stderr.contains("mds::undefined_var"), "{stderr}");
+        assert_eq!(read(root, "src/a-page.md").as_deref(), Some(OKF_PAGE));
+        assert_eq!(read(root, "src/b-gen.md").as_deref(), Some(OLD_MODULE));
+        assert_eq!(
+            read(root, "src/z-user.md").as_deref(),
+            Some("Prior consumer\n")
+        );
+
+        // With no new page edge, proof passes and the consumer reaches evaluation.
+        let safe_module = "---\ntype: mds\n---\nNew body\n";
+        put(
+            root,
+            "vars.json",
+            &serde_json::json!({"generated": safe_module}).to_string(),
+        );
+        let (code, stderr) = build_in(root, &["src", "--vars", "vars.json"]);
+        assert_eq!(read(root, "src/a-page.md").as_deref(), Some(MARKDOWN));
+        assert_eq!(read(root, "src/b-gen.md").as_deref(), Some(safe_module));
+        if consumer == "Consumer\n" {
+            assert_eq!(code, Some(0), "{stderr}");
+            assert_eq!(read(root, "src/z-user.md").as_deref(), Some(consumer));
+        } else {
+            assert_eq!(code, Some(1), "{stderr}");
+            assert!(stderr.contains("mds::undefined_var"), "{stderr}");
+            assert_eq!(
+                read(root, "src/z-user.md").as_deref(),
+                Some("Prior consumer\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn dir_build_refuses_a_generated_non_module_before_any_output() {
+    let dir = net_listener::project(&[("mds.json", "{}")]);
+    let root = dir.path();
+    put(root, "src/a-unrelated.mds", MARKDOWN);
+    put(root, "src/b-gen.md", MODULE);
+    put(root, "src/b-gen.mds", MARKDOWN);
+    put(
+        root,
+        "src/z-user.mds",
+        "@import \"./b-gen.md\" as g\nUser\n",
+    );
+
+    let (code, stderr) = build_in(root, &["src"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_run_refusal(
+        &stderr,
+        &Path::new("src").join("b-gen.md"),
+        "a generated module is not a module",
+    );
+    assert_eq!(read(root, "src/b-gen.md").as_deref(), Some(MODULE));
+    assert!(!root.join("src/a-unrelated.md").exists());
+    assert!(!root.join("src/z-user.md").exists());
+
+    put(root, "src/z-user.mds", "User\n");
+    let (code, stderr) = build_in(root, &["src"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        refuses(
+            &stderr,
+            &Path::new("src").join("b-gen.md"),
+            "refusing to replace an MDS module"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(read(root, "src/a-unrelated.md").as_deref(), Some(MARKDOWN));
+    assert_eq!(read(root, "src/z-user.md").as_deref(), Some("User\n"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dir_build_refuses_new_reads_after_admission_but_builds_other_sources() {
+    const PAGE_IMPORT: &str = "@import \"./bundle/rule.md\" as p\n{{p.id}}\n";
+    for (target, changed, before, after) in [
+        (
+            "src/bundle/rule.md",
+            "src/_lib.mds",
+            "Old body\n",
+            PAGE_IMPORT,
+        ),
+        (
+            "src/_new.mds",
+            "src/_lib.mds",
+            "Old body\n",
+            "@import \"./_new.mds\" as n\n@include n\n",
+        ),
+        (
+            "src/bundle/index.md",
+            "src/bundle/index.md",
+            "",
+            "---\ntitle: Bundle\n---\n",
+        ),
+    ] {
+        let dir = net_listener::project(&[("mds.json", "{}")]);
+        let root = dir.path();
+        put(
+            root,
+            "src/a-reader.mds",
+            "@import \"./_lib.mds\" as lib\n@include lib\n",
+        );
+        put(root, "src/z-other.mds", MARKDOWN);
+        put(root, "src/bundle/rule.md", OKF_PAGE);
+        put(root, "src/_new.mds", "New body\n");
+        put(
+            root,
+            "src/_lib.mds",
+            if before.is_empty() {
+                PAGE_IMPORT
+            } else {
+                before
+            },
+        );
+
+        let out =
+            common::run_after_admission(mds_bin().current_dir(root).args(["build", "src"]), || {
+                put(root, changed, after)
+            });
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        let shown: std::path::PathBuf = target.split('/').collect();
+        assert!(
+            diagnostic_contains(
+                &stderr,
+                &format!(
+                    "cannot read {}: the read set changed during the run",
+                    shown.display()
+                ),
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains("1 built, 1 failed"), "{stderr}");
+        assert!(!root.join("src/a-reader.md").exists());
+        assert_eq!(read(root, "src/z-other.md").as_deref(), Some(MARKDOWN));
+        assert_eq!(read(root, "src/bundle/rule.md").as_deref(), Some(OKF_PAGE));
+
+        let (code, stderr) = build_in(root, &["src"]);
+        assert_eq!(code, Some(0), "the new graph is valid: {stderr}");
+        let expected = match target {
+            "src/bundle/rule.md" => "src/bundle/rule\n",
+            "src/_new.mds" => "New body\n",
+            _ => "rule\n",
+        };
+        assert_eq!(read(root, "src/a-reader.md").as_deref(), Some(expected));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dir_build_reads_local_data_and_requests_remote_data_only_after_admission() {
+    let server = net_listener::Server::ok();
+    let dir = net_listener::project(&[("mds.json", "{}")]);
+    let root = dir.path();
+    let remote = net_listener::entry_module(&net_listener::http_url(&server, "/answer"));
+    put(root, "src/a-remote.mds", &remote);
+    put(
+        root,
+        "src/b-local.mds",
+        "---\ndata:\n  local: ./data.json\n---\n{{local.n}}\n",
+    );
+    let out = common::run_after_admission(
+        mds_bin().current_dir(root).args([
+            "build",
+            "src",
+            "--manifest",
+            "build.json",
+            "--allow-net",
+            &net_listener::http_item(&server),
+        ]),
+        || {
+            assert_eq!(server.connections(), 0);
+            assert!(!root.join("src/a-remote.md").exists());
+            assert!(!root.join("build.json").exists());
+            put(root, "src/data.json", "{\"n\":2}\n");
+        },
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.stop().connections, 1);
+    assert_eq!(read(root, "src/a-remote.md").as_deref(), Some("1\n"));
+    assert_eq!(read(root, "src/b-local.md").as_deref(), Some("2\n"));
+    let doc: serde_json::Value = serde_json::from_str(&read(root, "build.json").unwrap()).unwrap();
+    let inputs = &doc["variants"]["default"]["outputs"]["src/b-local.md"]["inputs"];
+    assert!(inputs["src/data.json"].is_string());
 }
 
 /// A directory build never writes an output over an MDS module (#425), beside its

@@ -339,6 +339,106 @@ fn directory_lock_lists_each_kind_of_drift_and_keeps_stale_files() {
     assert!(!path.join("out/new.md").exists());
 }
 
+const PAGE_SOURCE: &str = "@import \"./rule.md\" as p\n{{p.type}}\n";
+const PAGE_TEXT: &str = "---\ntype: Rule\n---\nRule text\n";
+const DIRECTORY_OUTPUT: &[&str] = &["--out-dir", "out"];
+const LOCKED_DIRECTORY: &[&str] = &["--out-dir", "out", "--locked"];
+
+#[test]
+fn locked_directory_with_pages_does_not_recreate_a_missing_output_or_directory() {
+    for remove_directory in [false, true] {
+        let dir = project(&[("main.mds", PAGE_SOURCE), ("rule.md", PAGE_TEXT)]);
+        let root = dir.path();
+        build(root, ".", DIRECTORY_OUTPUT);
+        assert_code(&run(root, ".", LOCKED_DIRECTORY), 0);
+        let output_dir = root.join("out");
+        let output = output_dir.join("main.md");
+        let expected = format!(
+            "output missing out/main.md: recorded {}, on disk absent",
+            sri(b"Rule\n")
+        );
+        let report = root.join(REPORT);
+        set_old_time(&report);
+        let previous = snapshot(&report);
+
+        fs::remove_file(&output).unwrap();
+        if remove_directory {
+            fs::remove_dir(&output_dir).unwrap();
+        }
+        assert_one_difference(&run(root, ".", LOCKED_DIRECTORY), &expected);
+        assert_eq!(snapshot(&report), previous);
+        assert!(!output.exists());
+        if remove_directory {
+            assert!(!output_dir.exists());
+        } else {
+            assert_eq!(fs::read_dir(output_dir).unwrap().count(), 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_directory_with_pages_leaves_read_only_outputs_and_stale_files_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = project(&[("main.mds", PAGE_SOURCE), ("rule.md", PAGE_TEXT)]);
+    let root = dir.path();
+    build(root, ".", &["--out-dir", "out", "--source-map"]);
+    let out_dir = root.join("out");
+    let stale = out_dir.join("main.json");
+    let paths = [
+        out_dir.join("main.md"),
+        out_dir.join("main.md.map"),
+        stale.clone(),
+        root.join(REPORT),
+    ];
+    fs::write(
+        stale,
+        "[\n  {\n    \"role\": \"user\",\n    \"content\": \"Old\"\n  }\n]\n",
+    )
+    .unwrap();
+    let previous = paths.each_ref().map(|path| {
+        set_old_time(path);
+        snapshot(path)
+    });
+    let writable = fs::metadata(&out_dir).unwrap().permissions();
+    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let before = fs::metadata(&out_dir).unwrap().modified().unwrap();
+    let out = run(root, ".", &["--out-dir", "out", "--source-map", "--locked"]);
+    let after = fs::metadata(&out_dir).unwrap().modified().unwrap();
+    fs::set_permissions(&out_dir, writable).unwrap();
+
+    assert_code(&out, 0);
+    assert_eq!(before, after);
+    assert_eq!(paths.each_ref().map(|path| snapshot(path)), previous);
+    assert_eq!(fs::read_dir(out_dir).unwrap().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_directory_with_pages_bypasses_checks_for_an_unused_write_target() {
+    let dir = project(&[("main.mds", PAGE_SOURCE), ("rule.md", PAGE_TEXT)]);
+    let root = dir.path();
+    build(root, ".", DIRECTORY_OUTPUT);
+    // A normal Markdown publish considers this sibling for stale removal.
+    let stale = root.join("out/main.json");
+    fs::hard_link(root.join("rule.md"), &stale).unwrap();
+    let report = root.join(REPORT);
+    set_old_time(&report);
+    let previous = snapshot(&report);
+
+    assert_code(&run(root, ".", LOCKED_DIRECTORY), 0);
+    let out = run(root, ".", DIRECTORY_OUTPUT);
+    assert_code(&out, 2);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to replace a file this run reads"),
+        "{stderr}"
+    );
+    assert_eq!(snapshot(&report), previous);
+    assert_eq!(fs::read(stale).unwrap(), PAGE_TEXT.as_bytes());
+}
+
 #[test]
 fn lock_lists_one_difference_for_each_local_record_change() {
     const CONFIG: &str = r#"{"build":{"manifest":{"path":"lock.json","record_values":["x"]}}}"#;

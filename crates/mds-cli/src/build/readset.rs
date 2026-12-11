@@ -312,6 +312,70 @@ mod tests {
     }
 
     #[test]
+    fn preflight_and_compile_have_separate_read_counts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        static WALK_READS: AtomicUsize = AtomicUsize::new(0);
+        static COMPILE_READS: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entry = root.join("main.mds");
+        for (name, text) in [
+            (".mdsroot", ""),
+            (
+                "main.mds",
+                "---\ndata:\n  d: ./data.json\n---\n@import \"./rule.md\" as p\n{{p.id}} {{d.n}}\n",
+            ),
+            ("rule.md", "---\ntype: Rule\n---\nPage\n"),
+            ("index.md", "---\ntitle: Bundle\n---\n"),
+            ("data.json", "{\"n\":2}"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let walk_log = Arc::new(mds::ReadLog::with_digest(|_| {
+            WALK_READS.fetch_add(1, Ordering::Relaxed);
+            [0; 32]
+        }));
+        let compile_log = Arc::new(mds::ReadLog::with_digest(|_| {
+            COMPILE_READS.fetch_add(1, Ordering::Relaxed);
+            [0; 32]
+        }));
+        let (reads, result) = walk_read_set(
+            NativeFs::new().with_read_log(Arc::clone(&walk_log)),
+            &entry,
+            None,
+            None,
+        )
+        .unwrap();
+        result.unwrap();
+        let keys = |log: &mds::ReadLog| {
+            log.digests()
+                .into_iter()
+                .map(|(key, _)| Path::new(&key).file_name().unwrap().to_owned())
+                .collect::<HashSet<_>>()
+        };
+        let walked = ["main.mds", "rule.md", "index.md"].map(std::ffi::OsString::from);
+        assert_eq!(keys(&walk_log), HashSet::from(walked.clone()));
+        assert_eq!(WALK_READS.load(Ordering::Relaxed), walked.len());
+        assert_eq!(COMPILE_READS.load(Ordering::Relaxed), 0);
+
+        let fs = NativeFs::new()
+            .with_read_log(Arc::clone(&compile_log))
+            .with_read_admission(Arc::new(reads));
+        let result =
+            mds::compile_native_fs(fs, entry, None, mds::CompileOptions::default()).unwrap();
+        assert!(
+            matches!(result.output, mds::CompiledOutput::Markdown(ref text) if text == "rule 2\n")
+        );
+        let mut compiled = HashSet::from(walked);
+        compiled.insert("data.json".into());
+        assert_eq!(keys(&compile_log), compiled);
+        assert_eq!(COMPILE_READS.load(Ordering::Relaxed), compiled.len());
+        assert_eq!(WALK_READS.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn a_panicked_walk_returns_no_read_record() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("main.mds");
