@@ -841,7 +841,7 @@ pub(super) fn relativize(canonical: &Path, base: &Path) -> RelativePath {
 
 /// Use one portable key grammar on every host, even for keys read on another host.
 #[must_use = "invalid manifest keys must be refused"]
-pub(super) fn check_relative_key(key: &str) -> Result<(), MdsError> {
+pub(crate) fn check_relative_key(key: &str) -> Result<(), MdsError> {
     check_key_bytes(key)?;
     let drive = matches!(key.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
     if drive

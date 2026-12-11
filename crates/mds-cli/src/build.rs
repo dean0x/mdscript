@@ -33,6 +33,9 @@ pub(crate) use config::{compile_inputs, load_config, run_reads, source_inputs, P
 #[cfg(test)]
 pub(crate) use config::{BuildConfig, MdsConfig};
 pub(crate) use entry::{auto_detect_mds_file, resolve_input};
+// The revision diff will use this export in the next step of #553.
+#[cfg(test)]
+pub(crate) use manifest::check_relative_key;
 pub(crate) use net::{NetFlags, NetRun};
 pub(crate) use out_paths::{
     reject_forbidden_output_flags, resolve_output_path_for_kind, OutputKind,

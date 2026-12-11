@@ -8,6 +8,9 @@ use miette::Result;
 mod build;
 mod diff;
 mod fmt;
+// The revision diff will use this module in the next step of #553.
+#[cfg(test)]
+mod git;
 mod input;
 mod lint;
 mod lint_sink;
