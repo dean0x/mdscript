@@ -69,7 +69,10 @@ const ARCH_INDEPENDENT: &[&str] = &[
     "resolver/inheritance.rs",
     "resolver/module.rs",
     "resolver/module_scope.rs",
+    "resolver/page.rs",
     "resolver/process.rs",
+    "resolver/read_set.rs",
+    "resolver/virtual_modules.rs",
     BUDGET_SOURCE,
     "evaluator/held.rs",
 ];
