@@ -93,6 +93,33 @@ bundler dev or watch build) also needs `--allow-repeated-methods` or `allowRepea
 [spec §4.12](spec.md#412-data-sources-data) for the forms, the conversion rules, the network
 rules and the limits.
 
+### OKF knowledge pages
+
+Use an [Open Knowledge Format page](spec.md#okf-page-imports) as prompt input.
+For example, put this text in `knowledge/approval.md`:
+
+```markdown
+---
+type: Rule
+title: Approval policy
+---
+Ask for approval before you publish.
+```
+
+Import the page from a template:
+
+```mds
+@import "./knowledge/approval.md" as rule
+
+## {{rule.meta.title}}
+
+{{trim(rule.body)}}
+```
+
+MDS inserts the body as literal text. It does not run directives from the page.
+A page alias also gives `id`, `path`, `type`, `status`, `tags` and `meta`.
+Use `mds check` to check the import. Use `mds build` to produce the prompt.
+
 ## Features
 
 - **Variables**: YAML frontmatter or runtime `--set KEY=VALUE` flags
@@ -249,14 +276,17 @@ keeps watching. Any other file there is written over as before. An output whose 
 frontmatter declares `type: mds` — a template that generates a module — is a module itself, so
 it rewrites its output on every build and rebuild, and replaces a module written by hand at
 that path the same way; it is never written over a file the run reads either.
-A generator may replace a module that another source of the same directory run imports.
-In a directory build, MDS checks every source's page and index paths before the first output write.
-If a check fails or any output would replace a checked page or index path, the build writes no output.
-MDS checks generated modules before it writes them. Other sources then read the new modules.
-Generators read the previous modules. The extra checks read each source graph twice.
-A `--locked` build skips this check and writes nothing.
+A generator can replace a module that another source of the same directory run imports.
 
-**Directory mode** (`mds build <dir>` / `mds check <dir>`): every non-partial `.mds` file under the directory is compiled, with two automatic exclusions: directories whose name starts with `.` (e.g. `.git`, `.github`, `.claude`, `.cursor`) and `node_modules` are skipped during traversal. `_`-prefixed files are partials — tracked as dependencies but never emitted to their own output. Output mirrors the source subtree (e.g. `src/a/b/foo.mds` → `dist/a/b/foo.md`). Symlinks are rejected. Errors are per-file and do not abort the run; a summary (`N built, N failed`; `N passed, N failed` for `check`) is printed on a successful run or when any file fails; the exit code is non-zero if any file fails. Under `--quiet`, the summary is suppressed on a fully-successful run but is always emitted when any file fails, so the non-zero exit is never unexplained. If **every** `.mds` file is under a default-excluded directory, the command exits non-zero and prints a diagnostic carrying the skip count — even under `--quiet` — because this is the silent CI green-pass failure mode for prompt-template libraries stored under `.github/prompts/`, `.claude/`, or `.cursor/rules/`. A genuinely empty directory (no `.mds` files anywhere) also exits non-zero (`1`) with `no .mds files found in <dir>; nothing was built` (`…checked` for `check`), likewise even under `--quiet` — an empty tree is treated as a misconfiguration, not a success. (Changed in v0.4.3; previously exited 0.) A directory whose `.mds` files are all `_`-prefixed partials is treated the same way — `build`/`check` exit `1` with `<n> .mds file(s) found in <dir> but all are _-prefixed partials; nothing was built` (`…checked`), even under `--quiet`, while `mds fmt` and `mds lint` are unaffected since they format and lint partials. (Changed in v0.4.3; previously `0 built, 0 failed`, exit 0.) `mds watch <dir>` is the exception: it starts on an empty tree and compiles files created later. When a file's kind changes, `mds build <dir>` with `--out-dir` (or `build.output_dir`) removes the old `.json` only while it holds exactly the messages output mds writes, and never removes the old `.md`; anything else at that name is kept, with a warning. `mds watch <dir>` removes the output of a deleted source, and the old output of a file whose kind changed, only when that session wrote the file and it is unchanged; any other file is kept, with a notice. The output extension is intrinsic: `.md` for Markdown templates, `.json` for templates with `@message` blocks.
+**Directory read checks.** Before a directory build or watch batch writes output, MDS checks the static import graphs.
+If one graph check fails, the build or batch writes and removes nothing, even in a project with no pages.
+The same rule applies if an output conflicts with a page or index path, even an absent index path.
+Choose a separate output directory if the source and output paths overlap.
+MDS checks generated modules before it writes them. Other sources then read the new modules.
+The [directory read checks](spec.md#directory-build-and-watch-read-checks) add a second read and parse of each source graph.
+A `--locked` build skips these checks and writes nothing.
+
+**Directory mode** (`mds build <dir>` / `mds check <dir>`): every non-partial `.mds` file under the directory is compiled, with two automatic exclusions: directories whose name starts with `.` (e.g. `.git`, `.github`, `.claude`, `.cursor`) and `node_modules` are skipped during traversal. `_`-prefixed files are partials — tracked as dependencies but never emitted to their own output. Output mirrors the source subtree (e.g. `src/a/b/foo.mds` → `dist/a/b/foo.md`). Symlinks are rejected. Checks continue after a file error. A build continues after individual compile or write errors only after the directory read checks pass. The summary is `N built, N failed` or `N passed, N failed`. Any file failure gives a non-zero exit. Under `--quiet`, the summary is suppressed on a fully-successful run but is always emitted when any file fails, so the non-zero exit is never unexplained. If **every** `.mds` file is under a default-excluded directory, the command exits non-zero and prints a diagnostic carrying the skip count — even under `--quiet` — because this is the silent CI green-pass failure mode for prompt-template libraries stored under `.github/prompts/`, `.claude/`, or `.cursor/rules/`. A genuinely empty directory (no `.mds` files anywhere) also exits non-zero (`1`) with `no .mds files found in <dir>; nothing was built` (`…checked` for `check`), likewise even under `--quiet` — an empty tree is treated as a misconfiguration, not a success. (Changed in v0.4.3; previously exited 0.) A directory whose `.mds` files are all `_`-prefixed partials is treated the same way — `build`/`check` exit `1` with `<n> .mds file(s) found in <dir> but all are _-prefixed partials; nothing was built` (`…checked`), even under `--quiet`, while `mds fmt` and `mds lint` are unaffected since they format and lint partials. (Changed in v0.4.3; previously `0 built, 0 failed`, exit 0.) `mds watch <dir>` is the exception: it starts on an empty tree and compiles files created later. When a file's kind changes, `mds build <dir>` with `--out-dir` (or `build.output_dir`) removes the old `.json` only while it holds exactly the messages output mds writes, and never removes the old `.md`; anything else at that name is kept, with a warning. `mds watch <dir>` removes the output of a deleted source, and the old output of a file whose kind changed, only when that session wrote the file and it is unchanged; any other file is kept, with a notice. The output extension is intrinsic: `.md` for Markdown templates, `.json` for templates with `@message` blocks.
 
 `mds fmt <dir>` follows the same directory-mode conventions (recursive, symlinks rejected, continue-on-error, non-zero exit summary) with one deliberate difference: it formats `_`-prefixed **partials too** — formatting rewrites source, not compiled output, and a partial's source is just as much a candidate for reformatting as any other file.
 
@@ -291,7 +321,8 @@ mds build page.mds --manifest ship.json
 ```
 
 The JSON manifest records hashes of the output bytes and eligible input files.
-Use these hashes to detect changes, not to prove origin. The output
+It also lists the ID, type and status of each read OKF page that has an input record.
+Use the hashes to detect changes, not to prove origin. The output
 hash identifies the bytes for any eval runner. See
 `file_routes_record_exact_output_and_raw_entry_bytes` in
 [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
@@ -375,9 +406,12 @@ shared partial rebuilds **all transitive importers** automatically.
 - **`.md` modules**: a `.md` file whose frontmatter says `type: mds`, which a source
   imports, is a dependency like a partial, below the directory or outside it. Editing it
   rebuilds its importers at once, under `--poll-interval 0` too, and it never gets an
-  output of its own. An edit that makes it a plain `.md` is reported through the sources
-  that import it, and never again under its own path.
-- **Removals**: `mds watch` removes only an output it wrote in this session, and only while
+  output of its own. If the module marker disappears, the importer must accept the file as an OKF page or report an error.
+- **OKF pages**: In both modes, a change to an imported page or a new bundle index rebuilds the importer.
+  If a directory batch fails its read checks, watch keeps the outputs and retries on the next change.
+  If a previously non-empty file reads empty in preflight, the whole batch waits.
+- **Removals**: In directory mode, watch keeps an old output that another source reads, with one notice.
+  Otherwise `mds watch` removes only an output it wrote in this session, and only while
   it still holds exactly what was written — when its source is deleted (directory mode), or
   when an edit changes the template's kind and the output moves to `<name>.json` or
   `<name>.md` (both modes; an explicit `-o` keeps its path). A hand-written `todo.json`
