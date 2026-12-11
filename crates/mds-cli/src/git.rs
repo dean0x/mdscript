@@ -16,6 +16,7 @@ use crate::output::safe_file_display;
 
 pub(crate) const GIT_PHASE_BOUND: Duration = Duration::from_secs(30);
 const CHILD_POLL: Duration = Duration::from_millis(5);
+const READER_GRACE: Duration = Duration::from_secs(2);
 const MAX_REVISION_BYTES: usize = 256;
 const MAX_NAME_PREVIEW_BYTES: usize = 256;
 const MAX_SHORT_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -156,7 +157,12 @@ impl GitRunner {
             BATCH_ERROR,
             move |child_out, child_in| {
                 let child_in = child_in.ok_or_else(|| git_error(PIPE_ERROR))?;
-                read_blobs(child_in, BufReader::new(child_out), entries)
+                read_blobs(
+                    child_in,
+                    BufReader::new(child_out),
+                    entries,
+                    MAX_TOTAL_BLOB_BYTES,
+                )
             },
         )
     }
@@ -225,13 +231,22 @@ impl GitRunner {
                 cmd.env_remove(key);
             }
         }
-        let mut child = cmd.spawn().map_err(|error| {
+        let child = cmd.spawn().map_err(|error| {
             git_error(if error.kind() == io::ErrorKind::NotFound {
                 GIT_REQUIRED
             } else {
                 PROCESS_ERROR
             })
         })?;
+        self.collect_child(child, status_error, read)
+    }
+
+    fn collect_child<T: Send + 'static>(
+        &self,
+        mut child: Child,
+        status_error: &'static str,
+        read: impl FnOnce(ChildStdout, Option<ChildStdin>) -> Result<T, MdsError> + Send + 'static,
+    ) -> Result<T, MdsError> {
         let mut worker = None;
         let result = (|| {
             let child_out = child.stdout.take().ok_or_else(|| git_error(PIPE_ERROR))?;
@@ -239,7 +254,10 @@ impl GitRunner {
             let (tx, rx) = mpsc::sync_channel(1);
             worker = Some(
                 thread::Builder::new()
-                    .spawn(move || tx.send(read(child_out, child_in)))
+                    .spawn(move || {
+                        // The receiver can go away at the deadline.
+                        let _ = tx.send(read(child_out, child_in));
+                    })
                     .map_err(|_| git_error(PROCESS_ERROR))?,
             );
             let result = rx.recv_timeout(self.time_left()?).map_err(|error| {
@@ -253,15 +271,20 @@ impl GitRunner {
             }
             Ok(result)
         })();
-        if result.is_err() {
+        let reaped = if result.is_err() {
             // Git may have exited already. Wait in either case to reap the child.
             let _ = child.kill();
-            child.wait().map_err(|_| git_error(PROCESS_ERROR))?;
-        }
+            child
+                .wait()
+                .map(|_| ())
+                .map_err(|_| git_error(PROCESS_ERROR))
+        } else {
+            Ok(())
+        };
         if let Some(worker) = worker {
-            // A timeout drops the receiver, so a send error is normal.
-            let _ = worker.join().map_err(|_| git_error(PIPE_ERROR))?;
+            finish_reader(worker)?;
         }
+        reaped?;
         result
     }
 
@@ -284,6 +307,23 @@ impl GitRunner {
         }
         Err(git_error(TIME_LIMIT))
     }
+}
+
+/// A helper can still own the pipe after the direct child exits.
+fn finish_reader(worker: thread::JoinHandle<()>) -> Result<(), MdsError> {
+    let start = Instant::now();
+    let polls = READER_GRACE.as_nanos().div_ceil(CHILD_POLL.as_nanos());
+    for _ in 0..=polls {
+        if worker.is_finished() {
+            return worker.join().map_err(|_| git_error(PIPE_ERROR));
+        }
+        let remaining = READER_GRACE.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(CHILD_POLL));
+    }
+    Err(git_error(TIME_LIMIT))
 }
 
 fn git_error(message: &'static str) -> MdsError {
@@ -372,9 +412,9 @@ fn read_blobs(
     mut input: impl Write,
     mut output: impl BufRead,
     entries: BTreeMap<String, String>,
+    mut budget: u64,
 ) -> Result<HashMap<String, String>, MdsError> {
     let mut files = HashMap::with_capacity(entries.len());
-    let mut budget = MAX_TOTAL_BLOB_BYTES;
     let mut header = Vec::with_capacity(MAX_BATCH_HEADER_BYTES as usize);
     for (key, oid) in entries {
         writeln!(input, "{oid}")
@@ -520,6 +560,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn git_batch_counts_bytes_across_text_and_skipped_blobs() {
+        let entries = BTreeMap::from([("a.md".into(), OID.into()), ("b.md".into(), OID.into())]);
+        let mut batch = format!("{OID} blob 1\n").into_bytes();
+        batch.extend([255, b'\n']);
+        batch.extend(format!("{OID} blob 1\nb\n").bytes());
+        let read = |budget| read_blobs(Vec::new(), batch.as_slice(), entries.clone(), budget);
+        assert_eq!(
+            read(2).unwrap(),
+            HashMap::from([("b.md".into(), "b".into())])
+        );
+        assert_eq!(io_message(read(1).unwrap_err()), TOTAL_LIMIT);
+    }
+
     fn git_fixture(repo: &Path, args: &[&str]) {
         let output = Command::new("git")
             .current_dir(repo)
@@ -586,6 +640,66 @@ mod tests {
                 ])
             );
         }
+    }
+
+    // Run this test as a child process so the fixture needs no shell on Windows.
+    #[test]
+    #[ignore = "child process for git_timeout_bounds_reader_cleanup"]
+    fn git_stdout_launcher() {
+        assert!(Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn git_timeout_bounds_reader_cleanup() {
+        let (input, release) = io::pipe().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "git::tests::git_stdout_launcher",
+                "--nocapture",
+            ])
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let bound = Duration::from_secs(2);
+        let margin = Duration::from_secs(2);
+        let (verdict_tx, verdict_rx) = mpsc::channel();
+        let (bytes_tx, bytes_rx) = mpsc::channel();
+        let runner = GitRunner::new("git", bound);
+        let start = runner.since;
+        let supervisor = thread::spawn(move || {
+            let result = runner.collect_child(child, PROCESS_ERROR, move |mut stdout, _| {
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).unwrap();
+                bytes_tx.send(bytes).unwrap();
+                Ok(())
+            });
+            verdict_tx.send((result, start.elapsed())).unwrap();
+        });
+        let maximum = bound + READER_GRACE + margin;
+        let verdict = verdict_rx.recv_timeout(maximum);
+        let pending = matches!(bytes_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // Close the helper's input even if the deadline check failed. Git exits at EOF.
+        drop(release);
+        assert!(pending, "the reader did not wait for the helper");
+        let bytes = bytes_rx.recv_timeout(bound + margin).unwrap();
+        supervisor.join().unwrap();
+        let (result, elapsed) =
+            verdict.expect("the supervisor must return before the helper exits");
+        assert_eq!(io_message(result.unwrap_err()), TIME_LIMIT);
+        assert!(elapsed <= maximum, "cleanup took {elapsed:?}");
+        // The Git helper wrote its object ID before it closed the last stdout handle.
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text
+            .split_ascii_whitespace()
+            .any(|s| matches!(s.len(), 40 | 64) && is_hex(s)));
     }
 
     #[cfg(unix)]

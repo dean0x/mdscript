@@ -4053,11 +4053,12 @@ The command refuses invalid revision text before it starts Git. A revision takes
 See `git_revision_check_refuses_invalid_text_before_git` and `control_and_oversize_revisions_report_escaped_bounded_text`.
 
 Each revision has a 16 MiB tree listing limit, a 10,000-file limit, and a 64 MiB total blob limit.
-Each blob has a 10 MiB limit. The Git phase for both revisions has one 30-second limit.
-On a Git read failure, the command stops the child and waits for it to exit.
+Each blob has a 10 MiB limit. Git reads for both revisions share one 30-second limit.
+On a Git read failure, the command stops the direct child and waits for it to exit.
+Cleanup allows up to two more seconds for the reader to finish. After that, the command returns exit 2.
 See `revision_diff_refuses_a_tree_over_its_file_or_listing_limit`,
 `git_batch_header_checks_object_and_byte_caps`, `a_blob_over_the_limit_fails_without_leaving_a_git_child`,
-and `git_timeout_kills_and_reaps_child_with_or_without_stdout`.
+`git_timeout_kills_and_reaps_child_with_or_without_stdout`, and `git_timeout_bounds_reader_cleanup`.
 
 Git read errors give exit 2. These messages do not include Git output:
 
