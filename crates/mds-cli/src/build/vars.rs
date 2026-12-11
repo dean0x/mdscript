@@ -141,7 +141,7 @@ pub(crate) struct RuntimeVars {
 
 impl RuntimeVars {
     /// Insert the variant beneath CLI flags and above the file, without changing the base.
-    pub(super) fn with_variant(&self, variant: &HashMap<String, mds::Value>) -> Result<Self> {
+    pub(crate) fn with_variant(&self, variant: &HashMap<String, mds::Value>) -> Result<Self> {
         let mut resolved = self.clone();
         let provenance = resolved.manifest.as_mut().ok_or(MdsError::Internal)?;
         for (name, value) in variant {
@@ -238,7 +238,7 @@ pub(crate) fn build_runtime_vars(args: RuntimeVarArgs) -> Result<RuntimeVars> {
     build_runtime_vars_into(args, VarsLog::Plain)
 }
 
-pub(super) fn build_runtime_vars_for_variants(
+pub(crate) fn build_runtime_vars_for_variants(
     args: RuntimeVarArgs,
     record: bool,
 ) -> Result<RuntimeVars> {

@@ -33,8 +33,7 @@ pub(crate) use config::{compile_inputs, load_config, run_reads, source_inputs, P
 #[cfg(test)]
 pub(crate) use config::{BuildConfig, MdsConfig};
 pub(crate) use entry::{auto_detect_mds_file, resolve_input};
-pub(crate) use net::NetFlags;
-use net::NetRun;
+pub(crate) use net::{NetFlags, NetRun};
 pub(crate) use out_paths::{
     reject_forbidden_output_flags, resolve_output_path_for_kind, OutputKind,
 };
@@ -43,9 +42,9 @@ pub(crate) use source_map::map_path_for;
 pub(crate) use stdio::{read_stdin, write_output};
 pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
-    build_runtime_vars, build_runtime_vars_logged, emit_duplicate_var_warnings,
-    emit_duplicate_vars_file_warnings, parse_key_value, vars_file_error, RuntimeVarArgs,
-    RuntimeVars,
+    build_runtime_vars, build_runtime_vars_for_variants, build_runtime_vars_logged,
+    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value,
+    vars_file_error, RuntimeVarArgs, RuntimeVars,
 };
 
 /// The current build does not match the lock manifest.
@@ -106,7 +105,7 @@ impl miette::Diagnostic for TokenBudget {
 /// Reports without a recognized diagnostic, such as `miette::miette!()` messages, exit 1.
 pub(crate) fn exit_code(err: &miette::Error) -> i32 {
     if err.downcast_ref::<LockMismatch>().is_some() {
-        return crate::output::LOCK_MISMATCH_EXIT;
+        return crate::output::DIFFERENCE_EXIT;
     }
     if err.downcast_ref::<TokenBudget>().is_some() {
         return crate::output::TOKEN_BUDGET_EXIT;
@@ -450,6 +449,21 @@ enum VariantSelection {
 
 type SelectedVariants<'a> = Vec<(&'a str, &'a config::VariantConfig)>;
 
+pub(crate) fn named_variant<'a>(
+    config: Option<&'a ProjectConfig>,
+    name: &str,
+) -> Result<(&'a str, &'a config::VariantConfig), MdsError> {
+    config
+        .and_then(|config| config.config.variants.get_key_value(name))
+        .map(|(name, variant)| (name.as_str(), variant))
+        .ok_or_else(|| {
+            MdsError::invalid_options(&format!(
+                "unknown variant '{}'",
+                crate::output::safe_inline(name)
+            ))
+        })
+}
+
 impl VariantSelection {
     fn resolve<'a>(
         &self,
@@ -480,16 +494,9 @@ impl VariantSelection {
                 let mut selected = Vec::with_capacity(names.len());
                 let mut seen = std::collections::HashSet::with_capacity(names.len());
                 for name in names {
-                    let (name, variant) = variants
-                        .and_then(|variants| variants.get_key_value(name))
-                        .ok_or_else(|| {
-                            MdsError::invalid_options(&format!(
-                                "unknown variant '{}'",
-                                crate::output::safe_inline(name)
-                            ))
-                        })?;
+                    let (name, variant) = named_variant(config, name)?;
                     if seen.insert(name) {
-                        selected.push((name.as_str(), variant));
+                        selected.push((name, variant));
                     }
                 }
                 selected

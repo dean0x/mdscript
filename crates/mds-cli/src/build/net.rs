@@ -76,8 +76,8 @@ impl NetRun {
     /// narrowed by the `network` section of the `mds.json` in force, with the host roots
     /// of `--tls-root` and a new run key. With `repeated` (a directory build) the policy
     /// has the repeated-build mark, with the separate grant of `--allow-repeated-methods`.
-    /// With `--cache`, open and check the disk store before any request. A lock
-    /// check opens only an existing store.
+    /// With `--cache`, open and check the disk store before any request. A read-only
+    /// run opens only an existing store.
     ///
     /// # Errors
     ///
@@ -88,7 +88,7 @@ impl NetRun {
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
         repeated: bool,
-        locked: bool,
+        read_only: bool,
     ) -> Result<Option<Self>, MdsError> {
         let Some(policy) = effective_policy(flags, config, repeated)? else {
             return Ok(None);
@@ -97,7 +97,7 @@ impl NetRun {
         let fetcher = Fetcher::new(Arc::new(policy.clone()), &roots)
             .map_err(|reason| root_error(&flags.tls_roots, &owners, reason))?;
         let cache = if flags.cache {
-            DiskCache::open(flags.cache_dir.as_deref(), flags.refresh, locked)?
+            DiskCache::open(flags.cache_dir.as_deref(), flags.refresh, read_only)?
         } else {
             None
         };
@@ -126,7 +126,7 @@ impl NetRun {
     }
 
     /// Discard held responses if the compile fails, panics, or exceeds its output budget.
-    pub(super) fn finish_cache_compile<T>(
+    pub(crate) fn finish_cache_compile<T>(
         net: Option<&Self>,
         compiled: Result<&miette::Result<T>, &Panicked>,
         budget: impl FnOnce(&T) -> &miette::Result<()>,
@@ -140,7 +140,7 @@ impl NetRun {
     }
 
     /// Take the cache paths for the output check at the end of each compile.
-    pub(super) fn take_cache_reads(net: Option<&Self>) -> Result<Vec<PathBuf>, MdsError> {
+    pub(crate) fn take_cache_reads(net: Option<&Self>) -> Result<Vec<PathBuf>, MdsError> {
         net.and_then(|net| net.cache.as_ref())
             .map_or_else(|| Ok(Vec::new()), |cache| cache.take_reads())
     }

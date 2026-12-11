@@ -277,10 +277,8 @@ impl RunRecord {
     ) -> miette::Result<i32> {
         if let Some(lock) = lock {
             if let Some(mismatch) = lock.finish(&self.target.manifest)? {
-                if crate::output::higher_ranked_exit_code(
-                    verdict,
-                    crate::output::LOCK_MISMATCH_EXIT,
-                ) == crate::output::LOCK_MISMATCH_EXIT
+                if crate::output::higher_ranked_exit_code(verdict, crate::output::DIFFERENCE_EXIT)
+                    == crate::output::DIFFERENCE_EXIT
                 {
                     return Err(mismatch.into());
                 }

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use miette::Result;
 
 mod build;
+mod diff;
 mod fmt;
 mod input;
 mod lint;
@@ -155,6 +156,29 @@ enum Commands {
         offline: bool,
         /// Use this folder for cache entries instead of the per-user folder. Requires --cache
         #[arg(long, value_name = "DIR", requires = "cache")]
+        cache_dir: Option<PathBuf>,
+    },
+    /// Compare the compiled output of two variants without writing files
+    Diff {
+        /// Input .mds file
+        entry: PathBuf,
+        /// Variant from mds.json. Give this option twice, in comparison order.
+        #[arg(long = "variant", value_name = "NAME", required = true)]
+        variant_names: Vec<String>,
+        /// JSON file with runtime variable overrides
+        #[arg(long)]
+        vars: Option<PathBuf>,
+        /// Set a runtime variable (repeatable)
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_key_value)]
+        set_vars: Vec<(String, String)>,
+        /// Set a runtime variable as a string (repeatable)
+        #[arg(long = "set-string", value_name = "KEY=VALUE", value_parser = parse_key_value)]
+        set_string_vars: Vec<(String, String)>,
+        /// Read cached URL data for these origins (comma-separated or repeatable). Send no requests.
+        #[arg(long, value_name = "ORIGINS", value_delimiter = ',')]
+        from_cache: Vec<String>,
+        /// Read from this cache folder instead of the per-user folder
+        #[arg(long, value_name = "DIR", requires = "from_cache")]
         cache_dir: Option<PathBuf>,
     },
     /// Manage the disk response cache
@@ -691,6 +715,32 @@ fn run(cli: Cli) -> Result<()> {
                 cache_dir,
             },
         }),
+        Commands::Diff {
+            entry,
+            variant_names,
+            vars,
+            set_vars,
+            set_string_vars,
+            from_cache,
+            cache_dir,
+        } => {
+            let variants = variant_names.try_into().map_err(|_| {
+                mds::MdsError::invalid_options("diff requires exactly two --variant flags")
+            })?;
+            let verdict = diff::run_diff(diff::DiffArgs {
+                entry,
+                variants,
+                vars: RuntimeVarArgs {
+                    vars,
+                    set_vars,
+                    set_string_vars,
+                },
+                from_cache,
+                cache_dir,
+                quiet,
+            })?;
+            output::exit(verdict)
+        }
         Commands::Cache {
             command: CacheCommand::Clear { cache_dir },
         } => build::run_cache_clear(cache_dir.as_deref(), quiet),

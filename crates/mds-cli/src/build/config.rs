@@ -48,7 +48,7 @@ pub(super) const MAX_VARIANTS: usize = 32;
 #[serde(deny_unknown_fields)]
 pub(crate) struct VariantConfig {
     #[serde(deserialize_with = "deserialize_variant_vars")]
-    pub(super) vars: HashMap<String, mds::Value>,
+    pub(crate) vars: HashMap<String, mds::Value>,
 }
 
 fn deserialize_variant_vars<'de, D>(
