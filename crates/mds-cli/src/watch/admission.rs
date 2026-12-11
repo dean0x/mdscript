@@ -208,7 +208,7 @@ impl DirAdmission {
         state: &mut DirWatchState,
     ) -> Result<Self, CompileFailure> {
         let boundary = ProtectedPaths::from_run_reads(&reads).map_err(miette::Report::new)?;
-        let modules: BTreeSet<&str> = reads.modules().collect();
+        let modules = readset::module_keys(&reads);
         let mut checked = HashMap::new();
         let mut candidates = BTreeMap::new();
         let mut unproved_modules = readset::UnprovedModuleTargets::default();
@@ -244,7 +244,7 @@ impl DirAdmission {
                     .into());
                 };
                 if kind == OutputKind::Markdown {
-                    if let Some(&key) = resolved.to_str().and_then(|key| modules.get(key)) {
+                    if let Some(&key) = modules.get(resolved.as_os_str()) {
                         candidates.insert(source, (key.to_owned(), target));
                     } else {
                         unproved_modules.note_unproved_module_target(

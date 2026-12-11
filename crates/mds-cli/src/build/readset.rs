@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mds::{MdsError, NativeFs, PageReadSet, Value};
 
-use crate::output::{safe_path, Panicked, RootPaths, WriteTarget};
+use crate::output::{io_cause, safe_inline, safe_path, Panicked, RootPaths, WriteTarget};
 
 pub(crate) type ReadSetWalk = (PageReadSet, Result<(), MdsError>);
 
@@ -155,10 +155,12 @@ pub(crate) fn inherit_module_proofs(
     merge_run_reads(paths, &inherited)
 }
 
-/// Report a refused run even when its only failure was already reported by the panic hook.
-pub(super) fn incomplete_read_set(failures: usize) {
-    crate::output::ewriteln!("note: no output written: the read set of the run is incomplete");
-    crate::output::ewriteln!("0 built, {failures} failed");
+/// Index the exact module names for comparison with resolved output paths.
+pub(crate) fn module_keys(reads: &PageReadSet) -> HashMap<&std::ffi::OsStr, &str> {
+    reads
+        .modules()
+        .map(|key| (std::ffi::OsStr::new(key), key))
+        .collect()
 }
 
 /// Paths and, on Unix, file identities that a run may not replace or remove.
@@ -321,7 +323,7 @@ fn look_error(shown: &Path, error: &std::io::Error) -> MdsError {
         message: format!(
             "cannot check {}: {}",
             safe_path(shown),
-            crate::output::io_cause(error)
+            safe_inline(io_cause(error))
         ),
     }
 }

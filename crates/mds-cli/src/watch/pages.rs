@@ -1,6 +1,7 @@
 //! Read-time observations for page inputs. The session's merged baseline is not proof
 //! that each importer read the version on disk when its directory watch was armed.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -61,8 +62,9 @@ impl WatchInputs {
                         .file_name()
                         .is_some_and(|name| name.eq_ignore_ascii_case("index.md")))
             {
-                let key = page_key(dep);
-                if let Some((mtime, size)) = key.to_str().and_then(|key| reads.stamp(key)) {
+                let read_key = page_read_key(dep);
+                let key = PathBuf::from(read_key.as_ref());
+                if let Some((mtime, size)) = reads.stamp(&read_key) {
                     result.pages.paths.insert(
                         key.clone(),
                         TrackedInput::new(Observation::Present((mtime, Some(size)))),
@@ -74,7 +76,7 @@ impl WatchInputs {
             }
         }
         for probe in &compiled.watch_paths {
-            let key = page_key(probe);
+            let key = PathBuf::from(page_read_key(probe).as_ref());
             result
                 .pages
                 .paths
@@ -89,21 +91,21 @@ impl WatchInputs {
 // The compiler already resolved the parent. Do not resolve the path again: it can now
 // name a different file, or no file. Restore the Windows prefix of the read-log key.
 #[cfg(not(windows))]
-fn page_key(path: &str) -> PathBuf {
-    PathBuf::from(path)
+fn page_read_key(path: &str) -> Cow<'_, str> {
+    Cow::Borrowed(path)
 }
 
 #[cfg(windows)]
-fn page_key(path: &str) -> PathBuf {
+fn page_read_key(path: &str) -> Cow<'_, str> {
     use std::path::{Component, Prefix};
 
     match Path::new(path).components().next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(_) => PathBuf::from(format!(r"\\?\{path}")),
-            Prefix::UNC(..) => PathBuf::from(format!(r"\\?\UNC\{}", &path[2..])),
-            _ => PathBuf::from(path),
+            Prefix::Disk(_) => Cow::Owned(format!(r"\\?\{path}")),
+            Prefix::UNC(..) => Cow::Owned(format!(r"\\?\UNC\{}", &path[2..])),
+            _ => Cow::Borrowed(path),
         },
-        _ => PathBuf::from(path),
+        _ => Cow::Borrowed(path),
     }
 }
 

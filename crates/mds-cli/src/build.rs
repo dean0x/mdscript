@@ -565,7 +565,7 @@ fn run_build_directory(
                     return Ok(refuse_directory_run([error]));
                 }
                 Err(readset::ProofFailure::Panicked(_)) => {
-                    readset::incomplete_read_set(1);
+                    incomplete_read_set(1);
                     return Ok(101);
                 }
             }
@@ -627,11 +627,7 @@ fn run_build_directory(
 
     let empty_count = writer.empty_count;
     if (!quiet && writer.lock.is_none()) || fail_count > 0 {
-        if empty_count > 0 {
-            crate::output::ewriteln!("{ok_count} built ({empty_count} empty), {fail_count} failed");
-        } else {
-            crate::output::ewriteln!("{ok_count} built, {fail_count} failed");
-        }
+        print_directory_summary(ok_count, fail_count, empty_count);
     }
 
     if let Some(record) = writer.manifest {
@@ -650,6 +646,19 @@ fn run_build_directory(
     Ok(verdict)
 }
 
+fn print_directory_summary(ok_count: usize, fail_count: usize, empty_count: usize) {
+    if empty_count > 0 {
+        crate::output::ewriteln!("{ok_count} built ({empty_count} empty), {fail_count} failed");
+    } else {
+        crate::output::ewriteln!("{ok_count} built, {fail_count} failed");
+    }
+}
+
+fn incomplete_read_set(failures: usize) {
+    crate::output::ewriteln!("note: no output written: the read set of the run is incomplete");
+    print_directory_summary(0, failures, 0);
+}
+
 fn refuse_directory_run(errors: impl IntoIterator<Item = MdsError>) -> i32 {
     let mut verdict = 0;
     let mut failures = 0;
@@ -659,7 +668,7 @@ fn refuse_directory_run(errors: impl IntoIterator<Item = MdsError>) -> i32 {
         crate::output::eprint_file_failure(report);
         failures += 1;
     }
-    readset::incomplete_read_set(failures);
+    incomplete_read_set(failures);
     verdict
 }
 
@@ -771,7 +780,7 @@ impl DirectoryCompile<'_> {
             }
         }
         if failures > 0 {
-            readset::incomplete_read_set(failures);
+            incomplete_read_set(failures);
             return Err(verdict);
         }
         Ok(reads)
@@ -787,7 +796,7 @@ impl DirectoryCompile<'_> {
         use std::collections::hash_map::Entry;
 
         let boundary = readset::ProtectedPaths::from_run_reads(reads).map_err(|e| vec![e])?;
-        let modules: std::collections::HashSet<&str> = reads.modules().collect();
+        let modules = readset::module_keys(reads);
         let mut targets = DirectoryTargets::default();
         let mut checked = HashMap::new();
         let mut errors = Vec::new();
@@ -803,7 +812,7 @@ impl DirectoryCompile<'_> {
                 }),
             };
             if let (Some(source), Some(path)) = (source, resolved) {
-                if let Some(&key) = path.to_str().and_then(|key| modules.get(key)) {
+                if let Some(&key) = modules.get(path.as_os_str()) {
                     targets.generators.insert(source, key.to_owned());
                 } else {
                     targets.unproved_modules.note_unproved_module_target(
