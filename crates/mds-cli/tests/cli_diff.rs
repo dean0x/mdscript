@@ -6,7 +6,7 @@ mod net_listener;
 
 use net_listener::{
     assert_fails, cache_command, cached_module, code_and_stdout, command, http_item, project,
-    stderr_of, Server,
+    squash, stderr_of, Server,
 };
 use std::fs;
 use std::path::Path;
@@ -52,8 +52,6 @@ fn changed_outputs_print_a_labeled_diff_in_flag_order_without_writes() {
         "vars.json",
         "--set",
         "count=20",
-        "--set",
-        "text=30",
         "--set-string",
         "text=[literal]",
     ];
@@ -72,6 +70,25 @@ fn changed_outputs_print_a_labeled_diff_in_flag_order_without_writes() {
     let out = command(dir.path(), &args).arg("-q").output().unwrap();
     assert_eq!(code_and_stdout(&out), (Some(4), patch.into()));
     assert!(out.stderr.is_empty(), "quiet mode must suppress status");
+}
+
+#[test]
+fn diff_rejects_a_key_in_both_flags_before_compile_or_write() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{undefined}}")]);
+    let out = diff(
+        dir.path(),
+        "main.mds",
+        &["--set", "name=20", "--set-string", "name=text"],
+    );
+
+    assert_eq!(code_and_stdout(&out), (Some(1), String::new()));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("mds::var_conflict"), "{stderr}");
+    assert!(squash(&stderr).contains(&squash(
+        "variable 'name' is set by both --set and --set-string; use only one"
+    )));
+    assert!(!stderr.contains("mds::undefined_var"), "{stderr}");
+    assert!(!dir.path().join("main.md").exists());
 }
 
 #[test]

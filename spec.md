@@ -2724,7 +2724,7 @@ and I/O failures are described below the table.
 | `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` or `reference-origin`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
 | `mds::network` | A request of a network data entry failed in transport, or its answer has a status that is not 2xx and the entry has no status envelope (`the server answered with HTTP status <n>`). The message names the project-relative module, the entry, the URL as declared and the origin, escaped, with no source span. It never holds the expanded URL, a header value or a body. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python, `@mdscript/mds` |
 | `mds::invalid_vars` | `--vars` file is malformed JSON or not an object (`load_vars_file`) | `mds-core` vars API | 1 / 2 | CLI, Rust |
-| `mds::var_conflict` | Same key given to both `--set` and `--set-string` | CLI | 1 / 1 | CLI |
+| `mds::var_conflict` | Same key given to both `--set` and `--set-string`. Variant builds and `mds diff` also exit 1 before a compile. | CLI | 1 / 1 | CLI |
 | `mds::module_not_found` | Virtual backend: a key absent from the module map. For a data file: `data file '<key>' is not in the virtual module map` (§4.12) | `VirtualFs`, `@mdscript/mds` WASM backend | 1 / 2 | napi, WASM, Python, Rust, `@mdscript/mds` |
 | `mds::recursion` | A `@define` calls itself, directly or indirectly | evaluator | 1 / 2 | all |
 | `mds::export` | `@export` of a name that is not defined, or an invalid re-export | resolver | 1 / 2 | all |
@@ -2938,8 +2938,11 @@ An explicit `-o` for one file and one variant uses the path as given. See
 `multiple_variants_require_a_directory_and_refuse_an_explicit_file`,
 `one_variant_accepts_an_explicit_output_file`, and `variant_values_override_the_file_and_each_flag_overrides_the_variant`.
 
-The variable order, from lowest to highest priority, is `--vars`, variant `vars`, `--set`, then `--set-string`.
-See `variant_values_override_the_file_and_each_flag_overrides_the_variant`.
+Variant `vars` override `--vars` values. Either CLI flag, `--set` or `--set-string`, can override a variant value.
+If both flags specify the same key, the command reports `mds::var_conflict` and exits 1 before a compile or write.
+This rule applies to plain builds, variant builds, and `mds diff`.
+See `variant_values_override_the_file_and_each_flag_overrides_the_variant` and
+`variant_build_rejects_a_key_in_both_flags_before_compile_or_write`.
 Stdin with either variant flag and an unknown variant name give exit 2 before a compile.
 `--all-variants` with no variants gives exit 2, except that `--locked` checks for removed variants (§7.12).
 See `stdin_and_unknown_variant_names_fail_before_any_compile`, `all_variants_needs_at_least_one_variant`,
@@ -4025,7 +4028,7 @@ The diff cannot supply a secret header. See `offline_diff_refuses_a_secret_heade
 | Code | Meaning | Test |
 |---|---|---|
 | `0` | The compiled bytes match. No patch. | `equal_outputs_exit_zero_without_a_patch` |
-| `1` | Template error. No patch. | `a_compile_error_does_not_print_a_patch` |
+| `1` | Template error or variable flag conflict. No patch. | `a_compile_error_does_not_print_a_patch`, `diff_rejects_a_key_in_both_flags_before_compile_or_write` |
 | `2` | Usage or I/O error, including an offline cache miss. | `exactly_two_variant_flags_are_required`, `a_cache_miss_refuses_the_url_without_a_connection`, `a_batch_run_ignores_a_closed_stdout_and_reports_any_other_failure` |
 | `3` | Compile resource limit. | Shared exit mapping: `exit_code_distinguishes_data_network_and_limit_failures` |
 | `4` | The compiled bytes differ. | `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` |

@@ -145,14 +145,48 @@ fn variant_values_override_the_file_and_each_flag_overrides_the_variant() {
             "vars.json",
             "--set",
             "set=20",
-            "--set",
-            "text=30",
             "--set-string",
             "text=[bad json]",
         ],
     );
     assert_code(&out, 0);
     assert_output(dir.path(), "first/main.md", "variant 20 [bad json]\n");
+}
+
+#[test]
+fn variant_build_rejects_a_key_in_both_flags_before_compile_or_write() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{undefined}}")]);
+    for variant_flags in [
+        &["--variant", "first"][..],
+        &["--all-variants", "--manifest", "manifest.json"][..],
+    ] {
+        let out = command(
+            dir.path(),
+            &[
+                "build",
+                "main.mds",
+                "--out-dir",
+                "dist",
+                "--set",
+                "name=20",
+                "--set-string",
+                "name=text",
+            ],
+        )
+        .args(variant_flags)
+        .output()
+        .unwrap();
+
+        assert_code(&out, 1);
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains("mds::var_conflict"), "{stderr}");
+        assert!(squash(&stderr).contains(&squash(
+            "variable 'name' is set by both --set and --set-string; use only one"
+        )));
+        assert!(!stderr.contains("mds::undefined_var"), "{stderr}");
+        assert!(!dir.path().join("dist").exists());
+        assert!(!dir.path().join("manifest.json").exists());
+    }
 }
 
 #[test]
