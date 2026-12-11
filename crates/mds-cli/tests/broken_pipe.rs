@@ -599,17 +599,17 @@ fn build_a_directory_with_stderr_closed_exits_0_and_writes_every_output() {
 
 #[test]
 fn build_a_directory_with_a_broken_file_and_stderr_closed_exits_1() {
+    // Rule 2: A preflight syntax error stops all writes.
     let files = assert_closing_keeps_the_verdict(&Row {
         args: &["build", "d"],
         stdin: "",
         verdict: 1,
         closed: Stream::Stderr,
-        open_contains: "1 built, 1 failed\n",
+        open_contains: "0 built, 1 failed\n",
     });
-    assert_eq!(
-        written(&files, "d/ok.md"),
-        Some(&b"Hello\n"[..]),
-        "`mds build d` with stderr closed must still write the file that compiles"
+    assert!(
+        written(&files, "d/ok.md").is_none(),
+        "`mds build d` with stderr closed must not write the output of the valid source"
     );
 }
 
