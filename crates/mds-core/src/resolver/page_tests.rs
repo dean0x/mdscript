@@ -155,6 +155,45 @@ fn graph_refuses_an_include_of_a_page_before_any_data_read() {
 }
 
 #[test]
+fn a_base_also_used_as_a_module_rejects_page_includes_in_either_order() {
+    let imports = [
+        "@import \"./child.mds\" as child\n",
+        "@import \"./base.mds\" as base\n",
+    ];
+    let base = "@import \"./a.md\" as a\n@block body:\n@include a\n@end\n";
+    let child = "@extends \"./base.mds\"\n@block body:\nOverride.\n@end\n";
+    for (main, standalone) in [
+        (imports[0].to_owned(), false),
+        (imports.concat(), true),
+        ([imports[1], imports[0]].concat(), true),
+    ] {
+        let fs = ProbeFs::new(HashMap::from([
+            ("a.md".into(), PAGE.into()),
+            ("base.mds".into(), base.into()),
+            ("child.mds".into(), child.into()),
+        ]));
+        let mut cache = ModuleCache::compiling(Box::new(fs));
+        let runtime = runtime_layer(&HashMap::new());
+        let root = root_ctx(&main, &runtime);
+        let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+        ready.unwrap();
+        let result = cache.collect_data_preflight(&root, None);
+        if standalone {
+            let Err(err) = result else {
+                panic!("a standalone include must be refused: {main}");
+            };
+            let err = err.serialize();
+            assert_eq!(err.code, "mds::import");
+            assert_eq!(err.span.unwrap().line, Some(3));
+        } else {
+            assert!(result.is_ok());
+        }
+        cache.close_module(mark);
+        cache.pop_resolving(root.key).unwrap();
+    }
+}
+
+#[test]
 fn late_lookup_refusal_keeps_attempts_but_drops_the_page_registry() {
     let main = "---\ndata: {local: ./local.json}\n---\n@import \"./docs/a.md\" as a\n@import \"./absent.mds\"\n";
     let fs = ProbeFs::new(HashMap::from([("docs/a.md".into(), PAGE.into())]));

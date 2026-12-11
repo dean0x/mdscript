@@ -61,39 +61,39 @@ fn validate_node(node: &Node, scope: &mut Scope, file: &str, source: &str) -> Re
     }
 }
 
-fn page_include_error(inc: &IncludeDirective, file: &str, source: &str) -> MdsError {
+pub(crate) fn page_include_error(inc: &IncludeDirective, file: &str, source: &str) -> MdsError {
     MdsError::page_import_form(&inc.alias).with_page_import_span(file, source, inc.offset)
 }
 
-/// Check only page includes in the static graph. Do not require values for any
-/// other semantic checks. The parser bounds the depth of these node slices.
-pub(crate) fn validate_page_includes(
-    nodes: &[Node],
+/// Find the first page include without evaluation. The parser bounds the depth
+/// of these node slices.
+pub(crate) fn find_page_include<'a>(
+    nodes: &'a [Node],
     is_page_alias: &impl Fn(&str) -> bool,
-    file: &str,
-    source: &str,
-) -> Result<(), MdsError> {
+) -> Option<&'a IncludeDirective> {
     for node in nodes {
-        let body: &[Node] = match node {
-            Node::Include(inc) if is_page_alias(&inc.alias) => {
-                return Err(page_include_error(inc, file, source));
-            }
-            Node::If(block) => {
-                validate_page_includes(&block.then_body, is_page_alias, file, source)?;
-                for branch in &block.elseif_branches {
-                    validate_page_includes(&branch.body, is_page_alias, file, source)?;
-                }
-                block.else_body.as_deref().unwrap_or_default()
-            }
-            Node::For(block) => &block.body,
-            Node::Define(block) => &block.body,
-            Node::Message(block) => &block.body,
-            Node::Block(block) => &block.body,
-            _ => continue,
+        let found = match node {
+            Node::Include(inc) if is_page_alias(&inc.alias) => Some(inc),
+            Node::If(block) => std::iter::once(block.then_body.as_slice())
+                .chain(
+                    block
+                        .elseif_branches
+                        .iter()
+                        .map(|branch| branch.body.as_slice()),
+                )
+                .chain(block.else_body.as_deref())
+                .find_map(|body| find_page_include(body, is_page_alias)),
+            Node::For(block) => find_page_include(&block.body, is_page_alias),
+            Node::Define(block) => find_page_include(&block.body, is_page_alias),
+            Node::Message(block) => find_page_include(&block.body, is_page_alias),
+            Node::Block(block) => find_page_include(&block.body, is_page_alias),
+            _ => None,
         };
-        validate_page_includes(body, is_page_alias, file, source)?;
+        if found.is_some() {
+            return found;
+        }
     }
-    Ok(())
+    None
 }
 
 fn validate_message_node(

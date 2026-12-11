@@ -11,7 +11,7 @@ use super::{
     Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
-use crate::ast::{ExportDirective, ImportDirective};
+use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
 use crate::data::resolve::{Chain, DeclarationSite, Declarations, FrontmatterNames};
 use crate::MarkdownFrontmatter;
 
@@ -104,6 +104,8 @@ struct SeenDataScope {
     /// `None` until a full use of the module checks its scope.
     labels: Option<Vec<Unreplayed>>,
     merged: bool,
+    /// A base checks this directive only if an import uses it as a full module.
+    deferred_page_include: Option<IncludeDirective>,
 }
 
 impl DataGraphWalk<'_> {
@@ -125,6 +127,7 @@ impl DataGraphWalk<'_> {
                 chain,
                 labels,
                 merged,
+                deferred_page_include,
             }) = stored
             else {
                 // An already active import edge is not another data scope.
@@ -145,6 +148,11 @@ impl DataGraphWalk<'_> {
                     &mut self.kept,
                     mem,
                 )?);
+                if let Some(inc) = deferred_page_include {
+                    let source = self.snapshot.source(key).ok_or_else(MdsError::internal)?;
+                    let file = crate::source_path::display_path_for(self.fs, key);
+                    return Err(validator::page_include_error(inc, &file, source));
+                }
             }
             return Ok(chain.clone());
         }
@@ -185,12 +193,9 @@ impl DataGraphWalk<'_> {
         let mark = mem.mark();
         let result = self.check_module(key, is_base, depth, source, dir, mem);
         mem.release_to(mark);
-        let (chain, merged, labels) = result?;
-        *self.seen.get_mut(key).ok_or_else(MdsError::internal)? = Some(SeenDataScope {
-            chain: chain.clone(),
-            labels,
-            merged,
-        });
+        let stored = result?;
+        let chain = stored.chain.clone();
+        *self.seen.get_mut(key).ok_or_else(MdsError::internal)? = Some(stored);
         Ok(chain)
     }
 
@@ -304,7 +309,7 @@ impl DataGraphWalk<'_> {
         source: &str,
         supplied_dir: Option<&str>,
         mem: &mut MemBudget,
-    ) -> Result<(Chain, bool, Option<Vec<Unreplayed>>), MdsError> {
+    ) -> Result<SeenDataScope, MdsError> {
         let display = crate::source_path::display_path_for(self.fs, key);
         let tokens = super::tokenize(source, &display)?;
         mem.charge(Part::Temp, super::tree_estimate(&tokens, source.len()))?;
@@ -439,20 +444,31 @@ impl DataGraphWalk<'_> {
             )?)
         };
         // An extends-only base does not pass body aliases to the leaf scope.
-        if !is_base && !merged && self.pages.has_page_inputs() {
-            self.check_page_includes(key, &module.body, &display, source, mem)?;
+        let mut deferred_page_include = None;
+        if !merged && self.pages.has_page_inputs() {
+            if let Some(inc) = self.find_page_include(key, &module.body, mem)? {
+                if !is_base {
+                    return Err(validator::page_include_error(inc, &display, source));
+                }
+                // This copy stays in the walk only, not the snapshot.
+                mem.charge(Part::Buffers, Some(inc.alias.len()))?;
+                deferred_page_include = Some(inc.clone());
+            }
         }
-        Ok((chain, merged, labels))
+        Ok(SeenDataScope {
+            chain,
+            labels,
+            merged,
+            deferred_page_include,
+        })
     }
 
-    fn check_page_includes(
+    fn find_page_include<'a>(
         &self,
         key: &str,
-        nodes: &[Node],
-        file: &str,
-        source: &str,
+        nodes: &'a [Node],
         mem: &mut MemBudget,
-    ) -> Result<(), MdsError> {
+    ) -> Result<Option<&'a IncludeDirective>, MdsError> {
         let mark = mem.mark();
         let mut page_aliases = super::HashSet::new();
         for node in nodes {
@@ -467,18 +483,11 @@ impl DataGraphWalk<'_> {
                 }
             }
         }
-        let result = if page_aliases.is_empty() {
-            Ok(())
-        } else {
-            validator::validate_page_includes(
-                nodes,
-                &|alias| page_aliases.contains(alias),
-                file,
-                source,
-            )
-        };
+        let include = (!page_aliases.is_empty())
+            .then(|| validator::find_page_include(nodes, &|alias| page_aliases.contains(alias)))
+            .flatten();
         mem.release_to(mark);
-        result
+        Ok(include)
     }
 
     /// Sort by the declaring module (not the merged scope) and deduplicate.
