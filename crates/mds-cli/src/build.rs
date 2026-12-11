@@ -510,8 +510,11 @@ fn run_build_directory(
             Ok(reads) => reads,
             Err(verdict) => return Ok(verdict),
         };
-        let generators = match run.admit_directory_targets(&sources, &reads.union, &writer) {
-            Ok(generators) => generators,
+        let DirectoryTargets {
+            generators,
+            unproved_modules,
+        } = match run.admit_directory_targets(&sources, &reads.union, &writer) {
+            Ok(targets) => targets,
             Err(errors) => return Ok(refuse_directory_run(errors)),
         };
         crate::output::pause_after_admission();
@@ -563,6 +566,15 @@ fn run_build_directory(
                     readset::incomplete_read_set(1);
                     return Ok(101);
                 }
+            }
+            if let Err(error) = unproved_modules.check_late_module_reads(
+                &proofs,
+                reads
+                    .by_source
+                    .iter()
+                    .map(|(&source, paths)| (source, paths.as_ref())),
+            ) {
+                return Ok(refuse_directory_run([error]));
             }
             for admission in reads.by_source.values_mut() {
                 if let Err(error) = readset::inherit_module_proofs(admission, &proofs) {
@@ -691,6 +703,12 @@ impl DirectoryReads<'_> {
     }
 }
 
+#[derive(Default)]
+struct DirectoryTargets<'a> {
+    generators: HashMap<&'a Path, String>,
+    unproved_modules: readset::UnprovedModuleTargets<'a>,
+}
+
 type RecordedFile =
     std::result::Result<(directory::RecordedOutput, String), directory::WriteOutcome>;
 
@@ -752,30 +770,36 @@ impl DirectoryCompile<'_> {
         sources: &[&'a Path],
         reads: &mds::PageReadSet,
         writer: &directory::DirectoryWriter,
-    ) -> Result<HashMap<&'a Path, String>, Vec<MdsError>> {
-        use crate::output::{output_path_for, RootPaths};
+    ) -> Result<DirectoryTargets<'a>, Vec<MdsError>> {
+        use crate::output::{output_path_for, RootPaths, WriteTarget};
         use std::collections::hash_map::Entry;
 
         let boundary = readset::ProtectedPaths::from_run_reads(reads).map_err(|e| vec![e])?;
         let modules: std::collections::HashSet<&str> = reads.modules().collect();
-        let mut generators = HashMap::new();
+        let mut targets = DirectoryTargets::default();
         let mut checked = HashMap::new();
         let mut errors = Vec::new();
-        let mut check = |target: &crate::output::WriteTarget, can_generate| {
-            let key = match checked.entry(target.path.clone()) {
+        let mut check = |target: &WriteTarget, source: Option<&'a Path>| {
+            let resolved = match checked.entry(target.path.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(match boundary.check_run_target(target) {
-                    Ok(key) => key.to_str().and_then(|key| modules.get(key)).copied(),
+                    Ok(path) => Some(path),
                     Err(error) => {
                         errors.push(error);
                         None
                     }
                 }),
             };
-            if can_generate {
-                *key
-            } else {
-                None
+            if let (Some(source), Some(path)) = (source, resolved) {
+                if let Some(&key) = path.to_str().and_then(|key| modules.get(key)) {
+                    targets.generators.insert(source, key.to_owned());
+                } else {
+                    targets.unproved_modules.note_unproved_module_target(
+                        path,
+                        source,
+                        target.shown.clone(),
+                    );
+                }
             }
         };
         for &file in sources {
@@ -786,19 +810,17 @@ impl DirectoryCompile<'_> {
                     &self.setup.output_base,
                     kind.extension(),
                 );
-                if let Some(key) = check(&target, kind == OutputKind::Markdown) {
-                    generators.insert(file, key.to_owned());
-                }
+                check(&target, (kind == OutputKind::Markdown).then_some(file));
                 if writer.writes_sidecar() {
-                    check(&target.sibling(source_map::map_path_for), false);
+                    check(&target.sibling(source_map::map_path_for), None);
                 }
             }
         }
         if let Some(manifest) = &writer.manifest {
-            check(&manifest.target.target, false);
+            check(&manifest.target.target, None);
         }
         if errors.is_empty() {
-            Ok(generators)
+            Ok(targets)
         } else {
             Err(errors)
         }

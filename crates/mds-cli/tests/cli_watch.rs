@@ -9068,6 +9068,43 @@ fn watch_admission_refuses_a_batch_before_writes_or_retirement() {
 }
 
 #[test]
+fn watch_admission_refuses_a_late_generator_at_startup_and_in_a_batch() {
+    let old = "---\ntype: mds\n---\nOld body\n";
+    let new = "---\ntype: mds\n---\nNew body\n";
+    let importing = "---\ntype: mds\n---\n@import \"./b.md\" as b\n@include b\n";
+    let safe_vars = serde_json::json!({"module": old, "dependency": old}).to_string();
+    let conflict_vars = serde_json::json!({"module": importing, "dependency": new}).to_string();
+    for startup in [true, false] {
+        let base = page_watch_fixture("@import \"./z.md\" as z\n@include z\n");
+        let root = base.path();
+        let src = root.join("src");
+        let vars = root.join("vars.json");
+        for (name, text) in [
+            ("b.md", old),
+            ("z.md", old),
+            ("b.mds", "{{dependency}}\n"),
+            ("z.mds", "{{module}}\n"),
+        ] {
+            std::fs::write(src.join(name), text).unwrap();
+        }
+        std::fs::write(&vars, if startup { &conflict_vars } else { &safe_vars }).unwrap();
+        let (mut child, tap) = spawn_ready(admission_watch(root).args(["--vars", "vars.json"]));
+        if !startup {
+            assert_eq!(text_of(&src.join("a.md")).as_deref(), Some("Old body\n"));
+            write_atomic(&vars, &conflict_vars);
+            wait_for_tap(&tap, "mds::io", TIMEOUT);
+        }
+        let stderr = tap.finish_text(&mut child);
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        assert!(stderr.contains("generates."), "{stderr}");
+        assert_eq!(text_of(&src.join("b.md")).as_deref(), Some(old));
+        assert_eq!(text_of(&src.join("z.md")).as_deref(), Some(old));
+        let expected = (!startup).then_some("Old body\n");
+        assert_eq!(text_of(&src.join("a.md")).as_deref(), expected);
+    }
+}
+
+#[test]
 fn watch_admission_publishes_proved_modules_before_consumers() {
     let base = page_watch_fixture("@import \"./z.md\" as z\n@include z\n");
     let root = base.path();

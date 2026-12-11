@@ -3064,6 +3064,86 @@ fn dir_build_publishes_a_proved_module_before_an_earlier_consumer() {
 }
 
 #[test]
+fn dir_build_refuses_a_late_generator_before_its_consumer() {
+    assert_late_generator_refusal("a-dependency", "z-consumer");
+}
+
+#[test]
+fn dir_build_refuses_a_late_generator_after_its_consumer() {
+    assert_late_generator_refusal("z-dependency", "a-consumer");
+}
+
+fn assert_late_generator_refusal(generator: &str, consumer: &str) {
+    let dir = net_listener::project(&[("mds.json", "{}")]);
+    let root = dir.path();
+    let old_module = "---\ntype: mds\n---\nOld body\n";
+    let new_module = "---\ntype: mds\n---\nNew body\n";
+    let generator_module = format!("src/{generator}.md");
+    let consumer_output = format!("src/{consumer}.md");
+    let prior = [
+        (generator_module.as_str(), old_module),
+        ("src/module.md", old_module),
+        (consumer_output.as_str(), "Prior consumer\n"),
+        ("src/module.md.map", "Prior map\n"),
+        ("src/module.json", "Prior messages\n"),
+        ("build.json", "Prior manifest\n"),
+    ];
+    for (path, text) in prior {
+        put(root, path, text);
+    }
+    put(root, &format!("src/{generator}.mds"), "{{dependency}}\n");
+    put(root, "src/module.mds", "{{module}}\n");
+    put(
+        root,
+        &format!("src/{consumer}.mds"),
+        "@import \"./module.md\" as m\n@include m\n",
+    );
+    let module = format!("---\ntype: mds\n---\n@import \"./{generator}.md\" as d\n@include d\n");
+    put(
+        root,
+        "vars.json",
+        &serde_json::json!({"dependency": new_module, "module": module}).to_string(),
+    );
+
+    let (code, stderr) = build_in(
+        root,
+        &[
+            "src",
+            "--vars",
+            "vars.json",
+            "--source-map",
+            "--manifest",
+            "build.json",
+        ],
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("mds::io"), "{stderr}");
+    let source = Path::new("src");
+    assert!(
+        diagnostic_contains(
+            &stderr,
+            &format!(
+                "{} reads {}, which {} generates. Build the generator first, or build in two runs.",
+                source.join(format!("{consumer}.mds")).display(),
+                source.join(format!("{generator}.md")).display(),
+                source.join(format!("{generator}.mds")).display(),
+            ),
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
+    for (path, text) in prior {
+        assert_eq!(read(root, path).as_deref(), Some(text), "{path}");
+    }
+    for path in [
+        format!("{generator_module}.map"),
+        format!("{consumer_output}.map"),
+    ] {
+        assert!(!root.join(path).exists());
+    }
+}
+
+#[test]
 fn dir_build_refuses_new_page_reads_in_generated_modules_before_any_output() {
     const OLD_MODULE: &str = "---\ntype: mds\n---\nOld body\n";
     for consumer in ["Consumer\n", "{{undefined_after_import}}\n"] {

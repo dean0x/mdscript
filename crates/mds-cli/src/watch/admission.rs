@@ -199,6 +199,7 @@ impl DirAdmission {
         let modules: BTreeSet<&str> = reads.modules().collect();
         let mut checked = HashMap::new();
         let mut candidates = BTreeMap::new();
+        let mut unproved_modules = readset::UnprovedModuleTargets::default();
         for source in sources.iter().filter(|source| !is_partial(source)) {
             for kind in [OutputKind::Markdown, OutputKind::Messages] {
                 let target = output_path_for(
@@ -233,6 +234,12 @@ impl DirAdmission {
                 if kind == OutputKind::Markdown {
                     if let Some(&key) = resolved.to_str().and_then(|key| modules.get(key)) {
                         candidates.insert(source, (key.to_owned(), target));
+                    } else {
+                        unproved_modules.note_unproved_module_target(
+                            resolved,
+                            source,
+                            target.shown,
+                        );
                     }
                 }
             }
@@ -289,6 +296,20 @@ impl DirAdmission {
                 ProofFailure::Refused(error) => CompileFailure::Error(miette::Report::new(error)),
                 ProofFailure::Panicked(_) => CompileFailure::Panicked,
             })?;
+            unproved_modules
+                .check_late_module_reads(
+                    &proofs,
+                    state
+                        .admission_reads
+                        .0
+                        .iter()
+                        .filter_map(|(source, record)| {
+                            sources
+                                .contains(source)
+                                .then_some((source.as_path(), record.paths.as_ref()))
+                        }),
+                )
+                .map_err(miette::Report::new)?;
             state
                 .admission_reads
                 .keep_proved_modules(&proofs)

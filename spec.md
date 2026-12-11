@@ -3148,6 +3148,10 @@ Other directory builds, directory-watch startup, and each directory-watch batch 
    MDS checks the import graph of each held module with all held texts in place of the disk files.
    A held output that is not a module, a failed proof, or a new page, index read or index probe gives `mds::io` before any output write.
    The proof can add module paths, but it cannot extend the set of page and index inputs.
+   If the proof adds a module read for a source, MDS checks whether another source in the run can write that module.
+   If the initial check did not select that generator, MDS refuses the run with `mds::io` (build exit 2).
+   The run writes and removes nothing.
+   Build that generator first, or build in two runs.
 5. MDS publishes the checked generators first. The other sources compile against the modules then on disk.
    Each compile uses its own read set, not the run union. A consumer also uses the proofs of the generated modules that its graph check read.
    A compile refuses an unproved module, page or index path with `mds::io` before it reads the file. That compile writes no output.
@@ -3157,7 +3161,7 @@ The run can hold up to 64 MiB of generator output, with sidecars included.
 MDS checks each cap before it adds to the set or hold. A cap refusal gives `mds::resource_limit` (exit 3) and writes nothing.
 
 The preflight and compile each read and parse the source graph. The extra proof checks each held module once more.
-A chain of generators uses the old module texts in that run. The run does not stage ordinary outputs.
+Generators that the initial check finds use the old module texts, also in a chain. The run does not stage ordinary outputs.
 A later compile or write failure can leave earlier outputs in place. The live writer still checks that source's own inputs.
 If another process changes a target after the run-wide path check, only the live writer's checks apply at the write.
 

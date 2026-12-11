@@ -30,6 +30,84 @@ pub(crate) fn merge_run_reads(run: &mut PageReadSet, source: &PageReadSet) -> Re
     run.merge_capped(source, MAX_RUN_READ_PATHS, MAX_RUN_READ_PATH_BYTES)
 }
 
+/// Possible Markdown targets that the initial graph check did not read as modules.
+#[derive(Default)]
+pub(crate) struct UnprovedModuleTargets<'a>(HashMap<PathBuf, UnprovedModuleTarget<'a>>);
+
+struct UnprovedModuleTarget<'a> {
+    shown: PathBuf,
+    source: &'a Path,
+    other_source: Option<&'a Path>,
+}
+
+impl<'a> UnprovedModuleTargets<'a> {
+    pub(crate) fn note_unproved_module_target(
+        &mut self,
+        key: &Path,
+        source: &'a Path,
+        shown: PathBuf,
+    ) {
+        let entry = self
+            .0
+            .entry(key.to_path_buf())
+            .or_insert(UnprovedModuleTarget {
+                shown,
+                source,
+                other_source: None,
+            });
+        if entry.source != source {
+            entry.other_source = Some(source);
+        }
+    }
+
+    /// Index the new conflicts once, then find an active source whose graph uses one.
+    pub(crate) fn check_late_module_reads<'b>(
+        &self,
+        proofs: &HashMap<&str, PageReadSet>,
+        sources: impl IntoIterator<Item = (&'b Path, &'b PageReadSet)>,
+    ) -> Result<(), MdsError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut conflicts = HashMap::new();
+        for (&key, proof) in proofs {
+            let mut targets = proof
+                .modules()
+                .filter_map(|module| self.0.get(Path::new(module)));
+            if let Some(first) = targets.next() {
+                // Each source has one Markdown target. Keep a second distinct path
+                // in case the first target belongs to the consumer itself.
+                conflicts.insert(key, (first, targets.next()));
+            }
+        }
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        for (source, reads) in sources {
+            for (first, second) in reads.modules().filter_map(|key| conflicts.get(key)) {
+                let conflict = if first.source != source {
+                    Some((*first, first.source))
+                } else if let Some(other) = first.other_source {
+                    Some((*first, other))
+                } else {
+                    second.map(|target| (target, target.source))
+                };
+                if let Some((target, generator)) = conflict {
+                    return Err(MdsError::Io {
+                        message: format!(
+                            "{} reads {}, which {} generates. Build the generator first, or build in two runs.",
+                            safe_path(source),
+                            safe_path(&target.shown),
+                            safe_path(generator),
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Extend a source's admission only with proofs of modules it already imports.
 pub(crate) fn inherit_module_proofs(
     paths: &mut Arc<PageReadSet>,
