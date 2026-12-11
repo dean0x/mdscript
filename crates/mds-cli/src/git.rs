@@ -517,6 +517,9 @@ mod tests {
     fn git_fixture(repo: &Path, args: &[&str]) {
         let output = Command::new("git")
             .current_dir(repo)
+            .env("HOME", repo)
+            .env("GIT_CONFIG_GLOBAL", repo.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-c")
             .arg("core.autocrlf=false")
             .args(args)

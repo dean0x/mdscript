@@ -2817,6 +2817,7 @@ const COMPILE_CATCHES: &[(&str, &str)] = &[
     ("build.rs", "run_build_directory"),
     ("build/single.rs", "build_single"),
     ("diff.rs", "compile_variant"),
+    ("diff.rs", "compile_revision"),
     ("fmt.rs", "format_one_file"),
     ("lint.rs", "lint_dir_entry"),
     ("lint.rs", "lint_input"),
@@ -2830,6 +2831,7 @@ const COMPILE_CATCHES: &[(&str, &str)] = &[
 /// defines.
 const COMPILE_CALLS: &[(&str, Option<&str>)] = &[
     ("compile_to_content", Some("build.rs")),
+    ("compile_virtual_to_content", Some("build.rs")),
     ("compile_native_to_content", Some("build.rs")),
     // The compile of one file of an `mds build` directory run: each network round compiles
     // the file again through the walk's pin, and the sends of a round run inside it.

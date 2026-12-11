@@ -29,12 +29,14 @@ use mds::{CompiledOutput, MdsError};
 use miette::Result;
 
 pub(crate) use admit::{admit_output, resolve_dir_as_created, EntryPaths};
-pub(crate) use config::{compile_inputs, load_config, run_reads, source_inputs, ProjectConfig};
 #[cfg(test)]
-pub(crate) use config::{BuildConfig, MdsConfig};
+pub(crate) use config::BuildConfig;
+#[cfg(test)]
+pub(crate) use config::MdsConfig;
+pub(crate) use config::{
+    compile_inputs, load_config, parse_config, run_reads, source_inputs, ProjectConfig,
+};
 pub(crate) use entry::{auto_detect_mds_file, resolve_input};
-// The revision diff will use this export in the next step of #553.
-#[cfg(test)]
 pub(crate) use manifest::check_relative_key;
 pub(crate) use net::{NetFlags, NetRun};
 pub(crate) use out_paths::{
@@ -320,6 +322,17 @@ pub(crate) fn compile_native_to_content(
     let result =
         mds::compile_native_fs(fs, input, runtime_vars, opts).map_err(miette::Error::from)?;
     compiled_content(result, quiet)
+}
+
+/// Compile a revision entry without access to the working tree.
+pub(crate) fn compile_virtual_to_content(
+    files: HashMap<String, String>,
+    key: &str,
+    runtime_vars: Option<HashMap<String, mds::Value>>,
+    quiet: bool,
+    net: Option<&NetRun>,
+) -> Result<CompileOutput> {
+    compiled_content(net::compile_virtual(files, key, runtime_vars, net)?, quiet)
 }
 
 /// Emit compile warnings and convert a core result to the CLI output format.

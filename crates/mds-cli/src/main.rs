@@ -8,8 +8,6 @@ use miette::Result;
 mod build;
 mod diff;
 mod fmt;
-// The revision diff will use this module in the next step of #553.
-#[cfg(test)]
 mod git;
 mod input;
 mod lint;
@@ -160,13 +158,25 @@ enum Commands {
         #[arg(long, value_name = "DIR", requires = "cache")]
         cache_dir: Option<PathBuf>,
     },
-    /// Compare the compiled output of two variants without writing files
+    /// Compare compiled output from two variants or Git revisions. Write no files.
     Diff {
         /// Input .mds file
         entry: PathBuf,
         /// Variant from mds.json. Give this option twice, in comparison order.
-        #[arg(long = "variant", value_name = "NAME", required = true)]
+        #[arg(
+            long = "variant",
+            value_name = "NAME",
+            required_unless_present = "revisions"
+        )]
         variant_names: Vec<String>,
+        /// Git revision. Give this option twice, in comparison order.
+        #[arg(
+            long = "rev",
+            value_name = "REV",
+            conflicts_with = "variant_names",
+            allow_hyphen_values = true
+        )]
+        revisions: Vec<String>,
         /// JSON file with runtime variable overrides
         #[arg(long)]
         vars: Option<PathBuf>,
@@ -720,18 +730,25 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Diff {
             entry,
             variant_names,
+            revisions,
             vars,
             set_vars,
             set_string_vars,
             from_cache,
             cache_dir,
         } => {
-            let variants = variant_names.try_into().map_err(|_| {
-                mds::MdsError::invalid_options("diff requires exactly two --variant flags")
-            })?;
+            let sides = if revisions.is_empty() {
+                diff::DiffSides::Variants(variant_names.try_into().map_err(|_| {
+                    mds::MdsError::invalid_options("diff requires exactly two --variant flags")
+                })?)
+            } else {
+                diff::DiffSides::Revisions(revisions.try_into().map_err(|_| {
+                    mds::MdsError::invalid_options("diff requires exactly two --rev flags")
+                })?)
+            };
             let verdict = diff::run_diff(diff::DiffArgs {
                 entry,
-                variants,
+                sides,
                 vars: RuntimeVarArgs {
                     vars,
                     set_vars,
