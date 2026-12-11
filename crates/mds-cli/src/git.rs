@@ -584,11 +584,21 @@ mod tests {
 
     #[test]
     fn git_revision_check_refuses_invalid_text_before_git() {
-        for rev in ["", "-option", "HEAD\n", "HEAD\t", &"x".repeat(257)] {
-            let error = validate_revision(rev).unwrap_err();
+        let bidi = char::from_u32(0x202e).unwrap();
+        let forbidden = format!("bad{bidi}ref");
+        for rev in [
+            "",
+            "-option",
+            "HEAD\n",
+            "HEAD\t",
+            &"x".repeat(257),
+            &forbidden,
+        ] {
+            let error = validate_revision(rev).expect_err("invalid revision text must be refused");
             let message = io_message(error);
             assert!(message.starts_with("invalid git revision:"));
             assert!(!message.chars().any(char::is_control));
+            assert!(!message.contains(bidi));
         }
         assert_eq!(validate_revision(&"x".repeat(256)).unwrap().0.len(), 256);
         for rev in ["HEAD~1", "HEAD:main.mds", ":/first"] {
@@ -633,6 +643,28 @@ mod tests {
     }
 
     #[test]
+    fn git_tree_refuses_an_unsupported_mode_and_type() {
+        let tree = format!("100644 tree {OID}\tentry.mds\0");
+        let error = parse_tree(tree.as_bytes(), OID.len()).unwrap_err();
+        assert_eq!(io_message(error), TREE_ERROR);
+    }
+
+    #[test]
+    fn git_tree_refuses_a_short_object_id() {
+        let tree = format!("100644 blob {}\tentry.mds\0", &OID[..39]);
+        let error = parse_tree(tree.as_bytes(), OID.len()).unwrap_err();
+        assert_eq!(io_message(error), TREE_ERROR);
+    }
+
+    #[test]
+    fn git_tree_refuses_a_duplicate_key() {
+        let first = format!("100644 blob {OID}\tentry.mds\0");
+        let tree = first.repeat(2);
+        let error = parse_tree(tree.as_bytes(), OID.len()).unwrap_err();
+        assert_eq!(io_message(error), TREE_ERROR);
+    }
+
+    #[test]
     fn git_batch_header_checks_object_and_byte_cap() {
         let header = format!("{OID} blob {MAX_BLOB_BYTES}\n");
         assert_eq!(blob_size(header.as_bytes(), OID).unwrap(), MAX_BLOB_BYTES);
@@ -655,6 +687,54 @@ mod tests {
             batch_size(&mut Vec::new(), &mut output, &mut Vec::new(), "info", OID).unwrap_err();
         assert_eq!(io_message(error), BATCH_ERROR);
         assert_eq!(output.len(), long.len() - MAX_BATCH_HEADER_BYTES as usize);
+    }
+
+    fn assert_batch_error(batch: &str) {
+        let entries = BTreeMap::from([("entry.mds".into(), OID.into())]);
+        let error = read_blobs(io::sink(), batch.as_bytes(), entries, 16).unwrap_err();
+        assert_eq!(io_message(error), BATCH_ERROR);
+    }
+
+    #[test]
+    fn git_batch_refuses_a_wrong_blob_delimiter() {
+        assert_batch_error(&format!("{OID} blob 1\n{OID} blob 1\nxy"));
+    }
+
+    #[test]
+    fn git_batch_refuses_trailing_bytes() {
+        assert_batch_error(&format!("{OID} blob 1\n{OID} blob 1\nx\ny"));
+    }
+
+    #[test]
+    fn git_batch_refuses_a_truncated_blob() {
+        assert_batch_error(&format!("{OID} blob 3\n{OID} blob 3\nx"));
+    }
+
+    const OTHER_OID: &str = "2345678901234567890123456789012345678901";
+
+    #[test]
+    fn git_batch_refuses_a_preflight_header_for_another_object() {
+        assert_batch_error(&format!("{OTHER_OID} blob 1\n{OID} blob 1\nx\n"));
+    }
+
+    #[test]
+    fn git_batch_refuses_a_contents_header_for_another_object() {
+        assert_batch_error(&format!("{OID} blob 1\n{OTHER_OID} blob 1\nx\n"));
+    }
+
+    #[test]
+    fn git_batch_refuses_a_preflight_header_for_a_non_blob() {
+        assert_batch_error(&format!("{OID} tree 1\n{OID} blob 1\nx\n"));
+    }
+
+    #[test]
+    fn git_batch_refuses_a_preflight_header_with_an_invalid_size() {
+        assert_batch_error(&format!("{OID} blob +1\n{OID} blob 1\nx\n"));
+    }
+
+    #[test]
+    fn git_batch_refuses_a_contents_size_that_differs_from_preflight() {
+        assert_batch_error(&format!("{OID} blob 1\n{OID} blob 2\nx\n"));
     }
 
     #[test]
@@ -884,6 +964,67 @@ mod tests {
             "git 2.45 or later is required"
         );
         GitRunner::new(current, bound).probe_lazy_fetch().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_runner_does_not_look_up_the_configured_file_monitor() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let monitor = "./mds-test-missing-fsmonitor";
+        git_fixture(dir, &["init", "-q"]);
+        std::fs::write(dir.join("main.mds"), "entry\n").unwrap();
+        git_fixture(dir, &["add", "main.mds"]);
+        git_fixture(dir, &["config", "core.fsmonitor", monitor]);
+
+        let args = ["rev-parse", "--verify", ":main.mds"];
+        let mut git = Command::new("git");
+        fixture_env::git_fixture_env(&mut git, dir);
+        let control = git.current_dir(dir).args(args).output().unwrap();
+        let diagnostics = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{diagnostics}");
+        assert!(
+            diagnostics.contains(monitor),
+            "plain Git must try the configured path: {diagnostics}"
+        );
+
+        // Capture real Git's stderr before the runner discards it.
+        let program = shim(dir, "capture-git", r#"exec git "$@" 2>"$0.stderr""#);
+        let mut runner = GitRunner::new(&program, GIT_PHASE_BOUND);
+        runner.fixture_home = Some(dir.into());
+        let bytes = runner
+            .read_stdout(Some(dir), &args, MAX_SHORT_OUTPUT_BYTES, REVISION_ERROR)
+            .unwrap();
+        assert_eq!(bytes, control.stdout);
+        let diagnostics = std::fs::read_to_string(program.with_extension("stderr")).unwrap();
+        assert!(
+            !diagnostics.contains(monitor),
+            "the runner must skip the monitor lookup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_reader_error_kills_and_reaps_the_direct_child() {
+        let child = Command::new("/bin/sleep")
+            .arg("15")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child.id().try_into().unwrap()).unwrap();
+        let start = Instant::now();
+        let error = GitRunner::new("git", GIT_PHASE_BOUND)
+            .collect_child::<()>(child, PROCESS_ERROR, |_, _| Err(git_error(BATCH_ERROR)))
+            .unwrap_err();
+        assert_eq!(io_message(error), BATCH_ERROR);
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the child exited on its own"
+        );
     }
 
     #[cfg(unix)]

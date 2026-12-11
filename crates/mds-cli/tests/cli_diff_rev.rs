@@ -138,10 +138,80 @@ fn git_not_on_path_has_a_fixed_error() {
 }
 
 #[test]
+fn a_misspelled_revision_cannot_resolve() {
+    let fixture = simple_repo();
+    let out = fixture
+        .diff("main.mds", ["first", "nope"])
+        .output()
+        .unwrap();
+    assert_fails(&out, "mds::io", "cannot resolve git revision");
+}
+
+#[test]
+fn a_tree_revision_cannot_resolve_as_a_commit() {
+    let fixture = simple_repo();
+    let out = fixture
+        .diff("main.mds", ["first", "first^{tree}"])
+        .output()
+        .unwrap();
+    assert_fails(&out, "mds::io", "cannot resolve git revision");
+}
+
+#[test]
+fn an_entry_outside_a_repository_cannot_resolve_a_revision() {
+    let fixture = simple_repo();
+    let outside = tempfile::tempdir().unwrap();
+    let dir = outside.path().canonicalize().unwrap();
+    fs::write(dir.join("main.mds"), "one\n").unwrap();
+    let out = fixture
+        .diff_at(&dir, "main.mds", ["first", "first"])
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+        .output()
+        .unwrap();
+    assert_fails(&out, "mds::io", "cannot resolve git revision");
+}
+
+#[test]
+fn revision_diff_refuses_a_work_tree_below_a_bidi_folder() {
+    let fixture = simple_repo();
+    let bidi = char::from_u32(0x202e).unwrap();
+    let parent = fixture.home.join(format!("parent-{bidi}"));
+    fs::create_dir(&parent).unwrap();
+    let repo = parent.join("repo");
+    fs::rename(&fixture.repo, &repo).unwrap();
+
+    let out = fixture
+        .diff_at(&repo, "main.mds", ["first", "first"])
+        .output()
+        .unwrap();
+    assert!(
+        !stderr_of(&out).contains(bidi),
+        "stderr shows the raw folder character"
+    );
+    assert_fails(&out, "mds::io", "cannot determine git work tree root");
+}
+
+#[test]
 fn revision_diff_keeps_its_standard_streams() {
     let fixture = Fixture::two_commits("main.mds");
     let stderr = fixture.home.join("git-stderr");
     let trace = fixture.home.join("git-trace");
+    let mut git = Command::new("git");
+    fixture.git_env(&mut git);
+    git.current_dir(&fixture.repo)
+        .arg("version")
+        .env("GIT_TRACE_PERFORMANCE", &trace);
+    #[cfg(windows)]
+    git.env("GIT_REDIRECT_STDERR", &stderr);
+    git_stdout(git.output().unwrap());
+    assert!(trace.is_file(), "plain Git must create the trace");
+    fs::remove_file(&trace).unwrap();
+    #[cfg(windows)]
+    {
+        assert!(stderr.is_file(), "plain Git must create the stderr file");
+        fs::remove_file(&stderr).unwrap();
+    }
+
     let out = fixture
         .diff("main.mds", ["first", "second"])
         .env("GIT_REDIRECT_STDIN", "off")
@@ -357,36 +427,15 @@ fn revision_diff_skips_an_unused_oversize_blob() {
 }
 
 #[test]
-fn an_entry_over_the_limit_fails_without_leaving_a_git_child() {
+fn an_entry_over_the_limit_fails() {
     let fixture = simple_repo();
     write_oversize_blob(&fixture, "main.mds");
     fixture.commit("second");
-    let mut cmd = fixture.diff("main.mds", ["first", "second"]);
-    // A shell shim can record the PID and then replace itself with real Git.
-    #[cfg(unix)]
-    let (pids, _shim) = record_batch_pids(&fixture, &mut cmd);
-    let out = cmd.output().unwrap();
+    let out = fixture
+        .diff("main.mds", ["first", "second"])
+        .output()
+        .unwrap();
     assert_fails(&out, "mds::io", "git blob exceeds its byte limit: main.mds");
-
-    // Windows still checks the real blob cap. It cannot launch the shell shim as git.exe.
-    #[cfg(unix)]
-    {
-        let pids = fs::read_to_string(pids).unwrap();
-        assert_eq!(pids.lines().count(), 2, "both batch reads must run");
-        for pid in pids.lines() {
-            assert!(pid.parse::<u32>().is_ok());
-            let check = Command::new("/bin/ps")
-                .args(["-p", pid, "-o", "pid="])
-                .output()
-                .unwrap();
-            assert_eq!(
-                check.status.code(),
-                Some(1),
-                "Git child {pid} is still present"
-            );
-            assert!(check.stdout.is_empty());
-        }
-    }
 }
 
 #[test]
@@ -450,27 +499,28 @@ fn revision_diff_refuses_an_oversize_nearest_config() {
     );
 }
 
+fn make_tree(fixture: &Fixture, rows: impl IntoIterator<Item = String>) -> String {
+    let mut input = tempfile::tempfile().unwrap();
+    for row in rows {
+        writeln!(input, "{row}").unwrap();
+    }
+    input.rewind().unwrap();
+    let mut cmd = Command::new("git");
+    fixture.git_env(&mut cmd);
+    let out = cmd
+        .current_dir(&fixture.repo)
+        .arg("mktree")
+        .stdin(input)
+        .output()
+        .unwrap();
+    git_stdout(out).trim().to_owned()
+}
+
 #[test]
 fn revision_diff_refuses_a_tree_over_its_file_or_listing_limit() {
     let fixture = Fixture::two_commits("main.mds");
     let blob = fixture.git(&["rev-parse", "first:main.mds"]);
     let blob = blob.trim();
-    let make_tree = |rows: Vec<String>| {
-        let mut input = tempfile::tempfile().unwrap();
-        for row in rows {
-            writeln!(input, "{row}").unwrap();
-        }
-        input.rewind().unwrap();
-        let mut cmd = Command::new("git");
-        fixture.git_env(&mut cmd);
-        let out = cmd
-            .current_dir(&fixture.repo)
-            .arg("mktree")
-            .stdin(input)
-            .output()
-            .unwrap();
-        git_stdout(out).trim().to_owned()
-    };
     let check = |tree: &str, message: &str| {
         let rev = fixture.git(&["commit-tree", tree, "-m", "tree fixture"]);
         let out = fixture
@@ -481,55 +531,51 @@ fn revision_diff_refuses_a_tree_over_its_file_or_listing_limit() {
     };
     let entry = format!("100644 blob {blob}\tmain.mds");
     let many_files = make_tree(
+        &fixture,
         std::iter::once(entry.clone())
-            .chain((0..10_000).map(|i| format!("100644 blob {blob}\tfile-{i}.mds")))
-            .collect(),
+            .chain((0..10_000).map(|i| format!("100644 blob {blob}\tfile-{i}.mds"))),
     );
     check(&many_files, "git revision tree exceeds its file limit");
 
     // Reuse one subtree to produce a listing above 16 MiB from small Git objects.
     let name = "a".repeat(200);
     let subtree = make_tree(
-        (0..10)
-            .map(|i| format!("100644 blob {blob}\t{name}-{i}.txt"))
-            .collect(),
+        &fixture,
+        (0..10).map(|i| format!("100644 blob {blob}\t{name}-{i}.txt")),
     );
     let long_listing = make_tree(
-        std::iter::once(entry)
-            .chain((0..7_000).map(|i| format!("040000 tree {subtree}\tdir-{i}")))
-            .collect(),
+        &fixture,
+        std::iter::once(entry).chain((0..7_000).map(|i| format!("040000 tree {subtree}\tdir-{i}"))),
     );
     check(&long_listing, "git output exceeds its byte limit");
 }
 
-#[cfg(unix)]
-fn record_batch_pids(fixture: &Fixture, cmd: &mut Command) -> (PathBuf, tempfile::TempDir) {
-    use std::os::unix::fs::PermissionsExt;
-    let shim = tempfile::tempdir().unwrap();
-    let program = shim.path().join("git");
-    let pids = shim.path().join("batch-pids");
-    fs::write(
-        &program,
-        r#"#!/bin/sh
-for arg in "$@"; do
-    if [ "$arg" = --batch-command ]; then
-        printf '%s\n' "$$" >> "$MDS_TEST_BATCH_PIDS"
-        break
-    fi
-done
-PATH=$MDS_TEST_GIT_PATH
-export PATH
-exec git "$@"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    cmd.env("PATH", shim.path())
-        .env("MDS_TEST_GIT_PATH", std::env::var_os("PATH").unwrap())
-        .env("MDS_TEST_BATCH_PIDS", &pids);
-    // The shim is not part of the tree under comparison.
-    assert!(!shim.path().starts_with(&fixture.repo));
-    (pids, shim)
+#[test]
+fn revision_diff_refuses_retained_text_over_64_mib_per_revision() {
+    let fixture = simple_repo();
+    let entry = fixture.git(&["rev-parse", "first:main.mds"]);
+    fixture.write("large.mds", vec![b'x'; mds::MAX_FILE_SIZE as usize]);
+    let large = fixture.git(&["hash-object", "-w", "large.mds"]);
+    let compare = |count| {
+        let tree = make_tree(
+            &fixture,
+            std::iter::once(format!("100644 blob {}\tmain.mds", entry.trim()))
+                .chain((0..count).map(|i| format!("100644 blob {}\tfile-{i}.mds", large.trim()))),
+        );
+        let rev = fixture.git(&["commit-tree", &tree, "-m", "text budget fixture"]);
+        fixture
+            .diff("main.mds", ["first", rev.trim()])
+            .output()
+            .unwrap()
+    };
+
+    // Each key counts toward the total, even when the keys share one Git blob.
+    assert_eq!(code_and_stdout(&compare(6)), (Some(0), String::new()));
+    assert_fails(
+        &compare(7),
+        "mds::io",
+        "git revision blobs exceed their total byte limit",
+    );
 }
 
 #[test]

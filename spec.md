@@ -4063,12 +4063,14 @@ The 64 MiB total per revision counts only the content of eligible UTF-8 files at
 Each batch response header has a 128-byte limit. Git reads for both revisions share one 30-second limit.
 On a Git read failure, the command stops the direct child and waits for it to exit.
 Cleanup allows up to two more seconds for the reader to finish. After that, the command returns exit 2.
-See `revision_diff_refuses_a_tree_over_its_file_or_listing_limit`,
+See `git_reader_error_kills_and_reaps_the_direct_child`,
+`git_timeout_kills_and_reaps_child_with_or_without_stdout`, and `git_timeout_bounds_reader_cleanup`.
+For the byte and file limits, see `revision_diff_refuses_a_tree_over_its_file_or_listing_limit`,
+`revision_diff_refuses_retained_text_over_64_mib_per_revision`,
 `git_batch_header_checks_object_and_byte_cap`, `git_batch_counts_only_kept_text_bytes`,
-`revision_diff_skips_an_unused_oversize_blob`, `an_entry_over_the_limit_fails_without_leaving_a_git_child`,
+`revision_diff_skips_an_unused_oversize_blob`, `an_entry_over_the_limit_fails`,
 `revision_diff_names_an_oversize_import`, `revision_diff_names_an_oversize_data_file`,
-`revision_diff_refuses_an_oversize_nearest_config`, `git_timeout_kills_and_reaps_child_with_or_without_stdout`,
-and `git_timeout_bounds_reader_cleanup`.
+and `revision_diff_refuses_an_oversize_nearest_config`.
 
 Git read errors give exit 2. These messages do not include Git output:
 
