@@ -20,6 +20,7 @@ use crate::limits::{
 /// allocations in the segment-accumulation loop. 256 segments is far more
 /// than any realistic import path would contain.
 const MAX_PATH_SEGMENTS: usize = 256;
+pub(crate) const SYMLINK_IMPORT_PREFIX: &str = "symlinks are not allowed in imports: ";
 
 /// Filesystem abstraction for module resolution.
 ///
@@ -99,9 +100,11 @@ pub trait FileSystem: Send + Sync {
     ///
     /// - [`MdsError::Io`] when `path` is empty or contains a null byte (`\0`) or
     ///   another [`crate::is_forbidden_path_char`] codepoint; on [`NativeFs`] also
-    ///   when its canonical path carries one or is not valid UTF-8.
+    ///   when its canonical path carries one, is not valid UTF-8 or a lookup fails
+    ///   for a reason other than absence.
     /// - [`MdsError::ResourceLimit`] when `path` has more than 256 segments.
-    /// - [`MdsError::FileNotFound`] when the path does not exist ([`NativeFs`] only).
+    /// - [`MdsError::FileNotFound`] for a missing path or a non-directory parent
+    ///   component ([`NativeFs`] only).
     /// - [`MdsError::ImportError`] when the final component is a symlink or the
     ///   path escapes an already-established project root ([`NativeFs`] only).
     fn resolve_entry(&self, path: &str) -> Result<String, MdsError>;
@@ -128,8 +131,9 @@ pub trait FileSystem: Send + Sync {
     /// - the resolved path escapes the established project root ([`NativeFs`] only)
     ///
     /// Returns [`MdsError::ResourceLimit`] when the resolved path exceeds
-    /// `MAX_PATH_SEGMENTS` segments, and [`MdsError::Io`] when the canonical path
-    /// carries a forbidden path character or is not valid UTF-8 ([`NativeFs`] only).
+    /// `MAX_PATH_SEGMENTS` segments. [`NativeFs`] returns [`MdsError::FileNotFound`]
+    /// for absence. It returns [`MdsError::Io`] for other lookup failures or when
+    /// the canonical path carries a forbidden character or is not valid UTF-8.
     fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError>;
 
     /// Return the directory portion of a normalized file key.
@@ -476,10 +480,12 @@ fn not_resolved(display: &str) -> MdsError {
     ))
 }
 
+type ReadStamp = (Option<std::time::SystemTime>, u64);
+
 /// A file read under a size cap.
 pub(crate) enum Capped {
-    /// Its bytes: at most one more than the cap, and one more means it is over it.
-    Bytes(Vec<u8>),
+    /// At most one byte past the cap, and the stamp of the open file before the read.
+    Bytes(Vec<u8>, ReadStamp),
     /// Its size when it was opened, over the cap: nothing was read.
     TooLarge(u64),
 }
@@ -487,6 +493,7 @@ pub(crate) enum Capped {
 #[derive(Clone, Copy)]
 enum ReadRule<'a> {
     Module,
+    Markdown,
     Data,
     Vars {
         lookup_type: std::fs::FileType,
@@ -495,9 +502,21 @@ enum ReadRule<'a> {
 }
 
 impl ReadRule<'_> {
+    fn for_module(normalized: &str) -> Self {
+        if Path::new(normalized)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            == Some("md")
+        {
+            Self::Markdown
+        } else {
+            Self::Module
+        }
+    }
+
     fn io_error(self, display: &str, error: std::io::Error) -> MdsError {
         match self {
-            Self::Module | Self::Data => read_error(display, error),
+            Self::Module | Self::Markdown | Self::Data => read_error(display, error),
             Self::Vars { typed, .. } => MdsError::io(format!(
                 "cannot read vars file {}: {error}",
                 crate::lint::escape_path_for_message(typed)
@@ -507,7 +526,7 @@ impl ReadRule<'_> {
 
     fn check_before(self, before: &std::fs::Metadata, display: &str) -> Result<(), MdsError> {
         match self {
-            Self::Module | Self::Data if !before.is_file() => {
+            Self::Module | Self::Markdown | Self::Data if !before.is_file() => {
                 Err(self.io_error(display, not_a_regular_file()))
             }
             Self::Vars { lookup_type, .. }
@@ -524,7 +543,7 @@ impl ReadRule<'_> {
         #[cfg(unix)]
         {
             let nonblocking = match self {
-                Self::Data => true,
+                Self::Markdown | Self::Data => true,
                 Self::Vars { lookup_type, .. } => lookup_type.is_file(),
                 Self::Module => false,
             };
@@ -625,7 +644,7 @@ fn read_verified_capped(
     if !rule.skip_identity(&opened, display)? {
         verify_opened_file(&file, &opened, expected, display)?;
     }
-    read_opened_capped(file, opened.len(), cap).map_err(io_error)
+    read_opened_capped(file, &opened, cap).map_err(io_error)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -715,11 +734,17 @@ fn query_final_path(mut query: impl FnMut(&mut [u16]) -> u32) -> Option<Vec<u16>
 }
 
 /// Read at most one byte past `cap`, with the size from the opened handle.
-fn read_opened_capped(mut file: std::fs::File, size: u64, cap: u64) -> std::io::Result<Capped> {
+fn read_opened_capped(
+    mut file: std::fs::File,
+    opened: &std::fs::Metadata,
+    cap: u64,
+) -> std::io::Result<Capped> {
+    let size = opened.len();
     if size > cap {
         return Ok(Capped::TooLarge(size));
     }
-    read_at_most(&mut file, cap.saturating_add(1), size).map(Capped::Bytes)
+    let stamp = (opened.modified().ok(), size);
+    read_at_most(&mut file, cap.saturating_add(1), size).map(|bytes| Capped::Bytes(bytes, stamp))
 }
 
 /// Why a module that is not a regular file is not read — the reason
@@ -1240,7 +1265,7 @@ pub struct NativeFs {
     read_log: Option<Arc<ReadLog>>,
 }
 
-/// The byte count and optional digest of each file a [`NativeFs`] read, by key.
+/// The byte count, open-handle stamp and optional digest of each file read, by key.
 /// Use the log after a compile to see what it read without another read or `stat`.
 ///
 /// Give the same log to [`NativeFs::with_read_log`] and keep a clone of the `Arc`. Every
@@ -1252,8 +1277,14 @@ pub struct NativeFs {
 /// find the file written again and miss the empty read (#380).
 #[derive(Debug, Default)]
 pub struct ReadLog {
-    sizes: Mutex<HashMap<String, u64>>,
+    observations: Mutex<HashMap<String, ReadObservation>>,
     digests: Option<ReadDigests>,
+}
+
+#[derive(Debug)]
+struct ReadObservation {
+    min_size: u64,
+    first_stamp: ReadStamp,
 }
 
 #[derive(Debug)]
@@ -1263,13 +1294,13 @@ struct ReadDigests {
 }
 
 impl ReadLog {
-    /// An empty log that records sizes only.
+    /// An empty log that records byte counts and open-handle stamps.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// An empty log that records sizes and uses `hash` on the raw bytes of each read.
+    /// An empty log that also uses `hash` on the raw bytes of each read.
     #[must_use]
     pub fn with_digest(hash: fn(&[u8]) -> [u8; 32]) -> Self {
         Self {
@@ -1281,15 +1312,18 @@ impl ReadLog {
         }
     }
 
-    /// Record the bytes read from `key`.
-    pub(crate) fn record(&self, key: &str, bytes: &[u8]) {
+    /// Record the bytes read from `key` and the open handle's pre-read stamp.
+    pub(crate) fn record(&self, key: &str, bytes: &[u8], stamp: ReadStamp) {
         let size = bytes.len() as u64;
-        self.sizes
+        self.observations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(key.to_owned())
-            .and_modify(|seen| *seen = (*seen).min(size))
-            .or_insert(size);
+            .and_modify(|seen| seen.min_size = seen.min_size.min(size))
+            .or_insert(ReadObservation {
+                min_size: size,
+                first_stamp: stamp,
+            });
         if let Some(digests) = &self.digests {
             let digest = Some((digests.hash)(bytes));
             digests
@@ -1329,11 +1363,24 @@ impl ReadLog {
     /// Windows verbatim prefix dropped where the conventional form names the same file.
     #[must_use]
     pub fn sizes(&self) -> Vec<(String, u64)> {
-        let sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-        sizes
+        self.observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|(key, &bytes)| (crate::user_visible_key(key), bytes))
+            .map(|(key, seen)| (crate::user_visible_key(key), seen.min_size))
             .collect()
+    }
+
+    /// The modified time and length of the open handle before the first read of `key`.
+    /// Use a canonical key, as in [`Self::digests`]. An unread key returns `None`.
+    /// If the system cannot give the modified time, the stamp still holds the length.
+    #[must_use]
+    pub fn stamp(&self, key: &str) -> Option<(Option<std::time::SystemTime>, u64)> {
+        self.observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .map(|seen| seen.first_stamp)
     }
 }
 
@@ -1615,6 +1662,19 @@ impl NativeFs {
         Ok((canonical, id))
     }
 
+    fn lookup_error(shown: &str, error: std::io::Error) -> MdsError {
+        use std::io::ErrorKind;
+
+        if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+            MdsError::file_not_found(shown)
+        } else {
+            MdsError::io(format!(
+                "cannot resolve {}: {error}",
+                crate::escape_path_for_message(shown),
+            ))
+        }
+    }
+
     fn check_symlink_named_metadata(
         path: &Path,
         shown: &str,
@@ -1626,20 +1686,19 @@ impl NativeFs {
         let parent = effective_parent(path);
         let canonical_parent = parent
             .canonicalize()
-            .map_err(|_| MdsError::file_not_found(shown.to_string()))?;
+            .map_err(|error| Self::lookup_error(shown, error))?;
         let joined = canonical_parent.join(file_name);
-        let symlink_error =
-            || MdsError::import_error(format!("symlinks are not allowed in imports: {shown}"));
+        let symlink_error = || MdsError::import_error(format!("{SYMLINK_IMPORT_PREFIX}{shown}"));
 
-        let metadata = std::fs::symlink_metadata(&joined)
-            .map_err(|_| MdsError::file_not_found(shown.to_string()))?;
+        let metadata =
+            std::fs::symlink_metadata(&joined).map_err(|error| Self::lookup_error(shown, error))?;
         if metadata.file_type().is_symlink() {
             return Err(symlink_error());
         }
 
         let canonical = joined
             .canonicalize()
-            .map_err(|_| MdsError::file_not_found(shown.to_string()))?;
+            .map_err(|error| Self::lookup_error(shown, error))?;
         if canonical.parent() != Some(canonical_parent.as_path()) {
             return Err(symlink_error());
         }
@@ -1701,9 +1760,9 @@ impl NativeFs {
             .cloned()
             .ok_or_else(|| not_resolved(&display))?;
         match read_verified_capped(path, &display, &id, cap, rule)? {
-            Capped::Bytes(bytes) => {
+            Capped::Bytes(bytes, stamp) => {
                 if let Some(log) = &self.read_log {
-                    log.record(normalized, &bytes);
+                    log.record(normalized, &bytes, stamp);
                 }
                 checked_text(bytes, &display, cap)
             }
@@ -1768,7 +1827,7 @@ impl FileSystem for NativeFs {
     }
 
     fn read(&self, normalized: &str) -> Result<String, MdsError> {
-        self.read_text(normalized, MAX_FILE_SIZE, ReadRule::Module)
+        self.read_text(normalized, MAX_FILE_SIZE, ReadRule::for_module(normalized))
     }
 
     fn read_data(&self, normalized: &str) -> Result<String, MdsError> {
@@ -2353,9 +2412,8 @@ mod tests {
         );
         // Control: exactly at the cap passes the check and reaches the
         // filesystem, where the path does not exist.
-        let err = NativeFs::new()
-            .resolve_entry(&segments(MAX_PATH_SEGMENTS))
-            .unwrap_err();
+        let at_cap = "a/".repeat(MAX_PATH_SEGMENTS - 1) + "absent.mds";
+        let err = NativeFs::new().resolve_entry(&at_cap).unwrap_err();
         assert!(
             matches!(err, MdsError::FileNotFound { .. }),
             "control: expected FileNotFound at the cap, got {err:?}"
@@ -2375,7 +2433,7 @@ mod tests {
         );
         // Control: exactly at the cap (the leading "." does not count) reaches
         // the filesystem, where the path does not exist.
-        let at_cap = format!("./{}", segments(MAX_PATH_SEGMENTS));
+        let at_cap = format!("./{}absent.mds", "a/".repeat(MAX_PATH_SEGMENTS - 1));
         let err = fs.normalize_in_dir(&dir_str, &at_cap).unwrap_err();
         assert!(
             matches!(err, MdsError::FileNotFound { .. }),
@@ -3163,6 +3221,112 @@ mod tests {
             err.to_string(),
             "invalid UTF-8 in bad.mds: invalid utf-8 sequence of 1 bytes from index 2"
         );
+    }
+
+    #[test]
+    fn read_log_keeps_the_first_open_stamp_for_each_compile() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("page.md");
+        std::fs::write(&path, "first").unwrap();
+        let first = Arc::new(ReadLog::new());
+        let fs = NativeFs::new().with_read_log(Arc::clone(&first));
+        let key = fs.resolve_entry(path.to_str().unwrap()).unwrap();
+        let stamp = |len| Some((std::fs::metadata(&path).unwrap().modified().ok(), len));
+        let before = stamp(5);
+        assert_eq!(fs.read(&key).unwrap(), "first");
+        std::fs::write(&path, "second version").unwrap();
+        let second = Arc::new(ReadLog::new());
+        let next = NativeFs::new().with_read_log(Arc::clone(&second));
+        assert_eq!(next.resolve_entry(path.to_str().unwrap()).unwrap(), key);
+        assert_eq!(next.read(&key).unwrap(), "second version");
+        assert_eq!(fs.read(&key).unwrap(), "second version");
+        assert_eq!(second.stamp(&key), stamp(14));
+        assert_eq!(first.stamp(&key), before);
+        assert_eq!(first.stamp("absent.md"), None);
+    }
+
+    #[test]
+    fn only_absent_paths_give_file_not_found() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("file"), "regular").unwrap();
+        let fs = NativeFs::new();
+        let base = dir.path().to_str().unwrap();
+        for relative in ["missing.md", "file/page.md"] {
+            let err = fs.normalize_in_dir(base, relative).unwrap_err();
+            assert_eq!(code_of(&err).as_deref(), Some("mds::file_not_found"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_name_lookup_is_an_io_error() {
+        let dir = TempDir::new().unwrap();
+        let relative = format!("{}.md", "a".repeat(1024));
+        let err = NativeFs::new()
+            .normalize_in_dir(dir.path().to_str().unwrap(), &relative)
+            .unwrap_err();
+        assert_eq!(code_of(&err).as_deref(), Some("mds::io"));
+        assert!(err.to_string().contains(&relative));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_below_an_unsearchable_directory_is_an_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("page.md"), "regular").unwrap();
+        let base = dir.path().to_str().unwrap();
+        let fs = NativeFs::new();
+        assert!(fs.normalize_in_dir(base, "page.md").is_ok());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let control = std::fs::symlink_metadata(dir.path().join("page.md"));
+        let result = fs.normalize_in_dir(base, "page.md");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Elevated processes can search the directory despite the mode.
+        if let Err(error) = control {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            let err = result.unwrap_err();
+            assert_eq!(code_of(&err).as_deref(), Some("mds::io"));
+            assert!(err.to_string().contains("page.md"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn markdown_open_refuses_a_pipe_after_the_pre_open_type_check() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("page.md");
+        std::fs::write(&path, "regular").unwrap();
+        let fs = NativeFs::new();
+        let key = fs.resolve_entry(path.to_str().unwrap()).unwrap();
+        assert_eq!(fs.read(&key).unwrap(), "regular");
+        let rule = ReadRule::for_module(&key);
+        rule.check_before(&std::fs::metadata(&path).unwrap(), "page.md")
+            .unwrap();
+        std::fs::rename(&path, dir.path().join("saved")).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(is_fifo(
+            std::fs::symlink_metadata(&path).unwrap().file_type()
+        ));
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let file = rule.open(&path).unwrap();
+            tx.send(rule.skip_identity(&file.metadata().unwrap(), "page.md"))
+                .unwrap();
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a Markdown open must not wait for a writer");
+        reader.join().unwrap();
+        assert_eq!(code_of(&result.unwrap_err()).as_deref(), Some("mds::io"));
     }
 
     #[cfg(unix)]

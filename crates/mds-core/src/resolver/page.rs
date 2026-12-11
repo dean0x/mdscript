@@ -1,15 +1,21 @@
-//! OKF page syntax and the `.md` module marker check.
+//! OKF page syntax, per-compile page inputs and the `.md` marker check.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 
+use indexmap::IndexMap;
 use serde_yaml_ng::Value as Yaml;
 
 use super::frontmatter::{parse_frontmatter_yaml, parse_frontmatter_yaml_with, Allowance};
 use super::module::{has_type_mds_frontmatter, key_extension, key_filename, ModuleRef};
 use crate::data::DataLabel;
 use crate::error::MdsError;
-use crate::evaluator::budget::{MemBudget, Part};
-use crate::fs::FileSystem;
+use crate::evaluator::budget::{table_bytes, value_bytes, MemBudget, Part};
+use crate::fs::{FileSystem, SYMLINK_IMPORT_PREFIX};
+use crate::limits::{
+    MAX_FILE_SIZE, MAX_PAGE_BYTES_PER_COMPILE, MAX_PAGE_FILES, MAX_TRAVERSAL_DEPTH,
+};
 use crate::source_path::display_path_for;
 use crate::value::{check_data_text_preserving_crlf, Value};
 
@@ -28,12 +34,15 @@ impl FenceError {
     }
 }
 
-/// Borrow the YAML and body from the original text. Neither slice needs a copy.
-fn split_frontmatter(source: &str) -> Result<(&str, &str), FenceError> {
-    let rest = source
+fn strip_opening_fence(source: &str) -> Option<&str> {
+    source
         .strip_prefix("---\n")
         .or_else(|| source.strip_prefix("---\r\n"))
-        .ok_or(FenceError::NoOpener)?;
+}
+
+/// Borrow the YAML and body from the original text. Neither slice needs a copy.
+fn split_frontmatter(source: &str) -> Result<(&str, &str), FenceError> {
+    let rest = strip_opening_fence(source).ok_or(FenceError::NoOpener)?;
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         if matches!(line, "---" | "---\n" | "---\r\n") {
@@ -85,38 +94,41 @@ pub fn check_marker_agreement(module: ModuleRef<'_>, source: &str) -> Result<(),
 }
 
 /// The parts of a page that do not depend on its bundle root.
+#[derive(Clone)]
 pub(super) struct PageContent {
     path: String,
     kind: String,
     status: String,
-    tags: Vec<Value>,
-    meta: HashMap<String, Value>,
+    tags: Value,
+    meta: Value,
     body: String,
 }
 
 impl PageContent {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "The page registry assembles the value")
-    )]
+    fn payload_bytes(&self) -> Option<usize> {
+        self.path
+            .capacity()
+            .checked_add(self.kind.capacity())?
+            .checked_add(self.status.capacity())?
+            .checked_add(self.body.capacity())?
+            .checked_add(value_bytes(&self.tags)?)?
+            .checked_add(value_bytes(&self.meta)?)
+    }
+
     pub(super) fn into_value(self, id: String) -> Value {
         Value::Object(HashMap::from([
             ("id".to_owned(), Value::String(id)),
             ("path".to_owned(), Value::String(self.path)),
             ("type".to_owned(), Value::String(self.kind)),
             ("status".to_owned(), Value::String(self.status)),
-            ("tags".to_owned(), Value::Array(self.tags)),
-            ("meta".to_owned(), Value::Object(self.meta)),
+            ("tags".to_owned(), self.tags),
+            ("meta".to_owned(), self.meta),
             ("body".to_owned(), Value::String(self.body)),
         ]))
     }
 }
 
 /// Decode a page from an open input's text. The caller owns the retained bytes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The page registry calls this reader")
-)]
 pub(super) fn read_page(
     fs: &dyn FileSystem,
     module: ModuleRef<'_>,
@@ -197,10 +209,337 @@ fn page_content(
         path,
         kind: kind.clone(),
         status,
-        tags,
-        meta,
+        tags: Value::Array(tags),
+        meta: Value::Object(meta),
         body: body.to_owned(),
     })
+}
+
+struct PageFile {
+    content: PageContent,
+    payload_bytes: usize,
+    bytes: usize,
+    // Each root gets a value. The first root supplies the provenance id.
+    values: IndexMap<String, Arc<Value>>,
+}
+
+enum Input {
+    Page(Box<PageFile>),
+    Index { fence: bool, bytes: usize },
+}
+
+enum Probe {
+    Absent(String),
+    Plain,
+    Fence,
+}
+
+/// One memo for the graph walk and the compile pass. Keys are resolved file keys.
+#[derive(Default)]
+pub(super) struct PageRegistry {
+    inputs: IndexMap<String, Input>,
+    probes: HashMap<String, Probe>,
+    bytes: usize,
+    charge: usize,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "The import dispatch and read-set stages use the registry"
+    )
+)]
+impl PageRegistry {
+    /// Check the memo before import dispatch starts a read.
+    pub(super) fn contains_page(&self, key: &str) -> bool {
+        matches!(self.inputs.get(key), Some(Input::Page(_)))
+    }
+
+    /// Parse the text from import dispatch. Do not keep it as a module source.
+    pub(super) fn remember_page(
+        &mut self,
+        fs: &dyn FileSystem,
+        module: ModuleRef<'_>,
+        source: String,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        match self.inputs.get(module.key) {
+            Some(Input::Page(_)) => return Ok(()),
+            Some(Input::Index { .. }) => return Err(MdsError::internal()),
+            None => {}
+        }
+        let bytes = self.next_bytes(module.key, source.len())?;
+        let mark = mem.mark();
+        mem.charge(Part::Temp, Some(source.capacity()))?;
+        let content = read_page(fs, module, &source, mem);
+        let len = source.len();
+        drop(source);
+        mem.release_to(mark);
+        let content = content?;
+        let payload_bytes = content
+            .payload_bytes()
+            .ok_or_else(MdsError::compile_memory_exceeded)?;
+        self.charge += mem.charge(
+            Part::Buffers,
+            input_bytes(module.key).and_then(|n| {
+                n.checked_add(size_of::<PageFile>())?
+                    .checked_add(payload_bytes)
+            }),
+        )?;
+        self.inputs.insert(
+            module.key.to_owned(),
+            Input::Page(Box::new(PageFile {
+                content,
+                payload_bytes,
+                bytes: len,
+                values: IndexMap::new(),
+            })),
+        );
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Serve an import from the memo. A missing key must never cause a second read.
+    pub(super) fn replay(
+        &mut self,
+        key: &str,
+        root: &str,
+        mem: &mut MemBudget,
+    ) -> Result<Arc<Value>, MdsError> {
+        let Some(Input::Page(file)) = self.inputs.get_mut(key) else {
+            return Err(MdsError::internal());
+        };
+        if let Some(value) = file.values.get(root) {
+            return Ok(Arc::clone(value));
+        }
+        let id = relative_under(key, root)
+            .and_then(|path| path.strip_suffix(".md"))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(MdsError::internal)?;
+        // The seven field names use 28 bytes in the outer table.
+        let size = file.payload_bytes.checked_add(id.len()).and_then(|n| {
+            n.checked_add(root.len())?
+                .checked_add(table_bytes(7, size_of::<(String, Value)>())?)?
+                .checked_add(28 + size_of::<Value>() + 2 * size_of::<usize>())?
+                .checked_add(2 * size_of::<(String, Arc<Value>)>())
+        });
+        self.charge += mem.charge(Part::Buffers, size)?;
+        let id = if cfg!(windows) && Path::new(key).is_absolute() {
+            id.replace('\\', "/")
+        } else {
+            id.to_owned()
+        };
+        let value = Arc::new(file.content.clone().into_value(id));
+        file.values.insert(root.to_owned(), Arc::clone(&value));
+        Ok(value)
+    }
+
+    /// Find the nearest ancestor with an index fence, or fall back to the project root.
+    pub(super) fn bundle_root(
+        &mut self,
+        fs: &dyn FileSystem,
+        key: &str,
+        mem: &mut MemBudget,
+    ) -> Result<String, MdsError> {
+        let root = fs.source_root();
+        if let Some(root) = &root {
+            if relative_under(key, root).is_none() {
+                return Err(MdsError::io(format!(
+                    "page is outside the project root: {}",
+                    crate::escape_path_for_message(&display_path_for(fs, key))
+                )));
+            }
+        }
+        let mut dir = fs.parent_dir(key);
+        // A maximum-depth key can have a probe at the key-space top as well.
+        for _ in 0..=MAX_TRAVERSAL_DEPTH {
+            let at_root = root.as_deref() == Some(dir.as_str());
+            if let Some(root) = &root {
+                if !at_root && relative_under(&dir, root).is_none() {
+                    return Err(MdsError::internal());
+                }
+            }
+            if self.probe(fs, &dir, mem)? || at_root {
+                return Ok(dir);
+            }
+            let parent = fs.parent_dir(&dir);
+            if parent.len() >= dir.len() || (parent.is_empty() && Path::new(&dir).has_root()) {
+                return Ok(dir);
+            }
+            dir = parent;
+        }
+        Err(MdsError::resource_limit(
+            "too many ancestor directories for an OKF page",
+        ))
+    }
+
+    fn probe(
+        &mut self,
+        fs: &dyn FileSystem,
+        dir: &str,
+        mem: &mut MemBudget,
+    ) -> Result<bool, MdsError> {
+        if let Some(probe) = self.probes.get(dir) {
+            return Ok(matches!(probe, Probe::Fence));
+        }
+        let path = if dir.is_empty() {
+            "index.md".to_owned()
+        } else if Path::new(dir).is_absolute() {
+            Path::new(dir)
+                .join("index.md")
+                .into_os_string()
+                .into_string()
+                .map_err(|_| MdsError::internal())?
+        } else {
+            format!("{dir}/index.md")
+        };
+        let read = fs
+            .normalize_in_dir(dir, "index.md")
+            .and_then(|key| self.first_read(fs, key, mem));
+        let (probe, path_bytes) = match read {
+            Ok(true) => (Probe::Fence, 0),
+            Ok(false) => (Probe::Plain, 0),
+            Err(MdsError::FileNotFound { .. } | MdsError::ModuleNotFound { .. }) => {
+                let len = path.capacity();
+                (Probe::Absent(path), len)
+            }
+            Err(err) => return Err(index_error(fs, &path, err)),
+        };
+        let size = dir
+            .len()
+            .checked_add(path_bytes)
+            .and_then(|n| n.checked_add(2 * size_of::<(String, Probe)>()));
+        self.charge += mem.charge(Part::Buffers, size)?;
+        let fence = matches!(probe, Probe::Fence);
+        self.probes.insert(dir.to_owned(), probe);
+        Ok(fence)
+    }
+
+    /// Read an index once, independent of import replay. Keep its decision, not its body.
+    fn first_read(
+        &mut self,
+        fs: &dyn FileSystem,
+        key: String,
+        mem: &mut MemBudget,
+    ) -> Result<bool, MdsError> {
+        match self.inputs.get(&key) {
+            Some(Input::Index { fence, .. }) => return Ok(*fence),
+            Some(Input::Page(_)) => return Err(MdsError::internal()),
+            None => {}
+        }
+        let source = fs.read(&key)?;
+        let len = source.len();
+        let bytes = self.next_bytes(&key, len)?;
+        let mark = mem.mark();
+        mem.charge(Part::Temp, Some(source.capacity()))?;
+        let fence = source == "---" || strip_opening_fence(&source).is_some();
+        drop(source);
+        mem.release_to(mark);
+        self.charge += mem.charge(Part::Buffers, input_bytes(&key))?;
+        self.inputs.insert(key, Input::Index { fence, bytes: len });
+        self.bytes = bytes;
+        Ok(fence)
+    }
+
+    fn next_bytes(&self, key: &str, len: usize) -> Result<usize, MdsError> {
+        next_page_bytes(self.inputs.len(), self.bytes, key, len)
+    }
+
+    pub(super) fn read_inputs(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.inputs.iter().map(|(key, input)| {
+            let bytes = match input {
+                Input::Page(file) => file.bytes,
+                Input::Index { bytes, .. } => *bytes,
+            };
+            (key.as_str(), bytes)
+        })
+    }
+
+    pub(super) fn absent_paths(&self) -> impl Iterator<Item = &str> {
+        self.probes.values().filter_map(|probe| match probe {
+            Probe::Absent(path) => Some(path.as_str()),
+            _ => None,
+        })
+    }
+
+    pub(super) fn records(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+        self.inputs.iter().filter_map(|(key, input)| {
+            let Input::Page(file) = input else {
+                return None;
+            };
+            let (_, value) = file.values.first()?;
+            let Value::Object(members) = value.as_ref() else {
+                return None;
+            };
+            let Value::String(id) = members.get("id")? else {
+                return None;
+            };
+            Some((
+                key.as_str(),
+                id.as_str(),
+                file.content.kind.as_str(),
+                file.content.status.as_str(),
+            ))
+        })
+    }
+
+    /// Drop the memo and its charge together. Call before values escape on a refused graph.
+    pub(super) fn clear(&mut self, mem: &mut MemBudget) {
+        let charge = self.charge;
+        *self = Self::default();
+        mem.release_buffers(charge);
+    }
+}
+
+fn input_bytes(key: &str) -> Option<usize> {
+    key.len().checked_add(2 * size_of::<(String, Input)>())
+}
+
+fn next_page_bytes(files: usize, total: usize, key: &str, len: usize) -> Result<usize, MdsError> {
+    if files >= MAX_PAGE_FILES {
+        return Err(MdsError::resource_limit(format!(
+            "too many OKF page inputs (max {MAX_PAGE_FILES} files)"
+        )));
+    }
+    if len as u64 > MAX_FILE_SIZE {
+        return Err(MdsError::resource_limit(format!(
+            "OKF page input exceeds {MAX_FILE_SIZE} bytes: {}",
+            crate::escape_path_for_message(key_filename(key))
+        )));
+    }
+    total
+        .checked_add(len)
+        .filter(|&n| n <= MAX_PAGE_BYTES_PER_COMPILE)
+        .ok_or_else(|| {
+            MdsError::resource_limit(format!(
+                "OKF page inputs exceed {MAX_PAGE_BYTES_PER_COMPILE} bytes per compile"
+            ))
+        })
+}
+
+fn relative_under<'a>(key: &'a str, root: &str) -> Option<&'a str> {
+    if root.is_empty() {
+        Some(key)
+    } else if Path::new(key).is_absolute() {
+        Path::new(key).strip_prefix(root).ok()?.to_str()
+    } else {
+        key.strip_prefix(root)?.strip_prefix('/')
+    }
+}
+
+fn index_error(fs: &dyn FileSystem, path: &str, err: MdsError) -> MdsError {
+    let path = || crate::escape_path_for_message(&display_path_for(fs, path)).into_owned();
+    match err {
+        MdsError::ImportError { message, .. } if message.starts_with(SYMLINK_IMPORT_PREFIX) => {
+            MdsError::io(format!(
+                "cannot probe {}: a symbolic link is not an index file",
+                path()
+            ))
+        }
+        MdsError::Io { message } => MdsError::io(format!("cannot probe {}: {message}", path())),
+        other => other,
+    }
 }
 
 #[cfg(test)]

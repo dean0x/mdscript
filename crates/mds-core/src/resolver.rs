@@ -11,7 +11,7 @@
 //! | `inheritance` | Effective blocks and region layout |
 //! | `module` | Resolved module data, exports, and module type checks |
 //! | `module_scope` | Definition collection, scope construction, and export validation |
-//! | `page` | OKF page reader and marker agreement |
+//! | `page` | OKF page reader, registry, bundle-root probes, and marker agreement |
 //! | `process` | Module processing, output evaluation, and source-map finalization |
 //! | `ModuleCache`, its fields, `fmt`, `default`, `new`, `native`, `virtual_fs`, `with_fs`, and `dependencies` | The root owns the cache state and its transition funnel |
 //! | `ModuleMark` and `ModuleProbe` | Budget state and test data for cache transitions |
@@ -176,6 +176,8 @@ pub struct ModuleCache {
     data: crate::data::resolve::State,
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
+    #[expect(dead_code, reason = "The import dispatch uses the registry")]
+    pages: page::PageRegistry,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
     /// then runs without a snapshot, so the fault that it meets first is reported.
     /// A data bind returns this refusal and reads nothing, and a compile that meets
@@ -250,6 +252,7 @@ impl ModuleCache {
             data: crate::data::resolve::State::default(),
             analyze_data: false,
             source_snapshot: None,
+            pages: page::PageRegistry::default(),
             graph_refusal: None,
             budget: EvalBudget::default(),
             retained: 0,

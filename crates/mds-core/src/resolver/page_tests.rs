@@ -1,7 +1,358 @@
-use super::read_page;
-use crate::evaluator::budget::MemBudget;
-use crate::{MdsError, ModuleRef, Value, VirtualFs};
+use super::{read_page, PageRegistry};
+use crate::evaluator::budget::{MemBudget, Part};
+use crate::limits::{MAX_FILE_SIZE, MAX_PAGE_BYTES_PER_COMPILE, MAX_PAGE_FILES};
+use crate::{FileSystem, MdsError, ModuleRef, NativeFs, Value, VirtualFs};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+const PAGE: &str = "---\ntype: Rule\n---\n";
+
+struct ProbeFs {
+    files: VirtualFs,
+    root: Option<&'static str>,
+    fault: bool,
+    reads: Mutex<Vec<String>>,
+}
+
+impl ProbeFs {
+    fn new(files: HashMap<String, String>) -> Self {
+        Self {
+            files: VirtualFs::new(files),
+            root: None,
+            fault: false,
+            reads: Mutex::default(),
+        }
+    }
+}
+
+impl FileSystem for ProbeFs {
+    fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
+        self.files.resolve_entry(path)
+    }
+    fn normalize_in_dir(&self, dir: &str, path: &str) -> Result<String, MdsError> {
+        if self.fault && path == "index.md" {
+            return Err(MdsError::io("lookup failed"));
+        }
+        self.files.normalize_in_dir(dir, path)
+    }
+    fn parent_dir(&self, key: &str) -> String {
+        self.files.parent_dir(key)
+    }
+    fn read(&self, key: &str) -> Result<String, MdsError> {
+        self.reads.lock().unwrap().push(key.to_owned());
+        self.files.read(key)
+    }
+    fn is_markdown(&self, key: &str) -> bool {
+        self.files.is_markdown(key)
+    }
+    fn source_root(&self) -> Option<String> {
+        self.root.map(str::to_owned)
+    }
+}
+
+fn field<'a>(page: &'a Value, key: &str) -> &'a Value {
+    let Value::Object(fields) = page else {
+        panic!("expected page object")
+    };
+    &fields[key]
+}
+
+fn remember(
+    registry: &mut PageRegistry,
+    fs: &dyn FileSystem,
+    key: &str,
+    source: String,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if registry.contains_page(key) {
+        return Ok(());
+    }
+    registry.remember_page(fs, ModuleRef::keyed(key).typed(key), source, mem)
+}
+
+#[test]
+fn probe_reuses_index_reads_and_keeps_first_page_record() {
+    let fs = ProbeFs::new(HashMap::from([
+        (
+            "knowledge/index.md".into(),
+            "---\r\nnot a YAML document".into(),
+        ),
+        ("knowledge/rules/index.md".into(), "plain index".into()),
+    ]));
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
+    let a = "knowledge/rules/a.md";
+    let b = "knowledge/rules/b.md";
+    remember(&mut registry, &fs, a, PAGE.into(), &mut mem).unwrap();
+    let root = registry.bundle_root(&fs, a, &mut mem).unwrap();
+    let page = registry.replay(a, &root, &mut mem).unwrap();
+    assert_eq!(field(&page, "id"), &Value::from("rules/a"));
+    assert!(Arc::ptr_eq(
+        &page,
+        &registry.replay(a, &root, &mut mem).unwrap()
+    ));
+    remember(&mut registry, &fs, b, PAGE.into(), &mut mem).unwrap();
+    assert_eq!(registry.bundle_root(&fs, b, &mut mem).unwrap(), root);
+    assert_eq!(
+        *fs.reads.lock().unwrap(),
+        ["knowledge/rules/index.md", "knowledge/index.md"]
+    );
+    assert_eq!(
+        registry
+            .read_inputs()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
+        [a, "knowledge/rules/index.md", "knowledge/index.md", b]
+    );
+    // A different root gets a different value but does not change the first record.
+    let alternate = registry.replay(a, "", &mut mem).unwrap();
+    assert_eq!(field(&alternate, "id"), &Value::from("knowledge/rules/a"));
+    assert_eq!(
+        registry.records().collect::<Vec<_>>(),
+        [(a, "rules/a", "Rule", "stable")]
+    );
+    assert!(registry.replay("missing.md", &root, &mut mem).is_err());
+}
+
+#[test]
+fn absent_and_non_fence_probes_stop_at_the_project_root() {
+    let mut fs = ProbeFs::new(HashMap::from([
+        ("index.md".into(), "---".into()),
+        (
+            "project/knowledge/index.md".into(),
+            format!("{}---\n", char::from_u32(0xfeff).unwrap()),
+        ),
+    ]));
+    fs.root = Some("project");
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
+    let key = "project/knowledge/rules/a.md";
+    remember(&mut registry, &fs, key, PAGE.into(), &mut mem).unwrap();
+    let root = registry.bundle_root(&fs, key, &mut mem).unwrap();
+    let page = registry.replay(key, &root, &mut mem).unwrap();
+    assert_eq!(field(&page, "id"), &Value::from("knowledge/rules/a"));
+    assert_eq!(
+        *fs.reads.lock().unwrap(),
+        [
+            "project/knowledge/rules/index.md",
+            "project/knowledge/index.md",
+            "project/index.md"
+        ]
+    );
+    let mut absent: Vec<_> = registry.absent_paths().collect();
+    absent.sort_unstable();
+    assert_eq!(
+        absent,
+        ["project/index.md", "project/knowledge/rules/index.md"]
+    );
+}
+
+#[test]
+fn native_probe_falls_back_to_entry_directory_without_markers() {
+    let tree = tempfile::tempdir().unwrap();
+    let entry = tree.path().join("entry");
+    std::fs::create_dir_all(entry.join("knowledge")).unwrap();
+    std::fs::write(tree.path().join("index.md"), "---").unwrap();
+    std::fs::write(entry.join("main.mds"), "").unwrap();
+    std::fs::write(entry.join("knowledge/a.md"), PAGE).unwrap();
+    let fs = NativeFs::new();
+    fs.resolve_entry(entry.join("main.mds").to_str().unwrap())
+        .unwrap();
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
+    let base = fs.source_root().unwrap();
+    let key = fs.normalize_in_dir(&base, "knowledge/a.md").unwrap();
+    remember(&mut registry, &fs, &key, fs.read(&key).unwrap(), &mut mem).unwrap();
+    let root = registry.bundle_root(&fs, &key, &mut mem).unwrap();
+    let page = registry.replay(&key, &root, &mut mem).unwrap();
+    assert_eq!(field(&page, "id"), &Value::from("knowledge/a"));
+    assert_eq!(root, base);
+}
+
+#[test]
+fn custom_probe_lookup_fault_does_not_fall_back() {
+    let mut fs = ProbeFs::new(HashMap::new());
+    fs.fault = true;
+    let err = PageRegistry::default()
+        .bundle_root(&fs, "rules/a.md", &mut MemBudget::default())
+        .unwrap_err();
+    assert!(matches!(err, MdsError::Io { .. }));
+    assert!(err.to_string().contains("rules/index.md"));
+    assert!(err.to_string().contains("lookup failed"));
+}
+
+#[test]
+fn native_index_faults_do_not_fall_back() {
+    let tree = tempfile::tempdir().unwrap();
+    let dir = tree.path().join("rules");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(tree.path().join(".mdsroot"), "").unwrap();
+    let page = dir.join("a.md");
+    std::fs::write(&page, PAGE).unwrap();
+    let fs = NativeFs::new();
+    let key = fs.resolve_entry(page.to_str().unwrap()).unwrap();
+    let probe = || PageRegistry::default().bundle_root(&fs, &key, &mut MemBudget::default());
+    assert_eq!(probe().unwrap(), fs.source_root().unwrap());
+    let index = dir.join("index.md");
+    let check_io = || {
+        let err = probe().unwrap_err();
+        assert!(matches!(err, MdsError::Io { .. }));
+        assert!(err.to_string().contains("rules/index.md"));
+    };
+    std::fs::create_dir(&index).unwrap();
+    check_io();
+    std::fs::remove_dir(&index).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&page, &index).unwrap();
+        let err = fs
+            .normalize_in_dir(&fs.parent_dir(&key), "index.md")
+            .unwrap_err();
+        assert!(matches!(err, MdsError::ImportError { .. }));
+        check_io();
+        std::fs::remove_file(&index).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&index)
+            .status()
+            .unwrap()
+            .success());
+        check_io();
+        std::fs::remove_file(&index).unwrap();
+    }
+    std::fs::write(&index, [0xff]).unwrap();
+    check_io();
+    std::fs::File::create(&index)
+        .unwrap()
+        .set_len(MAX_FILE_SIZE + 1)
+        .unwrap();
+    let err = probe().unwrap_err();
+    assert!(matches!(err, MdsError::ResourceLimit { .. }));
+    assert!(err.to_string().contains("rules/index.md"));
+}
+
+#[test]
+fn page_file_cap_counts_unique_pages_and_refuses_one_more() {
+    let fs = VirtualFs::new(HashMap::new());
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
+    for n in 0..MAX_PAGE_FILES {
+        remember(
+            &mut registry,
+            &fs,
+            &format!("{n}.md"),
+            PAGE.into(),
+            &mut mem,
+        )
+        .unwrap();
+    }
+    remember(&mut registry, &fs, "0.md", PAGE.into(), &mut mem).unwrap();
+    let budget = mem.buffers;
+    let err = remember(&mut registry, &fs, "extra.md", PAGE.into(), &mut mem).unwrap_err();
+    assert!(matches!(err, MdsError::ResourceLimit { .. }));
+    assert_eq!(registry.read_inputs().count(), MAX_PAGE_FILES);
+    assert_eq!(mem.buffers, budget);
+}
+
+#[test]
+fn index_and_page_bytes_share_the_cap() {
+    for extra in [0, 1] {
+        let page = format!(
+            "{PAGE}{}",
+            "x".repeat(
+                MAX_PAGE_BYTES_PER_COMPILE - 3 * MAX_FILE_SIZE as usize - PAGE.len() + extra
+            )
+        );
+        let fs = ProbeFs::new(
+            ["a/b/c/index.md", "a/b/index.md", "a/index.md"]
+                .into_iter()
+                .map(|k| (k.to_owned(), "x".repeat(MAX_FILE_SIZE as usize)))
+                .collect(),
+        );
+        let mut registry = PageRegistry::default();
+        let mut mem = MemBudget::default();
+        remember(&mut registry, &fs, "a/b/c/p.md", page, &mut mem).unwrap();
+        let result = registry.bundle_root(&fs, "a/b/c/p.md", &mut mem);
+        if extra == 0 {
+            assert_eq!(result.unwrap(), "");
+            assert_eq!(registry.read_inputs().count(), 4);
+        } else {
+            assert!(matches!(
+                result.unwrap_err(),
+                MdsError::ResourceLimit { .. }
+            ));
+            assert_eq!(registry.read_inputs().count(), 3);
+        }
+    }
+}
+
+#[test]
+fn index_files_also_count_against_the_file_cap() {
+    let fs = ProbeFs::new(HashMap::from([("index.md".into(), "---".into())]));
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
+    for n in 0..MAX_PAGE_FILES - 1 {
+        remember(
+            &mut registry,
+            &fs,
+            &format!("{n}.md"),
+            PAGE.into(),
+            &mut mem,
+        )
+        .unwrap();
+    }
+    assert_eq!(registry.bundle_root(&fs, "0.md", &mut mem).unwrap(), "");
+    assert!(matches!(
+        remember(&mut registry, &fs, "extra.md", PAGE.into(), &mut mem),
+        Err(MdsError::ResourceLimit { .. })
+    ));
+    assert_eq!(registry.read_inputs().count(), MAX_PAGE_FILES);
+}
+
+#[test]
+fn retained_charges_survive_walk_release_and_refuse_an_extra_value_copy() {
+    let fs = VirtualFs::new(HashMap::new());
+    let mut registry = PageRegistry::default();
+    let mut mem = MemBudget::default();
+    let unrelated = mem.charge(Part::Buffers, Some(91)).unwrap();
+    let walk = mem.charge(Part::Buffers, Some(8192)).unwrap();
+    let key = "docs/a.md";
+    remember(
+        &mut registry,
+        &fs,
+        key,
+        format!("{PAGE}{}", "x".repeat(64 * 1024)),
+        &mut mem,
+    )
+    .unwrap();
+    let before = mem.buffers;
+    mem.release_buffers(walk);
+    assert_eq!(mem.buffers, before - walk);
+    let page = registry.replay(key, "docs", &mut mem).unwrap();
+    let charge = mem.buffers;
+    mem.headroom = charge;
+    assert!(Arc::ptr_eq(
+        &page,
+        &registry.replay(key, "docs", &mut mem).unwrap()
+    ));
+    assert!(matches!(
+        registry.replay(key, "", &mut mem),
+        Err(MdsError::ResourceLimit { .. })
+    ));
+    assert_eq!(mem.buffers, charge);
+    mem.headroom += 1_000_000;
+    let alternate = registry.replay(key, "", &mut mem).unwrap();
+    assert_eq!(field(&alternate, "id"), &Value::from("docs/a"));
+    assert!(mem.buffers >= charge + 64 * 1024);
+    // Release after a late graph error, without substituting a budget error.
+    let err = MdsError::file_not_found("late.mds");
+    let message = err.to_string();
+    drop((page, alternate));
+    registry.clear(&mut mem);
+    assert_eq!(err.to_string(), message);
+    assert_eq!(mem.buffers, unrelated);
+    assert!(registry.read_inputs().next().is_none());
+    assert!(registry.replay(key, "docs", &mut mem).is_err());
+}
 
 fn read(key: &str, source: &str) -> Result<HashMap<String, Value>, MdsError> {
     let fs = VirtualFs::new(HashMap::new());

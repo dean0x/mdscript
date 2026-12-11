@@ -2780,12 +2780,12 @@ fn load_vars_file_into(path: &Path, log: Option<&ReadLog>) -> Result<VarsLoad, M
     let file = fs::VarsFile::resolve(path, path_str)?;
     let key = file.key().map(str::to_owned);
     let read = file.read(MAX_FILE_SIZE)?;
-    if let (Some(log), Some(key), fs::Capped::Bytes(bytes)) = (log, &key, &read) {
-        log.record(key, bytes);
+    if let (Some(log), Some(key), fs::Capped::Bytes(bytes, stamp)) = (log, &key, &read) {
+        log.record(key, bytes, *stamp);
     }
     let bytes = match read {
-        fs::Capped::Bytes(bytes) if bytes.len() as u64 <= MAX_FILE_SIZE => bytes,
-        fs::Capped::Bytes(_) | fs::Capped::TooLarge(_) => {
+        fs::Capped::Bytes(bytes, _) if bytes.len() as u64 <= MAX_FILE_SIZE => bytes,
+        fs::Capped::Bytes(..) | fs::Capped::TooLarge(_) => {
             return Err(MdsError::resource_limit(format!(
                 "vars file exceeds maximum size of {} bytes: {path_str}",
                 MAX_FILE_SIZE,

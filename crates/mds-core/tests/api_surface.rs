@@ -3215,9 +3215,10 @@ fn step_api_exists() {
 }
 
 #[test]
-fn native_string_compile_and_read_digest_apis_exist() {
+fn native_string_compile_and_read_log_apis_exist() {
     type Hash = fn(&[u8]) -> [u8; 32];
     type Digests = Vec<(String, Option<[u8; 32]>)>;
+    type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
     type Compile = fn(
         mds::NativeFs,
         &str,
@@ -3229,6 +3230,7 @@ fn native_string_compile_and_read_digest_apis_exist() {
     let _: Compile = mds::compile_str_native_fs;
     let _: fn(Hash) -> mds::ReadLog = mds::ReadLog::with_digest;
     let _: fn(&mds::ReadLog) -> Digests = mds::ReadLog::digests;
+    let _: fn(&mds::ReadLog, &str) -> Stamp = mds::ReadLog::stamp;
 }
 
 /// #405: a host sender binds a secret header through the policy again before it writes
