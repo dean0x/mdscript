@@ -1874,25 +1874,23 @@ fn watch_dir_mode_never_compiles_an_md_dependency_outside_the_root_as_an_entry()
         "a.md is written at startup; stderr: {}",
         tap.text()
     );
-    settle_queued_events(&tap, &root.join("barrier.mds"), "settle");
+    let other_out = out.join("b.md");
+    assert_eq!(text_of(&other_out).as_deref(), Some("B one\n"));
 
-    // The module loses its frontmatter. Two rebuilds with a change follow, each of which
-    // seeds the sources that failed, and a dependency that failed with them.
+    // Each edit retries the failed importer. Rule 2 keeps the sibling output.
+    let refusal = "shared/m.md is not an OKF page:";
     write_atomic(&module, "No frontmatter now\n");
-    settle_queued_events(&tap, &root.join("barrier.mds"), "broken");
-    write_atomic(&other, "B two\n");
-    assert!(
-        wait_for_file_contains(&out.join("b.md"), "B two", TIMEOUT),
-        "control: a rebuild with a change runs; stderr: {}",
-        tap.text()
-    );
-    settle_queued_events(&tap, &root.join("barrier.mds"), "after_b_two");
-    write_atomic(&other, "B three\n");
-    assert!(
-        wait_for_file_contains(&out.join("b.md"), "B three", TIMEOUT),
-        "control: a second rebuild with a change runs; stderr: {}",
-        tap.text()
-    );
+    let mut stderr = wait_for_tap(&tap, refusal, TIMEOUT);
+    for text in ["B two\n", "B three\n"] {
+        write_atomic(&other, text);
+        stderr = wait_for_tap_count(
+            &tap,
+            refusal,
+            count_occurrences(&stderr, refusal) + 1,
+            TIMEOUT,
+        );
+        assert_eq!(text_of(&other_out).as_deref(), Some("B one\n"));
+    }
 
     // The module is a module again: the edge from the source to it stayed.
     write_atomic(&module, "---\ntype: mds\n---\nModule two\n");
@@ -1901,19 +1899,21 @@ fn watch_dir_mode_never_compiles_an_md_dependency_outside_the_root_as_an_entry()
         "the edit that makes the module one again rebuilds the source; stderr: {}",
         tap.text()
     );
-    settle_queued_events(&tap, &root.join("barrier.mds"), "end");
+    assert!(wait_for_file_contains(&other_out, "B three", TIMEOUT));
+    assert!(!out.join("m.md").exists());
 
     let stderr_text = tap.finish_text(&mut child);
-    let squashed = squash(&stderr_text);
-    let refusals = count_occurrences(&squashed, &squash("not an MDS file:"));
-    let through_import = count_occurrences(&squashed, &squash("not an MDS file: ../shared/m.md"));
+    let refusals = count_occurrences(&stderr_text, "mds::");
     assert!(
-        through_import >= 1,
-        "control: the import of the plain `.md` is refused; stderr: {stderr_text}"
+        refusals >= 3,
+        "each failed batch reports the import refusal"
     );
     assert_eq!(
-        refusals - through_import,
-        0,
+        (refusals, refusals),
+        (
+            count_occurrences(&stderr_text, refusal),
+            count_occurrences(&stderr_text, r#"@import "../shared/m.md" as m"#),
+        ),
         "the module is refused through its importer only, never compiled as an entry; \
          stderr: {stderr_text}"
     );
@@ -3624,7 +3624,8 @@ fn watch_dir_mode_create_missing_partial_heals_importer() {
 
 /// A non-`_` file is both a top-level target AND imported by another file.
 /// Editing it updates its own output AND rebuilds the importer.
-/// Deleting it removes its own output AND recompiles the importer (with error).
+/// Its deletion reports the broken import and keeps both outputs under rule 2.
+/// Once the importer no longer needs it, the next batch removes its output.
 #[test]
 fn watch_dir_mode_dual_role_node_edit_and_delete() {
     let dir = tempfile::tempdir().unwrap();
@@ -3642,7 +3643,7 @@ fn watch_dir_mode_dual_role_node_edit_and_delete() {
 
     let out_dir = dir.path().join("out");
 
-    let (mut child, _stderr_tap) = spawn_ready(
+    let (mut child, tap) = spawn_ready(
         mds_bin()
             .args([
                 "watch",
@@ -3688,12 +3689,24 @@ fn watch_dir_mode_dual_role_node_edit_and_delete() {
         "editing dual.mds must rebuild consumer.md (importer)"
     );
 
-    // Delete dual.mds — dual.md should be removed; consumer.md should recompile (with error).
     std::fs::remove_file(&dual).unwrap();
+    wait_for_tap(&tap, "mds::file_not_found", TIMEOUT);
+    // Rule 2 forbids retirement when the importer's preflight fails.
+    assert!(out_dir.join("dual.md").exists());
+    assert_eq!(
+        text_of(&out_dir.join("consumer.md")).as_deref(),
+        Some("Dual V2 (updated)\n")
+    );
 
+    write_atomic(&consumer, "Standalone consumer\n");
+    assert!(wait_for_file_contains(
+        &out_dir.join("consumer.md"),
+        "Standalone consumer",
+        TIMEOUT
+    ));
     assert!(
         wait_for_file_gone(&out_dir.join("dual.md"), TIMEOUT),
-        "dual.md must be removed when dual.mds is deleted"
+        "dual.md must be removed once the preflight passes"
     );
 
     // The watcher must stay alive.
@@ -6746,9 +6759,9 @@ fn watch_dir_through_a_retargeted_link_is_refused() {
 /// unmoved; the startup walk skips symlinked directories, but a rebuild compiles the
 /// sources it already knows. The rebuild of `sub/x.mds` is refused (`mds::io`, naming
 /// its walked path as typed) and nothing is written from outside the tree, rather than
-/// compiling the outside file into the watched one's output. The vars-file edit rebuilds
-/// every known source; `top.mds` rebuilding is its positive control, and before the swap
-/// an edit under the unchanged subdirectory rebuilds.
+/// compiling the outside file into the watched one's output. The vars-file edit retries
+/// every known source, but rule 2 keeps their outputs. Before and after the swap, an edit
+/// under the real subdirectory rebuilds. After restoration, `top.mds` uses the new vars.
 ///
 /// Runs on every OS; the walked path is named in the platform's separator.
 #[test]
@@ -6790,12 +6803,9 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
         return;
     }
     write_atomic(&vars, r#"{"v": "2"}"#);
-    assert!(
-        wait_for_file_contains(&out.join("top.md"), "Top 2", TIMEOUT),
-        "control: the vars edit rebuilds every known source; stderr: {}",
-        tap.text()
-    );
     let stderr = wait_for_tap(&tap, "watched file now resolves", TIMEOUT);
+    // Rule 2 stops the entire batch at the source path refusal.
+    assert_eq!(text_of(&out.join("top.md")).as_deref(), Some("Top 1\n"));
     let walked = Path::new("root").join("sub").join("x.mds");
     assert!(
         squash(&stderr).contains(&squash(&format!(
@@ -6810,6 +6820,16 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
         "Inside 1 again\n",
         "nothing is written from outside the tree; stderr: {stderr}"
     );
+
+    remove_symlink(&root.join("sub"));
+    std::fs::rename(dir.path().join("sub.old"), root.join("sub")).unwrap();
+    write_atomic(&root.join("sub").join("x.mds"), "Inside {{v}} restored\n");
+    assert!(wait_for_file_contains(&x_out, "Inside 2 restored", TIMEOUT));
+    assert!(wait_for_file_contains(
+        &out.join("top.md"),
+        "Top 2",
+        TIMEOUT
+    ));
     drop(child);
 }
 
@@ -10683,17 +10703,21 @@ fn watch_removes_the_output_a_deleted_source_was_written_to() {
         );
     }
 
-    std::fs::remove_file(src.join("a.b.mds")).unwrap();
     std::fs::remove_file(shared.join("x.mds")).unwrap();
-    // The importer's compile reports the missing import before the batch handles its
-    // deletions; the marker's save comes after it, in a batch of its own.
-    let broken = poll_tap_until(&tap, TIMEOUT, |text| {
-        text.contains("file not found") || text.contains("No such file")
-    });
-    assert!(
-        broken.is_ok(),
-        "control: the importer recompiles; stderr: {broken:?}"
+    let missing = "mds::file_not_found";
+    let broken = wait_for_tap(&tap, missing, TIMEOUT);
+    std::fs::remove_file(src.join("a.b.mds")).unwrap();
+    wait_for_tap_count(
+        &tap,
+        missing,
+        count_occurrences(&broken, missing) + 1,
+        TIMEOUT,
     );
+    // Rule 2 defers retirement until the importer's preflight can finish.
+    assert_eq!(text_of(&out.join("a.b.md")).as_deref(), Some("A dot B\n"));
+
+    write_atomic(&src.join("importer.mds"), "No import\n");
+    assert!(wait_for_file_gone(&out.join("a.b.md"), TIMEOUT));
     write_atomic(&src.join("zz.mds"), ORDER_MARKER_SOURCE);
     wait_for_tap(&tap, ORDER_MARKER_LINE, TIMEOUT);
     let stderr = tap.finish_text(&mut child);
