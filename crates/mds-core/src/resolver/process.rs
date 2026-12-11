@@ -206,6 +206,8 @@ impl DataGraphWalk<'_> {
             ctx.source
         } else {
             let text = self.fs.read(key)?;
+            super::page::check_marker_agreement(module_ref, &text)
+                .map_err(|err| super::attach_target_error(import_site.as_ref(), err))?;
             let bytes = text
                 .capacity()
                 .checked_add(key.len())

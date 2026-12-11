@@ -479,6 +479,17 @@ fn mds_error_variants_exist() {
     }
 }
 
+#[test]
+fn page_error_variants_have_named_constructors() {
+    let import: fn(&str) -> MdsError = MdsError::page_import_form;
+    let yaml: fn(&str, &'static str) -> MdsError = MdsError::page_yaml;
+    assert_eq!(import("a.md").serialize().code, "mds::import");
+    assert_eq!(
+        yaml("a.md", "invalid YAML frontmatter").serialize().code,
+        "mds::yaml"
+    );
+}
+
 /// The data error variants are `#[non_exhaustive]`, so an external crate builds each
 /// one with its named constructor. A data file miss has the code of a module miss, and
 /// its constructor escapes the key for the message.

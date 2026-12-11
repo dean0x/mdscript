@@ -93,6 +93,45 @@ pub fn check_marker_agreement(module: ModuleRef<'_>, source: &str) -> Result<(),
     }
 }
 
+/// Whether this edge accepts a page in place of a module.
+#[derive(Clone, Copy)]
+pub(super) enum ImportForm {
+    Entry,
+    Module,
+    BodyAlias,
+}
+
+impl ImportForm {
+    pub(super) fn allows_page(self, module: ModuleRef<'_>) -> Result<(), MdsError> {
+        match self {
+            Self::BodyAlias => Ok(()),
+            Self::Module => Err(MdsError::page_import_form(module.typed)),
+            Self::Entry => Err(MdsError::not_mds_file(
+                crate::escape_path_for_message(module.typed).into_owned(),
+            )),
+        }
+    }
+}
+
+/// Check the marker and the existing module gate before any MDS parse.
+/// Return true only when an edge accepts the input as a page.
+pub(super) fn is_page_target(
+    module: ModuleRef<'_>,
+    source: &str,
+    form: ImportForm,
+) -> Result<bool, MdsError> {
+    check_marker_agreement(module, source)?;
+    match super::check_module_type(module, source) {
+        Ok(()) => Ok(false),
+        Err(err)
+            if matches!(form, ImportForm::Entry) || key_extension(module.key) != Some("md") =>
+        {
+            Err(err)
+        }
+        Err(_) => form.allows_page(module).map(|()| true),
+    }
+}
+
 /// The parts of a page that do not depend on its bundle root.
 #[derive(Clone)]
 pub(super) struct PageContent {
@@ -243,13 +282,6 @@ pub(super) struct PageRegistry {
     charge: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "The import dispatch and read-set stages use the registry"
-    )
-)]
 impl PageRegistry {
     /// Check the memo before import dispatch starts a read.
     pub(super) fn contains_page(&self, key: &str) -> bool {
@@ -446,6 +478,10 @@ impl PageRegistry {
         next_page_bytes(self.inputs.len(), self.bytes, key, len)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Used by the page read-set stage")
+    )]
     pub(super) fn read_inputs(&self) -> impl Iterator<Item = (&str, usize)> {
         self.inputs.iter().map(|(key, input)| {
             let bytes = match input {
@@ -456,6 +492,10 @@ impl PageRegistry {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Used by the page read-set stage")
+    )]
     pub(super) fn absent_paths(&self) -> impl Iterator<Item = &str> {
         self.probes.values().filter_map(|probe| match probe {
             Probe::Absent(path) => Some(path.as_str()),
@@ -463,6 +503,10 @@ impl PageRegistry {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Used by the page records stage")
+    )]
     pub(super) fn records(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
         self.inputs.iter().filter_map(|(key, input)| {
             let Input::Page(file) = input else {
@@ -484,7 +528,15 @@ impl PageRegistry {
         })
     }
 
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.charge
+    }
+
     /// Drop the memo and its charge together. Call before values escape on a refused graph.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Used by the page preflight stage")
+    )]
     pub(super) fn clear(&mut self, mem: &mut MemBudget) {
         let charge = self.charge;
         *self = Self::default();

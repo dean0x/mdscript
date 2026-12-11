@@ -43,10 +43,7 @@ impl<'a> DataLabel<'a> {
 
     pub(crate) fn non_string_key(self, field: Option<&str>, reason: &str) -> MdsError {
         match self.input {
-            DataInput::Page => MdsError::yaml_error(format!(
-                "page \"{}\": {reason}",
-                crate::escape_path_for_message(self.module),
-            )),
+            DataInput::Page => MdsError::page_yaml(self.module, "mapping key must be a string"),
             _ => self.error(field, reason),
         }
     }
@@ -65,7 +62,7 @@ impl<'a> DataLabel<'a> {
             DataInput::Declaration => {
                 format!("data file \"{module}\", entry \"{entry}\": invalid {format} data")
             }
-            DataInput::Page => format!("page \"{module}\": invalid {format} frontmatter"),
+            DataInput::Page => return MdsError::page_yaml(self.module, "invalid YAML frontmatter"),
         })
     }
 

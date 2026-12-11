@@ -94,7 +94,10 @@ pub(super) fn collect_define(
     ctx: &ModuleCtx<'_>,
     cache: &mut ModuleCache,
 ) -> Result<(), MdsError> {
-    if defs.functions.contains_key(&def.name) || defs.block_names.contains(&def.name) {
+    if defs.functions.contains_key(&def.name)
+        || defs.block_names.contains(&def.name)
+        || scope.is_page_alias(&def.name)
+    {
         return Err(MdsError::name_collision_at(
             &def.name,
             ctx.file_str,

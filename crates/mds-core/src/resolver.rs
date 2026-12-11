@@ -38,6 +38,22 @@ mod module_scope;
 mod page;
 mod process;
 
+use page::{is_page_target, ImportForm};
+
+enum ImportTarget {
+    Module(Arc<ResolvedModule>),
+    Page(Arc<Value>),
+}
+
+impl ImportTarget {
+    fn into_module(self) -> Result<Arc<ResolvedModule>, MdsError> {
+        match self {
+            Self::Module(module) => Ok(module),
+            Self::Page(_) => Err(MdsError::internal()),
+        }
+    }
+}
+
 pub use page::check_marker_agreement;
 
 use std::cell::OnceCell;
@@ -176,7 +192,6 @@ pub struct ModuleCache {
     data: crate::data::resolve::State,
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
-    #[expect(dead_code, reason = "The import dispatch uses the registry")]
     pages: page::PageRegistry,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
     /// then runs without a snapshot, so the fault that it meets first is reported.
@@ -309,6 +324,41 @@ impl ModuleCache {
         Ok((Arc::new(source), capacity))
     }
 
+    /// Return module text or remember a page for replay. A page is never a module snapshot.
+    fn read_target(
+        &mut self,
+        module: ModuleRef<'_>,
+        form: ImportForm,
+        site: Option<&ImportSite<'_>>,
+    ) -> Result<Option<(Arc<String>, usize)>, MdsError> {
+        let key = module.key;
+        let attach = |err| attach_target_error(site, err);
+        if self.pages.contains_page(key) {
+            form.allows_page(module).map_err(attach)?;
+            return Ok(None);
+        }
+
+        let maybe_page =
+            module::key_extension(key) == Some("md") && !matches!(form, ImportForm::Entry);
+        if !maybe_page {
+            self.check_module_count(key)?;
+        }
+        let (source, read_bytes) = self.read_module(key)?;
+        if is_page_target(module, &source, form).map_err(attach)? {
+            // Only a fresh read can reach this branch. A preflight must keep
+            // page bytes in the registry, not the module snapshot.
+            let source = Arc::try_unwrap(source).map_err(|_| MdsError::internal())?;
+            self.pages
+                .remember_page(&*self.fs, module, source, &mut self.budget.mem)
+                .map_err(attach)?;
+            return Ok(None);
+        }
+        if maybe_page {
+            self.check_module_count(key)?;
+        }
+        Ok(Some((source, read_bytes)))
+    }
+
     fn normalize_module_edge(&self, ctx: &ModuleCtx<'_>, path: &str) -> Result<String, MdsError> {
         if let Some(snapshot) = &self.source_snapshot {
             return snapshot
@@ -372,7 +422,7 @@ impl ModuleCache {
             key: &key,
             typed: path,
         };
-        self.resolve_by_key(entry, &runtime_layer(runtime_vars), None, warnings)
+        self.resolve_by_key(entry, &runtime_layer(runtime_vars), warnings)
     }
 
     /// Resolve a module from a filesystem path string, dispatching on output shape.
@@ -430,18 +480,26 @@ impl ModuleCache {
         self.resolve_intrinsic_by_key_opts(entry, &runtime_layer(runtime_vars), opts, warnings)
     }
 
-    /// Resolve a module by its normalized key.
-    ///
-    /// This is the core resolution loop: cache check → depth check →
-    /// cycle detection → read → validate type → process → cache insert.
-    /// `module.typed` only names the module when it is not an MDS file (#417).
+    /// Resolve an entry module by its normalized key.
     fn resolve_by_key(
         &mut self,
         module: ModuleRef<'_>,
         runtime_vars: &Arc<VarLayer>,
-        import_site: Option<ImportSite<'_>>,
         warnings: &mut Vec<String>,
     ) -> Result<Arc<ResolvedModule>, MdsError> {
+        self.resolve_target(module, runtime_vars, ImportForm::Entry, None, warnings)?
+            .into_module()
+    }
+
+    /// Resolve an edge through the module cache or the page registry.
+    fn resolve_target(
+        &mut self,
+        module: ModuleRef<'_>,
+        runtime_vars: &Arc<VarLayer>,
+        form: ImportForm,
+        import_site: Option<ImportSite<'_>>,
+        warnings: &mut Vec<String>,
+    ) -> Result<ImportTarget, MdsError> {
         let key = module.key;
         // Step 1: cache hit — return immediately without reading, UNLESS the cached
         // entry is a skeleton (resolved as an @extends base: collect-only, never
@@ -450,7 +508,9 @@ impl ModuleCache {
         // for the base. Fall through to a full compile and upgrade the entry in place,
         // reusing the skeleton's Arcs so existing descendants keep Arc-sharing (A1).
         let upgrade = match self.modules.get(key) {
-            Some(cached) if !cached.is_skeleton => return Ok(Arc::clone(cached)),
+            Some(cached) if !cached.is_skeleton => {
+                return Ok(ImportTarget::Module(Arc::clone(cached)));
+            }
             cached => cached.is_some(),
         };
 
@@ -463,21 +523,17 @@ impl ModuleCache {
         // Step 3: depth guard.
         self.check_import_depth()?;
 
-        // Step 3.5: module count guard (REL-2, applies PF-004).
-        self.check_module_count(key)?;
-
-        // Step 4: read the file only on a cache miss.
-        let (source, read_bytes) = self.read_module(key)?;
-
-        // Step 5: determine if markdown (for frontmatter type-key handling).
+        let Some((source, read_bytes)) = self.read_target(module, form, import_site.as_ref())?
+        else {
+            let mem = &mut self.budget.mem;
+            let value = self
+                .pages
+                .bundle_root(&*self.fs, key, mem)
+                .and_then(|root| self.pages.replay(key, &root, mem))
+                .map_err(|err| attach_target_error(import_site.as_ref(), err))?;
+            return Ok(ImportTarget::Page(value));
+        };
         let is_md = self.fs.is_markdown(key);
-
-        // Attach a type refusal here, before recursion. A spanless frontmatter
-        // refusal from a child must not acquire this module's importing directive.
-        check_module_type(module, &source).map_err(|err| match import_site {
-            Some(site) => site.attach_type_error(err),
-            None => err,
-        })?;
 
         // Mark as resolving before recursing into process_module.
         // IndexSet preserves insertion order, so it serves as both the set (O(1) lookup)
@@ -527,7 +583,7 @@ impl ModuleCache {
         }
 
         self.finish_root()?;
-        Ok(arc)
+        Ok(ImportTarget::Module(arc))
     }
 
     /// Resolve an entry module by its key.
@@ -549,7 +605,7 @@ impl ModuleCache {
             key: &resolved,
             typed: key,
         };
-        self.resolve_by_key(entry, &runtime_layer(runtime_vars), None, warnings)
+        self.resolve_by_key(entry, &runtime_layer(runtime_vars), warnings)
     }
 
     /// Resolve a module from an in-memory source string.
@@ -692,6 +748,7 @@ impl ModuleCache {
 
         let source = self.fs.read(key)?;
         let is_md = self.fs.is_markdown(key);
+        page::check_marker_agreement(entry, &source)?;
         check_module_type(entry, &source)?;
 
         let (mark, read) = self.begin_module(key, runtime_vars, source.capacity());
@@ -922,6 +979,13 @@ impl ModuleCache {
 impl Default for ModuleCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn attach_target_error(site: Option<&ImportSite<'_>>, err: MdsError) -> MdsError {
+    match site {
+        Some(site) => site.attach_target_error(err),
+        None => err,
     }
 }
 
