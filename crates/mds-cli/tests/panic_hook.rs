@@ -31,7 +31,7 @@
 //! payload: the text the default tests look for is really in the panic they trigger.
 
 mod common;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "debug-panics")))]
 mod git_fixture;
 use common::{closed_pipe, mds_bin};
 
@@ -767,6 +767,7 @@ mod default_output {
         );
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn revision_diff_compile_panics_do_not_print_a_patch() {
         let fixture = git_fixture::Repo::two_commits("main.mds");
