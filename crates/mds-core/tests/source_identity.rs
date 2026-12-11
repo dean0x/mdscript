@@ -15,8 +15,9 @@ fn lint_reads_gate_text(source: &str) -> bool {
         .split("\n}")
         .next()
         .unwrap_or("");
-    body.contains("let (_, source) = cache.resolve_path_intrinsic_source(")
-        && body.contains("lint::lint_source(&source, filename, config)")
+    let body: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
+    body.contains("let(_,source)=cache.resolve_path_intrinsic_source(")
+        && body.contains("lint::lint_source(&source,filename,config,")
         && !body.contains("read_module_file")
         && !body.contains(".read(")
 }
@@ -27,7 +28,7 @@ fn lint_uses_the_gate_text_without_a_second_read() {
     assert!(lint_reads_gate_text(source));
     let reread = source.replace(
         "let (_, source) = cache.resolve_path_intrinsic_source(",
-        "let source = fs.read(",
+        "let _ = fs.read(path_str);\n    let (_, source) = cache.resolve_path_intrinsic_source(",
     );
     assert!(!lint_reads_gate_text(&reread));
 }
