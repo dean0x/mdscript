@@ -119,6 +119,7 @@ use module_scope::{
 };
 #[cfg(test)]
 use process::{apply_map_degradation, charge_finalize, FinalizeCosts};
+pub use read_set::PageReadSet;
 
 /// Maximum import depth to prevent stack overflow from deeply chained imports.
 const MAX_IMPORT_DEPTH: usize = 64;

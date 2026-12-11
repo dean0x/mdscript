@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
+use std::sync::Arc;
 
 use mds::{
     check_marker_agreement, check_module_type, compile_str, compile_virtual, ModuleCache,
@@ -154,6 +156,248 @@ fn native_pages_keep_read_log_keys_and_watch_only_absent_probes() {
         result.watch_paths,
         [mds::display_native_path(&probe).to_str().unwrap()]
     );
+}
+
+fn native_project(items: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".mdsroot"), "").unwrap();
+    for (key, text) in items {
+        let path = dir.path().join(key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn native_key(dir: &Path, path: &str) -> String {
+    dir.canonicalize()
+        .unwrap()
+        .join(path.replace('/', std::path::MAIN_SEPARATOR_STR))
+        .into_os_string()
+        .into_string()
+        .unwrap()
+}
+
+#[test]
+fn read_set_walks_the_graph_without_binding_data_or_evaluating() {
+    let dir = native_project(&[
+        (
+            "main.mds",
+            "---\ndata:\n  local: ./local.json\n  remote: {url: 'https://example.test/'}\n---\n@import \"./part.mds\" as part\n{{undefined}}",
+        ),
+        ("part.mds", "@import \"./k/sub/a.md\" as a\n"),
+        ("k/sub/a.md", PAGE),
+        ("k/index.md", "---\n"),
+        ("local.json", "not JSON"),
+    ]);
+    let root = dir.path();
+    let log = Arc::new(mds::ReadLog::new());
+    let (set, result) = mds::page_read_set_native_fs(
+        mds::NativeFs::new().with_read_log(Arc::clone(&log)),
+        root.join("main.mds"),
+        None,
+        None,
+    );
+    result.unwrap();
+    assert!(set
+        .modules()
+        .eq([native_key(root, "main.mds"), native_key(root, "part.mds")]));
+    assert!(set.pages().eq([native_key(root, "k/sub/a.md")]));
+    assert!(set.indexes().eq([native_key(root, "k/index.md")]));
+    assert!(set.absent_probes().eq([native_key(root, "k/sub/index.md")]));
+    assert!(set.failed_attempts().next().is_none());
+    assert!(log.stamp(&native_key(root, "k/sub/a.md")).is_some());
+    assert!(log.stamp(&native_key(root, "local.json")).is_none());
+}
+
+#[test]
+fn read_set_keeps_completed_reads_and_the_last_failed_lookup() {
+    let dir = native_project(&[
+        (
+            "main.mds",
+            "@import \"./note.md\" as note\n@import \"./missing.mds\"\n",
+        ),
+        ("note.md", PAGE),
+    ]);
+    let root = dir.path();
+    let (set, result) =
+        mds::page_read_set_native_fs(mds::NativeFs::new(), root.join("main.mds"), None, None);
+    assert_eq!(result.unwrap_err().serialize().code, "mds::file_not_found");
+    assert!(set.pages().eq([native_key(root, "note.md")]));
+    assert!(set.absent_probes().eq([native_key(root, "index.md")]));
+    assert!(set.failed_attempts().eq([native_key(root, "missing.mds")]));
+}
+
+#[test]
+fn read_set_proof_uses_held_entry_import_and_index_texts() {
+    let dir = native_project(&[
+        ("main.md", "old root"),
+        ("k/index.md", "old index without a fence"),
+        ("k/sub/note.md", PAGE),
+    ]);
+    let root = dir.path();
+    let overlay = files([
+        (
+            &native_key(root, "main.md"),
+            "---\ntype: mds\n---\n@import \"./k/index.md\" as part\n",
+        ),
+        (
+            &native_key(root, "k/index.md"),
+            "---\ntype: mds\n---\n@import \"./sub/note.md\" as note\n",
+        ),
+    ]);
+    let log = Arc::new(mds::ReadLog::new());
+    let (set, result) = mds::page_read_set_native_fs(
+        mds::NativeFs::new().with_read_log(Arc::clone(&log)),
+        root.join("main.md"),
+        None,
+        Some(&overlay),
+    );
+    result.unwrap();
+    assert!(set
+        .modules()
+        .eq([native_key(root, "main.md"), native_key(root, "k/index.md")]));
+    assert!(set.pages().eq([native_key(root, "k/sub/note.md")]));
+    assert!(set.indexes().eq([native_key(root, "k/index.md")]));
+    assert!(set.absent_probes().eq([native_key(root, "k/sub/index.md")]));
+    assert!(log.stamp(&native_key(root, "k/sub/note.md")).is_some());
+    assert!(log.stamp(&native_key(root, "main.md")).is_none());
+    assert!(log.stamp(&native_key(root, "k/index.md")).is_none());
+}
+
+#[test]
+fn read_set_proof_rejects_a_held_entry_with_no_module_marker() {
+    let dir = native_project(&[("main.md", MODULE)]);
+    let root = dir.path();
+    let overlay = files([(&native_key(root, "main.md"), PAGE)]);
+    let (_, result) = mds::page_read_set_native_fs(
+        mds::NativeFs::new(),
+        root.join("main.md"),
+        None,
+        Some(&overlay),
+    );
+    assert_eq!(result.unwrap_err().serialize().code, "mds::not_mds");
+}
+
+#[test]
+fn read_set_keeps_a_failed_read_separate_from_admitted_inputs() {
+    let dir = native_project(&[("main.mds", ALIAS)]);
+    let root = dir.path();
+    fs::write(root.join("note.md"), [0xff]).unwrap();
+    let (set, result) =
+        mds::page_read_set_native_fs(mds::NativeFs::new(), root.join("main.mds"), None, None);
+    assert_eq!(result.unwrap_err().serialize().code, "mds::io");
+    assert!(set.modules().eq([native_key(root, "main.mds")]));
+    assert!(set.pages().next().is_none());
+    assert!(set.failed_attempts().eq([native_key(root, "note.md")]));
+
+    fs::write(root.join("note.md"), PAGE).unwrap();
+    let fs = mds::NativeFs::new().with_read_admission(Arc::new(set));
+    let err = mds::compile_native_fs(fs, root.join("main.mds"), None, Default::default())
+        .unwrap_err()
+        .serialize();
+    assert_eq!(err.code, "mds::io");
+    assert!(err.message.contains("the read set changed during the run"));
+}
+
+#[test]
+fn read_set_merge_checks_both_caps_and_counts_shared_paths_once() {
+    let dir = native_project(&[
+        ("main.mds", "@import \"./index.md\" as index\n"),
+        ("index.md", MODULE),
+        ("note.md", PAGE),
+    ]);
+    let root = dir.path();
+    let entry = root.join("main.mds");
+    let (modules, result) = mds::page_read_set_native_fs(mds::NativeFs::new(), &entry, None, None);
+    result.unwrap();
+    fs::write(&entry, ALIAS).unwrap();
+    let (pages, result) = mds::page_read_set_native_fs(mds::NativeFs::new(), &entry, None, None);
+    result.unwrap();
+    let bytes = ["main.mds", "index.md", "note.md"]
+        .map(|path| native_key(root, path).len())
+        .iter()
+        .sum::<usize>();
+    for (paths, limit) in [(2, bytes), (3, bytes - 1), (3, bytes)] {
+        let mut union = mds::PageReadSet::new();
+        union.merge_capped(&modules, paths, limit).unwrap();
+        let result = union.merge_capped(&pages, paths, limit);
+        if paths == 3 && limit == bytes {
+            result.unwrap();
+            union.merge_capped(&pages, paths, limit).unwrap();
+            assert!(union.pages().eq([native_key(root, "note.md")]));
+            assert!(union.indexes().eq([native_key(root, "index.md")]));
+        } else {
+            assert_eq!(result.unwrap_err().serialize().code, "mds::resource_limit");
+            assert!(union.pages().next().is_none());
+            assert!(union.indexes().next().is_none());
+        }
+    }
+}
+
+#[test]
+fn admission_refuses_new_modules_pages_and_indexes_before_their_read() {
+    for (key, replacement, contents) in [
+        (
+            "extra.mds",
+            "@import \"./extra.mds\" as extra\n",
+            "Ordinary module.",
+        ),
+        ("extra.md", "@import \"./extra.md\" as extra\n", PAGE),
+        ("index.md", ALIAS, "---\n"),
+    ] {
+        let dir = native_project(&[("main.mds", ALIAS), ("note.md", PAGE)]);
+        let root = dir.path();
+        let entry = root.join("main.mds");
+        let (set, result) = mds::page_read_set_native_fs(mds::NativeFs::new(), &entry, None, None);
+        result.unwrap();
+        fs::write(root.join(key), contents).unwrap();
+        fs::write(&entry, replacement).unwrap();
+        let log = Arc::new(mds::ReadLog::new());
+        let fs = mds::NativeFs::new().with_read_log(Arc::clone(&log));
+        let err = mds::compile_native_fs(
+            fs.with_read_admission(Arc::new(set)),
+            &entry,
+            None,
+            Default::default(),
+        )
+        .unwrap_err()
+        .serialize();
+        assert_eq!(err.code, "mds::io");
+        assert!(err.message.contains("the read set changed during the run"));
+        assert!(err.message.contains(key));
+        assert!(
+            log.stamp(&native_key(root, key)).is_none(),
+            "read {key} before refusal"
+        );
+        mds::compile_native_fs(
+            mds::NativeFs::new().with_read_log(Arc::clone(&log)),
+            &entry,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            log.stamp(&native_key(root, key)).is_some(),
+            "control must read {key}"
+        );
+    }
+}
+
+#[test]
+fn admission_allows_proved_reads_and_leaves_data_reads_unchanged() {
+    let dir = native_project(&[
+        ("main.mds", "---\ndata: {local: ./local.json}\n---\n@import \"./note.md\" as note\n{{local}} {{note.type}}"),
+        ("local.json", "true"),
+        ("index.md", "---\n"),
+        ("note.md", PAGE),
+    ]);
+    let entry = dir.path().join("main.mds");
+    let (set, result) = mds::page_read_set_native_fs(mds::NativeFs::new(), &entry, None, None);
+    result.unwrap();
+    let fs = mds::NativeFs::new().with_read_admission(Arc::new(set));
+    let result = mds::compile_native_fs(fs, &entry, None, Default::default()).unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "true Rule\n");
 }
 
 #[test]

@@ -14,6 +14,27 @@ use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_imp
 use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
 use crate::data::resolve::{Chain, DeclarationSite, Declarations, FrontmatterNames};
 use crate::MarkdownFrontmatter;
+use std::collections::HashMap;
+
+fn read_walk_text(
+    fs: &dyn super::FileSystem,
+    overlay: Option<&HashMap<String, String>>,
+    key: &str,
+) -> Result<String, MdsError> {
+    if let Some(text) = overlay.and_then(|texts| texts.get(key)) {
+        let size = text.len() as u64;
+        if size > crate::MAX_FILE_SIZE {
+            let display = crate::source_path::display_path_for(fs, key);
+            return Err(crate::fs::file_too_large(
+                size,
+                &display,
+                crate::MAX_FILE_SIZE,
+            ));
+        }
+        return Ok(text.clone());
+    }
+    fs.read(key)
+}
 
 /// Module bytes and import keys that the graph check used. The compile pass
 /// takes modules from here, so both passes see the same bytes and edges.
@@ -79,6 +100,7 @@ struct DataGraphWalk<'a> {
     entries: usize,
     pages: &'a mut PageRegistry,
     read_set: Option<&'a mut PageReadSet>,
+    overlay: Option<&'a HashMap<String, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +143,7 @@ impl DataGraphWalk<'_> {
         let is_base = matches!(usage, WalkUse::Base);
         if let Some(stored) = self.seen.get_mut(key) {
             if let Some(set) = &mut self.read_set {
-                set.failed_attempt = None;
+                set.clear_attempt();
             }
             let Some(SeenDataScope {
                 chain,
@@ -270,7 +292,10 @@ impl DataGraphWalk<'_> {
         if let Some(set) = &mut self.read_set {
             set.start(key, mem)?;
         }
-        let text = self.fs.read(key)?;
+        let fs = self.fs;
+        let overlay = self.overlay;
+        let read_text = |key: &str| read_walk_text(fs, overlay, key);
+        let text = read_text(key)?;
         if is_page_target(target, &text, form).map_err(attach)? {
             if let Some(set) = &mut self.read_set {
                 set.complete(ReadClass::Page)?;
@@ -279,7 +304,7 @@ impl DataGraphWalk<'_> {
                 .remember_page(self.fs, target, text, mem)
                 .map_err(attach)?;
             self.pages
-                .bundle_root_recorded(self.fs, key, mem, self.read_set.as_deref_mut())
+                .bundle_root_recorded(fs, key, mem, self.read_set.as_deref_mut(), &read_text)
                 .map_err(attach)?;
             return Ok(None);
         }
@@ -344,7 +369,8 @@ impl DataGraphWalk<'_> {
                     } else {
                         if let Some(set) = &mut self.read_set {
                             let written = std::path::Path::new(dir).join(path);
-                            set.start(&written.to_string_lossy(), mem)?;
+                            let written: std::path::PathBuf = written.components().collect();
+                            set.start(written.to_str().ok_or_else(MdsError::internal)?, mem)?;
                         }
                         let target = self.fs.normalize_in_dir(dir, path)?;
                         let bytes =
@@ -528,6 +554,40 @@ type StandalonePrompt<'ctx> = (
 );
 
 impl ModuleCache {
+    /// Walk one native entry without evaluating it or binding data.
+    pub(crate) fn walk_page_read_set(
+        &mut self,
+        path: &str,
+        vars: &super::HashMap<String, crate::Value>,
+        overlay: Option<&HashMap<String, String>>,
+        set: &mut PageReadSet,
+    ) -> Result<(), MdsError> {
+        crate::fs::validate_entry_path(path)?;
+        set.start(path, &mut self.budget.mem)?;
+        let key = self.fs.resolve_entry(path)?;
+        set.start(&key, &mut self.budget.mem)?;
+        let source = read_walk_text(&*self.fs, overlay, &key)?;
+        let entry = super::ModuleRef::keyed(&key).typed(path);
+        is_page_target(entry, &source, ImportForm::Entry)?;
+
+        let runtime = super::runtime_layer(vars);
+        let (_mark, ready) = self.begin_module(&key, &runtime, source.capacity());
+        ready?;
+        // begin_module resets the budget at the root. Charge the entry record
+        // again when visit completes it under the walk's budget.
+        set.clear_attempt();
+        let root = ModuleCtx {
+            key: &key,
+            file_str: &crate::source_path::display_path_for(&*self.fs, &key),
+            source: &source,
+            base_dir: &self.fs.parent_dir(&key),
+            runtime_vars: &runtime,
+            origin: std::cell::OnceCell::new(),
+        };
+        self.collect_data_preflight(&root, Some(set), overlay)
+            .map(drop)
+    }
+
     /// Check the static data graph of the whole compile before any module
     /// evaluates. The walk reads modules, pages and indexes, but no data files.
     /// `root` supplies the entry bytes and its anchored directory.
@@ -535,6 +595,7 @@ impl ModuleCache {
         &mut self,
         root: &ModuleCtx<'_>,
         read_set: Option<&mut PageReadSet>,
+        overlay: Option<&HashMap<String, String>>,
     ) -> Result<DataPreflight, MdsError> {
         if self.resolving.first().map(String::as_str) != Some(root.key) {
             return Err(MdsError::internal());
@@ -553,6 +614,7 @@ impl ModuleCache {
             entries: 0,
             pages: &mut self.pages,
             read_set,
+            overlay,
         };
         let result = walk.visit(
             super::ModuleRef::keyed(root.key).typed(root.file_str),
@@ -594,7 +656,7 @@ impl ModuleCache {
         // The walk reads every module before any evaluates, so a fault that it finds
         // can sit after a fault that the compile meets first. Keep the refusal: the
         // compile runs on, reports its own first fault, and binds no data.
-        let preflight = match self.collect_data_preflight(root, None) {
+        let preflight = match self.collect_data_preflight(root, None, None) {
             Ok(preflight) => preflight,
             Err(refusal) => {
                 self.graph_refusal = Some(refusal);

@@ -3308,6 +3308,33 @@ fn native_string_compile_and_read_log_apis_exist() {
     let _: fn(&mds::ReadLog, &str) -> Stamp = mds::ReadLog::stamp;
 }
 
+#[test]
+fn native_page_read_set_api_exists() {
+    type Vars<'a> = Option<&'a HashMap<String, mds::Value>>;
+    type Overlay<'a> = Option<&'a HashMap<String, String>>;
+    type Preflight = (mds::PageReadSet, Result<(), MdsError>);
+    type ReadSetFn = fn(mds::NativeFs, &Path, Vars<'_>, Overlay<'_>) -> Preflight;
+
+    let _: ReadSetFn =
+        |fs, path, vars, overlay| mds::page_read_set_native_fs(fs, path, vars, overlay);
+    let _: fn() -> mds::PageReadSet = mds::PageReadSet::new;
+    let _: fn(&mut mds::PageReadSet, &mds::PageReadSet, usize, usize) -> Result<(), MdsError> =
+        mds::PageReadSet::merge_capped;
+    let _: fn(mds::NativeFs, std::sync::Arc<mds::PageReadSet>) -> mds::NativeFs =
+        mds::NativeFs::with_read_admission;
+
+    let set = mds::PageReadSet::new();
+    for keys in [
+        set.modules().collect::<Vec<&str>>(),
+        set.pages().collect(),
+        set.indexes().collect(),
+        set.absent_probes().collect(),
+        set.failed_attempts().collect(),
+    ] {
+        assert!(keys.is_empty());
+    }
+}
+
 /// #405: a host sender binds a secret header through the policy again before it writes
 /// the header. A secret binds only for its own name and the one origin of the secret.
 #[test]

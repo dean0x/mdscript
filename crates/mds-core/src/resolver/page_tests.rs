@@ -85,18 +85,16 @@ fn graph_reads_each_page_and_index_once_and_records_no_data_file() {
     let root = root_ctx(main, &runtime);
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
-    let preflight = cache.collect_data_preflight(&root, Some(&mut set)).unwrap();
+    let preflight = cache
+        .collect_data_preflight(&root, Some(&mut set), None)
+        .unwrap();
     assert!(preflight.has_pending());
     assert!(preflight.snapshot.source("docs/sub/a.md").is_none());
-    assert!(set.modules.iter().map(String::as_str).eq(["main.mds"]));
-    assert!(set.pages.iter().map(String::as_str).eq(["docs/sub/a.md"]));
-    assert!(set.indexes.iter().map(String::as_str).eq(["docs/index.md"]));
-    assert!(set
-        .absent_probes
-        .iter()
-        .map(String::as_str)
-        .eq(["docs/sub/index.md"]));
-    assert!(set.failed_attempt.is_none());
+    assert!(set.modules().eq(["main.mds"]));
+    assert!(set.pages().eq(["docs/sub/a.md"]));
+    assert!(set.indexes().eq(["docs/index.md"]));
+    assert!(set.absent_probes().eq(["docs/sub/index.md"]));
+    assert!(set.failed_attempts().next().is_none());
 
     let expected_reads = ["docs/sub/a.md", "docs/sub/index.md", "docs/index.md"];
     assert_eq!(*reads.lock().unwrap(), expected_reads);
@@ -130,7 +128,7 @@ fn graph_refuses_an_include_of_a_page_before_any_data_read() {
     let mut set = PageReadSet::default();
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
-    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set)) else {
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None) else {
         panic!("the static graph must refuse the page include");
     };
     let err = err.serialize();
@@ -140,7 +138,7 @@ fn graph_refuses_an_include_of_a_page_before_any_data_read() {
         err.help.as_deref(),
         Some("a page is data; use @import \"<path>\" as <name>")
     );
-    assert!(set.pages.contains("a.md"));
+    assert!(set.pages().any(|key| key == "a.md"));
     cache.close_module(mark);
     cache.pop_resolving(root.key).unwrap();
     reads.lock().unwrap().clear();
@@ -177,7 +175,7 @@ fn a_base_also_used_as_a_module_rejects_page_includes_in_either_order() {
         let root = root_ctx(&main, &runtime);
         let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
         ready.unwrap();
-        let result = cache.collect_data_preflight(&root, None);
+        let result = cache.collect_data_preflight(&root, None, None);
         if standalone {
             let Err(err) = result else {
                 panic!("a standalone include must be refused: {main}");
@@ -205,14 +203,14 @@ fn late_lookup_refusal_keeps_attempts_but_drops_the_page_registry() {
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
     let before = cache.budget.mem.buffers;
-    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set)) else {
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None) else {
         panic!("expected the late lookup to fail");
     };
-    let serialized = err.serialize();
+    let serialized = set.finish_walk(Err(err)).unwrap_err().serialize();
     assert_eq!(serialized.code, "mds::module_not_found");
     assert_eq!(serialized.span.unwrap().line, Some(5));
-    assert!(set.pages.iter().map(String::as_str).eq(["docs/a.md"]));
-    assert_eq!(set.failed_attempt.as_deref(), Some("absent.mds"));
+    assert!(set.pages().eq(["docs/a.md"]));
+    assert!(set.failed_attempts().eq(["absent.mds"]));
     assert_eq!(cache.pages.retained_bytes(), 0);
     assert!(!cache.pages.contains_page("docs/a.md"));
     assert_eq!(cache.budget.mem.buffers, before);
@@ -263,13 +261,16 @@ fn an_index_lookup_fault_is_not_recorded_as_absence() {
     let root = root_ctx(main, &runtime);
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
-    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set)) else {
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None) else {
         panic!("expected index lookup to fail");
     };
-    assert_eq!(err.serialize().code, "mds::io");
-    assert!(set.pages.contains("docs/a.md"));
-    assert_eq!(set.failed_attempt.as_deref(), Some("docs/index.md"));
-    assert!(set.absent_probes.is_empty());
+    assert_eq!(
+        set.finish_walk(Err(err)).unwrap_err().serialize().code,
+        "mds::io"
+    );
+    assert!(set.pages().any(|key| key == "docs/a.md"));
+    assert!(set.failed_attempts().eq(["docs/index.md"]));
+    assert!(set.absent_probes().next().is_none());
     cache.close_module(mark);
     cache.pop_resolving(root.key).unwrap();
 }

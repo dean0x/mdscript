@@ -381,7 +381,7 @@ impl PageRegistry {
         key: &str,
         mem: &mut MemBudget,
     ) -> Result<String, MdsError> {
-        self.bundle_root_recorded(fs, key, mem, None)
+        self.bundle_root_recorded(fs, key, mem, None, &|key| fs.read(key))
     }
 
     pub(super) fn bundle_root_recorded(
@@ -390,6 +390,7 @@ impl PageRegistry {
         key: &str,
         mem: &mut MemBudget,
         mut read_set: Option<&mut PageReadSet>,
+        read_text: &dyn Fn(&str) -> Result<String, MdsError>,
     ) -> Result<String, MdsError> {
         let root = fs.source_root();
         if let Some(root) = &root {
@@ -409,7 +410,7 @@ impl PageRegistry {
                     return Err(MdsError::internal());
                 }
             }
-            if self.probe(fs, &dir, mem, read_set.as_deref_mut())? || at_root {
+            if self.probe(fs, &dir, mem, read_set.as_deref_mut(), read_text)? || at_root {
                 return Ok(dir);
             }
             let parent = fs.parent_dir(&dir);
@@ -429,6 +430,7 @@ impl PageRegistry {
         dir: &str,
         mem: &mut MemBudget,
         mut read_set: Option<&mut PageReadSet>,
+        read_text: &dyn Fn(&str) -> Result<String, MdsError>,
     ) -> Result<bool, MdsError> {
         if let Some(probe) = self.probes.get(dir) {
             return Ok(matches!(probe, Probe::Fence));
@@ -449,7 +451,7 @@ impl PageRegistry {
         }
         let read = fs
             .normalize_in_dir(dir, "index.md")
-            .and_then(|key| self.first_read(fs, key, mem, read_set.as_deref_mut()));
+            .and_then(|key| self.first_read(key, mem, read_set.as_deref_mut(), read_text));
         let (probe, path_bytes) = match read {
             Ok(true) => (Probe::Fence, 0),
             Ok(false) => (Probe::Plain, 0),
@@ -476,10 +478,10 @@ impl PageRegistry {
     /// Read an index once, independent of import replay. Keep its decision, not its body.
     fn first_read(
         &mut self,
-        fs: &dyn FileSystem,
         key: String,
         mem: &mut MemBudget,
         mut read_set: Option<&mut PageReadSet>,
+        read_text: &dyn Fn(&str) -> Result<String, MdsError>,
     ) -> Result<bool, MdsError> {
         if let Some(set) = &mut read_set {
             set.start(&key, mem)?;
@@ -493,7 +495,7 @@ impl PageRegistry {
             }
             return Ok(*fence);
         }
-        let source = fs.read(&key)?;
+        let source = read_text(&key)?;
         if let Some(set) = read_set {
             set.complete(ReadClass::Index)?;
         }

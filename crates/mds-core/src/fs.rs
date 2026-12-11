@@ -452,7 +452,7 @@ fn checked_text(bytes: Vec<u8>, display: &str, cap: u64) -> Result<String, MdsEr
     })
 }
 
-fn file_too_large(size: u64, display: &str, cap: u64) -> MdsError {
+pub(crate) fn file_too_large(size: u64, display: &str, cap: u64) -> MdsError {
     MdsError::resource_limit(format!(
         "file too large ({size} bytes, max {cap} bytes): {}",
         crate::lint::escape_path_for_message(display)
@@ -1263,6 +1263,7 @@ pub struct NativeFs {
     ids: Mutex<HashMap<String, FileId>>,
     entry_pin: Option<EntryPin>,
     read_log: Option<Arc<ReadLog>>,
+    read_admission: Option<Arc<crate::PageReadSet>>,
 }
 
 /// The byte count, open-handle stamp and optional digest of each file read, by key.
@@ -1421,6 +1422,7 @@ impl NativeFs {
             ids: Mutex::new(HashMap::new()),
             entry_pin: None,
             read_log: None,
+            read_admission: None,
         }
     }
 
@@ -1438,6 +1440,20 @@ impl NativeFs {
     pub fn with_read_log(self, log: Arc<ReadLog>) -> Self {
         Self {
             read_log: Some(log),
+            ..self
+        }
+    }
+
+    /// Allow module, page and bundle index reads only at keys in `set`.
+    ///
+    /// Use the set from a successful preflight or a union of successful
+    /// preflights. Absent probes and failed attempts alone do not permit a read.
+    /// This check precedes the content open. Existing path and identity checks
+    /// still apply. Data reads are not subject to the admission.
+    #[must_use]
+    pub fn with_read_admission(self, set: Arc<crate::PageReadSet>) -> Self {
+        Self {
+            read_admission: Some(set),
             ..self
         }
     }
@@ -1827,6 +1843,17 @@ impl FileSystem for NativeFs {
     }
 
     fn read(&self, normalized: &str) -> Result<String, MdsError> {
+        if self
+            .read_admission
+            .as_ref()
+            .is_some_and(|set| !set.admits(normalized))
+        {
+            let display = self.display_of(Path::new(normalized));
+            return Err(MdsError::io(format!(
+                "cannot read {}: the read set changed during the run",
+                crate::escape_path_for_message(&display),
+            )));
+        }
         self.read_text(normalized, MAX_FILE_SIZE, ReadRule::for_module(normalized))
     }
 
