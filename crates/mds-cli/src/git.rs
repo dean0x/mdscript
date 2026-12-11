@@ -14,6 +14,10 @@ use mds::MdsError;
 use crate::build::check_relative_key;
 use crate::output::safe_file_display;
 
+#[cfg(test)]
+#[path = "../tests/git_fixture/env.rs"]
+mod fixture_env;
+
 pub(crate) const GIT_PHASE_BOUND: Duration = Duration::from_secs(30);
 const CHILD_POLL: Duration = Duration::from_millis(5);
 const READER_GRACE: Duration = Duration::from_secs(2);
@@ -50,6 +54,7 @@ pub(crate) fn validate_revision(rev: &str) -> Result<Revision<'_>, MdsError> {
     if rev.len() > MAX_REVISION_BYTES
         || rev.is_empty()
         || rev.starts_with('-')
+        || (rev.starts_with(':') && !rev.starts_with(":/"))
         || rev.chars().any(forbidden)
     {
         return Err(MdsError::Io {
@@ -69,6 +74,8 @@ pub(crate) struct GitRunner {
     program: OsString,
     since: Instant,
     bound: Duration,
+    #[cfg(test)]
+    fixture_home: Option<PathBuf>,
 }
 
 impl GitRunner {
@@ -78,6 +85,8 @@ impl GitRunner {
             program: program.as_ref().to_owned(),
             since: Instant::now(),
             bound: bound.min(GIT_PHASE_BOUND),
+            #[cfg(test)]
+            fixture_home: None,
         }
     }
 
@@ -203,7 +212,11 @@ impl GitRunner {
     ) -> Result<T, MdsError> {
         self.time_left()?;
         let mut cmd = Command::new(&self.program);
-        cmd.arg("--no-lazy-fetch");
+        #[cfg(test)]
+        if let Some(home) = &self.fixture_home {
+            fixture_env::git_fixture_env(&mut cmd, home);
+        }
+        cmd.args(["--no-lazy-fetch", "-c", "core.fsmonitor=false"]);
         if let Some(dir) = dir {
             cmd.arg("-C").arg(dir);
         }
@@ -506,7 +519,9 @@ mod tests {
             assert!(!message.chars().any(char::is_control));
         }
         assert_eq!(validate_revision(&"x".repeat(256)).unwrap().0.len(), 256);
-        assert_eq!(validate_revision("HEAD~1").unwrap().0, "HEAD~1");
+        for rev in ["HEAD~1", "HEAD:main.mds", ":/first"] {
+            assert_eq!(validate_revision(rev).unwrap().0, rev);
+        }
     }
 
     #[test]
@@ -579,11 +594,10 @@ mod tests {
     }
 
     fn git_fixture(repo: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let mut cmd = Command::new("git");
+        fixture_env::git_fixture_env(&mut cmd, repo);
+        let output = cmd
             .current_dir(repo)
-            .env("HOME", repo)
-            .env("GIT_CONFIG_GLOBAL", repo.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-c")
             .arg("core.autocrlf=false")
             .args(args)
@@ -595,6 +609,25 @@ mod tests {
 
     #[test]
     fn git_reads_raw_text_from_two_revisions() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "git::tests::git_revision_read_launcher",
+            ])
+            .env("GIT_DIR", file.path().join("git"))
+            .env("GIT_INDEX_FILE", file.path().join("index"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "child process for git_reads_raw_text_from_two_revisions"]
+    fn git_revision_read_launcher() {
         let repo = tempfile::tempdir().unwrap();
         let dir = repo.path();
         git_fixture(dir, &["init", "-q"]);
@@ -622,7 +655,9 @@ mod tests {
         git_fixture(dir, &commit);
         std::fs::remove_file(source).unwrap();
 
-        let trees = GitRunner::new("git", GIT_PHASE_BOUND)
+        let mut runner = GitRunner::new("git", GIT_PHASE_BOUND);
+        runner.fixture_home = Some(dir.into());
+        let trees = runner
             .read_revisions(
                 dir,
                 [
@@ -725,7 +760,8 @@ mod tests {
             dir.path(),
             "current-git",
             r#"
-            test "$#" = 2 && test "$1" = --no-lazy-fetch && test "$2" = version || exit 1
+            test "$#" = 4 && test "$1" = --no-lazy-fetch && test "$2" = -c || exit 1
+            test "$3" = core.fsmonitor=false && test "$4" = version || exit 1
             test "$GIT_NO_LAZY_FETCH:$GIT_TERMINAL_PROMPT:$GIT_OPTIONAL_LOCKS:$GIT_NO_REPLACE_OBJECTS" = 1:0:0:1 || exit 1
             if read -r line; then exit 1; fi
             printf 'git version 2.45.0.vendor\n'

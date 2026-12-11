@@ -1,3 +1,5 @@
+mod env;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -28,19 +30,7 @@ impl Repo {
     }
 
     pub fn git_env(&self, cmd: &mut Command) {
-        for (key, _) in std::env::vars_os() {
-            if key
-                .as_encoded_bytes()
-                .get(..4)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"GIT_"))
-            {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.env("HOME", &self.home)
-            .env("GIT_CONFIG_GLOBAL", self.home.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0");
+        env::git_fixture_env(cmd, &self.home);
     }
 
     pub fn git_at(&self, dir: &Path, args: &[&str]) -> Output {

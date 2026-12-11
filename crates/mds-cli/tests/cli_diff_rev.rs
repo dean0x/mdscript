@@ -69,6 +69,21 @@ fn a_dash_revision_in_either_position_is_refused_before_git() {
 }
 
 #[test]
+fn index_entries_in_either_position_are_refused_before_git() {
+    let fixture = simple_repo();
+    for rev in [":main.mds", ":0:main.mds"] {
+        for revs in [[rev, "first"], ["first", rev]] {
+            let out = fixture
+                .diff("main.mds", revs)
+                .env("PATH", &fixture.home)
+                .output()
+                .unwrap();
+            assert_fails(&out, "mds::io", &format!("invalid git revision: {rev}"));
+        }
+    }
+}
+
+#[test]
 fn control_and_oversize_revisions_report_escaped_bounded_text() {
     let fixture = simple_repo();
     let esc = char::from(27);
@@ -406,7 +421,21 @@ fn record_batch_pids(fixture: &Fixture, cmd: &mut Command) -> (PathBuf, tempfile
     let shim = tempfile::tempdir().unwrap();
     let program = shim.path().join("git");
     let pids = shim.path().join("batch-pids");
-    fs::write(&program, "#!/bin/sh\nif [ \"$4\" = cat-file ] && [ \"$5\" = --batch ]; then\n    printf '%s\\n' \"$$\" >> \"$MDS_TEST_BATCH_PIDS\"\nfi\nPATH=$MDS_TEST_GIT_PATH\nexport PATH\nexec git \"$@\"\n").unwrap();
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = --batch ]; then
+        printf '%s\n' "$$" >> "$MDS_TEST_BATCH_PIDS"
+        break
+    fi
+done
+PATH=$MDS_TEST_GIT_PATH
+export PATH
+exec git "$@"
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     cmd.env("PATH", shim.path())
         .env("MDS_TEST_GIT_PATH", std::env::var_os("PATH").unwrap())
