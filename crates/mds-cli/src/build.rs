@@ -434,13 +434,15 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     single::run_build_single(input, vars, &run)
 }
 
-/// Compile every non-partial `.mds` file under `dir`, streaming one at a time
-/// (AC-PERF-02: peak RSS ≈ O(largest single file), not O(total)).
+/// Compile the non-partial `.mds` files under `dir`.
 ///
-/// Each file uses its own output directory as its source map base. The compile does not create that directory.
-/// If a compile fails or panics, the loop still processes the other files.
-/// All valid files are written; a summary is printed (unless `--quiet` and the run
-/// succeeded); non-zero exit when any failed (AC-FUNC-18).
+/// An unlocked run keeps each source's read set and the run union. It holds
+/// generator outputs until the proofs pass, then publishes them first.
+/// The other sources compile and publish one at a time. A locked run skips
+/// admission and checks each source without a write.
+///
+/// Each compile uses its own output directory as its source map base and does not create it.
+/// After admission, individual compile failures do not stop the other sources.
 ///
 /// **Summary / quiet contract (AD-216-1):** the summary line is suppressed under
 /// `--quiet` on a fully-successful run (`fail_count == 0`).  When any file fails,
