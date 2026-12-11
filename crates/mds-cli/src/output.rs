@@ -2721,11 +2721,13 @@ pub(crate) fn preview_text_for(writer_is_tty: bool, text: &str) -> Cow<'_, str> 
 /// `fmt --diff` and `lint --diff` use one escaped label and no time bound.
 #[must_use]
 pub(crate) fn render_unified_diff(original: &str, modified: &str, label: &str) -> String {
+    let is_tty = std::io::stdout().is_terminal();
+    // Formatting previews compare the text as displayed. Variant diffs compare the bytes built.
     render_unified_diff_in_mode(
-        original,
-        modified,
+        &preview_text_for(is_tty, original),
+        &preview_text_for(is_tty, modified),
         (label, label),
-        std::io::stdout().is_terminal(),
+        is_tty,
         None,
     )
 }
@@ -2744,7 +2746,7 @@ pub(crate) fn render_unified_diff_labeled(
         modified,
         (old_label, new_label),
         std::io::stdout().is_terminal(),
-        Some(std::time::Duration::from_secs(5)),
+        Some(std::time::Instant::now()),
     )
 }
 
@@ -2757,15 +2759,13 @@ fn render_unified_diff_in_mode(
     modified: &str,
     (old_label, new_label): (&str, &str),
     is_tty: bool,
-    timeout: Option<std::time::Duration>,
+    search_start: Option<std::time::Instant>,
 ) -> String {
-    let original = preview_text_for(is_tty, original);
-    let modified = preview_text_for(is_tty, modified);
     let mut config = similar::TextDiff::configure();
-    if let Some(timeout) = timeout {
-        config.timeout(timeout);
+    if let Some(start) = search_start {
+        config.deadline(start + std::time::Duration::from_secs(5));
     }
-    let diff = config.diff_lines(original.as_ref(), modified.as_ref());
+    let diff = config.diff_lines(original, modified);
     let unified = diff
         .unified_diff()
         .context_radius(3)
@@ -2805,6 +2805,13 @@ pub(crate) fn colorize_unified_diff(unified: &str) -> String {
         } else {
             ""
         };
+        // Only hunk content comes from the source. Keep the labels and color codes separate.
+        let body = if in_hunk && line.starts_with(['+', '-', ' ']) {
+            preview_text_for(true, line)
+        } else {
+            Cow::Borrowed(line)
+        };
+        let line = body.as_ref();
         if color.is_empty() {
             out.push_str(line);
             continue;
@@ -4703,18 +4710,36 @@ mod tests {
     }
 
     #[test]
+    fn labeled_diff_shows_changes_with_the_same_terminal_display() {
+        let labels = ("main.mds (first)", "main.mds (second)");
+        let old = "common\x1c\nline\x1b\n";
+        let new = "common\x1c\nline\x07\n";
+        let patch =
+            render_unified_diff_in_mode(old, new, labels, true, Some(std::time::Instant::now()));
+        assert!(patch.contains(" common?\n"));
+        assert!(patch.contains("\x1b[31m-line?\x1b[0m\n"));
+        assert!(patch.contains("\x1b[32m+line?\x1b[0m\n"));
+        let patch =
+            render_unified_diff_in_mode(old, new, labels, false, Some(std::time::Instant::now()));
+        assert!(patch.contains(" common\x1c\n-line\x1b\n+line\x07\n"));
+    }
+
+    #[test]
     fn labeled_diff_has_a_time_bound_for_large_different_outputs() {
-        // Give the search many matching lines in different positions, not two sets
-        // that Myers can discard as disjoint before it searches.
-        let old = "one\nshared\n".repeat(100_000);
-        let new = "shared\ntwo\nshared\nthree\n".repeat(100_000);
-        let start = std::time::Instant::now();
-        let diff = render_unified_diff_labeled(&old, &new, "old", "new");
-        // The algorithm has five seconds. Allow two more for preparation and output.
-        assert!(start.elapsed() < std::time::Duration::from_secs(7));
+        let fixture = |line: &str| {
+            let block = line.repeat(4096);
+            format!("{block}shared\n{block}")
+        };
+        let old = fixture("one\n");
+        let new = fixture("two\n");
+        let render = |start| render_unified_diff_in_mode(&old, &new, ("old", "new"), false, start);
+        // An unbounded search keeps the common line. An expired search replaces it.
+        assert!(render(None).contains("\n shared\n"));
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let diff = render(Some(expired));
         assert!(diff.starts_with("--- old\n+++ new\n@@ "));
-        assert!(diff.contains("-one\n"));
-        assert!(diff.contains("+two\n"));
+        assert!(diff.contains("\n-shared\n"));
+        assert!(diff.contains("\n+shared\n"));
     }
 
     #[test]

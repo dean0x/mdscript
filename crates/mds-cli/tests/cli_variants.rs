@@ -64,6 +64,25 @@ fn repeatable_flags_build_each_selected_variant_below_the_cli_output_dir() {
 }
 
 #[test]
+fn one_variant_accepts_an_explicit_output_file() {
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
+    let out = run(
+        dir.path(),
+        &[
+            "build",
+            "main.mds",
+            "--variant",
+            "first",
+            "-o",
+            "release.md",
+        ],
+    );
+    assert_code(&out, 0);
+    assert_output(dir.path(), "release.md", "one\n");
+    assert!(!dir.path().join("first").exists());
+}
+
+#[test]
 fn multiple_variants_require_a_directory_and_refuse_an_explicit_file() {
     let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{undefined}}")]);
     for (flags, message) in [
@@ -553,19 +572,20 @@ fn all_variants_share_one_effect_send_and_need_the_separate_grant() {
         "main.mds",
         "--out-dir",
         "dist",
-        "--all-variants",
         "--allow-net",
         &item,
         "--allow-methods=POST",
     ];
-    let out = run(dir.path(), &args);
-    assert_code(&out, 2);
-    assert!(squash(&stderr_of(&out)).contains(&squash(
-        "an effect method in a repeated build needs its separate grant"
-    )));
-    assert_eq!(server.connections(), 0);
+    for selection in [&["--variant", "first"][..], &["--all-variants"][..]] {
+        let out = command(dir.path(), &args).args(selection).output().unwrap();
+        assert_code(&out, 2);
+        assert!(squash(&stderr_of(&out)).contains(&squash(
+            "an effect method in a repeated build needs its separate grant"
+        )));
+        assert_eq!(server.connections(), 0);
+    }
     let out = command(dir.path(), &args)
-        .arg("--allow-repeated-methods")
+        .args(["--all-variants", "--allow-repeated-methods"])
         .output()
         .unwrap();
     assert_code(&out, 0);

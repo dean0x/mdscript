@@ -2935,8 +2935,8 @@ For one variant without an out-dir, the variant folder is under the source folde
 An explicit `-o` for one file and one variant uses the path as given. See
 `all_variants_build_below_the_configured_output_dir`,
 `repeatable_flags_build_each_selected_variant_below_the_cli_output_dir`,
-`multiple_variants_require_a_directory_and_refuse_an_explicit_file`, and
-`variant_values_override_the_file_and_each_flag_overrides_the_variant`.
+`multiple_variants_require_a_directory_and_refuse_an_explicit_file`,
+`one_variant_accepts_an_explicit_output_file`, and `variant_values_override_the_file_and_each_flag_overrides_the_variant`.
 
 The variable order, from lowest to highest priority, is `--vars`, variant `vars`, `--set`, then `--set-string`.
 See `variant_values_override_the_file_and_each_flag_overrides_the_variant`.
@@ -4003,6 +4003,8 @@ See `exactly_two_variant_flags_are_required`, `diff_rejects_stdin_and_directorie
 
 If the compiled bytes differ, `mds diff` writes a unified diff to stdout.
 The `---` and `+++` labels use `<file> (<variant>)` and escape each field.
+A terminal shows each changed line even if two different bytes have the same display form.
+A pipe keeps the original line content. See `labeled_diff_shows_changes_with_the_same_terminal_display`.
 Use `--quiet` to omit the status on stderr, not the patch or errors. See
 `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`,
 `a_compile_error_does_not_print_a_patch`, and
@@ -4018,6 +4020,7 @@ This mode reads fresh entries from an existing response cache and sends no reque
 It does not create a cache folder on a miss. `--allow-net` and `--allow-methods` are not valid diff flags.
 See `clap_refuses_flags_that_grant_network_sends`, `a_cache_hit_supplies_both_variants_without_a_new_connection`,
 and `a_cache_miss_refuses_the_url_without_a_connection`.
+The diff cannot supply a secret header. See `offline_diff_refuses_a_secret_header_without_a_connection`.
 
 | Code | Meaning | Test |
 |---|---|---|
@@ -4028,7 +4031,7 @@ and `a_cache_miss_refuses_the_url_without_a_connection`.
 | `4` | The compiled bytes differ. | `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` |
 | `101` | Internal compiler error. | Shared exit mapping: `exit_code_maps_internal_failures_to_101` |
 
-If both compiles fail, the higher rank in §7.9 wins. See the shared test `each_pair_of_exit_codes_gives_the_higher_rank`.
+If both compiles fail, the higher rank in §7.9 wins. See `two_failed_compiles_return_the_higher_exit_code_in_either_order`.
 The diff integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
 The renderer and stream tests are in [`output.rs`](crates/mds-cli/src/output.rs).
 The shared compiler exit tests are in [`build.rs`](crates/mds-cli/src/build.rs).

@@ -62,44 +62,10 @@ pub(crate) fn run_diff(args: DiffArgs) -> Result<i32> {
         true,
     )?;
 
-    let mut verdict = 0;
-    let [old, new] = variants.map(|vars: RuntimeVars| {
-        let net = net.as_ref();
-        let compiled = catch_compile(
-            &entry,
-            AssertUnwindSafe(|| {
-                compile_to_content(
-                    &entry,
-                    vars.vars,
-                    quiet,
-                    mds::CompileOptions::default(),
-                    net,
-                    None,
-                )
-            }),
-        );
-        NetRun::finish_cache_compile(net, compiled.as_ref(), |_| &Ok(()));
-        // Reset the per-compile read count even when a compile fails.
-        let cache_reads = NetRun::take_cache_reads(net);
-        let compiled = compiled.map(|result| {
-            let output = result?;
-            cache_reads?;
-            Ok(output.content)
-        });
-        let code = match compiled {
-            Ok(Ok(content)) => return Some(content),
-            Ok(Err(err)) => {
-                let code = exit_code(&err);
-                eprint_error(err);
-                code
-            }
-            Err(Panicked) => PANIC_EXIT,
-        };
-        verdict = higher_ranked_exit_code(verdict, code);
-        None
-    });
-    let (Some(old), Some(new)) = (old, new) else {
-        return Ok(verdict);
+    let (old, new) = match variants.map(|vars| compile_variant(&entry, vars, quiet, net.as_ref())) {
+        [Ok(old), Ok(new)] => (old, new),
+        [Err(a), Err(b)] => return Ok(higher_ranked_exit_code(a, b)),
+        [Err(code), _] | [_, Err(code)] => return Ok(code),
     };
     if old == new {
         if !quiet {
@@ -116,4 +82,39 @@ pub(crate) fn run_diff(args: DiffArgs) -> Result<i32> {
         crate::output::ewriteln!("Differences: {}", safe_path(&entry));
     }
     Ok(DIFFERENCE_EXIT)
+}
+
+fn compile_variant(
+    entry: &Path,
+    vars: RuntimeVars,
+    quiet: bool,
+    net: Option<&NetRun>,
+) -> Result<String, i32> {
+    let compiled = catch_compile(
+        entry,
+        AssertUnwindSafe(|| {
+            compile_to_content(
+                entry,
+                vars.vars,
+                quiet,
+                mds::CompileOptions::default(),
+                net,
+                None,
+            )
+        }),
+    );
+    NetRun::finish_cache_compile(net, compiled.as_ref(), |_| &Ok(()));
+    // Reset the per-compile read count even if the compile fails.
+    let cache_reads = NetRun::take_cache_reads(net);
+    let output = compiled.map_err(|Panicked| PANIC_EXIT)?;
+    output
+        .and_then(|output| {
+            cache_reads?;
+            Ok(output.content)
+        })
+        .map_err(|error| {
+            let code = exit_code(&error);
+            eprint_error(error);
+            code
+        })
 }

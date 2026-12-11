@@ -131,6 +131,25 @@ fn a_compile_error_does_not_print_a_patch() {
 }
 
 #[test]
+fn two_failed_compiles_return_the_higher_exit_code_in_either_order() {
+    let config = r#"{"variants":{"file":{"vars":{"u":{"n":1}}},"url":{"vars":{}}}}"#;
+    let source = "---\ndata:\n  u: 'https://example.invalid/data'\n---\n{{u.n}} {{missing}}\n";
+    let dir = project(&[("mds.json", config), ("main.mds", source)]);
+    for (first, second) in [("url", "file"), ("file", "url")] {
+        let out = command(
+            dir.path(),
+            &["diff", "main.mds", "--variant", first, "--variant", second],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(code_and_stdout(&out), (Some(2), String::new()));
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains("mds::network_denied"));
+        assert!(stderr.contains("mds::undefined_var"));
+    }
+}
+
+#[test]
 fn clap_refuses_flags_that_grant_network_sends() {
     let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{name}}\n")]);
     for (flag, value) in [("--allow-net", "example.test"), ("--allow-methods", "POST")] {
@@ -152,6 +171,21 @@ fn a_cache_miss_refuses_the_url_without_a_connection() {
     assert_eq!(server.stop().connections, 0);
     assert_fails(&out, "mds::io", "a request has no fresh cache entry");
     assert!(!dir.path().join("cache").exists());
+}
+
+#[test]
+fn offline_diff_refuses_a_secret_header_without_a_connection() {
+    let server = Server::ok();
+    let origin = format!("https://127.0.0.1:{}", server.port);
+    let source = format!("---\ndata:\n  u:\n    url: '{origin}/u'\n    cache: forever\n    headers:\n      Authorization: {{secret: TOKEN, prefix: 'Bearer '}}\n---\n{{{{u.n}}}}\n");
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", &source)]);
+    let out = diff(dir.path(), "main.mds", &["--from-cache", &origin]);
+    assert_eq!(server.stop().connections, 0);
+    assert_fails(
+        &out,
+        "mds::network_denied",
+        "the host gives no secret of this name",
+    );
 }
 
 #[test]
