@@ -74,7 +74,7 @@ pub(crate) struct NetRun {
 impl NetRun {
     /// The network of a run: `None` with no `--allow-net`. Otherwise the flag grant,
     /// narrowed by the `network` section of the `mds.json` in force, with the host roots
-    /// of `--tls-root` and a new run key. With `repeated` (a directory build) the policy
+    /// of `--tls-root` and a new run key. With `repeated` (a directory or variant build) the policy
     /// has the repeated-build mark, with the separate grant of `--allow-repeated-methods`.
     /// With `--cache`, open and check the disk store before any request. A read-only
     /// run opens only an existing store.

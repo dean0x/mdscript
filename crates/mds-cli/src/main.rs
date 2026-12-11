@@ -135,10 +135,9 @@ enum Commands {
             requires = "allow_net"
         )]
         allow_methods: Vec<String>,
-        /// Let a directory build send the methods of --allow-methods. A directory build
-        /// compiles more than one template, so an effect method needs this second grant
-        /// there, and the run sends an unchanged effect request once. It has no effect on
-        /// a single-file build. Requires --allow-methods
+        /// Let a directory or variant build send the methods of --allow-methods.
+        /// A variant build needs this grant even for one file and one variant.
+        /// The run sends an unchanged effect request once. Requires --allow-methods
         #[arg(long = "allow-repeated-methods", requires = "allow_methods")]
         allow_repeated_methods: bool,
         /// Refuse a request with a secret header or an effect method that references a
