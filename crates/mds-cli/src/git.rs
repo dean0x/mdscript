@@ -440,7 +440,7 @@ fn read_blobs(
         output
             .read_exact(&mut delimiter)
             .map_err(|_| git_error(BATCH_ERROR))?;
-        if delimiter != [b'\n'] {
+        if delimiter != *b"\n" {
             return Err(git_error(BATCH_ERROR));
         }
         if let Ok(text) = String::from_utf8(blob) {
