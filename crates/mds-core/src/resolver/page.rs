@@ -183,9 +183,6 @@ pub(super) fn read_page(
             crate::escape_path_for_message(&path),
         ))
     };
-    if matches!(key_filename(module.key), "index.md" | "log.md") {
-        return Err(not_page("index.md and log.md are not pages"));
-    }
     let (raw, body) = split_frontmatter(source).map_err(|err| not_page(err.reason()))?;
     let (yaml, spent) =
         parse_frontmatter_yaml_with(raw, Allowance::in_compile(mem)).map_err(|err| match err {
@@ -303,6 +300,13 @@ impl PageRegistry {
         source: String,
         mem: &mut MemBudget,
     ) -> Result<(), MdsError> {
+        if matches!(key_filename(module.key), "index.md" | "log.md") {
+            let path = display_path_for(fs, module.key);
+            return Err(MdsError::import_error(format!(
+                "{} is not an OKF page: index.md and log.md are not pages",
+                crate::escape_path_for_message(&path),
+            )));
+        }
         match self.inputs.get(module.key) {
             Some(Input::Page(_)) => return Ok(()),
             Some(Input::Index { .. }) => return Err(MdsError::internal()),

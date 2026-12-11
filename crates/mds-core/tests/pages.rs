@@ -677,12 +677,18 @@ fn missing_alias_target_keeps_the_lookup_code_and_import_line() {
 #[test]
 fn index_and_log_are_not_pages() {
     for name in ["index.md", "log.md"] {
-        let main = format!("@import \"./{name}\" as note\n");
-        let err = compile_virtual(files([("main.mds", &main), (name, PAGE)]), "main.mds", None)
+        for prefix in ["", ALIAS] {
+            let main = format!("{prefix}@import \"./{name}\" as other\n");
+            let err = compile_virtual(
+                files([("main.mds", &main), ("note.md", PAGE), (name, PAGE)]),
+                "main.mds",
+                None,
+            )
             .unwrap_err()
             .serialize();
-        assert_eq!(err.code, "mds::import");
-        assert!(err.message.contains("index.md and log.md are not pages"));
+            assert_eq!(err.code, "mds::import");
+            assert!(err.message.contains("index.md and log.md are not pages"));
+        }
     }
 }
 
