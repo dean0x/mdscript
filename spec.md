@@ -4035,6 +4035,8 @@ The diff cannot supply a secret header. See `offline_diff_refuses_a_secret_heade
 | `101` | Internal compiler error. | Shared exit mapping: `exit_code_maps_internal_failures_to_101` |
 
 If both compiles fail, the higher rank in §7.9 wins. See `two_failed_compiles_return_the_higher_exit_code_in_either_order`.
+A closed stdout or stderr pipe does not change the exit code. See
+`diff_with_stdout_closed_exits_4` and `diff_with_stderr_closed_exits_4`.
 The diff integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
 The renderer and stream tests are in [`output.rs`](crates/mds-cli/src/output.rs).
 The shared compiler exit tests are in [`build.rs`](crates/mds-cli/src/build.rs).
