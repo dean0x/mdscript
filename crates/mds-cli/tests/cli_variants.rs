@@ -43,6 +43,25 @@ fn all_variants_build_below_the_configured_output_dir() {
 }
 
 #[test]
+fn relative_directory_variant_build_skips_subfolders_of_its_nested_out_dir() {
+    let dir = project(&[("mds.json", CONFIG)]);
+    let dist = dir.path().join("src/dist");
+    fs::create_dir_all(dist.join("first")).unwrap();
+    fs::write(dir.path().join("src/main.mds"), TEMPLATE).unwrap();
+    fs::write(dist.join("first/skip.mds"), TEMPLATE).unwrap();
+    let out = run(
+        dir.path(),
+        &["build", "src", "--all-variants", "--out-dir", "src/dist"],
+    );
+
+    assert_code(&out, 0);
+    for (variant, body) in [("first", "one\n"), ("second", "two\n")] {
+        assert_output(&dist, &format!("{variant}/main.md"), body);
+        assert!(!dist.join(variant).join("dist").exists());
+    }
+}
+
+#[test]
 fn repeatable_flags_build_each_selected_variant_below_the_cli_output_dir() {
     let dir = project(&[("mds.json", CONFIG), ("main.mds", TEMPLATE)]);
     let out = run(
