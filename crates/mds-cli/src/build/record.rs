@@ -145,7 +145,7 @@ fn record_pages(
 
     let mut pages = BTreeMap::new();
     for page in reads {
-        let path = Path::new(page.read_key());
+        let path = Path::new(mds::PageRecord::read_key(page));
         if !files.contains_key(path) {
             return Err(MdsError::Internal);
         }
