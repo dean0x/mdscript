@@ -21,6 +21,7 @@ pub(super) mod limits {
     pub(in crate::build) const MAX_INPUTS_PER_OUTPUT: usize = 10_000;
     pub(in crate::build) const MAX_REMOTE_PER_OUTPUT: usize = 512;
     pub(in crate::build) const MAX_KEY_BYTES: usize = 4_096;
+    pub(in crate::build) const MAX_PAGE_LABEL_BYTES: usize = 1_024;
     pub(in crate::build) const MAX_TEMPLATE_BYTES: usize = 8_192;
     pub(in crate::build) const MAX_RECORDED_OUTPUT_BYTES: u64 = 52_428_800;
     // The vars pre-pass permits depth 64 below each root member. A recorded
@@ -369,8 +370,18 @@ pub(super) struct OutputRecord {
     pub(super) entry: String,
     pub(super) inputs: BTreeMap<String, Sha256>,
     pub(super) inputs_outside_base: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) pages: BTreeMap<String, PageRecord>,
     pub(super) remote: Vec<RemoteRecord>,
     pub(super) sha256: Sha256,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct PageRecord {
+    pub(super) id: String,
+    pub(super) status: String,
+    #[serde(rename = "type")]
+    pub(super) page_type: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -542,10 +553,11 @@ fn validate(manifest: &Manifest) -> Result<(), MdsError> {
             check_relative_key(path)?;
             check_relative_key(&out.entry)?;
             check_output_size(out.bytes)?;
-            check_per_output_counts(out.inputs.len(), out.remote.len())?;
+            check_per_output_counts(out.inputs.len(), out.remote.len(), out.pages.len())?;
             for path in out.inputs.keys() {
                 check_relative_key(path)?;
             }
+            check_pages(&out.inputs, &out.pages)?;
             for remote in &out.remote {
                 check_template_bytes(&remote.template)?;
             }
@@ -580,7 +592,7 @@ pub(super) fn check_output_count(count: usize) -> Result<(), MdsError> {
     check_limit(count, limits::MAX_OUTPUTS, "manifest output count")
 }
 
-pub(super) fn check_per_output_counts(inputs: usize, remote: usize) -> Result<(), MdsError> {
+fn check_per_output_counts(inputs: usize, remote: usize, pages: usize) -> Result<(), MdsError> {
     check_limit(
         inputs,
         limits::MAX_INPUTS_PER_OUTPUT,
@@ -590,7 +602,30 @@ pub(super) fn check_per_output_counts(inputs: usize, remote: usize) -> Result<()
         remote,
         limits::MAX_REMOTE_PER_OUTPUT,
         "manifest remote count per output",
-    )
+    )?;
+    check_limit(pages, inputs, "manifest page count per output")
+}
+
+fn check_pages(
+    inputs: &BTreeMap<String, Sha256>,
+    pages: &BTreeMap<String, PageRecord>,
+) -> Result<(), MdsError> {
+    for (key, page) in pages {
+        if !inputs.contains_key(key) {
+            return Err(MdsError::Io {
+                message: "manifest page key is not in inputs".into(),
+            });
+        }
+        check_key_bytes(&page.id)?;
+        for label in [&page.page_type, &page.status] {
+            check_limit(
+                label.len(),
+                limits::MAX_PAGE_LABEL_BYTES,
+                "manifest page label bytes",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_key_bytes(key: &str) -> Result<(), MdsError> {
@@ -611,6 +646,7 @@ fn check_template_bytes(template: &str) -> Result<(), MdsError> {
 pub(super) fn output_size_floor(
     entry: &str,
     inputs: &BTreeMap<String, Sha256>,
+    pages: &BTreeMap<String, PageRecord>,
     remote: &[RemoteRecord],
 ) -> Result<usize, MdsError> {
     const DIGEST_BYTES: usize = Sha256::PREFIX.len() + Sha256::BASE64_LEN;
@@ -618,15 +654,23 @@ pub(super) fn output_size_floor(
         r#""":{"bytes":0,"entry":"","inputs":{},"inputs_outside_base":0,"remote":[],"sha256":""}"#
             .len();
     const INPUT_FRAME: usize = 5 + DIGEST_BYTES; // Two pairs of quotes and a colon.
+    const PAGE_FRAME: usize = r#""":{"id":"","status":"","type":""}"#.len();
     const REMOTE_FRAME: usize =
         r#"{"body":"unrecorded","method":"","status":0,"template":""}"#.len();
 
-    // Bound both sums before they run. Each string has a byte limit as well.
-    check_per_output_counts(inputs.len(), remote.len())?;
+    // Bound the sums before they run. Each string has a byte limit as well.
+    check_per_output_counts(inputs.len(), remote.len(), pages.len())?;
     let mut size = OUTPUT_FRAME + DIGEST_BYTES + entry.len();
     for key in inputs.keys() {
         check_key_bytes(key)?;
         size += INPUT_FRAME + key.len();
+    }
+    check_pages(inputs, pages)?;
+    if !pages.is_empty() {
+        size += r#""pages":{}"#.len();
+    }
+    for (key, page) in pages {
+        size += PAGE_FRAME + key.len() + page.id.len() + page.page_type.len() + page.status.len();
     }
     for item in remote {
         check_template_bytes(&item.template)?;
@@ -831,6 +875,7 @@ mod tests {
             entry: "src/a.mds".into(),
             inputs: BTreeMap::new(),
             inputs_outside_base: 0,
+            pages: BTreeMap::new(),
             remote: Vec::new(),
             sha256: Sha256(hash_bytes(b"abc")),
         }
@@ -845,6 +890,27 @@ mod tests {
             .variables
             .insert("value".into(), VariableRecord::Recorded { value });
         manifest
+    }
+
+    #[test]
+    fn output_size_floor_counts_page_keys_and_labels() {
+        let mut out = output();
+        out.inputs.insert("rules/a.md".into(), out.sha256);
+        let without = output_size_floor(&out.entry, &out.inputs, &out.pages, &out.remote).unwrap();
+        out.pages.insert(
+            "rules/a.md".into(),
+            PageRecord {
+                id: "a".into(),
+                status: "stable".into(),
+                page_type: "Rule".into(),
+            },
+        );
+
+        let with = output_size_floor(&out.entry, &out.inputs, &out.pages, &out.remote).unwrap();
+        assert_eq!(
+            with - without,
+            r#""pages":{"rules/a.md":{"id":"a","status":"stable","type":"Rule"}}"#.len()
+        );
     }
 
     #[test]

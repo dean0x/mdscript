@@ -9,8 +9,8 @@ use serde_json::Value as Json;
 
 use super::manifest::{
     canonical_bytes, check_key_bytes, check_relative_key, hash_bytes, limits, ConfigRecord,
-    DigestRecord, Manifest, ManifestTarget, OutputRecord, RemoteRecord, Run, Sha256, Unrecorded,
-    VariableRecord, Variant, MANIFEST_VERSION,
+    DigestRecord, Manifest, ManifestTarget, OutputRecord, PageRecord, RemoteRecord, Run, Sha256,
+    Unrecorded, VariableRecord, Variant, MANIFEST_VERSION,
 };
 use crate::output::{safe_inline, safe_path, WriteTarget};
 use crate::write::{read_capped, CappedRead, PrivateIo};
@@ -282,6 +282,7 @@ impl Differences {
             );
         }
         self.inputs(key, &old.inputs, &new.inputs);
+        self.pages(key, &old.pages, &new.pages);
         self.remotes(key, &old.remote, &new.remote);
     }
 
@@ -313,6 +314,40 @@ impl Differences {
                 format_args!("recorded {digest}, current absent"),
             );
         }
+    }
+
+    fn pages(
+        &mut self,
+        key: &str,
+        old: &BTreeMap<String, PageRecord>,
+        new: &BTreeMap<String, PageRecord>,
+    ) {
+        for (path, page) in new {
+            if let Some(previous) = old.get(path) {
+                for (field, changed) in [
+                    ("id", previous.id != page.id),
+                    ("status", previous.status != page.status),
+                    ("type", previous.page_type != page.page_type),
+                ] {
+                    if changed {
+                        self.page_line(key, path, field);
+                    }
+                }
+            } else {
+                self.page_line(key, path, "presence");
+            }
+        }
+        for path in old.keys().filter(|path| !new.contains_key(*path)) {
+            self.page_line(key, path, "presence");
+        }
+    }
+
+    fn page_line(&mut self, key: &str, path: &str, field: &'static str) {
+        self.line(
+            "pages",
+            format_args!("{key} / {path} / {field}"),
+            "recorded and current differ",
+        );
     }
 
     fn remotes(&mut self, key: &str, old: &[RemoteRecord], new: &[RemoteRecord]) {
@@ -489,6 +524,8 @@ struct WireOutput {
     entry: String,
     inputs: BTreeMap<String, Json>,
     inputs_outside_base: usize,
+    #[serde(default, deserialize_with = "present")]
+    pages: Option<Json>,
     remote: Vec<Json>,
     sha256: Json,
 }
@@ -505,19 +542,25 @@ fn decode_output(data: Json) -> Checked<OutputRecord> {
     if wire.remote.len() > limits::MAX_REMOTE_PER_OUTPUT {
         return Err(("variants.outputs.remote", COUNT_LIMIT));
     }
+    let inputs = wire
+        .inputs
+        .into_iter()
+        .map(|(key, data)| {
+            let field = "variants.outputs.inputs";
+            relative_key(&key, field)?;
+            Ok((key, hash(&data, field)?))
+        })
+        .collect::<Checked<_>>()?;
+    let pages = match wire.pages {
+        Some(data) => decode_pages(data, &inputs)?,
+        None => BTreeMap::new(),
+    };
     Ok(OutputRecord {
         bytes: wire.bytes,
         entry: wire.entry,
-        inputs: wire
-            .inputs
-            .into_iter()
-            .map(|(key, data)| {
-                let field = "variants.outputs.inputs";
-                relative_key(&key, field)?;
-                Ok((key, hash(&data, field)?))
-            })
-            .collect::<Checked<_>>()?,
+        inputs,
         inputs_outside_base: wire.inputs_outside_base,
+        pages,
         remote: wire
             .remote
             .into_iter()
@@ -525,6 +568,53 @@ fn decode_output(data: Json) -> Checked<OutputRecord> {
             .collect::<Checked<_>>()?,
         sha256: hash(&wire.sha256, "variants.outputs.sha256")?,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WirePage {
+    id: String,
+    status: String,
+    #[serde(rename = "type")]
+    page_type: String,
+}
+
+fn decode_pages(
+    data: Json,
+    inputs: &BTreeMap<String, Sha256>,
+) -> Checked<BTreeMap<String, PageRecord>> {
+    const FIELD: &str = "variants.outputs.pages";
+    let pages: BTreeMap<String, Json> = fields(data, FIELD)?;
+    if pages.len() > inputs.len() {
+        return Err((FIELD, COUNT_LIMIT));
+    }
+    pages
+        .into_iter()
+        .map(|(key, data)| {
+            // The input decoder already validated the grammar of every input key.
+            if !inputs.contains_key(&key) {
+                return Err((FIELD, "key is not in inputs"));
+            }
+            let wire: WirePage = fields(data, FIELD)?;
+            name_length(&wire.id, "variants.outputs.pages.id")?;
+            for (field, label) in [
+                ("variants.outputs.pages.status", &wire.status),
+                ("variants.outputs.pages.type", &wire.page_type),
+            ] {
+                if label.len() > limits::MAX_PAGE_LABEL_BYTES {
+                    return Err((field, BYTE_LIMIT));
+                }
+            }
+            Ok((
+                key,
+                PageRecord {
+                    id: wire.id,
+                    status: wire.status,
+                    page_type: wire.page_type,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -689,6 +779,61 @@ mod tests {
             "the reader must keep the writer's record data"
         );
         assert!(load(bytes).is_ok(), "the reader must accept writer bytes");
+    }
+
+    fn fixture_with_pages(pages: Value) -> Value {
+        let mut data = fixture();
+        let output = &mut data["variants"]["default"]["outputs"]["entry.md"];
+        output["inputs"]["rule.md"] = json!(HASH);
+        output["pages"] = pages;
+        data
+    }
+
+    #[test]
+    fn page_record_at_each_byte_limit_round_trips() {
+        let tag = "é".repeat(512);
+        let data = fixture_with_pages(json!({
+            "rule.md": {"id": "i".repeat(MAX_KEY_BYTES), "type": tag, "status": "unrecorded"}
+        }));
+        let read = load_json(&data).expect("valid pages must decode");
+        let bytes = canonical_bytes(&read).unwrap();
+        let restored: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, data);
+    }
+
+    #[test]
+    fn refuses_invalid_page_records_without_echo() {
+        let page = json!({"id": "rule", "type": "Rule", "status": "stable"});
+        let long = format!("{OMIT}{}", "é".repeat(512));
+        let mut extra = page.clone();
+        extra[OMIT] = json!("extra field");
+        let cases = [
+            (Value::Null, "pages: invalid fields"),
+            (json!({"rule.md": extra}), "pages: invalid fields"),
+            (json!({OMIT: page}), "pages: key is not in inputs"),
+            (
+                json!({"rule.md": page, "entry.mds": page, OMIT: page}),
+                "pages: exceeds the entry count limit",
+            ),
+            (
+                json!({"rule.md": {"id": OMIT.repeat(MAX_KEY_BYTES), "type": "Rule", "status": "stable"}}),
+                "pages.id: exceeds the key byte limit",
+            ),
+            (
+                json!({"rule.md": {"id": "rule", "type": long, "status": "stable"}}),
+                "pages.type: exceeds the byte limit",
+            ),
+            (
+                json!({"rule.md": {"id": "rule", "type": "Rule", "status": long}}),
+                "pages.status: exceeds the byte limit",
+            ),
+        ];
+        for (pages, reason) in cases {
+            assert_refusal(
+                load_json(&fixture_with_pages(pages)),
+                &format!("variants.outputs.{reason}"),
+            );
+        }
     }
 
     fn with_nested_arrays(depth: usize, leaf: mds::Value) -> Manifest {

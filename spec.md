@@ -3823,8 +3823,9 @@ See `canonical_manifest_matches_golden_bytes` and
 | `config` | If a config applies, its `path` (`mds.json`) and `sha256`. | `config_route_records_each_file_read_and_the_config` |
 | `run` | `mode` is `file`, `directory` or `stdin`. `base` is `config` if a config applies. Otherwise it is `entry` (source folder), `directory` (directory argument) or `cwd` (stdin). `variants` is `false`. | `canonical_manifest_matches_golden_bytes`, `config_route_records_each_file_read_and_the_config`, `file_routes_record_exact_output_and_raw_entry_bytes`, `directory_records_exact_artifacts_and_each_sources_inputs`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads` |
 | `variants.default` | `outputs`, `variables` and, if the build uses `--vars`, `vars_file`. | `canonical_manifest_matches_golden_bytes`, `hidden_vars_have_no_value_or_hash_unless_named_in_config` |
-| `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
+| `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, optional `pages`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
 | `inputs` | Relative paths and raw file hashes for each output's compile. The stdin key is `stdin`. Each input outside the base only adds to `inputs_outside_base`. | `config_route_records_each_file_read_and_the_config`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `an_input_outside_the_manifest_base_is_counted_only` |
+| `pages` | Maps each OKF page's `inputs` key to its first-use `id`, normalized `status` and `type`. The record has no page body or other metadata. A bundle-root `index.md` is only an input. If there are no in-base pages, the field is absent. | `manifest_pages_use_input_keys_and_keep_only_page_labels` |
 | `remote` | HTTP answer records with the declared URL `template`, `method`, `status` and `body` hash. A cache replay of the same answer gives the same record. | `remote_records_keep_templates_and_match_cache_replay` |
 
 For each output, the manifest has one HTTP answer record per request ID. It adds
@@ -3874,6 +3875,9 @@ and `final_messages_bytes_over_the_cap_are_not_written`.
 **Directory record limits.** The count ceiling is 100,000 output records, independent of the 10 MiB limit.
 The size limit can apply at a lower count. Each output has a separate ceiling of 10,000 inputs and 512 remote records.
 Each input key has a 4,096-byte limit. Each URL template has an 8,192-byte limit.
+Each page key must match an input key. Each page `id` has a 4,096-byte limit.
+The writer records `type` or `status` over 1,024 bytes as `unrecorded`.
+See `manifest_page_labels_apply_the_byte_limit_per_field`.
 `mds` checks these limits before it adds the output and any sidecar to the manifest.
 If a count or byte limit fails, `mds` reports `mds::resource_limit` (exit 3) and writes no manifest.
 See `directory_record_stops_at_the_output_count_limit`,
@@ -3901,12 +3905,14 @@ See `locked_reads_the_configured_manifest_unless_the_flag_sets_the_path`,
 The reader applies the 10 MiB manifest cap before it parses JSON. It refuses an unknown
 `manifest_version` or a different `run.mode`, `run.base`, or `run.variants` with exit 2.
 It gives fixed text for invalid JSON, duplicate keys, unknown fields, invalid hashes, and invalid path keys.
+It also refuses a page key that is not in `inputs` or a page field that exceeds its byte limit.
+See `refuses_invalid_page_records_without_echo`.
 See `applies_file_byte_limit_before_the_json_prepass`, `refuses_unknown_manifest_version_before_the_versioned_fields`,
 `refuses_different_run_shape`, `refuses_invalid_json_and_duplicate_keys_without_echo`,
 `refuses_unknown_fields_at_each_record_level`, `refuses_bad_hashes_in_each_hash_field`, and
 `refuses_bad_path_keys_without_echo`.
 
-`mds` recompiles in memory and compares the output records, input records, HTTP answer records and variable records.
+`mds` recompiles in memory and compares the output, input, page, HTTP answer and variable records.
 It also compares the bytes on disk at the current build's output paths with the rebuilt bytes.
 A path found only in the old manifest is a label, not a file to open.
 For `stdout`, the check compares the rebuilt record and emits no compiled bytes.
@@ -3915,8 +3921,11 @@ See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`, `a_removed_outp
 `live_remote_drift_is_reported_even_when_rendered_text_does_not_change`, and
 `variable_drift_names_the_variable_without_either_value`.
 
-The check lists differences on stderr by key: `output`, `output missing`, `input`, `remote`, and `variable`.
+The check lists differences on stderr by key: `output`, `output missing`, `input`, `pages`, `remote`, and `variable`.
 The lines show hashes, counts or whether a record is present, as applicable. They identify added and removed records.
+A `pages` line gives the output key, the page key and the field that differs, but no page value.
+See `lock_accepts_page_records_and_reports_page_field_drift_without_values` and
+`lock_compares_absent_page_records_in_both_directions`.
 On a difference, stderr can show output, input, and HTTP body and header hashes.
 Share the log of a locked build only with people who may see the manifest.
 If one source fails, the check still reports removed outputs of other sources.

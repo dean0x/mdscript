@@ -76,6 +76,59 @@ fn save_manifest(dir: &Path, doc: &Value) {
     fs::write(dir.join(REPORT), serde_json::to_vec(doc).unwrap()).unwrap();
 }
 
+#[test]
+fn lock_accepts_page_records_and_reports_page_field_drift_without_values() {
+    let old = "status-before-edit";
+    let new = "status-after-edit";
+    let dir = project(&[
+        ("main.mds", "@import \"./rule.md\" as rule\n{{rule.id}}\n"),
+        ("rule.md", &format!("---\ntype: Rule\nstatus: {old}\n---\n")),
+    ]);
+    build(dir.path(), "main.mds", &[]);
+    assert_code(&run(dir.path(), "main.mds", &["--locked"]), 0);
+    fs::write(
+        dir.path().join("rule.md"),
+        format!("---\ntype: Rule\nstatus: {new}\n---\n"),
+    )
+    .unwrap();
+
+    let out = run(dir.path(), "main.mds", &["--locked"]);
+    assert_not_echoed(&out, old);
+    assert_not_echoed(&out, new);
+    assert_code(&out, 4);
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|line| line == "pages main.md / rule.md / status: recorded and current differ"));
+}
+
+#[test]
+fn lock_compares_absent_page_records_in_both_directions() {
+    let dir = project(&[
+        ("main.mds", "@import \"./rule.md\" as rule\n{{rule.id}}\n"),
+        ("rule.md", "---\ntype: Rule\n---\n"),
+    ]);
+    build(dir.path(), "main.mds", &[]);
+    let mut doc = read_manifest(dir.path());
+    let output = &mut doc["variants"]["default"]["outputs"]["main.md"];
+    output.as_object_mut().unwrap().remove("pages");
+    save_manifest(dir.path(), &doc);
+    assert_one_difference(
+        &run(dir.path(), "main.mds", &["--locked"]),
+        "pages main.md / rule.md / presence: recorded and current differ",
+    );
+
+    fs::write(dir.path().join("main.mds"), "Rule\n").unwrap();
+    build(dir.path(), "main.mds", &[]);
+    let mut doc = read_manifest(dir.path());
+    let output = &mut doc["variants"]["default"]["outputs"]["main.md"];
+    output["pages"] = json!({"main.mds": {"id": "entry", "status": "stable", "type": "Rule"}});
+    save_manifest(dir.path(), &doc);
+    assert_one_difference(
+        &run(dir.path(), "main.mds", &["--locked"]),
+        "pages main.md / main.mds / presence: recorded and current differ",
+    );
+}
+
 fn set_old_time(path: &Path) {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
     File::options()

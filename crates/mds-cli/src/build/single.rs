@@ -135,10 +135,7 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
     let compiled = (|| {
         let record = match (capture, &manifest) {
             (Some(capture), Some(manifest)) => {
-                let bound = compiled
-                    .as_ref()
-                    .map_or(&[][..], |result| result.remote_inputs.as_slice());
-                Some(capture.finish(bound, &manifest.base, vars_file)?)
+                Some(capture.finish(compiled.as_ref().ok(), &manifest.base, vars_file)?)
             }
             _ => None,
         };

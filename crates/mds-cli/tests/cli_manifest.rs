@@ -86,6 +86,56 @@ fn file_routes_record_exact_output_and_raw_entry_bytes() {
 }
 
 #[test]
+fn manifest_pages_use_input_keys_and_keep_only_page_labels() {
+    let dir = project(&[(
+        "main.mds",
+        "@import \"./kb/rule.md\" as rule\n{{rule.id}}\n",
+    )]);
+    let index = b"---\r\ntitle: Bundle\r\n---\r\n";
+    let page = b"---\r\ntype: Rule\r\nstatus: 2\r\n---\r\nPage body\r\n";
+    fs::create_dir(dir.path().join("kb")).unwrap();
+    fs::write(dir.path().join("kb/index.md"), index).unwrap();
+    fs::write(dir.path().join("kb/rule.md"), page).unwrap();
+
+    success(&build(dir.path(), &["main.mds", "--manifest", REPORT]));
+    let report = manifest(dir.path());
+    let artifact = &report["variants"]["default"]["outputs"]["main.md"];
+    assert_eq!(report["manifest_version"], 1);
+    assert_eq!(artifact["inputs"]["kb/rule.md"], sri(page));
+    assert_eq!(artifact["inputs"]["kb/index.md"], sri(index));
+    assert_eq!(
+        artifact["pages"],
+        serde_json::json!({"kb/rule.md": {"id": "rule", "status": "2", "type": "Rule"}})
+    );
+}
+
+#[test]
+fn manifest_page_labels_apply_the_byte_limit_per_field() {
+    let exact = "é".repeat(512);
+    let long = format!("{exact}x");
+    let page_a = format!("---\ntype: {long}\nstatus: {exact}\n---\n");
+    let page_b = format!("---\ntype: {exact}\nstatus: {long}\n---\n");
+    let dir = project(&[
+        (
+            "main.mds",
+            "@import \"./a.md\" as a\n@import \"./b.md\" as b\n{{a.id}} {{b.id}}\n",
+        ),
+        ("a.md", &page_a),
+        ("b.md", &page_b),
+    ]);
+
+    success(&build(dir.path(), &["main.mds", "--manifest", REPORT]));
+    let report = manifest(dir.path());
+    assert_eq!(
+        report["variants"]["default"]["outputs"]["main.md"]["pages"],
+        serde_json::json!({
+            "a.md": {"id": "a", "status": exact, "type": "unrecorded"},
+            "b.md": {"id": "b", "status": "unrecorded", "type": exact},
+        })
+    );
+}
+
+#[test]
 fn config_route_records_each_file_read_and_the_config() {
     let files = [
         ("mds.json", r#"{"build":{"output_dir":"dist","manifest":{"path":"ship.json"}}}"#),

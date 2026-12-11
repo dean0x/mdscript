@@ -202,6 +202,7 @@ pub(crate) struct CompileOutput {
     /// Source map if `opts.source_map` was `true` and the compilation produced one.
     pub(crate) source_map: Option<mds::SourceMap>,
     remote_inputs: Vec<mds::RemoteInput>,
+    pages: Vec<mds::PageRecord>,
 }
 
 /// Serialize `CompiledOutput` to the CLI wire format.
@@ -339,6 +340,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
         dependencies: result.dependencies,
         source_map,
         remote_inputs: result.remote_inputs,
+        pages: result.pages,
     })
 }
 
@@ -517,12 +519,7 @@ fn run_build_directory(
         .map(|compiled| {
             let record = capture
                 .zip(writer.manifest.as_ref())
-                .map(|(capture, manifest)| {
-                    let bound = compiled
-                        .as_ref()
-                        .map_or(&[][..], |result| result.remote_inputs.as_slice());
-                    manifest.finish_compile(capture, bound)
-                })
+                .map(|(capture, manifest)| manifest.finish_compile(capture, compiled.as_ref().ok()))
                 .transpose()?;
             let (checked, target) = writer.prepare_file(compiled?, file, dir, &setup.output_base);
             Ok((checked, target, record))
