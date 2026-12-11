@@ -679,9 +679,9 @@ mod tests {
         let runner = GitRunner::new("git", bound);
         let start = runner.since;
         let supervisor = thread::spawn(move || {
-            let result = runner.collect_child(child, PROCESS_ERROR, move |mut stdout, _| {
+            let result = runner.collect_child(child, PROCESS_ERROR, move |mut child_out, _| {
                 let mut bytes = Vec::new();
-                stdout.read_to_end(&mut bytes).unwrap();
+                child_out.read_to_end(&mut bytes).unwrap();
                 bytes_tx.send(bytes).unwrap();
                 Ok(())
             });
