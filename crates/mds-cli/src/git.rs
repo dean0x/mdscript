@@ -218,6 +218,10 @@ impl GitRunner {
                 ("GIT_TRACE2_EVENT", "0"),
                 ("GIT_TRACE2_PERF", "0"),
             ])
+            // Keep the selected handles on Git for Windows.
+            .env_remove("GIT_REDIRECT_STDIN")
+            .env_remove("GIT_REDIRECT_STDOUT")
+            .env_remove("GIT_REDIRECT_STDERR")
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

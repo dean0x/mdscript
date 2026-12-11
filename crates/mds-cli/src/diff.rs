@@ -144,7 +144,11 @@ fn compare_revisions(
 fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     reject_forbidden_output_path("path", entry.as_os_str())?;
     let text = reject_non_utf8_output_path("path", entry.as_os_str())?;
-    if text.ends_with(std::path::is_separator) || entry.file_name().is_none() {
+    if matches!(
+        text.rsplit(std::path::is_separator).next(),
+        Some("" | "." | "..")
+    ) || entry.file_name().is_none()
+    {
         return Err(file_required());
     }
     if entry.extension() != Some(std::ffi::OsStr::new("mds")) {
@@ -157,8 +161,16 @@ fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     for ancestor in absolute.ancestors().skip(1).take(mds::MAX_TRAVERSAL_DEPTH) {
         match ancestor.canonicalize() {
             Ok(dir) if dir.is_dir() => return Ok((dir, absolute)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => return Err(no_dir()),
+            Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue
+            }
+            Err(_) => return Err(no_dir()),
         }
     }
     Err(no_dir())
@@ -179,11 +191,18 @@ fn revision_entry_key(entry: &Path, absolute: &Path, root: &Path) -> Result<Stri
         .last()
         .ok_or_else(outside)?;
     let relative = absolute.strip_prefix(typed_root).map_err(|_| outside())?;
-    let components = relative
-        .iter()
-        .map(|name| name.to_str())
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(outside)?;
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                components.push(name.to_str().ok_or_else(outside)?)
+            }
+            std::path::Component::ParentDir => {
+                components.pop().ok_or_else(outside)?;
+            }
+            _ => return Err(outside()),
+        }
+    }
     let key = components.join("/");
     check_relative_key(&key).map_err(|_| outside())?;
     Ok(key)

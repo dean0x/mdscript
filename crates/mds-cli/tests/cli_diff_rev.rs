@@ -122,6 +122,51 @@ fn git_not_on_path_has_a_fixed_error() {
     assert_fails(&out, "mds::io", "git executable not found");
 }
 
+#[test]
+fn revision_diff_keeps_its_standard_streams() {
+    let fixture = Fixture::two_commits("main.mds");
+    let stderr = fixture.home.join("git-stderr");
+    let trace = fixture.home.join("git-trace");
+    let out = fixture
+        .diff("main.mds", ["first", "second"])
+        .env("GIT_REDIRECT_STDIN", "off")
+        .env("GIT_REDIRECT_STDOUT", "off")
+        .env("GIT_REDIRECT_STDERR", &stderr)
+        .env("GIT_TRACE_PERFORMANCE", &trace)
+        .output()
+        .unwrap();
+    let (code, patch) = code_and_stdout(&out);
+    assert_eq!(code, Some(4), "{}", stderr_of(&out));
+    assert!(patch.contains("-one\n+two\n"));
+    assert!(!stderr.exists());
+    assert!(!trace.exists());
+}
+
+#[test]
+fn revision_diff_accepts_a_relative_entry_after_its_directory_became_a_file() {
+    let fixture = Fixture::two_commits("docs/deeper/main.mds");
+    fs::remove_dir_all(fixture.repo.join("docs")).unwrap();
+    fixture.write("docs", "current file\n");
+    let work = fixture.repo.join("work");
+    fs::create_dir(&work).unwrap();
+    let out = fixture
+        .diff_at(&work, "../docs/deeper/main.mds", ["first", "second"])
+        .output()
+        .unwrap();
+    let (code, patch) = code_and_stdout(&out);
+    assert_eq!(code, Some(4), "{}", stderr_of(&out));
+    assert!(patch.contains("-one\n+two\n"));
+}
+
+#[test]
+fn revision_diff_refuses_directory_syntax_at_the_entry() {
+    let fixture = simple_repo();
+    for entry in ["main.mds/", "main.mds/."] {
+        let out = fixture.diff(entry, ["first", "first"]).output().unwrap();
+        assert_fails(&out, "mds::invalid_options", "diff requires a file entry");
+    }
+}
+
 fn modified(path: &Path) -> std::time::SystemTime {
     fs::symlink_metadata(path).unwrap().modified().unwrap()
 }
