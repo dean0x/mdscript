@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Import individual [OKF pages](spec.md#okf-page-imports) with `@import "./rule.md" as rule` (#567, part 1).
+  Use their metadata and literal body in a prompt. Watch rebuilds importers after a page or bundle index changes.
+  Compile results and build manifests list the pages that the compile reads. Lock checks compare page records.
+
+### Changed
+
+- A data value can no longer turn an output into a module.
+- A failed static import check stops all output writes and removals for a directory build or watch batch.
+  Directory watch keeps the last outputs and retries the refused batch after the next change.
+  A new read of another source's unchecked module output also stops the run.
+  See the [directory read checks](spec.md#directory-build-and-watch-read-checks).
+- A `.md` file with a line marker that disagrees with YAML `type` fails with `mds::import`.
+  An import lookup fault other than absence gives `mds::io`. The exit code stays 2.
+
+## [0.11.0] — 2026-12-11
+
+### Added
+
+- `mds build --variant <NAME>` selects a named set of variables from `mds.json`.
+  Use `--all-variants` to build every variant and to record or check a variant manifest.
+  See `repeatable_flags_build_each_selected_variant_below_the_cli_output_dir`,
+  `all_variants_record_each_output_and_refresh_the_configured_manifest`, and
+  `named_variants_refuse_manifest_and_lock_modes_before_any_compile` in
+  [`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs).
+- `mds diff <FILE> --variant <OLD> --variant <NEW>` compares compiled outputs without a build output write.
+  It writes a unified diff to stdout and exits 4 on a difference. A match exits 0 with no patch.
+  See `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` and
+  `equal_outputs_exit_zero_without_a_patch` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+- `mds diff <FILE> --rev <OLD> --rev <NEW>` compares compiled outputs from two Git revisions.
+  It requires Git 2.45 or later and leaves the working tree and index as they are.
+  See `revision_diff_reads_tree_sources_without_writes` in [`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs).
+
+### Changed
+
+- `compile_virtual_fs` now accepts `impl FileSystem + 'static`. Existing calls with `VirtualFs` still compile.
+
+## [0.10.0] — 2026-12-11
+
+### Added
+
 - `mds build --manifest <PATH>` writes a JSON record of the build inputs and output
   hashes for file, stdin, and directory builds. Use the hashes to detect changes,
   not to prove origin. See the [build manifest specification](spec.md#712-build-manifest)
@@ -34,20 +74,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `directory_budget_breach_leaves_other_outputs_but_no_manifest`, and
   `locked_budget_breach_exits_five_unless_the_lock_differs` in
   [`cli_tokens.rs`](crates/mds-cli/tests/cli_tokens.rs).
-
-- Import individual [OKF pages](spec.md#okf-page-imports) with `@import "./rule.md" as rule` (#567, part 1).
-  Use their metadata and literal body in a prompt. Watch rebuilds importers after a page or bundle index changes.
-  Compile results and build manifests list the pages that the compile reads. Lock checks compare page records.
-
-### Changed
-
-- A data value can no longer turn an output into a module.
-- A failed static import check stops all output writes and removals for a directory build or watch batch.
-  Directory watch keeps the last outputs and retries the refused batch after the next change.
-  A new read of another source's unchecked module output also stops the run.
-  See the [directory read checks](spec.md#directory-build-and-watch-read-checks).
-- A `.md` file with a line marker that disagrees with YAML `type` fails with `mds::import`.
-  An import lookup fault other than absence gives `mds::io`. The exit code stays 2.
 
 ### Fixed
 
@@ -2524,7 +2550,9 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/dean0x/mdscript/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/dean0x/mdscript/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/dean0x/mdscript/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/dean0x/mdscript/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dean0x/mdscript/compare/v0.6.0...v0.7.0

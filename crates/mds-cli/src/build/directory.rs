@@ -1,5 +1,6 @@
 //! Check directory arguments, collect source files, and write each compiled output.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use miette::Result;
@@ -8,15 +9,20 @@ use miette::Result;
 use super::config::compile_inputs;
 use super::config::{load_config, run_reads, source_inputs, ProjectConfig};
 use super::flags::{effective_build_flags, warn_build_flags};
-use super::lock::LockCheck;
-use super::manifest::{check_vars_config, manifest_config_path, size_error, ManifestTarget};
-use super::out_paths::OutputKind;
-use super::record::{ArtifactError, CompileRecord, DirectoryRecord};
+use super::lock::{LockCheck, VariantDisk};
+use super::manifest::{
+    check_vars_config, manifest_config_path, size_error, ManifestTarget, DEFAULT_VARIANT,
+};
+use super::out_paths::{variant_output_base, OutputKind, VariantOutputDir};
+use super::record::{ArtifactError, CompileRecord, DirectoryRecord, RunRecord};
 use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
 use super::tokens::{CheckedOutput, TokenCheck};
-use super::vars::{build_runtime_vars_for_manifest, RuntimeVarArgs};
-use super::{build_runtime_vars, emit_duplicate_var_warnings, run_build_directory, CompileOutput};
+use super::vars::{RuntimeVarArgs, RuntimeVars};
+use super::{
+    readset, refuse_directory_run, run_build_directory, run_variants, BuildPass, CompileOutput,
+    DirectoryAdmission, DirectoryBoundary, DirectoryCompile, DirectoryNet, SelectedVariants,
+};
 use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
     stale_output, OutputBase, RootPaths, WalkResult, WriteTarget,
@@ -28,94 +34,162 @@ pub(super) fn build_directory_mode(
     args: RuntimeVarArgs,
     run: BuildRun,
 ) -> Result<()> {
-    let BuildRun {
-        output,
-        out_dir,
-        manifest,
-        locked,
-        tokens,
-        quiet,
-        flag_source_map,
-        no_source_map,
-        inline,
-        flag_embed_sources,
-        net: net_flags,
-    } = run;
-    // Reject -o/--output in directory mode: output goes to files, not a single destination.
-    if output.is_some() {
+    if run.variants.is_none() && run.output.is_some() {
         return Err(miette::miette!(
             "build directory mode does not support -o/--output; \
              use --out-dir to specify an output directory"
         ));
     }
-    // #413: the one directory-argument check every directory-mode subcommand makes
-    // (a symlink, the filesystem root, a forbidden character — all `mds::io`).
     let canonical_dir = crate::input::resolve_directory_argument(&input)?;
-    let dir_config = load_config(&input)?;
-    let target =
-        ManifestTarget::for_directory(manifest.as_deref(), dir_config.as_ref(), &canonical_dir)?;
-    let lock = LockCheck::load_if_locked(locked, target.as_ref())?;
-    let vars = if target.is_some() {
-        build_runtime_vars_for_manifest(args)?
-    } else {
-        build_runtime_vars(args)?
-    };
-    emit_duplicate_var_warnings(&vars, quiet);
+    let config = load_config(&input)?;
+    let selected = run
+        .variants
+        .as_ref()
+        .map(|selection| selection.resolve(&run, config.as_ref()))
+        .transpose()?;
+    if run.output.is_some() {
+        return Err(mds::MdsError::invalid_options(
+            "build directory mode does not support -o/--output; use --out-dir to specify an output directory",
+        ).into());
+    }
+    // Resolve the output base before the walk. Only plain builds can write next to a source.
+    let output_base = resolve_output_base(run.out_dir.as_ref(), &config)?;
+    let variants = selected
+        .map(|selected| VariantOutputDir::require(&output_base, false).map(|dir| (selected, dir)))
+        .transpose()?;
+    let target = ManifestTarget::for_directory(
+        run.manifest.as_deref(),
+        config.as_ref(),
+        &canonical_dir,
+        run.all_variants(),
+    )?;
+    let mut lock = LockCheck::load_if_locked(run.locked, target.as_ref())?;
+    let mut record = target.map(RunRecord::new);
+    let vars = run.load_vars(args, record.is_some())?;
     let flags = effective_build_flags(
-        dir_config.as_ref(),
-        flag_source_map,
-        no_source_map,
-        flag_embed_sources,
+        config.as_ref(),
+        run.flag_source_map,
+        run.no_source_map,
+        run.flag_embed_sources,
     );
-    warn_build_flags(&flags, false, quiet);
+    warn_build_flags(&flags, false, run.quiet);
     let mut setup = setup_walk(
         &input,
         canonical_dir,
-        out_dir.as_ref(),
+        &output_base,
         vars.vars_file.as_deref(),
-        &dir_config,
-        locked,
+        &config,
+        run.locked,
     )?;
-    let manifest = target
-        .map(|target| {
-            let config = dir_config.as_ref();
-            let allow = config
-                .and_then(|c| c.config.build.manifest.as_ref())
-                .map_or(&[][..], |m| m.record_values.as_slice());
-            let config_file = manifest_config_path(config)?;
-            setup.reads.extend(config_file.iter().cloned());
-            setup.reads.extend(net_flags.tls_roots.iter().cloned());
-            let manifest = DirectoryRecord::new(target, &vars, allow, &setup.reads)?;
-            check_vars_config(manifest.vars_file.as_deref(), config_file.as_deref())?;
-            if let Some(path) = &manifest.vars_file {
-                setup.reads.push(path.clone());
-            }
-            manifest.target.check_distinct(
-                setup.reads.iter().map(PathBuf::as_path),
-                "manifest path conflicts with an input file",
-            )?;
-            check_manifest_paths(&manifest.target, &input, &setup)?;
-            setup.reads.push(manifest.target.target.path.clone());
-            Ok::<_, mds::MdsError>(manifest)
-        })
-        .transpose()?;
-    let writer = DirectoryWriter {
-        quiet,
-        source_map: flags.use_source_map,
-        inline,
-        tokens: TokenCheck::for_build(tokens, dir_config.as_ref()),
-        empty_count: 0,
-        manifest,
-        lock,
+    if let Some(record) = &mut record {
+        let config_file = manifest_config_path(config.as_ref())?;
+        let vars_file = vars.manifest.as_ref().and_then(|vars| vars.file.as_ref());
+        check_vars_config(vars_file.map(|f| f.path.as_path()), config_file.as_deref())?;
+        setup.reads.extend(config_file);
+        setup.reads.extend(run.net.tls_roots.iter().cloned());
+        setup.reads.extend(vars_file.map(|f| f.path.clone()));
+        record.target.check_distinct(
+            setup
+                .reads
+                .iter()
+                .chain(&setup.walk.files)
+                .map(PathBuf::as_path),
+            "manifest path conflicts with an input file",
+        )?;
+        record.protect(setup.reads.iter().cloned());
+        setup.reads.push(record.target.target.path.clone());
+    }
+
+    let mut admissions = match &variants {
+        Some((selected, dir)) if !run.locked && selected.len() > 1 => admit_directory_variants(
+            &input,
+            &setup,
+            (selected, dir),
+            &vars,
+            record.as_ref().map(|record| &record.target),
+            flags.use_source_map && !run.inline,
+        )?,
+        _ => HashMap::new(),
     };
-    let verdict = run_build_directory(
-        &input,
-        &setup,
-        vars.vars,
-        writer,
-        flags.use_embed_sources,
-        (&net_flags, dir_config.as_ref()),
-    )?;
+    let allow = config
+        .as_ref()
+        .and_then(|c| c.config.build.manifest.as_ref())
+        .map_or(&[][..], |m| m.record_values.as_slice());
+    let mut build =
+        |name: &str, base: &OutputBase, vars: RuntimeVars, network: DirectoryNet<'_>, admitted| {
+            let disk = lock.as_mut().map(|lock| lock.for_variant(name));
+            let manifest = record
+                .as_mut()
+                .map(|record| {
+                    check_manifest_paths(&record.target, &input, &setup, base)?;
+                    DirectoryRecord::new(record, &vars, allow)
+                })
+                .transpose()?;
+            let writer = DirectoryWriter {
+                output_base: base,
+                quiet: run.quiet,
+                source_map: flags.use_source_map,
+                inline: run.inline,
+                tokens: TokenCheck::for_build(run.tokens, config.as_ref()),
+                empty_count: 0,
+                manifest,
+                lock: disk,
+            };
+            run_build_directory(
+                DirectoryCompile {
+                    dir: &input,
+                    setup: &setup,
+                    vars: vars.vars,
+                    embed_sources: flags.use_embed_sources,
+                },
+                writer,
+                network,
+                admitted,
+                name,
+            )
+        };
+    let verdict = match variants {
+        Some((selected, dir)) if run.locked || selected.len() > 1 => {
+            run_variants(selected, vars, &run, config.as_ref(), |name, vars, net| {
+                let base = variant_output_base(&dir, name);
+                build(
+                    name,
+                    &base,
+                    vars,
+                    DirectoryNet::Shared(net),
+                    admissions.remove(name),
+                )
+            })?
+        }
+        selection => {
+            let (name, base, vars) = match selection {
+                Some((selected, dir)) => {
+                    let (name, variant) = selected.first().ok_or(mds::MdsError::Internal)?;
+                    (
+                        *name,
+                        variant_output_base(&dir, name),
+                        vars.with_variant(&variant.vars)?,
+                    )
+                }
+                None => (DEFAULT_VARIANT, output_base, vars),
+            };
+            match build(
+                name,
+                &base,
+                vars,
+                DirectoryNet::Local(&run.net, config.as_ref()),
+                None,
+            )? {
+                BuildPass::Finished(verdict) => verdict,
+                BuildPass::Stop(error) => return Err(error.into()),
+            }
+        }
+    };
+    let verdict = if let Some(record) = record {
+        record.finish_run(lock, verdict, run.quiet)?
+    } else {
+        verdict
+    };
     if verdict != 0 {
         crate::output::exit(verdict);
     }
@@ -125,8 +199,71 @@ pub(super) fn build_directory_mode(
 pub(super) struct DirectoryWalk {
     pub(super) walk: WalkResult,
     pub(super) canonical_dir: PathBuf,
-    pub(super) output_base: OutputBase,
     reads: Vec<PathBuf>,
+}
+
+impl DirectoryWalk {
+    pub(super) fn sources(&self) -> Vec<&Path> {
+        self.walk
+            .files
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|file| !crate::output::is_partial(file))
+            .collect()
+    }
+}
+
+/// Check every variant against the same union before the shared cache or any output can be written.
+fn admit_directory_variants<'a, 'config>(
+    input: &Path,
+    setup: &'a DirectoryWalk,
+    (selected, dir): (&SelectedVariants<'config>, &VariantOutputDir<'_>),
+    vars: &RuntimeVars,
+    manifest: Option<&ManifestTarget>,
+    sidecars: bool,
+) -> Result<HashMap<&'config str, DirectoryAdmission<'a>>> {
+    let sources = setup.sources();
+    let mut union = mds::PageReadSet::new();
+    let mut passes = Vec::with_capacity(selected.len());
+    for &(name, variant) in selected {
+        let pass = DirectoryCompile {
+            dir: input,
+            setup,
+            vars: vars.with_variant(&variant.vars)?.vars,
+            embed_sources: false,
+        };
+        let mut reads = pass
+            .preflight_directory(&sources)
+            .unwrap_or_else(|code| crate::output::exit(code));
+        if let Err(error) = readset::merge_run_reads(&mut union, &std::mem::take(&mut reads.union))
+        {
+            crate::output::exit(refuse_directory_run([error]));
+        }
+        passes.push((name, reads));
+    }
+    let boundary = DirectoryBoundary::from_reads(&union)
+        .unwrap_or_else(|error| crate::output::exit(refuse_directory_run([error])));
+    if let Err(errors) = boundary.check_manifest(manifest) {
+        crate::output::exit(refuse_directory_run(errors));
+    }
+    let mut admissions = HashMap::with_capacity(passes.len());
+    for (name, reads) in passes {
+        let base = variant_output_base(dir, name);
+        let targets =
+            DirectoryCompile::admit_directory_targets(input, &sources, &boundary, &base, sidecars)
+                .unwrap_or_else(|errors| crate::output::exit(refuse_directory_run(errors)));
+        // A generator proof for one variant does not prove the reads of another.
+        if !targets.generators.is_empty() {
+            let error = mds::MdsError::Io {
+                message: "multiple directory variants cannot replace a module read by the run"
+                    .into(),
+            };
+            crate::output::exit(refuse_directory_run([error]));
+        }
+        admissions.insert(name, (reads, targets));
+    }
+    crate::output::pause_after_admission();
+    Ok(admissions)
 }
 
 /// Set up the directory walk and check that it has work.
@@ -147,7 +284,7 @@ pub(super) struct DirectoryWalk {
 fn setup_walk(
     dir: &Path,
     canonical_dir: PathBuf,
-    out_dir: Option<&PathBuf>,
+    output_base: &OutputBase,
     vars_file: Option<&Path>,
     config: &Option<ProjectConfig>,
     locked: bool,
@@ -155,14 +292,17 @@ fn setup_walk(
     const MAX_DEPTH: usize = 64;
 
     let reads = run_reads(vars_file, config.as_ref());
-    // The out-dir's canonical form keeps the starts_with checks reliable; its shown form
-    // is the out-dir as typed (#390).
-    let output_base = resolve_output_base(out_dir, config)?;
-
-    // Exclude the out-dir from collection when it is nested inside the source root.
-    let exclude_prefix: Option<PathBuf> = match &output_base {
-        OutputBase::Dir { canonical: d, .. } if d.starts_with(&canonical_dir) => Some(d.clone()),
-        _ => None,
+    // Compare the resolved paths, then use the same path prefix as the walk.
+    let exclude_prefix = match output_base {
+        OutputBase::Dir { canonical, .. } => canonical
+            .canonicalize()
+            .as_deref()
+            .unwrap_or(canonical)
+            .strip_prefix(&canonical_dir)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| dir.join(relative)),
+        OutputBase::NextToSource => None,
     };
 
     let walk = collect_mds_files_detailed(dir, MAX_DEPTH, exclude_prefix.as_deref());
@@ -212,7 +352,6 @@ fn setup_walk(
     Ok(DirectoryWalk {
         walk,
         canonical_dir,
-        output_base,
         reads,
     })
 }
@@ -221,11 +360,8 @@ fn check_manifest_paths(
     manifest: &ManifestTarget,
     dir: &Path,
     setup: &DirectoryWalk,
+    output_base: &OutputBase,
 ) -> Result<(), mds::MdsError> {
-    manifest.check_distinct(
-        setup.walk.files.iter().map(PathBuf::as_path),
-        "manifest path conflicts with an input file",
-    )?;
     for file in &setup.walk.files {
         if !crate::output::is_partial(file) {
             // Both kinds can be written or probed as stale siblings.
@@ -233,7 +369,7 @@ fn check_manifest_paths(
                 let target = output_path_for(
                     file,
                     RootPaths::as_typed(dir),
-                    &setup.output_base,
+                    output_base,
                     kind.extension(),
                 );
                 manifest.output_key(&target)?;
@@ -243,17 +379,18 @@ fn check_manifest_paths(
     Ok(())
 }
 
-pub(super) struct DirectoryWriter {
+pub(super) struct DirectoryWriter<'a> {
+    pub(super) output_base: &'a OutputBase,
     pub(super) quiet: bool,
     pub(super) source_map: bool,
     inline: bool,
     tokens: TokenCheck,
     pub(super) empty_count: usize,
-    pub(super) manifest: Option<DirectoryRecord>,
-    pub(super) lock: Option<LockCheck>,
+    pub(super) manifest: Option<DirectoryRecord<'a>>,
+    pub(super) lock: Option<&'a mut VariantDisk>,
 }
 
-impl DirectoryWriter {
+impl DirectoryWriter<'_> {
     pub(super) fn writes_sidecar(&self) -> bool {
         self.source_map && !self.inline
     }
@@ -351,14 +488,14 @@ pub(super) fn record_output(
     file: &Path,
     target: WriteTarget,
     setup: &DirectoryWalk,
-    writer: &mut DirectoryWriter,
+    writer: &mut DirectoryWriter<'_>,
     cache_reads: Vec<PathBuf>,
     record: Option<&CompileRecord>,
 ) -> Result<(RecordedOutput, String), WriteOutcome> {
     let DirectoryWriter {
         source_map, inline, ..
     } = *writer;
-    let output_base = &setup.output_base;
+    let output_base = writer.output_base;
     let CheckedOutput { compiled, budget } = checked;
     let mut inputs = source_inputs(file, &compiled.dependencies, &setup.reads);
     let final_content = compiled.content;
@@ -375,7 +512,7 @@ pub(super) fn record_output(
     }
     if let Some((manifest, record)) = recording {
         let recorded = (|| {
-            manifest.target.check_distinct(
+            manifest.target().check_distinct(
                 stale.iter().map(|target| target.path.as_path()),
                 "manifest path conflicts with an output file",
             )?;
@@ -423,7 +560,7 @@ pub(super) fn record_output(
 pub(super) fn publish_output(
     recorded: RecordedOutput,
     final_content: String,
-    writer: &mut DirectoryWriter,
+    writer: &mut DirectoryWriter<'_>,
 ) -> WriteOutcome {
     if writer.lock.is_some() {
         return WriteOutcome::Stop(mds::MdsError::Internal);

@@ -24,8 +24,8 @@ debug-panics = []
 crate-type = ["cdylib"]
 
 [dependencies]
-mds = { package = "mds-core", path = "../mds-core", version = "0.9.0" }
-mds-fetch = { path = "../mds-fetch", version = "0.9.0" }
+mds = { package = "mds-core", path = "../mds-core", version = "0.11.0" }
+mds-fetch = { path = "../mds-fetch", version = "0.11.0" }
 napi = { workspace = true }
 napi-derive = { workspace = true }
 serde_json = { workspace = true }

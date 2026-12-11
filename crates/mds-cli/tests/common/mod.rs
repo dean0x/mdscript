@@ -87,6 +87,34 @@ pub fn closed_pipe() -> std::io::PipeWriter {
     writer
 }
 
+/// Fill a pipe so a child blocks on its first write until the reader drains it.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn a_full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    use std::io::{ErrorKind, Write as _};
+
+    let (reader, mut writer) = std::io::pipe().expect("create a pipe");
+    let flags = fcntl_getfl(&writer).expect("read the pipe flags");
+    fcntl_setfl(&writer, flags | OFlags::NONBLOCK).expect("make the pipe non-blocking");
+    for chunk in [&[b'.'; 4096][..], b"."] {
+        let mut full = false;
+        for _ in 0..(1 << 16) {
+            match writer.write(chunk) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    full = true;
+                    break;
+                }
+                Err(e) => panic!("fill the pipe: {e}"),
+            }
+        }
+        assert!(full, "the pipe filled");
+    }
+    fcntl_setfl(&writer, flags).expect("make the pipe blocking again");
+    (reader, writer)
+}
+
 /// Creates a symlink for a test, tolerating Windows' unprivileged restriction.
 ///
 /// Unix symlink creation needs no special privilege. On Windows it needs either

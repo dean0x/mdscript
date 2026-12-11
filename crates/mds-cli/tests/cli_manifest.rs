@@ -17,6 +17,7 @@ use serde_json::Value;
 
 const SOURCE: &str = "Hello\n";
 const REPORT: &str = "ship.json";
+const TWO_VARIANTS: &str = r#"{"variants":{"first":{"vars":{}},"second":{"vars":{}}}}"#;
 
 fn build(dir: &Path, args: &[&str]) -> Output {
     command(dir, &["build"]).args(args).output().unwrap()
@@ -544,25 +545,7 @@ fn directory_manifest_size_limit_stops_the_run_and_keeps_the_report() {
     success(&build(dir.path(), &args));
     let report = dir.path().join(REPORT);
     let previous = fs::read(&report).unwrap();
-
-    let prefix = [
-        "a".repeat(220),
-        "b".repeat(220),
-        "c".repeat(220),
-        "d".repeat(220),
-    ]
-    .join("/");
-    fs::create_dir_all(dir.path().join(&prefix)).unwrap();
-    let mut source = String::from("---\ndata:\n");
-    for n in 0..64 {
-        let path = format!("{prefix}/input{n}.json");
-        fs::write(dir.path().join(&path), "{}").unwrap();
-        source.push_str(&format!("  data{n}: ./{path}\n"));
-    }
-    source.push_str("---\nHello\n");
-    for n in 0..96 {
-        fs::write(dir.path().join(format!("input{n:02}.mds")), &source).unwrap();
-    }
+    add_large_manifest_inputs(dir.path());
     fs::write(dir.path().join("last.mds"), SOURCE).unwrap();
 
     let out = build(dir.path(), &args);
@@ -632,6 +615,69 @@ fn directory_manifest_page_records_stop_the_run_and_keep_the_report() {
     assert!(root.join("refusal/entry00.md.map").is_file());
     assert!(!root.join("refusal/zz-last.md").exists());
     assert_eq!(fs::read(report).unwrap(), previous);
+}
+
+#[test]
+fn directory_manifest_size_limit_skips_later_variants() {
+    let dir = project(&[("mds.json", TWO_VARIANTS), ("first.mds", SOURCE)]);
+    let path = dir.path();
+    let args = [
+        ".",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        REPORT,
+        "--source-map",
+        "--quiet",
+    ];
+    success(&build(path, &args));
+    for name in ["first", "second"] {
+        assert_eq!(
+            fs::read(path.join(format!("dist/{name}/first.md"))).unwrap(),
+            SOURCE.as_bytes()
+        );
+    }
+    let report = path.join(REPORT);
+    let previous = fs::read(&report).unwrap();
+    fs::remove_dir_all(path.join("dist")).unwrap();
+    add_large_manifest_inputs(path);
+
+    let out = build(path, &args);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mds::resource_limit"));
+    assert!(path.join("dist/first/input00.md.map").is_file());
+    assert_eq!(fs::read(report).unwrap(), previous);
+    assert_eq!(
+        (
+            stderr.matches("manifest exceeds maximum size").count(),
+            path.join("dist/second").exists()
+        ),
+        (1, false),
+        "the size error must occur once and the second variant must not write any outputs"
+    );
+}
+
+fn add_large_manifest_inputs(dir: &Path) {
+    let prefix = [
+        "a".repeat(220),
+        "b".repeat(220),
+        "c".repeat(220),
+        "d".repeat(220),
+    ]
+    .join("/");
+    fs::create_dir_all(dir.join(&prefix)).unwrap();
+    let mut source = String::from("---\ndata:\n");
+    for n in 0..64 {
+        let path = format!("{prefix}/input{n}.json");
+        fs::write(dir.join(&path), "{}").unwrap();
+        source.push_str(&format!("  data{n}: ./{path}\n"));
+    }
+    source.push_str("---\nHello\n");
+    for n in 0..96 {
+        fs::write(dir.join(format!("input{n:02}.mds")), &source).unwrap();
+    }
 }
 
 #[test]
@@ -718,6 +764,155 @@ fn directory_refuses_a_page_edit_between_compiles_and_keeps_the_report() {
         );
     }
     assert_ne!(fs::read(report).unwrap(), previous);
+}
+
+#[test]
+fn directory_manifest_refuses_a_changed_input_between_variants() {
+    let dir = project(&[
+        ("mds.json", TWO_VARIANTS),
+        ("a.mds", "---\ndata:\n  cfg: ./data.json\n---\n{{cfg.n}}\n"),
+        ("data.json", r#"{"n":1}"#),
+    ]);
+    let path = dir.path();
+    let data = path.join("data.json");
+    let server = Server::plain(move |_| {
+        fs::write(&data, r#"{"n":2}"#).unwrap();
+        Some(answer("200 OK", "", r#"{"n":7}"#))
+    });
+    let remote = net_listener::entry_module(&http_url(&server, "/answer"));
+    fs::write(path.join("b.mds"), remote).unwrap();
+    let item = http_item(&server);
+    let args = variant_manifest_args(".", &item);
+
+    refused(
+        &build(path, &args),
+        "a file changed between variant compiles",
+    );
+    assert_eq!(fs::read(path.join("dist/first/a.md")).unwrap(), b"1\n");
+    assert!(!path.join("dist/second/a.md").exists());
+    assert!(!path.join("lock.json").exists());
+
+    assert_stable_variant_manifest(path, &args, b"2\n");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn single_manifest_refuses_a_changed_input_between_variants() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = project(&[("mds.json", TWO_VARIANTS), ("data.json", r#"{"n":1}"#)]);
+    let path = dir.path();
+    let data = path.join("data.json");
+    let server = Server::plain(move |request| {
+        if request.starts_with("GET /change ") {
+            fs::write(&data, r#"{"n":2}"#).unwrap();
+        }
+        Some(answer("200 OK", "", r#"{"n":7}"#))
+    });
+    let url = http_url(&server, "/answer");
+    let entry = format!("---\ndata:\n  cfg: ./data.json\n  remote:\n    url: \"{url}\"\n---\n{{{{cfg.n}}}} {{{{remote.n}}}}\n");
+    fs::write(path.join("a.mds"), entry).unwrap();
+    let item = http_item(&server);
+    let args = variant_manifest_args("a.mds", &item);
+
+    // A URL response triggers another read in the same compile. Hold the child
+    // on its first output status line so the change occurs between variants.
+    let (reader, writer) = common::a_full_pipe();
+    let mut child = common::ChildGuard(
+        command(path, &["build"])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(writer)
+            .spawn()
+            .unwrap(),
+    );
+    let first = path.join("dist/first/a.md");
+    for _ in 0..1_000 {
+        if first.is_file() {
+            break;
+        }
+        assert!(child.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(first).unwrap(), b"1 7\n");
+    assert!(!path.join("dist/second").exists());
+
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+    let timeout = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    stream
+        .write_all(b"GET /change HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.take(256).read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(fs::read(path.join("data.json")).unwrap(), br#"{"n":2}"#);
+
+    let tap = common::tap_reader(reader);
+    assert_eq!(child.0.wait().unwrap().code(), Some(2));
+    let stderr = tap.finish_text(&mut child);
+    assert!(stderr.contains("a file changed between variant compiles"));
+    assert!(!path.join("dist/second/a.md").exists());
+    assert!(!path.join("lock.json").exists());
+
+    assert_stable_variant_manifest(path, &args, b"2 7\n");
+    server.stop();
+}
+
+fn variant_manifest_args<'a>(input: &'a str, item: &'a str) -> [&'a str; 8] {
+    [
+        input,
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        "lock.json",
+        "--allow-net",
+        item,
+    ]
+}
+
+fn assert_stable_variant_manifest(path: &Path, args: &[&str], expected: &[u8]) {
+    success(&build(path, args));
+    for name in ["first", "second"] {
+        assert_eq!(
+            fs::read(path.join(format!("dist/{name}/a.md"))).unwrap(),
+            expected
+        );
+    }
+    assert!(path.join("lock.json").is_file());
+}
+
+#[test]
+fn directory_variants_continue_after_a_per_variant_limit() {
+    let config = format!(
+        r#"{{"variants":{{"first":{{"vars":{{"nested":{}0{}}}}},"second":{{"vars":{{}}}}}}}}"#,
+        "[".repeat(61),
+        "]".repeat(61)
+    );
+    let dir = project(&[("mds.json", &config), ("main.mds", SOURCE)]);
+    let args = [
+        ".",
+        "--all-variants",
+        "--out-dir",
+        "dist",
+        "--manifest",
+        REPORT,
+    ];
+    let out = build(dir.path(), &args);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("manifest value depth"));
+    assert_eq!(
+        fs::read(dir.path().join("dist/second/main.md")).unwrap(),
+        SOURCE.as_bytes()
+    );
+    assert!(!dir.path().join(REPORT).exists());
 }
 
 #[test]
@@ -1476,6 +1671,57 @@ fn config_manifest_keeps_unrelated_json() {
         fs::read(dir.path().join("package.json")).unwrap(),
         json.as_bytes()
     );
+}
+
+#[test]
+fn config_manifest_keeps_reports_with_invalid_variant_maps() {
+    let config = TWO_VARIANTS.replacen('{', r#"{"build":{"manifest":{"path":"ship.json"}},"#, 1);
+    let dir = project(&[("main.mds", SOURCE), ("mds.json", &config)]);
+    let args = ["main.mds", "--all-variants", "--out-dir", "dist"];
+    success(&build(dir.path(), &args));
+    let prior = manifest(dir.path());
+    let first = &prior["variants"]["first"];
+    let path = dir.path().join(REPORT);
+
+    let mut singleton = prior.clone();
+    singleton["variants"] = serde_json::json!({"first": first});
+    let mut plain_with_named_variant = singleton.clone();
+    plain_with_named_variant["run"]["variants"] = Value::Bool(false);
+    let mut invalid_name = singleton.clone();
+    invalid_name["variants"] = serde_json::json!({"invalid.name": first});
+    let prior_with_count = |count| {
+        let mut report = prior.clone();
+        report["variants"] = Value::Object(
+            (0..count)
+                .map(|n| (format!("variant-{n}"), first.clone()))
+                .collect(),
+        );
+        report
+    };
+
+    for (invalid, valid) in [
+        (plain_with_named_variant, singleton.clone()),
+        (invalid_name, singleton),
+        (prior_with_count(33), prior_with_count(32)),
+    ] {
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let out = build(dir.path(), &args);
+        refused(
+            &out,
+            "the configured manifest target is not a prior MDS manifest",
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("mds::io"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        success(&build(dir.path(), &args));
+        assert_ne!(
+            valid, prior,
+            "the control must start with a different report"
+        );
+        assert_eq!(manifest(dir.path()), prior);
+    }
 }
 
 #[test]

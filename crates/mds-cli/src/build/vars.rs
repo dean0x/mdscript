@@ -116,7 +116,7 @@ pub(crate) fn vars_file_error(typed: &Path, e: MdsError) -> MdsError {
 
 /// Result of [`build_runtime_vars`]: the resolved map plus intra-flag duplicate-key
 /// lists for warning emission via [`emit_duplicate_var_warnings`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct RuntimeVars {
     /// The merged variable map (`None` when no vars were given at all).
     pub(crate) vars: Option<HashMap<String, mds::Value>>,
@@ -135,27 +135,46 @@ pub(crate) struct RuntimeVars {
     /// The `--vars` file path as passed on the command line, for warning messages
     /// (#326). `None` when no `--vars` file was given.
     pub(crate) vars_file: Option<PathBuf>,
-    // Only a manifest run keeps provenance.
+    // A manifest or variant run keeps provenance.
     pub(super) manifest: Option<ManifestVars>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl RuntimeVars {
+    /// Insert the variant beneath CLI flags and above the file, without changing the base.
+    pub(crate) fn with_variant(&self, variant: &HashMap<String, mds::Value>) -> Result<Self> {
+        let mut resolved = self.clone();
+        let provenance = resolved.manifest.as_mut().ok_or(MdsError::Internal)?;
+        for (name, value) in variant {
+            if !matches!(
+                provenance.sources.get(name),
+                Some(VarSource::Set | VarSource::SetString)
+            ) {
+                resolved
+                    .vars
+                    .get_or_insert_with(HashMap::new)
+                    .insert(name.clone(), value.clone());
+                provenance.sources.insert(name.clone(), VarSource::Variant);
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VarSource {
     File,
     Set,
     SetString,
-    // S22 merges values from a variant.
-    #[allow(dead_code)]
     Variant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ManifestVars {
     pub(super) sources: BTreeMap<String, VarSource>,
     pub(super) file: Option<VarsFileRead>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct VarsFileRead {
     pub(super) keys: BTreeSet<String>,
     pub(super) digest: [u8; 32],
@@ -213,6 +232,17 @@ pub(crate) fn build_runtime_vars(args: RuntimeVarArgs) -> Result<RuntimeVars> {
     build_runtime_vars_into(args, VarsLog::Plain)
 }
 
+pub(crate) fn build_runtime_vars_for_variants(
+    args: RuntimeVarArgs,
+    record: bool,
+) -> Result<RuntimeVars> {
+    if record {
+        build_runtime_vars_for_manifest(args)
+    } else {
+        build_runtime_vars_into(args, VarsLog::VariantSources)
+    }
+}
+
 /// [`build_runtime_vars`], and record the `--vars` file's byte count in `log`
 /// ([`mds::load_vars_file_logged`]): `mds watch` learns from it whether the load read the
 /// file empty (#380).
@@ -227,6 +257,7 @@ enum VarsLog<'a> {
     Plain,
     Sizes(&'a mds::ReadLog),
     Digests(&'a mds::ReadLog),
+    VariantSources,
 }
 
 fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result<RuntimeVars> {
@@ -258,7 +289,7 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
     let duplicate_set_string_keys = duplicate_keys(&set_string_vars);
 
     let log = match logging {
-        VarsLog::Plain => None,
+        VarsLog::Plain | VarsLog::VariantSources => None,
         VarsLog::Sizes(log) | VarsLog::Digests(log) => Some(log),
     };
     let loaded = load_optional_vars_file(vars.as_deref(), log)?;
@@ -285,6 +316,14 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
                 .collect();
             Some(ManifestVars { sources, file })
         }
+        VarsLog::VariantSources => Some(ManifestVars {
+            sources: runtime_vars
+                .iter()
+                .flat_map(HashMap::keys)
+                .map(|name| (name.clone(), VarSource::File))
+                .collect(),
+            file: None,
+        }),
         _ => None,
     };
     for (key, val) in set_vars {

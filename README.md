@@ -139,6 +139,8 @@ Use `mds check` to check the import. Use `mds build` to produce the prompt.
 
 ```
 mds build [FILE|DIR] [OPTIONS]  Compile an MDS template or directory to Markdown / JSON
+mds diff FILE --variant OLD --variant NEW  Compare two compiled variants
+mds diff FILE --rev OLD --rev NEW          Compare two compiled Git revisions
 mds watch [FILE|DIR] [OPTIONS]  Watch and auto-recompile on save
 mds check [FILE|DIR] [OPTIONS]  Validate without rendering
 mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
@@ -175,6 +177,8 @@ Build/Watch options:
 Build-only options:
   --manifest <PATH>           Write a build manifest to PATH, or read it with --locked.
   --locked                    Check the build against the manifest. See "Know what you ship".
+  --variant <NAME>            Build a named variant from mds.json. Repeat to select more than one.
+  --all-variants              Build every variant. Use for variant manifests and lock checks.
   --tokens                    Report an approximate token count for each output on stderr.
   --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
   --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
@@ -183,8 +187,8 @@ Build-only options:
   --tls-root <FILE>           Extra PEM trust roots (repeatable). Requires --allow-net
   --allow-methods <METHODS>   Let the entry module send these effect methods: POST, PUT, PATCH,
                               DELETE, OPTIONS (comma-separated). Requires --allow-net
-  --allow-repeated-methods    Let a directory build send the methods of --allow-methods. The run
-                              sends an unchanged effect request once. Requires --allow-methods
+  --allow-repeated-methods    Let a directory or variant build send the methods of --allow-methods.
+                              The run sends an unchanged effect request once. Requires --allow-methods
   --strict-origins            Refuse a request with a secret header or an effect method that
                               uses a runtime value or a value of another origin.
                               Requires --allow-net
@@ -363,6 +367,55 @@ If an estimate exceeds the budget, `mds build` skips that output and its sidecar
 It writes no manifest and exits 5 unless a higher-ranked error applies.
 See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`
 and the [budget rules](spec.md#78-mdsjson-project-config).
+
+#### Build and compare named variants
+
+Add named sets of variables to `mds.json`:
+
+```json
+{
+  "variants": {
+    "baseline": {"vars": {"audience": "beginner"}},
+    "candidate": {"vars": {"audience": "expert"}}
+  }
+}
+```
+
+```bash
+mds build page.mds --variant baseline --out-dir dist
+mds build page.mds --all-variants --out-dir dist --manifest ship.json
+mds build page.mds --all-variants --out-dir dist --manifest ship.json --locked
+mds diff page.mds --variant baseline --variant candidate
+```
+
+The first build writes `dist/baseline/page.md`. The second puts both outputs under `dist`, one folder per variant.
+Set `--out-dir <folder>` or `build.output_dir` for a variant build.
+For a file input with one selected variant, you can use `-o <file>` or `-o -` instead.
+Use `--all-variants`, not `--variant`, to record or check a variant manifest, even if the manifest path comes from config.
+See `variant_values_override_the_file_and_each_flag_overrides_the_variant`,
+`all_variants_record_each_output_and_refresh_the_configured_manifest`, and
+`named_variants_refuse_manifest_and_lock_modes_before_any_compile` in
+[`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs).
+
+`mds diff` writes a unified diff to stdout and exits 4 when the compiled outputs differ.
+It exits 0 with no patch when they match. For URL data, `--from-cache <ORIGINS>` reads
+fresh cache entries and sends no requests. A cache miss exits 2. See
+`changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`,
+`equal_outputs_exit_zero_without_a_patch`, `a_cache_hit_supplies_both_variants_without_a_new_connection`,
+and `a_cache_miss_refuses_the_url_without_a_connection` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+
+```bash
+mds diff page.mds --rev HEAD~1 --rev HEAD
+```
+
+Use Git 2.45 or later. This command compares two revisions, not the working tree.
+It reads raw Git blobs and writes no build files. Use it to detect drift, not to prove origin.
+Use `*.mds text eol=lf` in `.gitattributes` for consistent line endings in working tree builds.
+Give your eval runner the compiled `.md` file, not the revision diff.
+See `revision_diff_reads_tree_sources_without_writes` and
+`revision_diff_uses_raw_blobs_with_different_eol_attributes` in
+[`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs).
+See the [diff command rules](spec.md#713-mds-diff) for options and exit codes.
 
 ### Live preview with `mds watch`
 

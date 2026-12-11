@@ -39,8 +39,8 @@ test = false
 doctest = false
 
 [dependencies]
-mds = { package = "mds-core", path = "../mds-core", version = "0.9.0" }
-mds-fetch = { path = "../mds-fetch", version = "0.9.0" }
+mds = { package = "mds-core", path = "../mds-core", version = "0.11.0" }
+mds-fetch = { path = "../mds-fetch", version = "0.11.0" }
 pyo3 = { workspace = true }
 pythonize = { workspace = true }
 serde_json = { workspace = true }

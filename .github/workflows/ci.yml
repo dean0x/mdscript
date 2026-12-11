@@ -185,7 +185,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check Git for revision diff tests
+        run: |
+          version=$(git version)
+          printf '%s\n' "$version"
+          if [[ ! $version =~ ^git\ version\ ([0-9]+)\.([0-9]+)\. ]] ||
+             (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 45) )) ||
+             ! git --no-lazy-fetch version >/dev/null; then
+            echo 'Revision diff tests require Git 2.45 or later (--no-lazy-fetch).'
+            exit 1
+          fi
       - name: Test (includes doctests)
+        # The workspace run includes cli_diff_rev and its partial clone test.
         run: cargo test --workspace --no-fail-fast
 
   msrv:
