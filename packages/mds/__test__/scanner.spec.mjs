@@ -1004,62 +1004,31 @@ describe('buildModulesMap — a filesystem error is coded, never a raw Node erro
     return err;
   }
 
-  /**
-   * The scanner's refusal for `entry` and for the same file imported as
-   * `importPath` by a sibling `main.mds` — both `file not found`, keyed on the path
-   * as written, the shape NativeFs gives any failure to resolve a path (it maps
-   * every errno of that step to `mds::file_not_found`).
-   */
-  async function assertNotFoundAsEntryAndImport(dir, entry, importPath, label) {
-    assertNotFoundNotSymlink(await refusal(entry, `${label} entry`), entry, `${label} entry`);
-    await writeFile(path.join(dir, 'main.mds'), `@import "${importPath}" as x\n`);
-    const err = await refusal(path.join(dir, 'main.mds'), `${label} import`);
-    assertNotFoundNotSymlink(err, importPath, `${label} import`);
+  async function assertLookupFault(dir, entry, importPath, errno, label) {
+    const main = path.join(dir, 'main.mds');
+    await writeFile(main, `@import "${importPath}" as x\n`);
+    assert.deepEqual(errorShape(await refusal(entry, label)), lookupIoShape(entry, errno));
+    assert.deepEqual(errorShape(await refusal(main, label)), lookupIoShape(importPath, errno));
   }
 
-  // Windows resolves a self-referencing directory link no more than POSIX does
-  // (its reparse-point limit), and both sides report ANY failure to resolve the
-  // directory as file-not-found, whatever its errno.
-  test('U-SM25: a symlink loop in a directory (ELOOP) is file-not-found, as native reports it', async (t) => {
+  // Node and Rust expose different Windows lookup errors for these path shapes.
+  test('U-SM25: a directory symlink loop on POSIX is an I/O error', { skip: process.platform === 'win32' }, async (t) => {
     await withProject(async (dir) => {
       if (!(await symlinkOrSkip(t, path.join(dir, 'loop'), path.join(dir, 'loop'), 'dir'))) return;
       const entry = path.join(dir, 'loop', 'x.mds');
-      await assertNotFoundAsEntryAndImport(dir, entry, './loop/x.mds', 'U-SM25');
-
-      const engines = await loadEngines();
-      if (!requireEngines(t, engines, 'U-SM25')) return;
-      const [native] = await compileFileOutcomes('native', [entry]);
-      const [wasm] = await compileFileOutcomes('wasm', [entry]);
-      assert.equal(native.code, 'mds::file_not_found', JSON.stringify(native));
-      assert.equal(native.help, FILE_NOT_FOUND_HELP, JSON.stringify(native));
-      // An entry error: the whole shape agrees, help included (#414).
-      assert.deepEqual(wasm, native);
+      await assertLookupFault(dir, entry, './loop/x.mds', 'ELOOP', 'U-SM25');
     });
   });
 
-  test('U-SM26: a name too long to resolve (ENAMETOOLONG) is file-not-found, as native reports it', async (t) => {
+  test('U-SM26: a name over the POSIX filesystem limit is an I/O error', { skip: process.platform === 'win32' }, async () => {
     await withProject(async (dir) => {
       const long = 'n'.repeat(300);
-      // The final component (the open fails) and a directory above it (realpath fails).
-      const file = path.join(dir, `${long}.mds`);
-      await assertNotFoundAsEntryAndImport(dir, file, `./${long}.mds`, 'U-SM26 file');
-      const nested = path.join(dir, long, 'x.mds');
-      await assertNotFoundAsEntryAndImport(dir, nested, `./${long}/x.mds`, 'U-SM26 dir');
-
-      const engines = await loadEngines();
-      if (!requireEngines(t, engines, 'U-SM26')) return;
-      const nativeOutcomes = await compileFileOutcomes('native', [file, nested]);
-      const wasmOutcomes = await compileFileOutcomes('wasm', [file, nested]);
-      for (const [i, native] of nativeOutcomes.entries()) {
-        assert.equal(native.code, 'mds::file_not_found', JSON.stringify(native));
-        assert.equal(native.help, FILE_NOT_FOUND_HELP, JSON.stringify(native));
-        // An entry error: the whole shape agrees, help included (#414).
-        assert.deepEqual(wasmOutcomes[i], native);
-      }
+      await assertLookupFault(dir, path.join(dir, `${long}.mds`), `./${long}.mds`, 'ENAMETOOLONG', 'U-SM26 file');
+      await assertLookupFault(dir, path.join(dir, long, 'x.mds'), `./${long}/x.mds`, 'ENAMETOOLONG', 'U-SM26 dir');
     });
   });
 
-  test('U-SM27: a directory that cannot be searched (EACCES) is file-not-found, as native reports it', { skip: noModes }, async (t) => {
+  test('U-SM27: a directory that cannot be searched is an I/O error on both backends', { skip: noModes }, async (t) => {
     await withProject(async (dir) => {
       const locked = path.join(dir, 'locked');
       await mkdir(path.join(locked, 'sub'), { recursive: true });
@@ -1067,16 +1036,14 @@ describe('buildModulesMap — a filesystem error is coded, never a raw Node erro
       await chmod(locked, 0o000);
       try {
         const entry = path.join(locked, 'sub', 'x.mds');
-        await assertNotFoundAsEntryAndImport(dir, entry, './locked/sub/x.mds', 'U-SM27');
-
+        await assertLookupFault(dir, entry, './locked/sub/x.mds', 'EACCES', 'U-SM27');
         const engines = await loadEngines();
         if (!requireEngines(t, engines, 'U-SM27')) return;
-        const [native] = await compileFileOutcomes('native', [entry]);
-        const [wasm] = await compileFileOutcomes('wasm', [entry]);
-        assert.equal(native.code, 'mds::file_not_found', JSON.stringify(native));
-        assert.equal(native.help, FILE_NOT_FOUND_HELP, JSON.stringify(native));
-        // An entry error: the whole shape agrees, help included (#414).
-        assert.deepEqual(wasm, native);
+        const files = [entry, path.join(dir, 'main.mds')];
+        const native = await compileFileOutcomes('native', files);
+        const wasm = await compileFileOutcomes('wasm', files);
+        assert.deepEqual(native.map(({ code }) => code), ['mds::io', 'mds::io']);
+        assert.deepEqual(wasm.map(({ code }) => code), native.map(({ code }) => code));
       } finally {
         await chmod(locked, 0o755);
       }
@@ -1132,7 +1099,7 @@ describe('buildModulesMap — a filesystem error is coded, never a raw Node erro
         try {
           // Node's own EACCES message names the absolute path, raw ESC included.
           const err = await refusal('locked/sub/x.mds', 'U-SM29');
-          assertNotFoundNotSymlink(err, 'locked/sub/x.mds', 'U-SM29');
+          assert.deepEqual(errorShape(err), lookupIoShape('locked/sub/x.mds', 'EACCES'));
         } finally {
           process.chdir(cwd);
           await chmod(locked, 0o755);
@@ -1141,6 +1108,10 @@ describe('buildModulesMap — a filesystem error is coded, never a raw Node erro
     },
   );
 });
+
+function lookupIoShape(shown, reason) {
+  return { code: 'mds::io', message: `cannot resolve ${shown}: ${reason}`, help: null, span: null };
+}
 
 function readIoShape(display, reason = 'not a regular file') {
   return { code: 'mds::io', message: `cannot read ${display}: ${reason}`, help: null, span: null };

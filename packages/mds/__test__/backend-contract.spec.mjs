@@ -76,12 +76,13 @@ test('napi and WASM return the same page records apart from the path form', asyn
   await writeFile(path.join(root, 'note.md'), page);
   const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
   const wasm = await initWasmNode();
-  // The WASM file walk classifies page imports in a later step. Use the engine's map here.
   for (const body of ['{{note.type}}\n', '@message user:\n{{note.type}}\n@end\n']) {
-    const source = '@import "./note.md" as note\n' + body;
-    await writeFile(entry, source);
+    await writeFile(entry, '@import "./note.md" as note\n' + body);
     const native = await napi.compileFile(entry);
-    const virtual = wasm.compile(source, { filename: 'main.mds', modules: { 'note.md': page } });
+    const { entryFilename: filename, modules, aliases } = await buildModulesMap(entry, wasm, true);
+    const source = modules[filename];
+    delete modules[filename];
+    const virtual = wasm.compile(source, { filename, modules, moduleAliases: aliases });
     assert.deepEqual(virtual.pages, [{ path: 'note.md', id: 'note', type: 'Rule', status: 'review' }]);
     assert.deepEqual(native.pages, [{ ...virtual.pages[0], path: native.dependencies[0] }]);
     assert.ok(path.isAbsolute(native.pages[0].path));

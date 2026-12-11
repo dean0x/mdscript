@@ -2317,6 +2317,12 @@ Python's `CompileResult.pages` getter returns an empty list if the compile reads
 Its `to_dict()` and `to_json()` results both omit the empty field.
 Rust also gives `watch_paths` for absent `index.md` probes. These paths and the internal read keys stay out of the JSON.
 
+The `@mdscript/mds` WASM file scanner checks marker agreement before it scans imports.
+It keeps an unmarked Markdown import as a leaf and does not scan its body.
+It passes that text and the needed ancestor `index.md` files to the resolver.
+The scanner counts both kinds of input against its separate 1,024-file and 32 MiB page caps.
+Only ENOENT and ENOTDIR mean absence at a scanner lookup. Other lookup faults give `mds::io`.
+
 `scan_import_records` lists data files as records of the kind `ImportKind::Data`
 (`name()` is `"data"`). The data records come last, in both `ResolveAs` orders. Each record is the
 file path as written, once per path, in declaration order, with no span and no frontmatter index.

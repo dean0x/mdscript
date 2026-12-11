@@ -32,6 +32,7 @@ const SHARED_TYPES = [
   'NetSession',
   'NetworkOptions',
   'NetworkSecret',
+  'PageRecord',
   'RemoteInput',
   'RuleSeverity',
   'SourceMapV3',
