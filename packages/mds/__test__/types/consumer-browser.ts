@@ -26,9 +26,14 @@ import type {
   LintResult,
   LintRuleName,
   LintSpan,
+  MessagesResult,
+  PageRecord,
   RuleSeverity,
   SourceMapV3,
 } from '../../dist/browser.js';
+
+declare const messagesWithOptionalPages: MessagesResult;
+const _pages: PageRecord[] | undefined = messagesWithOptionalPages.pages;
 
 // @ts-expect-error -- CompileFileOptions is only available in Node.js.
 import type { CompileFileOptions } from '../../dist/browser.js';

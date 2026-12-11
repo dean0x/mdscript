@@ -96,12 +96,12 @@ export interface WasmModule {
   /**
    * A module file's text, checked as the native backend checks every file it reads:
    * throws `mds::resource_limit` over 10 MiB and `mds::io` for invalid UTF-8, naming
-   * the file by `display` (`mds::check_module_bytes`), then `mds::not_mds` for a file
-   * that is not an MDS file, naming it by `typed` (`mds::check_module_type`). `display`
-   * is the file's path below the project root, in its on-disk spelling; `typed` is the
-   * path the caller typed to reach it. The bytes are copied into WASM memory before any
-   * check, so the caller bounds them: the scanner reads at most `MAX_FILE_SIZE + 1` bytes
-   * of a file (#428).
+   * the file by `display` (`mds::check_module_bytes`). Then it checks marker agreement
+   * for `.md` files. It refuses an ambiguous marker or a broken marked header before
+   * the body scan. It then checks the module type (`mds::check_module_type`).
+   * `display` is the on-disk path below the project root. `typed` is the path as typed.
+   * The caller limits the bytes before WASM copies them. The scanner reads at most
+   * `MAX_FILE_SIZE + 1` bytes of a file (#428).
    */
   preflightModule(bytes: Uint8Array, display: string, typed: string): string;
   /**

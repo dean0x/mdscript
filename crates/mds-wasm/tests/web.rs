@@ -1344,6 +1344,67 @@ fn preflight_module_refuses_a_non_mds_file_naming_it_as_typed() {
         .unwrap();
 }
 
+#[wasm_bindgen_test]
+fn preflight_module_checks_md_marker_and_header_before_body_scan() {
+    for (header, code) in [
+        ("title: \"A\ntype: mds\nB\"\ntype: Rule", "mds::import"),
+        ("type: mds # note", "mds::import"),
+        ("type: mds\ntitle: [", "mds::yaml"),
+    ] {
+        let source = format!("---\n{header}\n---\n@import \"./absent.mds\" as child\n");
+        let native = mds::compile_virtual(
+            [("note.md".to_owned(), source.clone())].into(),
+            "note.md",
+            None,
+        )
+        .unwrap_err()
+        .serialize();
+        assert_eq!(native.code, code);
+        let err =
+            mds_wasm::preflight_module(source.into_bytes(), "note.md", "note.md").unwrap_err();
+        assert_eq!(get_str(&err, "code"), native.code);
+        assert_eq!(get_str(&err, "message"), native.message);
+    }
+}
+
+#[wasm_bindgen_test]
+fn preflight_module_preserves_the_yaml_budget_refusal() {
+    let source = format!("---\ntype: mds\n# {}\n---\n", "x".repeat(1024 * 1024));
+    let err = mds_wasm::preflight_module(source.into_bytes(), "note.md", "note.md").unwrap_err();
+    assert_eq!(get_str(&err, "code"), "mds::resource_limit");
+    assert!(get_str(&err, "message").contains("frontmatter"));
+}
+
+#[wasm_bindgen_test]
+fn page_results_match_rust_canonical_json() {
+    for source in [
+        "No page\n",
+        "@import \"./note.md\" as note\n{{note.type}}\n",
+        "@import \"./note.md\" as note\n@message user:\n{{note.type}}\n@end\n",
+    ] {
+        let inputs = [
+            ("main.mds", source),
+            ("note.md", "---\ntype: Rule\nstatus: review\n---\nBody\n"),
+        ];
+        let native = mds::compile_virtual(
+            inputs.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+            "main.mds",
+            None,
+        )
+        .unwrap()
+        .to_canonical_json();
+        let wasm = mds_wasm::compile(
+            source,
+            modules_opts(&serde_json::json!({ "note.md": inputs[1].1 })),
+        )
+        .unwrap();
+        let actual: serde_json::Value = serde_wasm_bindgen::from_value(wasm).unwrap();
+        assert_eq!(native.get("pages").is_some(), source.contains("@import"));
+        assert_eq!(actual.get("pages"), native.get("pages"));
+        assert_eq!(actual["dependencies"], native["dependencies"]);
+    }
+}
+
 // ── Local data (#405) ────────────────────────────────────────────────────────
 
 /// `preflightData` returns a data file's text and throws the native backend's error for
@@ -3077,6 +3138,20 @@ fn compile_step_binds_a_get_entry_and_a_head_envelope_entry() {
         templates,
         ["https://api.example/user", "https://api.example/ping"]
     );
+}
+
+#[wasm_bindgen_test]
+fn compile_step_refuses_module_output_from_a_url_entry() {
+    let source = "---\ndata: {remote: 'https://a.example/value'}\n---\n{{remote}}";
+    let options = serde_json::json!({ "network": step_network(&["a.example"]) });
+    let need = compile_step(source, &options, &start_state()).unwrap();
+    assert_eq!(need["kind"], "need");
+    let resume = |body| compile_step(source, &options, &answer_each(&need, &ok_answer(body)));
+    // JSON string responses: "ok" and a Markdown module with body "Body".
+    let done = resume("Im9rIg==").unwrap();
+    assert_eq!(done["result"]["output"], "ok\n");
+    let err = resume("Ii0tLVxudHlwZTogbWRzXG4tLS1cbkJvZHlcbiI=").unwrap_err();
+    assert_eq!(get_str(&err, "code"), "mds::data");
 }
 
 /// The shared encoder vector file of the Rust, napi, Python and WASM step tests.

@@ -321,11 +321,20 @@ impl CompileResult {
         json_str_array(&self.value, "warnings")
     }
 
-    /// Imported modules in depth-first resolution order, then the local data files
-    /// that the compile read, in first-read order (entry excluded).
+    /// Imported modules in depth-first resolution order. Then local data files,
+    /// then pages and bundle indexes, each in first-read order (entry excluded).
     #[getter]
     fn dependencies(&self) -> Vec<String> {
         json_str_array(&self.value, "dependencies")
+    }
+
+    /// Page records in first-read order. Return an empty list if no page was read.
+    #[getter]
+    fn pages<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self.value.get("pages").filter(|pages| pages.is_array()) {
+            Some(pages) => value_to_py(py, pages),
+            None => Ok(pyo3::types::PyList::empty(py).into_any()),
+        }
     }
 
     /// The Source Map v3 document as a plain `dict`, or `None` when not generated.

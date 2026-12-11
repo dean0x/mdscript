@@ -101,11 +101,18 @@ class CompileResult:
     def dependencies(self) -> list[str]:
         """The files that the compile read, without the entry.
 
-        First the imported modules, in depth-first resolution order. Then the local
-        data files that ``data:`` entries name, in first-read order. Each file occurs
-        once. An entry that a ``vars`` value replaces reads no file, so it adds
-        nothing. :func:`compile_virtual` gives the keys of ``modules``; the other
-        compile functions give absolute paths.
+        First the imported modules, in depth-first resolution order. Then local
+        data files, then pages and bundle indexes, each in first-read order. Each
+        file occurs once. An entry that a ``vars`` value replaces adds nothing.
+        :func:`compile_virtual` gives the keys of ``modules``. The other compile
+        functions give absolute paths.
+        """
+    @property
+    def pages(self) -> list[dict[str, str]]:
+        """Page records with ``path``, ``id``, ``type`` and ``status``.
+
+        ``path`` has the same form as in ``dependencies``. If the compile reads no
+        page, the getter returns an empty list and the wire field is absent.
         """
     @property
     def source_map(self) -> dict[str, Any] | None: ...

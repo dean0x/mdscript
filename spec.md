@@ -2313,6 +2313,8 @@ A virtual compile lists keys. A native compile lists absolute paths. For example
 `CompileResult.pages` lists each page once, in first-read order. A record holds `path`, `id`,
 `type` and `status`. The `path` is in the same form as `dependencies`. The `id` is from the first use.
 An `index.md` probe is not a page record. Canonical JSON omits `pages` if it is empty.
+Python's `CompileResult.pages` getter returns an empty list if the compile reads no page.
+Its `to_dict()` and `to_json()` results both omit the empty field.
 Rust also gives `watch_paths` for absent `index.md` probes. These paths and the internal read keys stay out of the JSON.
 
 `scan_import_records` lists data files as records of the kind `ImportKind::Data`

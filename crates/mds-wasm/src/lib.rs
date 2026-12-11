@@ -1474,7 +1474,9 @@ pub fn scan_import_records(source: &str, as_base: bool) -> Result<JsValue, JsVal
 ///    ([`mds::check_module_bytes`], #414): more than 10 MiB is `mds::resource_limit`
 ///    (`file too large (<n> bytes, max 10485760 bytes): <display>`), bytes that are
 ///    not valid UTF-8 are `mds::io` (`invalid UTF-8 in <display>: <reason>`);
-/// 2. the file type, as the resolver checks it before it parses a module
+/// 2. marker agreement for `.md` files ([`mds::check_marker_agreement`]), which
+///    also reports a broken header on a line-marked file before any body scan;
+/// 3. the file type, as the resolver checks it before it parses a module
 ///    ([`mds::check_module_type`], #417): neither a `.mds` file nor a `.md` file whose
 ///    frontmatter declares `type: mds` is `mds::not_mds` (`not an MDS file: <typed>`).
 ///
@@ -1517,6 +1519,7 @@ pub fn preflight_module(bytes: Vec<u8>, display: &str, typed: &str) -> Result<St
     catch_panic(AssertUnwindSafe(move || {
         let source = mds::check_module_bytes(bytes, &display).map_err(mds_error_to_js)?;
         let module = mds::ModuleRef::keyed(&display).typed(&typed);
+        mds::check_marker_agreement(module, &source).map_err(mds_error_to_js)?;
         mds::check_module_type(module, &source).map_err(mds_error_to_js)?;
         Ok(source)
     }))
