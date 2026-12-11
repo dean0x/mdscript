@@ -92,7 +92,7 @@ pub use options::{
     attach_lint_warnings, format_unknown_keys_error, json_type_name, parse_json_vars,
     parse_rule_severities, reject_unknown_json_keys, VarsError,
 };
-pub use resolver::{check_module_type, ModuleCache, ModuleKey, ModuleRef};
+pub use resolver::{check_marker_agreement, check_module_type, ModuleCache, ModuleKey, ModuleRef};
 pub use source_path::relativize_source;
 pub use sourcemap::{CompileOptions, InvalidOptionsError, SourceMap, STRING_SOURCE_MAP_LABEL};
 
@@ -447,6 +447,14 @@ pub const MAX_DATA_FILES: usize = limits::MAX_DATA_FILES;
 /// A binding's virtual module map takes the same total of data file text, apart from
 /// the total of its module text.
 pub const MAX_DATA_BYTES: usize = limits::MAX_DATA_BYTES_PER_COMPILE;
+
+/// Maximum distinct pages and bundle index files one compile admits, apart from
+/// the module and data file caps: 1,024.
+pub const MAX_PAGE_FILES: usize = limits::MAX_PAGE_FILES;
+
+/// Maximum total source bytes of distinct pages and bundle index files one compile
+/// admits: 32 MiB.
+pub const MAX_PAGE_BYTES_PER_COMPILE: usize = limits::MAX_PAGE_BYTES_PER_COMPILE;
 
 /// Maximum number of references (`{{…}}`) in the URL, headers and body of one data
 /// entry: 256.

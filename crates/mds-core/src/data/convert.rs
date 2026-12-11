@@ -26,11 +26,31 @@ pub(crate) enum DataInput<'a> {
     Declaration,
     /// A data file, by its project-relative label.
     File(&'a str),
+    /// A page, whose project-relative path is the label.
+    Page,
     /// The response of a network request. A message names the entry, never the URL.
     Response,
 }
 
-impl DataLabel<'_> {
+impl<'a> DataLabel<'a> {
+    pub(crate) fn page(path: &'a str) -> Self {
+        Self {
+            module: path,
+            entry: "",
+            input: DataInput::Page,
+        }
+    }
+
+    pub(crate) fn non_string_key(self, field: Option<&str>, reason: &str) -> MdsError {
+        match self.input {
+            DataInput::Page => MdsError::yaml_error(format!(
+                "page \"{}\": {reason}",
+                crate::escape_path_for_message(self.module),
+            )),
+            _ => self.error(field, reason),
+        }
+    }
+
     pub(crate) fn syntax(self, format: &str) -> MdsError {
         let entry = crate::sanitize_control_chars_wire(self.entry);
         let module = crate::escape_path_for_message(self.module);
@@ -45,6 +65,7 @@ impl DataLabel<'_> {
             DataInput::Declaration => {
                 format!("data file \"{module}\", entry \"{entry}\": invalid {format} data")
             }
+            DataInput::Page => format!("page \"{module}\": invalid {format} frontmatter"),
         })
     }
 
@@ -54,9 +75,10 @@ impl DataLabel<'_> {
     pub(crate) fn error(self, field: Option<&str>, reason: &str) -> MdsError {
         let field = match self.input {
             DataInput::Response => None,
-            DataInput::Declaration | DataInput::File(_) => field,
+            DataInput::Declaration | DataInput::File(_) | DataInput::Page => field,
         };
-        MdsError::data(self.module, Some(self.entry), field, reason, None)
+        let entry = (!matches!(self.input, DataInput::Page)).then_some(self.entry);
+        MdsError::data(self.module, entry, field, reason, None)
     }
 }
 

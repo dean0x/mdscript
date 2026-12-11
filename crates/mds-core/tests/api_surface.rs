@@ -149,6 +149,15 @@ fn check_module_type_function_exists() {
 }
 
 #[test]
+fn marker_agreement_function_is_public() {
+    let check: for<'a> fn(mds::ModuleRef<'a>, &str) -> Result<(), MdsError> =
+        mds::check_marker_agreement;
+    let module = mds::ModuleRef::keyed("note.md").typed("./note.md");
+    let err = check(module, "---\ntype: mds # note\n---\n").unwrap_err();
+    assert_eq!(err.serialize().code, "mds::import");
+}
+
+#[test]
 fn module_count_exceeded_constructor_is_public() {
     let constructor: fn() -> MdsError = mds::module_count_exceeded;
     let err = constructor();
@@ -658,6 +667,8 @@ fn constants_have_expected_values() {
     assert_eq!(mds::MAX_MODULE_ALIASES, 65_536);
     assert_eq!(mds::MAX_DATA_FILES, 256);
     assert_eq!(mds::MAX_DATA_BYTES, 32 * 1024 * 1024);
+    assert_eq!(mds::MAX_PAGE_FILES, 1_024);
+    assert_eq!(mds::MAX_PAGE_BYTES_PER_COMPILE, 32 * 1024 * 1024);
     assert_eq!(mds::MAX_DATA_REFS_PER_ENTRY, 256);
     assert_eq!(mds::MAX_REQUESTS_PER_COMPILE, 64);
     assert_eq!(mds::MAX_REQUESTS_PER_RUN, 512);

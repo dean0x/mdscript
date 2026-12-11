@@ -11,6 +11,7 @@
 //! | `inheritance` | Effective blocks and region layout |
 //! | `module` | Resolved module data, exports, and module type checks |
 //! | `module_scope` | Definition collection, scope construction, and export validation |
+//! | `page` | OKF page reader and marker agreement |
 //! | `process` | Module processing, output evaluation, and source-map finalization |
 //! | `ModuleCache`, its fields, `fmt`, `default`, `new`, `native`, `virtual_fs`, `with_fs`, and `dependencies` | The root owns the cache state and its transition funnel |
 //! | `ModuleMark` and `ModuleProbe` | Budget state and test data for cache transitions |
@@ -34,7 +35,10 @@ mod imports;
 mod inheritance;
 mod module;
 mod module_scope;
+mod page;
 mod process;
+
+pub use page::check_marker_agreement;
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
