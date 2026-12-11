@@ -97,7 +97,7 @@ subtle = { version = "=2.6.1", default-features = false }
 # webpki-root-certs 1.0.11: the Mozilla root list as DER certificates, so host roots can
 # join it. CDLA-Permissive-2.0, a permissive data license with no copyleft (one-crate
 # exception in deny.toml). Published 2026-10-23 (33 d).
-webpki-root-certs = "=1.0.11"
+webpki-root-certs = "=1.0.12"
 # rcgen 0.14.10: test-only. The TLS tests of mds-fetch make their CA, certificate and key
 # at test time, so the repository holds no key. MIT OR Apache-2.0, published 2026-08-28
 # (89 d), rust-version 1.88. The ring provider only (no aws-lc-rs); `pem` writes the PEM
