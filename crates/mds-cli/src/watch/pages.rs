@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{graph_key, graph_keys, FileStamp, StampMap};
+use super::{graph_key, graph_keys, watch_parent_key, FileStamp, StampMap};
 use crate::build::CompileOutput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +149,10 @@ impl PageWatch {
                 .paths
                 .insert(PathBuf::from(key), TrackedInput::new(Observation::Absent));
         }
+        // Watch the real parent of a failed import without following its final link.
+        // The read set retains the original route for the run admission.
         for key in reads.failed_attempts() {
-            let path = PathBuf::from(key);
+            let path = watch_parent_key(Path::new(key));
             let observed = Observation::look(&path);
             watch
                 .paths

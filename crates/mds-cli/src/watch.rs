@@ -288,11 +288,12 @@ pub(crate) fn graph_key(p: &Path) -> PathBuf {
     if let Ok(c) = p.canonicalize() {
         return c;
     }
-    // File doesn't exist (just deleted): canonicalize effective parent + rejoin filename.
-    // mds::effective_parent maps Some("") (bare filename, e.g. "hello.mds") to
-    // Path::new(".") so that "".canonicalize() never runs — avoids PF-006 in the
-    // graph-key lookup-miss path: without this guard a bare-named file that is
-    // deleted cannot be matched against the absolute-path keys stored in forward_deps.
+    watch_parent_key(p)
+}
+
+/// Resolve the parent without following the file itself. A missing or refused
+/// input still has a watch key if its parent exists.
+fn watch_parent_key(p: &Path) -> PathBuf {
     let parent = mds::effective_parent(p);
     if let Ok(cp) = parent.canonicalize() {
         if let Some(name) = p.file_name() {
@@ -6537,8 +6538,14 @@ fn has_mds_extension(path: &Path) -> bool {
 /// What `path` is to the watch of `root`, a directory outside which `external_dirs` are the
 /// directories dependencies are read from ([`DirWatchState::external_dep_dirs`]).
 fn classify(root: &Path, path: &Path, external_dirs: &BTreeSet<PathBuf>) -> Node {
-    if path.starts_with(root) {
-        if is_within_default_excluded_dir(root, path) {
+    if let Ok(relative) = path.strip_prefix(root) {
+        // An unresolved import route is an observation, not a walked source.
+        if relative
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            Node::Unrelated
+        } else if is_within_default_excluded_dir(root, path) {
             Node::ExcludedDep
         } else if !has_mds_extension(path) {
             Node::InRootModule
