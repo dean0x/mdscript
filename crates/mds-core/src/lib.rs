@@ -1881,10 +1881,10 @@ pub fn compile_virtual_with_deps_opts(
     compile_virtual_fs(VirtualFs::new(modules), entry, runtime_vars, opts)
 }
 
-/// Compile a module from a [`VirtualFs`] — one built with
-/// [`VirtualFs::with_aliases`], say — with optional source-map generation.
+/// Compile a module from a [`FileSystem`] with virtual keys.
 ///
-/// Like [`compile_virtual_with_deps_opts`], whose module map is the filesystem.
+/// Use [`VirtualFs`] for an in-memory map, with [`VirtualFs::with_aliases`]
+/// when imports need aliases. `opts` controls optional source maps.
 ///
 /// # Examples
 ///
@@ -1902,7 +1902,7 @@ pub fn compile_virtual_with_deps_opts(
 /// ```
 #[must_use = "the compiled output, warnings, and dependencies should be used"]
 pub fn compile_virtual_fs(
-    fs: VirtualFs,
+    fs: impl FileSystem + 'static,
     entry: &str,
     runtime_vars: Option<HashMap<String, Value>>,
     opts: CompileOptions,
@@ -1911,8 +1911,8 @@ pub fn compile_virtual_fs(
     compile_virtual_in(&mut cache, entry, runtime_vars, opts)
 }
 
-/// One step compile of a module from a [`VirtualFs`], as [`compile_step_native_fs`] for
-/// a native entry.
+/// Compile one step for a [`FileSystem`] with virtual keys.
+/// For a native entry, use [`compile_step_native_fs`].
 ///
 /// Each call is a fresh compile. It derives every request of the URL entries again,
 /// runs every check again, and binds the responses of `state`. A host loop sends each
@@ -1955,7 +1955,7 @@ pub fn compile_virtual_fs(
 /// [`compile_step_native_fs`].
 #[must_use = "a step either completes the compile or needs requests"]
 pub fn compile_step_virtual_fs(
-    fs: VirtualFs,
+    fs: impl FileSystem + 'static,
     entry: &str,
     runtime_vars: Option<HashMap<String, Value>>,
     opts: CompileOptions,

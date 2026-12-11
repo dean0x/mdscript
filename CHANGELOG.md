@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It writes a unified diff to stdout and exits 4 on a difference. A match exits 0 with no patch.
   See `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes` and
   `equal_outputs_exit_zero_without_a_patch` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+- `mds diff <FILE> --rev <OLD> --rev <NEW>` compares compiled outputs from two Git revisions.
+  It requires Git 2.45 or later and leaves the working tree and index as they are.
+  See `revision_diff_reads_tree_sources_without_writes` in [`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs).
+
+### Changed
+
+- `compile_virtual_fs` now accepts `impl FileSystem + 'static`. Existing calls with `VirtualFs` still compile.
 
 ## [0.10.0] — 2026-12-11
 

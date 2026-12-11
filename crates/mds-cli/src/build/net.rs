@@ -31,7 +31,8 @@ use mds::{
 use mds_fetch::{CertificateDer, Driver, Fetcher, SetupError};
 
 use super::cache::{offline_refusal, DiskCache};
-use super::config::ProjectConfig;
+use super::config::{NetworkConfig, ProjectConfig};
+use crate::git::RevisionFiles;
 use crate::output::{io_cause, safe_inline, safe_path, Panicked};
 
 /// The largest `--tls-root` file: 1 MiB, the cap of `mds.json`.
@@ -87,6 +88,15 @@ impl NetRun {
     pub(crate) fn from_flags(
         flags: &NetFlags,
         config: Option<&ProjectConfig>,
+        repeated: bool,
+        read_only: bool,
+    ) -> Result<Option<Self>, MdsError> {
+        Self::from_network_config(flags, config.and_then(network_config), repeated, read_only)
+    }
+
+    pub(crate) fn from_network_config(
+        flags: &NetFlags,
+        config: Option<(&NetworkConfig, String)>,
         repeated: bool,
         read_only: bool,
     ) -> Result<Option<Self>, MdsError> {
@@ -220,12 +230,38 @@ pub(super) fn compile_source_text(
     }
 }
 
-/// The policy of a run: `None` with no `--allow-net`, so `mds.json` never opens the
-/// network. Otherwise the flag grant, narrowed by the `network` section of `config`; with
-/// `repeated`, the policy of a repeated build.
+pub(super) fn compile_virtual(
+    files: RevisionFiles,
+    entry: &str,
+    runtime_vars: Option<HashMap<String, Value>>,
+    net: Option<&NetRun>,
+) -> Result<CompileResult, MdsError> {
+    let opts = CompileOptions::default();
+    match net {
+        None => mds::compile_virtual_fs(files, entry, runtime_vars, opts),
+        Some(net) => net.driver.drive(|ctx, state| {
+            mds::compile_step_virtual_fs(
+                files.clone(),
+                entry,
+                runtime_vars.clone(),
+                opts.clone(),
+                ctx,
+                state,
+            )
+        }),
+    }
+}
+
+fn network_config(config: &ProjectConfig) -> Option<(&NetworkConfig, String)> {
+    let section = config.config.network.as_ref()?;
+    Some((section, safe_path(&config.shown_file())))
+}
+
+/// The policy of a run: `None` with no flag grant. Otherwise the flag grant,
+/// narrowed by the `network` section of `config`.
 fn effective_policy(
     flags: &NetFlags,
-    config: Option<&ProjectConfig>,
+    config: Option<(&NetworkConfig, String)>,
     repeated: bool,
 ) -> Result<Option<NetworkPolicy>, MdsError> {
     if flags.allow.is_empty() {
@@ -261,10 +297,7 @@ fn effective_policy(
             ))
         })?;
     }
-    let Some((section, shown)) = config.and_then(|config| {
-        let section = config.config.network.as_ref()?;
-        Some((section, safe_path(&config.shown_file())))
-    }) else {
+    let Some((section, shown)) = config else {
         return Ok(Some(policy));
     };
     let narrower = section.allow.clone().unwrap_or(items);
@@ -564,7 +597,7 @@ mod tests {
             strict_origins: true,
             ..grant()
         };
-        let policy = effective_policy(&strict, config.as_ref(), true)
+        let policy = effective_policy(&strict, config.as_ref().and_then(network_config), true)
             .unwrap()
             .expect("the flags open the network");
         assert!(policy.is_repeated_build());

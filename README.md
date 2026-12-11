@@ -113,6 +113,7 @@ rules and the limits.
 ```
 mds build [FILE|DIR] [OPTIONS]  Compile an MDS template or directory to Markdown / JSON
 mds diff FILE --variant OLD --variant NEW  Compare two compiled variants
+mds diff FILE --rev OLD --rev NEW          Compare two compiled Git revisions
 mds watch [FILE|DIR] [OPTIONS]  Watch and auto-recompile on save
 mds check [FILE|DIR] [OPTIONS]  Validate without rendering
 mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
@@ -367,6 +368,18 @@ fresh cache entries and sends no requests. A cache miss exits 2. See
 `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`,
 `equal_outputs_exit_zero_without_a_patch`, `a_cache_hit_supplies_both_variants_without_a_new_connection`,
 and `a_cache_miss_refuses_the_url_without_a_connection` in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs).
+
+```bash
+mds diff page.mds --rev HEAD~1 --rev HEAD
+```
+
+Use Git 2.45 or later. This command compares two revisions, not the working tree.
+It reads raw Git blobs and writes no build files. Use it to detect drift, not to prove origin.
+Use `*.mds text eol=lf` in `.gitattributes` for consistent line endings in working tree builds.
+Give your eval runner the compiled `.md` file, not the revision diff.
+See `revision_diff_reads_tree_sources_without_writes` and
+`revision_diff_uses_raw_blobs_with_different_eol_attributes` in
+[`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs).
 See the [diff command rules](spec.md#713-mds-diff) for options and exit codes.
 
 ### Live preview with `mds watch`

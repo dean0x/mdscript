@@ -2750,7 +2750,7 @@ pub(crate) fn render_unified_diff_labeled(
     )
 }
 
-pub(crate) fn variant_diff_label(entry: &Path, name: &str) -> String {
+pub(crate) fn diff_label(entry: &Path, name: &str) -> String {
     format!("{} ({})", safe_path(entry), safe_inline(name))
 }
 
@@ -4689,8 +4689,8 @@ mod tests {
     #[test]
     fn labeled_diff_escapes_both_label_fields_in_terminal_and_pipe_modes() {
         let old_path = PathBuf::from("old\x1b[2J.mds");
-        let old = variant_diff_label(&old_path, "first\x1b[3J");
-        let new = variant_diff_label(Path::new("main.mds"), "second");
+        let old = diff_label(&old_path, "first\x1b[3J");
+        let new = diff_label(Path::new("main.mds"), "second");
         let escaped = format!("old\\u{:04X}[2J.mds (first\\u{:04X}[3J)", 0x1b, 0x1b);
         for is_tty in [false, true] {
             let diff = render_unified_diff_in_mode("one\n", "two\n", (&old, &new), is_tty, None);

@@ -415,19 +415,40 @@ pub(crate) fn load_config(start: &Path) -> Result<Option<ProjectConfig>> {
             crate::output::safe_inline(crate::output::io_cause(&e))
         )
     };
-    let too_large = |size: u64| {
-        miette::miette!("mds.json at {shown} is too large ({size} bytes; maximum is 1 MiB)")
-    };
     let mut file = std::fs::File::open(&candidate).map_err(cannot_read)?;
     let size = file.metadata().map_err(cannot_read)?.len();
-    if size > MAX_CONFIG_SIZE {
-        return Err(too_large(size));
-    }
+    check_config_size(size, &shown)?;
     let bytes = mds::read_at_most(&mut file, MAX_CONFIG_SIZE + 1, size).map_err(cannot_read)?;
-    if bytes.len() as u64 > MAX_CONFIG_SIZE {
-        return Err(too_large(bytes.len() as u64));
+    let config = parse_config(&bytes, &shown)?;
+    if let Some(output_dir) = &config.build.output_dir {
+        reject_forbidden_resolved_config_path("mds.json build.output_dir", output_dir, &current)?;
     }
-    let raw = std::str::from_utf8(&bytes).map_err(|e| {
+    if let Some(manifest) = &config.build.manifest {
+        reject_forbidden_resolved_config_path(MANIFEST_PATH_LABEL, &manifest.path, &current)?;
+    }
+    Ok(Some(ProjectConfig {
+        config,
+        dir: current,
+        shown_dir,
+        bytes,
+    }))
+}
+
+const MANIFEST_PATH_LABEL: &str = "mds.json build.manifest.path";
+
+fn check_config_size(size: u64, shown: &str) -> Result<()> {
+    if size > MAX_CONFIG_SIZE {
+        return Err(miette::miette!(
+            "mds.json at {shown} is too large ({size} bytes; maximum is 1 MiB)"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse config bytes without opening paths. `shown` is an escaped label.
+pub(crate) fn parse_config(bytes: &[u8], shown: &str) -> Result<MdsConfig> {
+    check_config_size(bytes.len() as u64, shown)?;
+    let raw = std::str::from_utf8(bytes).map_err(|e| {
         miette::miette!(
             "invalid UTF-8 in {shown}: {}",
             crate::output::safe_inline(e)
@@ -448,38 +469,21 @@ pub(crate) fn load_config(start: &Path) -> Result<Option<ProjectConfig>> {
         }
         miette::miette!(message)
     })?;
-    // #265: a `build.output_dir` carrying a forbidden path character — as
-    // written, or in the form it resolves to under the config directory (a
-    // symlink into a hostile-named directory) — is refused
-    // here, at load — `mds::io`, exit 2 — so it never reaches output-path
-    // derivation. `load_config` is shared, so this fails every run that loads
-    // mds.json, not only the ones that write output: `build`, `watch`, `lint`
-    // (every input mode) and `fmt` directory mode. `check` does not load
-    // mds.json.
     if let Some(output_dir) = &config.build.output_dir {
-        reject_forbidden_config_path("mds.json build.output_dir", output_dir, &current)?;
+        crate::output::reject_forbidden_output_path(
+            "mds.json build.output_dir",
+            output_dir.as_ref(),
+        )?;
     }
     if let Some(manifest) = &config.build.manifest {
-        const LABEL: &str = "mds.json build.manifest.path";
-        reject_forbidden_config_path(LABEL, &manifest.path, &current)?;
-        crate::output::reject_config_path_escape(LABEL, &manifest.path)?;
+        crate::output::reject_forbidden_output_path(MANIFEST_PATH_LABEL, manifest.path.as_ref())?;
+        crate::output::reject_config_path_escape(MANIFEST_PATH_LABEL, &manifest.path)?;
     }
-    Ok(Some(ProjectConfig {
-        config,
-        dir: current,
-        shown_dir,
-        bytes,
-    }))
+    Ok(config)
 }
 
-fn reject_forbidden_config_path(label: &str, typed: &str, config_dir: &Path) -> Result<()> {
-    let path = Path::new(typed);
-    crate::output::reject_forbidden_output_path(label, path.as_os_str())?;
-    crate::output::reject_forbidden_resolved_output_path(
-        label,
-        &config_dir.join(path),
-        path.as_os_str(),
-    )?;
+fn reject_forbidden_resolved_config_path(label: &str, typed: &str, dir: &Path) -> Result<()> {
+    crate::output::reject_forbidden_resolved_output_path(label, &dir.join(typed), typed.as_ref())?;
     Ok(())
 }
 
