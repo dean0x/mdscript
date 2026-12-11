@@ -2921,7 +2921,7 @@ mds build src/ --out-dir dist              # Mirror subtree: src/a/b.mds → dis
 mds build template.mds --manifest ship.json
 mds build . --out-dir dist --manifest ship.json
 mds build template.mds -o - --manifest ship.json
-mds build template.mds --variant baseline
+mds build template.mds --variant baseline --out-dir dist
 mds build template.mds --all-variants --out-dir dist --manifest ship.json
 ```
 
@@ -2929,14 +2929,17 @@ mds build template.mds --all-variants --out-dir dist --manifest ship.json
 Repeat the flag to select more than one. Use `--all-variants` instead to select every variant.
 A plain build does not apply variant values. See `plain_build_uses_the_base_output_and_ignores_variant_values`.
 
+A variant build needs `--out-dir <folder>` or `build.output_dir`.
 The build puts each variant below `<out>/<variant>/` and keeps the source subtree in directory mode.
-More than one variant needs `--out-dir` or `build.output_dir` and forbids `-o`, including `-o -`.
-For one variant without an out-dir, the variant folder is under the source folder or directory argument.
-An explicit `-o` for one file and one variant uses the path as given. See
-`all_variants_build_below_the_configured_output_dir`,
+For a file input with one selected variant, `-o <file>` or `-o -` can set the output instead.
+A directory input or a selection of more than one variant does not accept `-o`.
+These option errors report `mds::invalid_options` and exit 2 before a compile, a network request, or a write.
+See `all_variants_build_below_the_configured_output_dir`,
 `repeatable_flags_build_each_selected_variant_below_the_cli_output_dir`,
+`one_variant_refuses_an_implicit_output_folder`,
 `multiple_variants_require_a_directory_and_refuse_an_explicit_file`,
-`one_variant_accepts_an_explicit_output_file`, and `variant_values_override_the_file_and_each_flag_overrides_the_variant`.
+`variant_directory_build_refuses_an_explicit_output_file`,
+`one_variant_accepts_an_explicit_output_file`, and `one_variant_accepts_stdout_for_a_file_input`.
 
 Variant `vars` override `--vars` values. Either CLI flag, `--set` or `--set-string`, can override a variant value.
 If both flags specify the same key, the command reports `mds::var_conflict` and exits 1 before a compile or write.

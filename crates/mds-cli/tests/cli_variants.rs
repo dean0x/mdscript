@@ -15,6 +15,7 @@ use std::process::Output;
 
 const CONFIG: &str =
     r#"{"variants":{"first":{"vars":{"name":"one"}},"second":{"vars":{"name":"two"}}}}"#;
+const ONE_VARIANT: &str = r#"{"variants":{"first":{"vars":{"name":"one"}}}}"#;
 const TEMPLATE: &str = "{{name}}\n";
 
 fn run(dir: &Path, args: &[&str]) -> Output {
@@ -23,6 +24,13 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 
 fn assert_code(out: &Output, code: i32) {
     assert_eq!(out.status.code(), Some(code), "{}", stderr_of(out));
+}
+
+fn assert_invalid_options(out: &Output, message: &str) {
+    assert_code(out, 2);
+    let stderr = stderr_of(out);
+    assert!(stderr.contains("mds::invalid_options"), "{stderr}");
+    assert!(squash(&stderr).contains(&squash(message)), "{stderr}");
 }
 
 fn assert_output(dir: &Path, name: &str, expected: &str) {
@@ -102,12 +110,108 @@ fn one_variant_accepts_an_explicit_output_file() {
 }
 
 #[test]
+fn one_variant_accepts_stdout_for_a_file_input() {
+    let dir = project(&[("mds.json", ONE_VARIANT), ("main.mds", TEMPLATE)]);
+    let out = run(
+        dir.path(),
+        &["build", "main.mds", "--all-variants", "-o", "-"],
+    );
+    assert_code(&out, 0);
+    assert_eq!(out.stdout, b"one\n");
+    assert!(!dir.path().join("first").exists());
+}
+
+#[test]
+fn one_variant_refuses_an_implicit_output_folder() {
+    for (input, message) in [
+        (
+            "src/a.mds",
+            "variant builds need --out-dir <folder>, -o <file>, or build.output_dir",
+        ),
+        (
+            "src",
+            "variant builds need --out-dir <folder> or build.output_dir",
+        ),
+    ] {
+        let dir = project(&[("mds.json", ONE_VARIANT)]);
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/first")).unwrap();
+        fs::write(root.join("src/a.mds"), TEMPLATE).unwrap();
+        let notes = root.join("src/first/a.md");
+        fs::write(&notes, b"Handwritten notes\r\n").unwrap();
+
+        for selection in [&["--variant", "first"][..], &["--all-variants"][..]] {
+            let out = command(root, &["build", input])
+                .args(selection)
+                .output()
+                .unwrap();
+            assert_invalid_options(&out, message);
+            assert!(out.stdout.is_empty());
+            assert_eq!(fs::read(&notes).unwrap(), b"Handwritten notes\r\n");
+            for (path, count) in [(".", 3), ("src", 2), ("src/first", 1)] {
+                assert_eq!(
+                    fs::read_dir(root.join(path)).unwrap().count(),
+                    count,
+                    "{path}"
+                );
+            }
+        }
+
+        let out = run(
+            root,
+            &["build", input, "--variant", "first", "--out-dir", "dist"],
+        );
+        assert_code(&out, 0);
+        assert_output(root, "dist/first/a.md", "one\n");
+        assert_eq!(fs::read(&notes).unwrap(), b"Handwritten notes\r\n");
+    }
+}
+
+#[test]
+fn missing_variant_output_folder_is_refused_before_compile() {
+    let dir = project(&[("mds.json", ONE_VARIANT), ("main.mds", "{{undefined}}")]);
+    for (input, message) in [
+        (
+            "main.mds",
+            "variant builds need --out-dir <folder>, -o <file>, or build.output_dir",
+        ),
+        (
+            ".",
+            "variant builds need --out-dir <folder> or build.output_dir",
+        ),
+    ] {
+        let out = run(dir.path(), &["build", input, "--all-variants"]);
+        assert_invalid_options(&out, message);
+        assert!(!stderr_of(&out).contains("mds::undefined_var"));
+        assert!(!dir.path().join("first").exists());
+    }
+}
+
+#[test]
+fn variant_directory_build_refuses_an_explicit_output_file() {
+    let dir = project(&[("mds.json", ONE_VARIANT), ("main.mds", "{{undefined}}")]);
+    for selection in [&["--variant", "first"][..], &["--all-variants"][..]] {
+        let out = command(dir.path(), &["build", ".", "-o", "out.md"])
+            .args(selection)
+            .output()
+            .unwrap();
+        assert_invalid_options(
+            &out,
+            "build directory mode does not support -o/--output; use --out-dir to specify an output directory",
+        );
+        for path in ["out.md", "first", "dist"] {
+            assert!(!dir.path().join(path).exists());
+        }
+    }
+}
+
+#[test]
 fn multiple_variants_require_a_directory_and_refuse_an_explicit_file() {
     let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{undefined}}")]);
     for (flags, message) in [
         (
             &[][..],
-            "multiple variants require --out-dir or build.output_dir",
+            "variant builds need --out-dir <folder> or build.output_dir",
         ),
         (
             &["-o", "output.md"][..],
@@ -117,8 +221,7 @@ fn multiple_variants_require_a_directory_and_refuse_an_explicit_file() {
         let mut args = vec!["build", "main.mds", "--all-variants"];
         args.extend_from_slice(flags);
         let out = run(dir.path(), &args);
-        assert_code(&out, 2);
-        assert!(squash(&stderr_of(&out)).contains(&squash(message)));
+        assert_invalid_options(&out, message);
     }
     for path in ["dist", "output.md", "main.md", "first", "second"] {
         assert!(!dir.path().join(path).exists());
@@ -147,10 +250,12 @@ fn variant_values_override_the_file_and_each_flag_overrides_the_variant() {
             "set=20",
             "--set-string",
             "text=[bad json]",
+            "--out-dir",
+            "dist",
         ],
     );
     assert_code(&out, 0);
-    assert_output(dir.path(), "first/main.md", "variant 20 [bad json]\n");
+    assert_output(dir.path(), "dist/first/main.md", "variant 20 [bad json]\n");
 }
 
 #[test]
@@ -415,6 +520,8 @@ fn a_variant_named_default_does_not_match_a_plain_lock_in_either_direction() {
     let args = [
         "build",
         "main.mds",
+        "--out-dir",
+        "dist",
         "--manifest",
         "lock.json",
         "--set",
@@ -684,23 +791,36 @@ fn a_budget_breach_discards_its_cache_response_and_the_next_variant_can_store_it
     assert_code(&cached(&["--variant", "small", "--offline"]), 0);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_variant_folder_cannot_redirect_a_write_outside_the_output_base() {
-    let dir = project(&[
-        ("mds.json", CONFIG),
-        ("main.mds", TEMPLATE),
-        ("main.md", "old"),
-    ]);
-    let dist = dir.path().join("dist");
-    fs::create_dir(&dist).unwrap();
-    std::os::unix::fs::symlink(dir.path(), dist.join("first")).unwrap();
+    let folder = Path::new("dist").join("first");
+    let message = format!(
+        "cannot write {}: refusing to follow a symlink at {}",
+        folder.join("main.md").display(),
+        folder.display()
+    );
     for input in ["main.mds", "."] {
-        let out = run(
-            dir.path(),
-            &["build", input, "--variant", "first", "--out-dir", "dist"],
-        );
+        let dir = project(&[
+            ("mds.json", ONE_VARIANT),
+            ("main.mds", TEMPLATE),
+            ("main.md", "old"),
+        ]);
+        let link = dir.path().join(&folder);
+        fs::create_dir(dir.path().join("dist")).unwrap();
+        if !common::make_symlink(Path::new(".."), &link) {
+            return;
+        }
+        let args = ["build", input, "--variant", "first", "--out-dir", "dist"];
+        let out = run(dir.path(), &args);
         assert_code(&out, 2);
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        assert!(squash(&stderr).contains(&squash(&message)), "{stderr}");
         assert_output(dir.path(), "main.md", "old");
+
+        common::remove_symlink(&link);
+        fs::create_dir(link).unwrap();
+        assert_code(&run(dir.path(), &args), 0);
+        assert_output(dir.path(), "dist/first/main.md", "one\n");
     }
 }

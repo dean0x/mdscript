@@ -506,19 +506,13 @@ impl VariantSelection {
         if selected.is_empty() && !run.locked {
             return Err(MdsError::invalid_options("no variants are defined in mds.json").into());
         }
-        if selected.len() > 1 {
-            if run.output.is_some() {
-                return Err(MdsError::invalid_options(
-                    "multiple variants do not support -o/--output",
-                )
-                .into());
-            }
-            if run.out_dir.is_none() && config.is_none_or(|c| c.config.build.output_dir.is_none()) {
-                return Err(MdsError::invalid_options(
-                    "multiple variants require --out-dir or build.output_dir",
-                )
-                .into());
-            }
+        if run.output.is_some() && selected.len() != 1 {
+            return Err(MdsError::invalid_options(if selected.is_empty() {
+                "-o/--output needs one selected variant; use --out-dir <folder> or build.output_dir"
+            } else {
+                "multiple variants do not support -o/--output"
+            })
+            .into());
         }
         Ok(selected)
     }

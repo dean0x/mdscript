@@ -13,7 +13,7 @@ use super::manifest::{
     check_vars_config, manifest_config_path, size_error, ManifestTarget, DEFAULT_VARIANT,
 };
 use super::net::NetRun;
-use super::out_paths::{variant_output_base, OutputKind};
+use super::out_paths::{variant_output_base, OutputKind, VariantOutputDir};
 use super::record::{ArtifactError, CompileRecord, DirectoryRecord, RunRecord};
 use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
@@ -49,6 +49,11 @@ pub(super) fn build_directory_mode(
             "build directory mode does not support -o/--output; use --out-dir to specify an output directory",
         ).into());
     }
+    // Resolve the output base before the walk. Only plain builds can write next to a source.
+    let output_base = resolve_output_base(run.out_dir.as_ref(), &config)?;
+    let variants = selected
+        .map(|selected| VariantOutputDir::require(&output_base, false).map(|dir| (selected, dir)))
+        .transpose()?;
     let target = ManifestTarget::for_directory(
         run.manifest.as_deref(),
         config.as_ref(),
@@ -68,7 +73,7 @@ pub(super) fn build_directory_mode(
     let mut setup = setup_walk(
         &input,
         canonical_dir,
-        run.out_dir.as_ref(),
+        &output_base,
         vars.vars_file.as_deref(),
         &config,
         run.locked,
@@ -125,22 +130,15 @@ pub(super) fn build_directory_mode(
             name,
         )
     };
-    let verdict = if let Some(selected) = selected {
+    let verdict = if let Some((selected, dir)) = variants {
         run_variants(selected, vars, &run, config.as_ref(), |name, vars, net| {
-            let base = variant_output_base(
-                &setup.output_base,
-                super::EntryPaths {
-                    canonical: &setup.canonical_dir,
-                    typed: &input,
-                },
-                name,
-            );
+            let base = variant_output_base(&dir, name);
             build(name, &base, vars, net)
         })?
     } else {
         // One grant covers every source. The shared driver sends an unchanged effect once.
         let net = NetRun::from_flags(&run.net, config.as_ref(), true, run.locked)?;
-        let verdict = build(DEFAULT_VARIANT, &setup.output_base, vars, net.as_ref());
+        let verdict = build(DEFAULT_VARIANT, &output_base, vars, net.as_ref());
         NetRun::print_cache_notes(net.as_ref(), run.quiet);
         verdict?
     };
@@ -158,7 +156,6 @@ pub(super) fn build_directory_mode(
 pub(super) struct DirectoryWalk {
     pub(super) walk: WalkResult,
     pub(super) canonical_dir: PathBuf,
-    pub(super) output_base: OutputBase,
     reads: Vec<PathBuf>,
 }
 
@@ -180,7 +177,7 @@ pub(super) struct DirectoryWalk {
 fn setup_walk(
     dir: &Path,
     canonical_dir: PathBuf,
-    out_dir: Option<&PathBuf>,
+    output_base: &OutputBase,
     vars_file: Option<&Path>,
     config: &Option<ProjectConfig>,
     locked: bool,
@@ -188,12 +185,8 @@ fn setup_walk(
     const MAX_DEPTH: usize = 64;
 
     let reads = run_reads(vars_file, config.as_ref());
-    // The out-dir's canonical form keeps the starts_with checks reliable; its shown form
-    // is the out-dir as typed (#390).
-    let output_base = resolve_output_base(out_dir, config)?;
-
     // Compare the resolved paths, then use the same path prefix as the walk.
-    let exclude_prefix = match &output_base {
+    let exclude_prefix = match output_base {
         OutputBase::Dir { canonical, .. } => canonical
             .canonicalize()
             .as_deref()
@@ -252,7 +245,6 @@ fn setup_walk(
     Ok(DirectoryWalk {
         walk,
         canonical_dir,
-        output_base,
         reads,
     })
 }

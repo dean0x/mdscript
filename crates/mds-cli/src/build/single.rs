@@ -16,6 +16,7 @@ use super::manifest::{
 use super::net::{NetFlags, NetRun};
 use super::out_paths::{
     resolve_output_path_for_kind, variant_output_base, warn_output_extension_mismatch, OutputKind,
+    VariantOutputDir,
 };
 use super::record::{variables, CompileCapture, CompileRecord, RunRecord};
 use super::source_map::{
@@ -77,6 +78,17 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         .as_ref()
         .map(|selection| selection.resolve(run, config.as_ref()))
         .transpose()?;
+    let output_base;
+    let variant_dir = match &selected {
+        Some(selected) if run.output.is_none() => {
+            output_base = resolve_output_base(run.out_dir.as_ref(), &config)?;
+            Some(VariantOutputDir::require(
+                &output_base,
+                selected.len() == 1,
+            )?)
+        }
+        _ => None,
+    };
     let target = ManifestTarget::for_single(
         run.manifest.as_deref(),
         config.as_ref(),
@@ -109,17 +121,10 @@ pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &Build
         )
     };
     let verdict = if let Some(selected) = selected {
-        let base = if run.output.is_none() {
-            resolve_output_base(run.out_dir.as_ref(), &config)?
-        } else {
-            OutputBase::NextToSource
-        };
         run_variants(selected, vars, run, config.as_ref(), |name, vars, net| {
-            let parent = mds::effective_parent(&input);
-            let base = run
-                .output
-                .is_none()
-                .then(|| variant_output_base(&base, EntryPaths::as_typed(parent), name));
+            let base = variant_dir
+                .as_ref()
+                .map(|dir| variant_output_base(dir, name));
             build(name, vars, base.as_ref(), Some(net))
         })?
     } else {

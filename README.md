@@ -346,15 +346,16 @@ Add named sets of variables to `mds.json`:
 ```
 
 ```bash
-mds build page.mds --variant baseline
+mds build page.mds --variant baseline --out-dir dist
 mds build page.mds --all-variants --out-dir dist --manifest ship.json
 mds build page.mds --all-variants --out-dir dist --manifest ship.json --locked
 mds diff page.mds --variant baseline --variant candidate
 ```
 
-The first build writes `baseline/page.md` if no out-dir applies. The second puts
-both outputs under `dist`, one folder per variant. Use `--all-variants`, not
-`--variant`, to record or check a variant manifest, even if the manifest path comes from config.
+The first build writes `dist/baseline/page.md`. The second puts both outputs under `dist`, one folder per variant.
+Set `--out-dir <folder>` or `build.output_dir` for a variant build.
+For a file input with one selected variant, you can use `-o <file>` or `-o -` instead.
+Use `--all-variants`, not `--variant`, to record or check a variant manifest, even if the manifest path comes from config.
 See `variant_values_override_the_file_and_each_flag_overrides_the_variant`,
 `all_variants_record_each_output_and_refresh_the_configured_manifest`, and
 `named_variants_refuse_manifest_and_lock_modes_before_any_compile` in
