@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- [MDS line comments](spec.md#comments) (#551). Start a body line with `@#` at column 0 outside code fences.
+  MDS omits that line from compiled Markdown and message JSON. Embedded sources can still contain it.
+  `mds fmt` keeps comments and applies its whitespace rules. `mds lint --fix` withholds edits that touch comments.
+- **Compatibility:** A column-0 `@#` at a body-token boundary outside fences was a syntax error. It is now a comment.
+  A comment before frontmatter still gives an error in an MDS source. A marker inside a quoted interpolation argument stays literal.
+  At a line start in body text or `+mds` fence content, an invisible prefix before `@#` now gives `mds::syntax`.
+  That form was valid text or code before. Plain fences and all other syntax stay the same.
+
 ## [0.11.0] — 2026-12-11
 
 ### Added
