@@ -15,8 +15,8 @@
 //!   number of times with no raw append (`push_str`, `push`, `+=`, …) left in its body.
 //! * The compile-memory message and the frontmatter allowance message each appear
 //!   only in their constructors.
-//! * The listed files do not contain the four cfg key names `target_arch`,
-//!   `target_family`, `target_os` and `target_pointer_width`. Other cfg forms stay
+//! * The listed files allow `target_arch` only at the exact sites in the census.
+//!   They do not contain `target_family`, `target_os` or `target_pointer_width`. Other cfg forms stay
 //!   allowed: `cfg(unix)`, `cfg(windows)`, `cfg(not(windows))` and the other target
 //!   keys, such as `target_env`. `cfg(not(windows))` is true on wasm32, so this check
 //!   does not prove that the listed code is the same on each target.
@@ -220,9 +220,11 @@ fn message_hits(
     })
 }
 
-// Only the native read-admission memo has target gates. Identify each gate by
-// the line it guards, so the same attribute on a walker budget check fails.
-const WALK_MEMO_NATIVE: &[&str] = &[
+// Permit target gates at exact sites. The compile budgets and walk limits stay shared.
+const NATIVE: &str = "#[cfg(not(target_arch = \"wasm32\"))]";
+const WASM: &str = "#[cfg(target_arch = \"wasm32\")]";
+
+const WALK_NATIVE: &[&str] = &[
     "listings: BTreeMap<String, Listing>,",
     "paths: usize,",
     "bytes: usize,",
@@ -239,27 +241,49 @@ const WALK_MEMO_NATIVE: &[&str] = &[
     "new_listings: BTreeMap::new(),",
     "let cached = self",
     "if self.memo.is_some() {",
+    "pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option<usize> {",
+    "fn escaped_name(entry: &DirEntry) -> String {",
 ];
-const WALK_MEMO_WASM: &[&str] = &[
+const WALK_WASM: &[&str] = &[
     "let _ = (max_paths, max_bytes);",
     "let _ = memo;",
     "let cached = None;",
+    "fn escaped_name(entry: &DirEntry) -> String {",
 ];
 
 fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
     let mut lines = raw.lines().map(str::trim).peekable();
-    let mut memo_gates = std::collections::HashSet::new();
+    let mut gates = std::collections::HashSet::new();
     while let Some(line) = lines.next() {
         if let Some(key) = TARGET_KEYS.iter().find(|key| line.contains(**key)) {
-            let allowed = match line {
-                "#[cfg(not(target_arch = \"wasm32\"))]" => WALK_MEMO_NATIVE,
-                "#[cfg(target_arch = \"wasm32\")]" => WALK_MEMO_WASM,
+            if (name, line)
+                == (
+                    "resolver/walk.rs",
+                    "const OBSERVE: bool = cfg!(not(target_arch = \"wasm32\"));",
+                )
+                && gates.insert((line, ""))
+            {
+                continue;
+            }
+            let allowed: &[&str] = match (name, line) {
+                ("resolver/walk.rs", NATIVE) => WALK_NATIVE,
+                ("resolver/walk.rs", WASM) => WALK_WASM,
+                ("resolver.rs", NATIVE) => &[
+                    "walked_directories: IndexMap<String, Vec<String>>,",
+                    "walked_directories: IndexMap::new(),",
+                    "pub(crate) fn take_walked_directories(",
+                ],
+                ("resolver/module_scope.rs", NATIVE) => &[
+                    "let walked_directories = &mut self.walked_directories;",
+                    "for (dir, names) in _walk.directories {",
+                ],
+                ("lib.rs", NATIVE) => &["dependency_dirs: cache"],
+                ("lib.rs", WASM) => &["dependency_dirs: Vec::new(),"],
                 _ => &[],
             };
-            if name != "resolver/walk.rs"
-                || !lines
-                    .peek()
-                    .is_some_and(|site| allowed.contains(site) && memo_gates.insert(*site))
+            if !lines
+                .peek()
+                .is_some_and(|site| allowed.contains(site) && gates.insert((line, *site)))
             {
                 return Err(format!("{name}: do not use `{key}`"));
             }

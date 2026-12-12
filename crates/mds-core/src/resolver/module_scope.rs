@@ -315,6 +315,7 @@ impl ModuleCache {
         let page_bytes_before = self.pages.retained_bytes();
         let fs = &*self.fs;
         let pages_registry = &mut self.pages;
+        #[cfg(not(target_arch = "wasm32"))]
         let walked_directories = &mut self.walked_directories;
         let check_pages = &mut self.check_pages;
         let data = &mut self.data;
@@ -390,7 +391,7 @@ impl ModuleCache {
                         Source::File(written) => written,
                         Source::Collection { pages, root } => {
                             let mark = mem.mark();
-                            let (items, walk) = super::walk::Walk::read_collection(
+                            let (items, _walk) = super::walk::Walk::read_collection(
                                 fs,
                                 node.dir,
                                 pages,
@@ -399,7 +400,8 @@ impl ModuleCache {
                                 mem,
                             )?;
                             let has_pages = !items.is_empty();
-                            for (dir, names) in walk.directories {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            for (dir, names) in _walk.directories {
                                 // Keep the first observation if this compile walks it again.
                                 if !walked_directories.contains_key(&dir) {
                                     mem.charge(

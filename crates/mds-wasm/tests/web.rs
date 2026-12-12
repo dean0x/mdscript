@@ -1455,8 +1455,9 @@ fn collection_modules_match_the_core_result() {
         "input.mds",
         None,
     )
-    .unwrap()
-    .to_canonical_json();
+    .unwrap();
+    assert!(core.dependency_dirs.is_empty());
+    let core = core.to_canonical_json();
     let result = mds_wasm::compile(source, modules_opts(&modules)).unwrap();
     let actual: serde_json::Value = serde_wasm_bindgen::from_value(result).unwrap();
     assert_eq!(core["output"], "sub/a: First\nz: Last\n");

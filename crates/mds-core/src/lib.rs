@@ -281,7 +281,7 @@ pub struct CompileResult {
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
     pub watch_paths: Vec<String>,
-    /// Each directory entered by a page collection. Not serialized.
+    /// Each directory entered by a page collection. Empty on wasm32. Not serialized.
     #[serde(skip)]
     pub dependency_dirs: Vec<DependencyDir>,
 }
@@ -318,6 +318,9 @@ impl CompileResult {
                 })
                 .collect(),
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
+            #[cfg(target_arch = "wasm32")]
+            dependency_dirs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             dependency_dirs: cache
                 .take_walked_directories()
                 .map(|(path, names)| DependencyDir::new(path_form(&path), names))

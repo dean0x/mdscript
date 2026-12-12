@@ -14,6 +14,9 @@ use crate::{
 
 type Listing = Arc<Vec<DirEntry>>;
 
+// Native watch and check --pages use these observations.
+const OBSERVE: bool = cfg!(not(target_arch = "wasm32"));
+
 type CheckCollection = fn(
     &dyn FileSystem,
     &crate::data::graph::Node<'_>,
@@ -207,10 +210,11 @@ impl Walk {
                 mem,
             )? {
                 Ok(value) => items.push(value),
-                Err(reason) => {
+                Err(reason) if OBSERVE => {
                     let path = crate::source_path::display_path_for(fs, &candidate.key);
                     walk.skipped.push((path, reason));
                 }
+                Err(_) => {}
             }
         }
         Ok((items, walk))
@@ -398,7 +402,7 @@ impl<'a> Scan<'a> {
                 _ => None,
             };
             if let Some(reason) = skip {
-                if self.set.is_none() {
+                if OBSERVE && self.set.is_none() {
                     let parent = crate::source_path::display_path_for(self.fs, dir);
                     let parent = crate::escape_path_for_message(&parent);
                     let shown = format!("{parent}/{}", escaped_name(entry));
@@ -426,7 +430,7 @@ impl<'a> Scan<'a> {
             if relative_under(&key, dir).is_none_or(str::is_empty) {
                 return Err(MdsError::io("listed path is outside its parent directory"));
             }
-            if self.set.is_none() {
+            if OBSERVE && self.set.is_none() {
                 self.mem
                     .charge(Part::Temp, name.len().checked_add(2 * size_of::<String>()))?;
                 names.push(name.to_owned());
@@ -437,7 +441,7 @@ impl<'a> Scan<'a> {
                 self.candidate(dir, name, key, root)?;
             }
         }
-        if self.set.is_none() {
+        if OBSERVE && self.set.is_none() {
             self.mem.charge(
                 Part::Temp,
                 dir.len()
@@ -495,6 +499,7 @@ impl<'a> Scan<'a> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option<usize> {
     names.iter().try_fold(
         dir.len()
@@ -541,6 +546,12 @@ fn markdown_name(raw: &[u8]) -> bool {
     raw.len() >= 3 && raw[raw.len() - 3..].eq_ignore_ascii_case(b".md")
 }
 
+#[cfg(target_arch = "wasm32")]
+fn escaped_name(entry: &DirEntry) -> String {
+    crate::escape_path_for_message(entry.name.to_str().unwrap_or_default()).into_owned()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn escaped_name(entry: &DirEntry) -> String {
     entry.name.to_str().map_or_else(
         || format!("{:?}", entry.name),

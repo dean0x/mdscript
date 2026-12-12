@@ -207,6 +207,7 @@ pub struct ModuleCache {
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
     pages: page::PageRegistry,
+    #[cfg(not(target_arch = "wasm32"))]
     walked_directories: IndexMap<String, Vec<String>>,
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
@@ -286,6 +287,7 @@ impl ModuleCache {
             analyze_data: false,
             source_snapshot: None,
             pages: page::PageRegistry::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             walked_directories: IndexMap::new(),
             check_pages: None,
             lint_page_aliases: None,
@@ -446,6 +448,7 @@ impl ModuleCache {
         self.pages.records()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_walked_directories(
         &mut self,
     ) -> impl Iterator<Item = (String, Vec<String>)> {
