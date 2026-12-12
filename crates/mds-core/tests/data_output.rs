@@ -38,6 +38,41 @@ fn plain_data_headers_do_not_reach_output() {
 }
 
 #[test]
+fn yaml_comments_stay_in_data_output_but_mds_body_comments_do_not() {
+    let source = format!(
+        "---\ndata:\n# YAML comment stays\n  local: {MARKER}\ninfo: kept\n---\n@# Body comment\n{{{{local}}}}\n"
+    );
+    assert_eq!(
+        compile("main.mds", source).unwrap(),
+        "---\n# YAML comment stays\ninfo: kept\n---\nLocal\n"
+    );
+}
+
+#[test]
+fn a_comment_above_markdown_frontmatter_does_not_enable_imports() {
+    let entry = "@import \"./part.md\" as part\n@include part\n";
+    let part = "---\ntype: mds\nname: Part\n---\n{{name}} text\n";
+    let compile = |prefix| {
+        compile_virtual(
+            [
+                ("main.mds".into(), entry.into()),
+                ("part.md".into(), format!("{prefix}{part}")),
+            ]
+            .into(),
+            "main.mds",
+            None,
+        )
+    };
+    assert_eq!(compile("").unwrap().into_markdown().unwrap(), "Part text\n");
+    let error = compile("@# Before the header\n").unwrap_err();
+    assert_eq!(error.source_name(), Some("main.mds"));
+    let diagnostic = error.serialize();
+    assert_eq!(diagnostic.code, "mds::not_mds");
+    let span = diagnostic.span.expect("the import must have a location");
+    assert_eq!(span.line, Some(1));
+}
+
+#[test]
 fn markdown_with_mds_type_strips_data() {
     let info = format!("info: {MARKER}");
     let source = format!("---\ntype: mds\ndata: {{local: {MARKER}}}\n{info}\n---\n{{{{local}}}}\n");
