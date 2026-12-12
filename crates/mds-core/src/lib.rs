@@ -1883,7 +1883,7 @@ pub fn compile_native_fs(
 ///
 /// The second return value reports any lookup, read, graph or limit error.
 /// On error the set can be incomplete. Use only a successful walk to approve
-/// later reads.
+/// later reads. On wasm32 this function returns `mds::io` and does not walk.
 ///
 /// # Panics
 /// A panic from a caller's read-log digest function propagates to the caller.
@@ -1902,7 +1902,7 @@ pub fn page_read_set_native_fs(
 ///
 /// Use the same memo for sources in one run. Discard the memo after a refused
 /// preflight and before another run. A walk with an overlay or read admission
-/// does not use the memo.
+/// does not use the memo. On wasm32 this function returns `mds::io` and does not walk.
 ///
 /// # Panics
 /// A panic from the read log's digest function propagates to the caller.
@@ -1918,6 +1918,23 @@ pub fn page_read_set_native_fs_with_memo(
     page_read_set_with_memo(fs, path.as_ref(), runtime_vars, overlay, memo)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn page_read_set_with_memo(
+    _fs: NativeFs,
+    _path: &Path,
+    _runtime_vars: Option<&HashMap<String, Value>>,
+    _overlay: Option<&HashMap<String, String>>,
+    _memo: Option<&mut PageWalkMemo>,
+) -> (PageReadSet, Result<(), MdsError>) {
+    (
+        PageReadSet::new(),
+        Err(MdsError::io(
+            "native read-set preflight is not supported on wasm32",
+        )),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn page_read_set_with_memo(
     fs: NativeFs,
     path: &Path,

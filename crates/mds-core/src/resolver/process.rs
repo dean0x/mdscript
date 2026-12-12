@@ -2,7 +2,7 @@
 
 use super::charges::count_data_entries;
 use super::page::{is_page_target, ImportForm, PageRegistry};
-use super::read_set::{PageReadSet, ReadClass};
+use super::read_set::{lend, PageReadSet, ReadClass, SetRef};
 use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
@@ -99,7 +99,7 @@ struct DataGraphWalk<'a> {
     kept: usize,
     entries: usize,
     pages: &'a mut PageRegistry,
-    read_set: Option<&'a mut PageReadSet>,
+    read_set: Option<SetRef<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
     listing_memo: Option<&'a mut super::PageWalkMemo>,
     overlay: Option<&'a HashMap<String, String>>,
@@ -173,15 +173,13 @@ impl DataGraphWalk<'_> {
                     &mut self.entries,
                     &mut self.kept,
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.read_set
-                        .as_deref_mut()
-                        .map(|set| super::walk::ListingPreflight {
-                            fs: self.fs,
-                            registry: self.pages,
-                            set,
-                            memo: self.listing_memo.as_deref_mut(),
-                            read_text: &read_text,
-                        }),
+                    lend(&mut self.read_set).map(|set| super::walk::ListingPreflight {
+                        fs: self.fs,
+                        registry: self.pages,
+                        set,
+                        memo: self.listing_memo.as_deref_mut(),
+                        read_text: &read_text,
+                    }),
                     mem,
                 )?);
                 if let Some(inc) = deferred_page_include {
@@ -329,7 +327,7 @@ impl DataGraphWalk<'_> {
                 .map_err(attach)?;
             let root = self
                 .pages
-                .bundle_root_recorded(fs, key, mem, self.read_set.as_deref_mut(), &read_text)
+                .bundle_root_recorded(fs, key, mem, lend(&mut self.read_set), &read_text)
                 .map_err(attach)?;
             self.pages
                 .remember_import_root(key, root, mem)
@@ -495,15 +493,13 @@ impl DataGraphWalk<'_> {
                 &mut self.entries,
                 &mut self.kept,
                 #[cfg(not(target_arch = "wasm32"))]
-                self.read_set
-                    .as_deref_mut()
-                    .map(|set| super::walk::ListingPreflight {
-                        fs: self.fs,
-                        registry: self.pages,
-                        set,
-                        memo: self.listing_memo.as_deref_mut(),
-                        read_text: &read_text,
-                    }),
+                lend(&mut self.read_set).map(|set| super::walk::ListingPreflight {
+                    fs: self.fs,
+                    registry: self.pages,
+                    set,
+                    memo: self.listing_memo.as_deref_mut(),
+                    read_text: &read_text,
+                }),
                 mem,
             )?)
         };
@@ -593,6 +589,7 @@ type StandalonePrompt<'ctx> = (
 
 impl ModuleCache {
     /// Walk one native entry without evaluating it or binding data.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn walk_page_read_set(
         &mut self,
         path: &str,
@@ -647,7 +644,7 @@ impl ModuleCache {
             .checked_sub(self.pages.retained_bytes())
             .ok_or_else(MdsError::internal)?;
         #[cfg(target_arch = "wasm32")]
-        let _ = listing_memo;
+        let _ = (read_set, listing_memo);
         let mut walk = DataGraphWalk {
             fs: &*self.fs,
             runtime: root.runtime_vars,
@@ -656,6 +653,9 @@ impl ModuleCache {
             kept: 0,
             entries: 0,
             pages: &mut self.pages,
+            #[cfg(target_arch = "wasm32")]
+            read_set: None,
+            #[cfg(not(target_arch = "wasm32"))]
             read_set,
             #[cfg(not(target_arch = "wasm32"))]
             listing_memo,

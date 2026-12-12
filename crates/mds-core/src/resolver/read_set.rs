@@ -51,6 +51,7 @@ impl PageReadSet {
         self.project_root.as_deref()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn record_project_root(&mut self, root: Option<String>) {
         self.project_root = root;
     }
@@ -188,6 +189,7 @@ impl PageReadSet {
     }
 
     // A failed lookup must keep the route from its module, not from the CLI's cwd.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn start_in_dir(
         &mut self,
         dir: &str,
@@ -212,6 +214,7 @@ impl PageReadSet {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn clear_attempt(&mut self) {
         self.pending = None;
     }
@@ -222,6 +225,7 @@ impl PageReadSet {
         Ok(())
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn finish_walk(&mut self, result: Result<(), MdsError>) -> Result<(), MdsError> {
         if let Some(key) = self.pending.take() {
             self.record(key, ReadClass::FailedAttempt);
@@ -273,6 +277,19 @@ impl SetRef<'_> {
         self.never()
     }
 
+    pub(super) fn start_in_dir(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        self.never()
+    }
+
+    pub(super) fn clear_attempt(&mut self) {
+        self.never()
+    }
+
     pub(super) fn complete_directory(&mut self, _: usize) -> Result<(), MdsError> {
         self.never()
     }
@@ -280,4 +297,15 @@ impl SetRef<'_> {
     pub(super) fn complete(&mut self, _: ReadClass) -> Result<(), MdsError> {
         self.never()
     }
+}
+
+// Share bundle-root probes with the native walk without a read set on WASM.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn lend<'s>(slot: &'s mut Option<SetRef<'_>>) -> Option<&'s mut PageReadSet> {
+    slot.as_deref_mut()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn lend<'s>(_: &'s mut Option<SetRef<'_>>) -> Option<&'s mut PageReadSet> {
+    None
 }

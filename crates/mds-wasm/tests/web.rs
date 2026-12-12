@@ -1466,6 +1466,31 @@ fn collection_modules_match_the_core_result() {
     }
 }
 
+#[wasm_bindgen_test]
+fn native_read_set_preflight_is_unsupported_on_wasm() {
+    let path = "main.mds";
+    let (_, result) = mds::page_read_set_native_fs(mds::NativeFs::new(), path, None, None);
+    assert_unsupported_read_set(result);
+
+    let (_, result) = mds::page_read_set_native_fs_with_memo(
+        mds::NativeFs::new(),
+        path,
+        None,
+        None,
+        &mut mds::PageWalkMemo::new(10, 100),
+    );
+    assert_unsupported_read_set(result);
+}
+
+fn assert_unsupported_read_set(result: Result<(), mds::MdsError>) {
+    let error = result.unwrap_err().serialize();
+    assert_eq!(error.code, "mds::io");
+    assert_eq!(
+        error.message,
+        "native read-set preflight is not supported on wasm32"
+    );
+}
+
 // ── Local data (#405) ────────────────────────────────────────────────────────
 
 /// `preflightData` returns a data file's text and throws the native backend's error for
