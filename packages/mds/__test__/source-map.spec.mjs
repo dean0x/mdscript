@@ -544,6 +544,34 @@ describe('source maps — WASM backend (W-SM)', () => {
     );
   });
 
+  test('native and WASM map past a comment and keep it only in embedded source', async () => {
+    await init();
+    assert.equal(getBackend(), 'native');
+    assert.equal(wasmBackend.getBackend(), 'wasm');
+
+    const source = 'First\n@# Map note\nLast\n';
+    const resultsOf = (run) => [false, true].map((sourcesContent) => {
+      const result = run(source, { sourceMap: true, sourcesContent });
+      assert.equal(result.kind, 'markdown');
+      return { output: result.output, sourceMap: result.sourceMap };
+    });
+    const native = resultsOf(compile);
+    assert.deepEqual(resultsOf(wasmBackend.compile), native);
+
+    const output = 'First\nLast\n';
+    const sourceMap = {
+      version: 3,
+      sources: ['input.mds'],
+      names: [],
+      // Map generated lines 0 and 1 to source lines 0 and 2, at column 0.
+      mappings: 'AAAA;AAEA',
+    };
+    assert.deepEqual(native, [
+      { output, sourceMap },
+      { output, sourceMap: { ...sourceMap, sourcesContent: [source] } },
+    ]);
+  });
+
   // ── V-SM1: virtual module map path — WASM compile with filename option ─────
   //
   // PF-007: per-surface goldens cannot catch cross-surface divergence.  This
