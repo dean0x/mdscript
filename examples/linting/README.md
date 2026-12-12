@@ -23,6 +23,10 @@ Other fence info words that start with `+` and a letter are [reserved](../../spe
 Set [`indented-directives: true`](../../spec.md#indented-directives) in the file's frontmatter to evaluate indented conditionals outside fences.
 The file key does not suppress warnings in unmarked fences.
 
+`literal-directive` also reports [comment look-alikes](../../spec.md#comments), such as an indented `@#` or an `@#` inside an unlabelled fence.
+The `mds` label also exempts these lines. The `+mds` marker does not turn them into comments.
+For a comment, start `@#` at column 0 in the body outside code fences.
+
 Run the commands below from the repository root.
 
 ## The fourteen rules
@@ -44,8 +48,8 @@ Run the commands below from the repository root.
 | `cross-origin-reference` | warn | C | Never auto-fixed (report-only). |
 | `shadow-variable`       | off   | C | Never auto-fixed; off by default (see config demo). |
 
-**Tiers.** Tier **A** fixes apply always (gated by a re-verify recompile); Tier **B**
-fixes apply only when the file is *standalone*; Tier **C** rules are report-only.
+**Tiers.** Tier **A** fixes can apply in any file. Tier **B** fixes require a *standalone* file.
+Both tiers must pass the fix checks. Tier **C** rules are report-only.
 
 † *Standalone* means the file has no `@import` directives and is not an
 `@extends`/partial target. Tier B fixes are additionally gated by a recompile that
@@ -60,6 +64,11 @@ same way. The reverify gate still applies fail-closed — if the edited source d
 recompile cleanly or produces different output, the fix is declined and the diagnostic
 is left for you to resolve by hand. A few sub-cases (e.g. an `@if` with an empty
 *then*-body but non-empty branches) emit no fix span and are always report-only.
+
+`empty-block` also reports a body with only comments. `--fix` withholds all edits for a finding if one edit touches a comment or its line end.
+JSON can still show `fixable: true`. It means a fix exists, not that the current run can apply it.
+If the planner withholds every eligible fix, the CLI gives a reason unless you use `--quiet`.
+If the planner keeps some fixes, it gives no separate note for the withheld fixes. Their findings remain.
 
 ## Human output
 
@@ -154,16 +163,12 @@ $ mds lint --fix --diff examples/linting/demo.mds
 
 ```
 
-`--fix --diff` (and `--fix --check`) never write, and both route through the same
-re-verify gate as a real `--fix`, so the printed preview matches what `--fix` would
-write. The preview exit code is `max(1, residual severity)`: 1 signals that fixes
-are pending, rising to 2 when findings the fix cannot remove would still be
-error-severity afterwards — a preview never exits lower than the `--fix` run it
-predicts. Running plain `--fix` removes the duplicate import line (which also
-clears the unused-import warning) and leaves the two remaining warnings for you to
-resolve by hand. When several fixes are planned and one is declined by the gate,
-`--fix` applies the rest and reports `N of M fixes applied`, writing the best state
-it could reach.
+`--fix --diff` and `--fix --check` use the same fix gate as `--fix` but write no file.
+If a fix is pending, the preview exits with `max(1, residual severity)`.
+A withheld fix does not count as pending. If all findings are info and no fix is pending, the preview exits 0.
+
+For this example, plain `--fix` removes the duplicate import line and clears the unused-import warning.
+Resolve the other two warnings by hand. If the gate accepts only part of a plan, `--fix` reports `N of M fixes applied`.
 
 ## rules-tour (`rules-tour.mds`)
 

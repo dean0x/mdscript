@@ -302,6 +302,36 @@ def test_sm_py9_live_cli_source_map_parity(
     )
 
 
+@pytest.mark.parametrize("embed", [False, True], ids=["plain", "embedded"])
+def test_comment_source_map_matches_cli(mds_cli: Path, tmp_path: Path, embed: bool) -> None:
+    source = b"First\r\n@# Map note {{missing}}\r\nLast\r\n"
+    src_file = tmp_path / "comments.mds"
+    src_file.write_bytes(source)
+    out_file = tmp_path / "comments.md"
+    args = [str(mds_cli.absolute()), "build", str(src_file), "-o", str(out_file), "--source-map"]
+    if embed:
+        args.append("--embed-sources")
+    subprocess.run(args, cwd=tmp_path, capture_output=True, check=True)
+    cli_map = json.loads(out_file.with_suffix(".md.map").read_bytes())
+    assert m.compile_file.__module__ == "markdown_script._markdown_script"
+    result = m.compile_file(src_file, source_map=True, sources_content=embed)
+    assert result.output == out_file.read_bytes().decode("utf-8") == "First\nLast\n"
+    py_map = result.source_map
+    assert py_map is not None
+    assert cli_map == {**py_map, "file": "comments.md"}
+
+    # Output lines 0 and 1 map to source lines 0 and 2.
+    expected: dict[str, object] = {
+        "version": 3,
+        "sources": ["comments.mds"],
+        "names": [],
+        "mappings": "AAAA;AAEA",
+    }
+    if embed:
+        expected["sourcesContent"] = [source.decode("utf-8")]
+    assert py_map == expected
+
+
 # ── SM-PY-10: compile_file source_map ──────────────────────────────────────
 
 def test_sm_py10_compile_file_source_map() -> None:

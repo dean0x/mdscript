@@ -232,6 +232,67 @@ fn build_and_check_refuse_quoted_imports_in_every_module_kind() {
 }
 
 #[test]
+fn check_accepts_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("page.mds"),
+        "---\nname: World\n---\n@# Ignore {{missing}}\nHello {{name}}!\n",
+    )
+    .unwrap();
+
+    let result = mds_bin()
+        .current_dir(dir.path())
+        .args(["check", "page.mds"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(0));
+    assert!(result.stderr == b"OK: page.mds\n");
+    assert!(result.stdout.is_empty());
+    assert!(!dir.path().join("page.md").exists());
+}
+
+#[test]
+fn check_refuses_invalid_comment_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.mds");
+    let check = || {
+        mds_bin()
+            .current_dir(dir.path())
+            .args(["check", "page.mds"])
+            .output()
+            .unwrap()
+    };
+    let hidden = char::from_u32(0x200B).unwrap();
+    let visible = "Before\n \t@# Note\nAfter\n";
+    let header = "---\r\nname: World\r\n---\r\nHello {{name}}!\r\n";
+
+    for (valid, invalid, message) in [
+        (
+            visible,
+            visible.replace("@#", &format!("{hidden}@#")),
+            "invalid invisible prefix before a comment marker",
+        ),
+        (
+            header,
+            format!("@# Before the header\r\n{header}"),
+            "comments cannot precede frontmatter",
+        ),
+    ] {
+        std::fs::write(&path, valid).unwrap();
+        assert!(check().status.success(), "the valid twin must pass check");
+        std::fs::write(&path, invalid).unwrap();
+
+        let result = check();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "expected {message}");
+        assert!(stderr.contains("mds::syntax"), "expected a syntax error");
+        assert!(stderr.contains(message), "expected {message}");
+        assert!(result.stdout.is_empty());
+        assert!(!dir.path().join("page.md").exists());
+    }
+}
+
+#[test]
 fn check_auto_detects_single_mds_file_in_directory() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let mds_path = dir.path().join("valid.mds");

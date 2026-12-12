@@ -6515,8 +6515,8 @@ fn tree_estimate_inputs_keep_their_measured_sizes() {
     }
 
     // (source, tokens, expression bytes): directive lines without their newline and
-    // trimmed interpolation text are expression bytes. Fence lines and raw content
-    // runs count as tokens but do not add expression bytes.
+    // trimmed interpolation text are expression bytes. Comments, fence lines, and
+    // raw content runs count as tokens but do not add expression bytes.
     let samples = [
         ("\\{{a\\{{a", 4, 0),
         ("@define f():\n\\{{a\\{{a\n@end\n", 6, 16),
@@ -6526,6 +6526,7 @@ fn tree_estimate_inputs_keep_their_measured_sizes() {
         ("a@b\n@c", 2, 2),
         ("```\n{{a}}\n```\n``` +mds\n @if a:\n@end\n```\n", 7, 11),
         ("---\nindented-directives: true\n---\n\t@if a:", 4, 7),
+        ("@# @if {{a}}\n", 1, 0),
     ];
     for (source, tokens, expr) in samples {
         let lexed = tokenize(source, "sample.mds").unwrap();
@@ -6545,6 +6546,24 @@ fn tree_estimate_inputs_keep_their_measured_sizes() {
             "{source:?}"
         );
     }
+}
+
+#[test]
+fn oversized_comment_source_is_refused_before_lexing() {
+    let prefix = "@# note\n---\n";
+    let control = crate::compile_str(prefix).unwrap_err().serialize();
+    assert_eq!(control.code, "mds::syntax");
+    assert!(control
+        .message
+        .contains("comments cannot precede frontmatter"));
+
+    let len = MAX_FILE_SIZE as usize + 1;
+    let source = format!("{prefix}{}", "x".repeat(len - prefix.len()));
+    let error = crate::compile_str(&source).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::resource_limit");
+    assert!(error.message.contains(&format!(
+        "file too large ({len} bytes, max {MAX_FILE_SIZE} bytes)"
+    )));
 }
 
 const COMPILE_MEMORY_REFUSAL: &str =

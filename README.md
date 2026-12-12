@@ -150,6 +150,9 @@ The raw WASM binding can use a virtual collection from `options.modules`.
   Add `+mds` as the last info word of a code fence to evaluate conditional lines inside it.
   Other fence info words that start with `+` and a letter are [reserved](spec.md#conditionals-inside-a-fence).
   Set [`indented-directives: true`](spec.md#indented-directives) in a file's frontmatter to evaluate indented conditionals outside fences.
+- **[Comments](spec.md#comments)**: Start a body line with `@#` at column 0 outside code fences.
+  Put comments below the final `---` if the file has frontmatter. MDS omits them from compiled Markdown and message JSON.
+  Embedded sources and diagnostic frames can show them. Do not put secrets in comments.
 - **Loops**: `@for item in list:` iteration over arrays and objects
 - **Functions**: `@define` reusable blocks with parameters
 - **Imports/Exports**: modular prompt libraries with alias, merge, and selective imports
@@ -546,10 +549,9 @@ shared partial rebuilds **all transitive importers** automatically.
 
 ### Formatting with `mds fmt`
 
-An opinionated, safety-gated auto-formatter. Every rewrite is guaranteed **compile-equivalent**:
-before writing anything, `mds fmt` re-compiles the formatted source and refuses to write if it
-would change compiled output — a formatter bug surfaces as a clean error, never a silent
-corruption of your template.
+`mds fmt` checks the order and text of directive and comment lines after the permitted whitespace changes.
+It also compares compiled output when available. If data is pending or a later compile step fails, it compares token structure.
+The mark check cannot detect a comment that moves across ordinary prose. See the [rewrite checks](spec.md#74-mds-fmt).
 
 ```bash
 mds fmt template.mds            # format a file in place
@@ -562,18 +564,15 @@ printf '@if ready:   \nGo\n@end\n' | mds fmt -   # format from stdin, write to s
 
 What it normalizes:
 
-- CRLF → LF, everywhere (including inside frontmatter and code fences)
-- Trailing whitespace on `@if`/`@for`/`@define`/… directive lines is stripped
-- Exactly one final newline (empty or whitespace-only input formats to an empty file)
+- Removes CRs outside raw `@message` and `@define` content.
+- Keeps directive and comment lines but trims their trailing whitespace. It also removes CRs from these lines inside raw bodies.
+- Sets one final LF. An empty or whitespace-only source gives an empty file.
 
-What it deliberately leaves untouched:
+What it preserves:
 
-- Trailing whitespace on body-text content lines — two trailing spaces are a Markdown hard line
-  break; stripping them would change rendered output
-- Blank-line structure within the file body, frontmatter, and code fences — the formatter does
-  not add or remove blank lines; blank-line layout is the template author's choice
-- The byte-for-byte content of `@message`/`@define` bodies — whitespace inside these bodies
-  reaches compiled output verbatim and must not be altered
+- Trailing whitespace on body text, such as two spaces for a Markdown hard line break.
+- Interior blank lines in the body, frontmatter and code fences.
+- Raw `@message` and `@define` content byte for byte, except for the directive and comment lines above.
 
 Directory mode formats every `.mds` file recursively, **including `_`-prefixed partials**,
 continuing past per-file errors and printing a summary
@@ -622,9 +621,9 @@ Rules (configure via `mds.json` `lint.rules`; severities differ per rule):
 | `unused-import` | warn | `@import` that is never referenced (Tier B: report-only in practice — no `fix_removals` wired; a file with imports is never structural-standalone) |
 | `unused-function` | warn | `@define` function that is never called (Tier B: auto-fixed only for standalone files) |
 | `shadow-variable` | off/info | Inner-scope variable shadows an outer-scope variable (must be enabled via `mds.json`) |
-| `empty-block` | warn | `@if`/`@elseif`/`@else`/`@for`/`@define`/`@message` body is empty or whitespace-only (auto-fixable) |
+| `empty-block` | warn | A block body has no content other than whitespace or comments. `--fix` keeps blocks whose removal would delete a comment. |
 | `legacy-interpolation` | warn | Single-brace `{x}` syntax from MDS v0.x; migrates to `{{x}}` automatically (auto-fixable) |
-| `literal-directive` | warn | Conditional lines that stay literal: indented lines without the file opt-in, or lines in an unmarked fence with `@if …:` before `@end` (report-only). The `mds` label suppresses the fence warning. |
+| `literal-directive` | warn | Literal conditional lines and `@#` comment look-alikes (report-only). The `mds` fence label suppresses the rule in that fence. See the [rule catalog](spec.md#8-lint-rule-catalog). |
 | `insecure-data-origin` | warn | A request map of a URL data entry names an `http://` URL (report-only) |
 | `literal-credential-header` | warn | A URL data entry sets a credential header such as `X-Auth-Token` to literal text; use the secret form (report-only) |
 | `cross-origin-reference` | warn | A URL data entry with a secret header or an effect method uses a URL entry of another origin or a runtime value; the strict origin option refuses the same use (report-only) |

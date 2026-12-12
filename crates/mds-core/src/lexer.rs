@@ -11,6 +11,9 @@ const STRAY_CONDITIONAL: &str = "conditional directive needs an open if in this 
 const UNCLOSED_CONDITIONAL: &str = "conditional directive must end before the code fence closes";
 const QUOTED_OPT_IN: &str = "conditional code fence cannot have a blockquote prefix";
 const CONTROL_IN_INFO: &str = "conditional code fence info contains a control character";
+const HIDDEN_COMMENT: &str = "invalid invisible prefix before a comment marker";
+const COMMENT_BEFORE_FRONTMATTER: &str = "comments cannot precede frontmatter";
+const COMMENT_MARKER: [char; 2] = ['@', '#'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Conditional {
@@ -25,6 +28,36 @@ enum LineClass {
     Plain,
     Conditional(Conditional),
     BadIndent,
+    HiddenComment,
+}
+
+/// A character that makes an otherwise blank prefix before `@#` invalid.
+#[must_use]
+pub(crate) fn is_invisible_comment_prefix_char(ch: char) -> bool {
+    (!matches!(ch, ' ' | '\t' | '\n') && ch.is_whitespace())
+        || is_control_char(ch)
+        // Unicode 17.0.0 DerivedCoreProperties.txt: Default_Ignorable_Code_Point.
+        || matches!(ch,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn hidden_comment_prefix(chars: &[char], pos: usize) -> bool {
+    let mut pos = pos;
+    let mut hidden = false;
+    for &ch in &chars[pos..] {
+        match ch {
+            ' ' | '\t' => (),
+            ch if is_invisible_comment_prefix_char(ch) => hidden = true,
+            _ => break,
+        }
+        pos += 1;
+    }
+    hidden && chars[pos..].starts_with(&COMMENT_MARKER)
 }
 
 fn classify_line(chars: &[char], pos: usize) -> LineClass {
@@ -134,6 +167,8 @@ pub enum Token {
     /// A directive line with a line-start offset. Conditional directives can have
     /// an indent and can occur inside an opted-in code fence.
     Directive(String, usize),
+    /// A comment's byte range, including its line ending if present.
+    Comment { start: usize, end: usize },
     /// Frontmatter opening/closing `---`.
     FrontmatterFence(usize),
     /// Frontmatter content between `---` fences.
@@ -143,6 +178,16 @@ pub enum Token {
     CodeFence(String, usize),
     /// Raw code fence content. Interpolation and escapes do not apply.
     CodeContent(String, usize),
+}
+
+/// Yield the raw comment ranges in source order, with line endings intact.
+pub(crate) fn comment_ranges(
+    tokens: &[Token],
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    tokens.iter().filter_map(|token| match token {
+        Token::Comment { start, end } => Some(*start..*end),
+        _ => None,
+    })
 }
 
 /// A rejected key-shaped line in the lexer's frontmatter text.
@@ -285,15 +330,24 @@ impl<'a> Lexer<'a> {
     }
 
     fn line_class(&self, pos: usize) -> LineClass {
-        if !is_line_start_chars(&self.chars, pos)
-            || !self
-                .code_fence
-                .as_ref()
-                .map_or(self.indented_directives, |fence| fence.conditionals)
-        {
+        if !is_line_start_chars(&self.chars, pos) {
+            return LineClass::Plain;
+        }
+        let fence = self.code_fence.as_ref();
+        if fence.is_none_or(|fence| fence.conditionals) && hidden_comment_prefix(&self.chars, pos) {
+            return LineClass::HiddenComment;
+        }
+        if !fence.map_or(self.indented_directives, |fence| fence.conditionals) {
             return LineClass::Plain;
         }
         classify_line(&self.chars, pos)
+    }
+
+    fn after_line(&self, from: usize) -> usize {
+        self.chars[from..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map_or(self.chars.len(), |relative| from + relative + 1)
     }
 
     fn fence_line_end(&self, from: usize) -> usize {
@@ -439,6 +493,15 @@ impl<'a> Lexer<'a> {
             ));
         }
         Ok(())
+    }
+
+    fn scan_comment(&mut self) {
+        let start = self.byte_pos(self.pos);
+        self.pos = self.after_line(self.pos);
+        self.tokens.push(Token::Comment {
+            start,
+            end: self.byte_pos(self.pos),
+        });
     }
 
     /// Scan a directive from its line start, including any indent.
@@ -594,11 +657,18 @@ impl<'a> Lexer<'a> {
         }
 
         if self.code_fence.is_none() && at_line_start && self.chars[self.pos] == '@' {
-            self.scan_directive();
+            if self.chars[self.pos..].starts_with(&COMMENT_MARKER) {
+                self.scan_comment();
+            } else {
+                self.scan_directive();
+            }
             return Ok(());
         }
 
         match self.line_class(self.pos) {
+            LineClass::HiddenComment => {
+                return Err(self.syntax_line(HIDDEN_COMMENT, self.byte_pos(self.pos)))
+            }
             LineClass::BadIndent => {
                 return Err(self.syntax_line(BAD_INDENT, self.byte_pos(self.pos)))
             }
@@ -628,8 +698,40 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// A comment must not turn a frontmatter opener into body text.
+    fn check_comment_before_frontmatter(&self) -> Result<(), MdsError> {
+        let mut saw_comment = false;
+        let mut pos = 0;
+        while pos < self.chars.len() {
+            let rest = &self.chars[pos..];
+            if rest.starts_with(&COMMENT_MARKER) {
+                saw_comment = true;
+                pos = self.after_line(pos);
+                continue;
+            }
+            let blanks = rest
+                .iter()
+                .take_while(|&&ch| matches!(ch, ' ' | '\t' | '\r'))
+                .count();
+            if rest.get(blanks) == Some(&'\n') {
+                pos += blanks + 1;
+                continue;
+            }
+            if saw_comment
+                && rest.strip_prefix(&['-', '-', '-']).is_some_and(|tail| {
+                    matches!(tail.strip_prefix(&['\r']).unwrap_or(tail), [] | ['\n', ..])
+                })
+            {
+                return Err(self.syntax_line(COMMENT_BEFORE_FRONTMATTER, self.byte_pos(pos)));
+            }
+            break;
+        }
+        Ok(())
+    }
+
     /// Drive each step to a later position or return an error.
     fn run(mut self) -> Result<Vec<Token>, MdsError> {
+        self.check_comment_before_frontmatter()?;
         while self.pos < self.chars.len() {
             let before = self.pos;
             self.step()?;
@@ -1160,6 +1262,135 @@ mod tests {
         );
     }
 
+    #[test]
+    fn comments_cover_only_their_own_bytes() {
+        let text = "café\n";
+        let comment = "@# {{unclosed @end @import\rignored\r\n";
+        let directive = "@end\n";
+        let source = format!("{text}{comment}{directive}@#");
+        let tokens = tokenize(&source, "test.mds").unwrap();
+        let first = text.len();
+        let after_comment = first + comment.len();
+        let last = after_comment + directive.len();
+        assert_eq!(tokens.len(), 4);
+        assert_eq!(tokens[0], Token::Text(text.into(), 0));
+        assert_eq!(
+            tokens[1],
+            Token::Comment {
+                start: first,
+                end: after_comment,
+            },
+        );
+        assert_eq!(tokens[2], Token::Directive("@end".into(), after_comment));
+        assert_eq!(
+            tokens[3],
+            Token::Comment {
+                start: last,
+                end: source.len(),
+            },
+        );
+        assert!(tokenize(&comment[3..], "test.mds").is_err());
+    }
+
+    #[test]
+    fn hidden_comment_prefixes_report_fixed_syntax_at_the_line_start() {
+        let plain = "@# comment text";
+        assert_eq!(
+            tokenize(plain, "test.mds").unwrap(),
+            [Token::Comment {
+                start: 0,
+                end: plain.len(),
+            }]
+        );
+        let indented = " \t@# literal text";
+        assert_eq!(
+            tokenize(indented, "test.mds").unwrap(),
+            [Token::Text(indented.into(), 0)]
+        );
+        let message = "invalid invisible prefix before a comment marker";
+        for code in [
+            0xfeff, 0x00a0, 0x2007, 0x3000, 0x0085, 0x200e, 0x202e, 0x2066, 0x200b, 0x200c, 0x200d,
+            0x2060, 0x0001, 0x000d,
+            // Unicode default-ignorable characters outside the control set.
+            0x00ad, 0x034f, 0x115f, 0x1160, 0x17b4, 0x180b, 0x180e, 0x180f, 0x2061, 0x2065, 0x206f,
+            0x3164, 0xfe00, 0xfe0f, 0xffa0, 0xfff0, 0x1bca0, 0x1d173, 0xe0000, 0xe0001, 0xe0002,
+            0xe0020, 0xe0080, 0xe0100, 0xe0fff,
+        ] {
+            let ch = char::from_u32(code).unwrap();
+            let line = format!(" \t{ch}\t @# comment text");
+            for (prefix, suffix) in [
+                ("", ""),
+                ("café\n", "\r\n"),
+                ("---\nindented-directives: true\n---\n", "\n"),
+                ("``` +mds\ncode\n", "\n```\n"),
+            ] {
+                assert_lexer_error(
+                    &format!("{prefix}{line}{suffix}"),
+                    prefix.len(),
+                    &line,
+                    message,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_prefix_does_not_change_plain_fences_or_conditional_classification() {
+        let ch = '\u{200b}';
+        let code = format!("{ch}@# stays code\n");
+        let opener = "```\n";
+        let source = format!("{opener}{code}```\n");
+        assert_eq!(
+            tokenize(&source, "test.mds").unwrap(),
+            [
+                Token::CodeFence("```".into(), 0),
+                Token::CodeContent(code.clone(), opener.len()),
+                Token::CodeFence("```".into(), opener.len() + code.len()),
+            ],
+        );
+
+        let header = "---\nindented-directives: true\n---\n";
+        let body = format!("{ch}@if true:\n{ch}text\n");
+        let source = format!("{header}{body}");
+        assert_eq!(
+            tokenize(&source, "test.mds").unwrap().last(),
+            Some(&Token::Text(body, header.len())),
+        );
+    }
+
+    #[test]
+    fn leading_comments_disallow_an_exact_frontmatter_fence() {
+        let message = "comments cannot precede frontmatter";
+        for prefix in ["@# note\n", " \t\r\n@# first\r\n\t\n@# second\n\r\r\n"] {
+            for fence in ["---\n", "---\r\n", "---", "---\r"] {
+                assert_lexer_error(&format!("{prefix}{fence}"), prefix.len(), "---", message);
+            }
+        }
+    }
+
+    #[test]
+    fn frontmatter_guard_stops_at_the_first_non_prefix_line() {
+        let body = " \t\r\n---\nname: café\n---\n";
+        assert_eq!(
+            tokenize(body, "test.mds").unwrap(),
+            [Token::Text(body.into(), 0)],
+        );
+        let comment = "@# note\n";
+        for body in [
+            "---\r\r\nname: café\n---\n",
+            "--- \n---\n",
+            " ---\n---\n",
+            "text\n---\n",
+            "\u{a0}\n---\n",
+        ] {
+            let source = format!("{comment}{body}");
+            assert_eq!(
+                tokenize(&source, "test.mds").unwrap().last(),
+                Some(&Token::Text(body.into(), comment.len())),
+            );
+        }
+    }
+
     const ALPHABET: [&str; 20] = [
         " ", "\t", "@", "if", "elseif", "else", "end", ":", "\r", "\n", "```", ">", "\u{a0}",
         "\u{202e}", "+mds", "+x", "{{", "}}", "\\", "x",
@@ -1209,8 +1440,14 @@ mod tests {
         probe_progress("> ``` +mds\n```", &mut hits);
         probe_progress("```x\x1b +mds\n```", &mut hits);
         probe_progress("``` +mds\n@if x:\n@end\n```", &mut hits);
+        probe_progress_states("café\n@# visible\r\n@#", &mut hits);
+        probe_progress_states("café\n \t\u{200b}@# hidden", &mut hits);
+        probe_progress_states("\r\n@# note\r\n\t\n---\r\n", &mut hits);
 
         for path in [
+            "comment",
+            "hidden comment",
+            "comment before frontmatter",
             "plain line",
             "conditional line",
             "indented conditional line",
@@ -1269,6 +1506,8 @@ mod tests {
                     "invalid code fence info word" => "bad info word",
                     QUOTED_OPT_IN => "quoted opt-in",
                     CONTROL_IN_INFO => "control in info",
+                    HIDDEN_COMMENT => "hidden comment",
+                    COMMENT_BEFORE_FRONTMATTER => "comment before frontmatter",
                     BAD_INDENT => "bad indent",
                     STRAY_CONDITIONAL => "stray conditional",
                     UNCLOSED_CONDITIONAL => "unclosed conditional",
@@ -1322,6 +1561,14 @@ mod tests {
                     (offset, "indented conditional line")
                 }
                 Token::Directive(_, offset) => (offset, "plain directive"),
+                Token::Comment { start, end } => {
+                    assert!(fence.is_none());
+                    assert!(start == 0 || source.as_bytes()[start - 1] == b'\n');
+                    assert!(source[start..end].starts_with("@#"));
+                    let tail = &source[start..];
+                    assert_eq!(end - start, tail.find('\n').map_or(tail.len(), |lf| lf + 1));
+                    (start, "comment")
+                }
                 Token::CodeFence(_, offset) if fence.is_some() => {
                     fence = None;
                     (offset, "fence closer")

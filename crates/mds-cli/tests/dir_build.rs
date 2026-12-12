@@ -302,6 +302,53 @@ fn dir_build_continue_on_error_summary_nonzero() {
     );
 }
 
+#[test]
+fn dir_build_refuses_misplaced_comments_before_it_writes_outputs() {
+    let src = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let module = "---\ntype: mds\n---\nModule body\n";
+    let commented = format!("@# Before the header\n{module}");
+    for (name, text) in [
+        ("part.md", module),
+        ("commented.md", &commented),
+        ("misplaced.mds", &commented),
+        ("good.mds", "@import \"./part.md\" as part\n@include part\n"),
+        (
+            "bad.mds",
+            "@import \"./commented.md\" as part\n@include part\n",
+        ),
+    ] {
+        fs::write(src.path().join(name), text).unwrap();
+    }
+
+    let build = || build_dir(src.path(), &["--out-dir", out.path().to_str().unwrap()]);
+    let result = build();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("mds::syntax") && stderr.contains("comments cannot precede frontmatter")
+    );
+    assert!(stderr.contains("mds::import") && stderr.contains("not an OKF page"));
+    assert!(stderr.contains(INCOMPLETE_READS));
+    for name in ["misplaced.md", "bad.md", "good.md"] {
+        assert!(
+            !out.path().join(name).exists(),
+            "an incomplete read set must prevent the write of {name}"
+        );
+    }
+
+    fs::write(src.path().join("commented.md"), module).unwrap();
+    fs::write(src.path().join("misplaced.mds"), "@# Note\nBody\n").unwrap();
+    assert!(build().status.success());
+    for name in ["good.md", "bad.md"] {
+        assert_eq!(fs::read(out.path().join(name)).unwrap(), b"Module body\n");
+    }
+    assert_eq!(
+        fs::read(out.path().join("misplaced.md")).unwrap(),
+        b"Body\n"
+    );
+}
+
 // ── T-CLI-15 (FUNC-19): bare build writes next-to-source ─────────────────────
 
 #[test]

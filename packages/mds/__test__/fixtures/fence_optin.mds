@@ -1,11 +1,13 @@
 ---
 indented-directives: true
 ---
+@# Skip this note and its {{missing}} interpolation
 ```text +mds
   @if 1 == 2:
 fence other arm
   @else:
 fence selected arm
+@# Keep this fence text
   @end
 ```
 

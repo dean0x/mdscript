@@ -103,7 +103,11 @@
 //! surface previously-suppressed diagnostics. The idempotence guarantee holds only
 //! for non-truncated results.
 
+use std::ops::Range;
+
 use crate::error::MdsError;
+use crate::lexer::{comment_ranges, tokenize, Token};
+use crate::limits::MAX_FILE_SIZE;
 use crate::lint::diagnostic::{
     sanitize_control_chars_wire, FixLineSpan, LintDiagnostic, LintResult, Severity,
 };
@@ -268,6 +272,9 @@ pub struct FixPlan {
     pub overlap_rejected: bool,
     /// `true` if the source `LintResult` was truncated (idempotence caveat).
     pub truncated: bool,
+    /// Number of diagnostics whose eligible edits were withheld because an edit
+    /// touched a comment, or because the source could not be checked for comments.
+    pub withheld: usize,
 }
 
 // ── Outcome ───────────────────────────────────────────────────────────────────
@@ -309,7 +316,7 @@ pub enum FixOutcome {
         /// Edits that were individually rejected by the reverify gate.
         rejected: Vec<RejectedEdit>,
     },
-    /// The edit batch was rejected (overlap detected or reverify failed).
+    /// No edit could be applied. The plan was refused or no candidate passed the gate.
     Rejected {
         /// The original (unchanged) source. Raw — this is the file's bytes, not prose.
         source: String,
@@ -323,7 +330,7 @@ pub enum FixOutcome {
         /// line without further escaping. See `reverify_failure_reason`.
         reason: String,
     },
-    /// No fixable edits were found in the lint result.
+    /// The plan has no edits, no withheld fixes, and no overlap rejection.
     NothingToFix,
 }
 
@@ -335,8 +342,10 @@ pub enum FixOutcome {
 /// `is_standalone` flag that this pure planner doesn't have. Callers handling
 /// Tier B should call `plan_fixes_with_options`.
 ///
-/// The returned plan contains sorted, non-overlapping edits or sets
-/// `overlap_rejected = true` if overlapping spans were detected.
+/// A diagnostic's edits are withheld as a group if any edit touches a comment
+/// or if the source cannot be checked for comments. See [`FixPlan::withheld`].
+/// The remaining edits are sorted and non-overlapping. If they overlap after
+/// deduplication, the plan clears them and sets [`FixPlan::overlap_rejected`].
 #[must_use = "a dropped FixPlan silently discards planned fix edits"]
 pub fn plan_fixes(lint_result: &LintResult, source: &str) -> FixPlan {
     plan_fixes_with_options(lint_result, source, false)
@@ -346,6 +355,13 @@ pub fn plan_fixes(lint_result: &LintResult, source: &str) -> FixPlan {
 ///
 /// `include_tier_b`: when `true`, Tier B edits are included (use only for
 /// standalone files where a recompile-diff can be obtained).
+///
+/// An edit touches a comment if it overlaps its bytes, including the line
+/// ending. An insertion at its start or within it also counts, as does an
+/// insertion at EOF after a comment with no LF. One touch withholds the whole
+/// diagnostic. If the source exceeds the file size limit or cannot be tokenized,
+/// every diagnostic with eligible edits is withheld. With no eligible edits,
+/// the source is not scanned.
 #[must_use = "a dropped FixPlan silently discards planned fix edits"]
 pub fn plan_fixes_with_options(
     lint_result: &LintResult,
@@ -353,12 +369,12 @@ pub fn plan_fixes_with_options(
     include_tier_b: bool,
 ) -> FixPlan {
     let mut plan = FixPlan {
-        edits: Vec::new(),
-        overlap_rejected: false,
         truncated: lint_result.truncated,
+        ..FixPlan::default()
     };
+    let mut comments = None;
 
-    // Collect byte edits from fixable diagnostics.
+    // Keep edits grouped until the whole diagnostic clears the comment check.
     for diag in &lint_result.diagnostics {
         if diag.severity == Severity::Off {
             continue; // should never happen
@@ -374,7 +390,22 @@ pub fn plan_fixes_with_options(
             continue;
         }
 
-        plan.edits.extend(diag_to_edits(diag, source));
+        let edits = diag_to_edits(diag, source);
+        if edits.is_empty() {
+            continue;
+        }
+        let ranges = comments.get_or_insert_with(|| {
+            tokenize_for_fix(source).map(|tokens| comment_ranges(&tokens).collect::<Vec<_>>())
+        });
+        if ranges.as_ref().is_none_or(|ranges| {
+            edits
+                .iter()
+                .any(|edit| touches_comment(source, ranges, edit))
+        }) {
+            plan.withheld += 1;
+        } else {
+            plan.edits.extend(edits);
+        }
     }
 
     // Sort by start position ascending, then by end position descending.
@@ -399,6 +430,30 @@ pub fn plan_fixes_with_options(
     }
 
     plan
+}
+
+/// Bound the lexer's work before scanning for comments. Its errors stay private.
+fn tokenize_for_fix(source: &str) -> Option<Vec<Token>> {
+    if source.len() as u64 > MAX_FILE_SIZE {
+        return None;
+    }
+    tokenize(source, crate::STRING_SOURCE_MAP_LABEL).ok()
+}
+
+/// Check the first comment that does not end before the edit.
+fn touches_comment(source: &str, comments: &[Range<usize>], edit: &ByteEdit) -> bool {
+    let insertion = edit.start == edit.end;
+    let at_unterminated_end = insertion && edit.start == source.len() && !source.ends_with('\n');
+    let index = comments.partition_point(|range| {
+        range.end < edit.start || (range.end == edit.start && !at_unterminated_end)
+    });
+    comments.get(index).is_some_and(|range| {
+        if insertion {
+            range.start <= edit.start
+        } else {
+            range.start < edit.end
+        }
+    })
 }
 
 /// Find the byte offset of the start of the line containing `offset`.
@@ -734,23 +789,27 @@ pub const FALLBACK_MAX_EDITS: usize = 50;
 /// Returns:
 /// - [`FixOutcome::Fixed`] — all edits accepted (full batch or all-per-edit passes).
 /// - [`FixOutcome::PartiallyFixed`] — at least one edit accepted and at least one rejected.
-/// - [`FixOutcome::Rejected`] — overlap detected, unsorted edits, cap exceeded, or ALL
-///   per-edit retries refused.  The `reason` field includes the actual reverify failure
-///   messages (applies ADR-004).
-/// - [`FixOutcome::NothingToFix`] — empty plan with no overlap.
+/// - [`FixOutcome::Rejected`] — overlap detected, all eligible fixes withheld, unsorted
+///   edits, fallback cap exceeded, or all per-edit retries refused. The `reason` field
+///   includes any reverify failure messages when all per-edit retries fail.
+/// - [`FixOutcome::NothingToFix`] — no edits, no withheld fixes, and no overlap.
+///
+/// A plan with no edits never calls `reverify`.
 ///
 /// # Reverify contract
 ///
-/// `reverify` is called with a candidate source and returns its lint result (`Ok`, possibly
-/// empty) or `Err` when the candidate fails the caller's check — the CLI refuses on a compile
-/// failure and, for output-neutral rules, on any compiled-output delta (AC-F-20). It is `F: Fn`
-/// because it may be called up to `plan.edits.len() + 1` times.
+/// Before calling `reverify`, the gate requires both sources to be within the file size
+/// limit and to tokenize. Their ordered comment slices must match byte for byte, including
+/// line endings. `reverify` then returns the candidate's lint result (`Ok`, possibly empty)
+/// or `Err` when the candidate fails the caller's check. The CLI refuses on a compile
+/// failure and, for output-neutral rules, on any compiled-output delta (AC-F-20). It is
+/// `F: Fn` because it may be called up to `plan.edits.len() + 1` times.
 ///
 /// `original` is the lint result the plan was built from; it is the baseline of findings that
 /// already existed before any fix. A pre-existing finding (e.g. a Tier C `unused-variable` beside
 /// a fixable `duplicate-import`) may survive into the residual without refusing the fix
-/// (AC-F-23). A candidate is refused only when some rule the plan does not target has MORE
-/// findings in its residual than in `original` — a new problem the edit introduced.
+/// (AC-F-23). The gate refuses a residual when some rule the plan does not target has MORE
+/// findings than in `original` — a new problem the edit introduced.
 #[must_use = "a dropped FixOutcome silently discards the fix result"]
 pub fn apply_fixes_incremental<F>(
     source: &str,
@@ -764,7 +823,7 @@ where
     if let Some(refused) = precheck(source, &plan) {
         return refused;
     }
-    let gate = RegressionGate::new(&plan.edits, original);
+    let gate = RegressionGate::new(source, &plan.edits, original);
 
     // ── Batch attempt (one reverify call) ─────────────────────────────────────
     // A refused batch falls through to the per-edit retry, its verdict unrendered.
@@ -785,6 +844,8 @@ where
 
 // ── apply_fixes_incremental helpers ───────────────────────────────────────────
 
+const WITHHELD_COMMENT_REASON: &str = "No eligible fix can be verified to preserve comments.";
+
 /// The structural fail-closed checks that run before any edit is applied or reverified.
 ///
 /// Returns the outcome to report when the plan cannot be applied at all, or `None` to
@@ -792,7 +853,7 @@ where
 /// 1. Overlap first — `plan_fixes` clears the edits when it detects an overlap, so testing
 ///    emptiness first would report an overlapping batch as `NothingToFix`. Per-edit retry
 ///    cannot rescue an overlap batch, so it is refused fail-closed.
-/// 2. Empty plan — nothing to do.
+/// 2. Empty plan — reject if the planner withheld any fixes. Otherwise, there is nothing to do.
 /// 3. Sortedness (avoids PF-005) — edits must be sorted ascending by start offset for the
 ///    right-to-left application to be correct. A `debug_assert!`-only guard would be
 ///    compiled out in release builds, where unsorted edits silently corrupt the source that
@@ -807,6 +868,12 @@ fn precheck(source: &str, plan: &FixPlan) -> Option<FixOutcome> {
         });
     }
     if plan.edits.is_empty() {
+        if plan.withheld > 0 {
+            return Some(FixOutcome::Rejected {
+                source: source.to_string(),
+                reason: WITHHELD_COMMENT_REASON.to_string(),
+            });
+        }
         return Some(FixOutcome::NothingToFix);
     }
     if plan.edits.windows(2).any(|w| w[0].start > w[1].start) {
@@ -835,20 +902,45 @@ struct RegressionGate<'a> {
     targeted: std::collections::HashSet<String>,
     /// Per-rule count of the untargeted findings that existed before any fix (AC-F-23).
     baseline: std::collections::HashMap<&'a str, usize>,
+    /// Raw comment slices in source order, or `None` if the original could not be checked.
+    comments: Option<Vec<&'a str>>,
 }
 
 impl<'a> RegressionGate<'a> {
-    fn new(edits: &[ByteEdit], original: &'a LintResult) -> Self {
+    fn new(source: &'a str, edits: &[ByteEdit], original: &'a LintResult) -> Self {
         let targeted = edits.iter().map(|e| e.rule.clone()).collect();
         let baseline = count_untargeted_per_rule(&original.diagnostics, &targeted);
-        RegressionGate { targeted, baseline }
+        let comments = tokenize_for_fix(source).and_then(|tokens| {
+            comment_ranges(&tokens)
+                .map(|range| source.get(range))
+                .collect()
+        });
+        RegressionGate {
+            targeted,
+            baseline,
+            comments,
+        }
     }
 
-    /// Reverify `candidate` and judge its residual against the baseline.
+    /// Check comments, then reverify `candidate` and judge its residual against the baseline.
     fn verify<F>(&self, reverify: &F, candidate: &str) -> Verdict
     where
         F: Fn(&str) -> Result<LintResult, MdsError>,
     {
+        {
+            let Some(comments) = &self.comments else {
+                return Verdict::CommentsUnverified;
+            };
+            let Some(tokens) = tokenize_for_fix(candidate) else {
+                return Verdict::CommentsUnverified;
+            };
+            if !comment_ranges(&tokens)
+                .map(|range| candidate.get(range))
+                .eq(comments.iter().copied().map(Some))
+            {
+                return Verdict::CommentsUnverified;
+            }
+        }
         match reverify(candidate) {
             Err(err) => Verdict::Reverify(err),
             Ok(residual) => {
@@ -869,6 +961,8 @@ impl<'a> RegressionGate<'a> {
 enum Verdict {
     /// The candidate passed; carries its residual lint result.
     Accepted(LintResult),
+    /// The original or candidate failed the comment check.
+    CommentsUnverified,
     /// The reverify callback refused the candidate.
     Reverify(MdsError),
     /// The candidate introduced new findings of these untargeted rules (sorted).
@@ -881,6 +975,9 @@ impl Verdict {
     fn into_edit_result(self) -> Result<LintResult, String> {
         match self {
             Verdict::Accepted(residual) => Ok(residual),
+            Verdict::CommentsUnverified => {
+                Err("Could not verify that the fix preserves comments.".to_string())
+            }
             Verdict::Reverify(err) => Err(reverify_failure_reason(&err)),
             Verdict::Regressed(rules) => Err(format!(
                 "Reverify produced new untargeted diagnostics: {rules:?}. Edit reverted."
@@ -1044,6 +1141,236 @@ mod tests {
         let mut diag = make_diag(rule, 0, 1);
         diag.message = candidate.to_string();
         make_result(vec![diag])
+    }
+
+    fn replacement_diag(edits: Vec<crate::lint::diagnostic::TextEdit>) -> LintDiagnostic {
+        let mut diag = make_diag("legacy-interpolation", 0, 1);
+        diag.fix_removals = None;
+        diag.with_fix_edits(edits)
+    }
+
+    #[test]
+    fn planner_withholds_a_whole_diagnostic_for_comment_body_or_line_ending() {
+        use crate::lint::diagnostic::TextEdit;
+
+        let source = "@# note\r\nchange\nremove\n";
+        let text = source.find("change").unwrap();
+        let remove = source.find("remove").unwrap();
+        for touched in [3, text - 2, text - 1] {
+            let findings = make_result(vec![
+                replacement_diag(vec![
+                    TextEdit::new(touched, touched + 1, ""),
+                    TextEdit::new(text, text + "change".len(), "changed"),
+                ]),
+                make_diag("empty-block", remove, "remove".len()),
+            ]);
+            let plan = plan_fixes(&findings, source);
+            assert!(!plan.overlap_rejected);
+            assert_eq!(plan.withheld, 1);
+            assert_eq!(apply_plan_unchecked(source, &plan), "@# note\r\nchange\n");
+        }
+    }
+
+    #[test]
+    fn planner_distinguishes_comment_insertion_endpoints() {
+        use crate::lint::diagnostic::TextEdit;
+
+        for (source, offset, withheld, expected) in [
+            ("@# note", "@# note".len(), 1, "@# note"),
+            (
+                "@# note\ntext\n",
+                "@# note\n".len(),
+                0,
+                "@# note\nnew text\n",
+            ),
+            (
+                "@# note\n@# next\n",
+                "@# note\n".len(),
+                1,
+                "@# note\n@# next\n",
+            ),
+        ] {
+            let findings = make_result(vec![replacement_diag(vec![TextEdit::new(
+                offset, offset, "new ",
+            )])]);
+            let plan = plan_fixes(&findings, source);
+            assert_eq!(plan.withheld, withheld);
+            assert_eq!(apply_plan_unchecked(source, &plan), expected);
+        }
+    }
+
+    #[test]
+    fn planner_withholds_eligible_edits_when_it_cannot_scan_comments() {
+        let oversized = "x".repeat(crate::limits::MAX_FILE_SIZE as usize + 1);
+        let invalid_prefix = format!("text\n{}@# note\n", '\u{200b}');
+        let findings = make_result(vec![
+            make_diag("empty-block", 0, 1),
+            make_diag("duplicate-export", 0, 1),
+            make_diag("unused-function", 0, 1), // Tier B is ineligible here.
+        ]);
+        for source in [oversized.as_str(), &invalid_prefix, "@# note\n---\n---\n"] {
+            let plan = plan_fixes(&findings, source);
+            assert!(plan.edits.is_empty());
+            assert!(!plan.overlap_rejected);
+            assert_eq!(plan.withheld, 2);
+        }
+        let empty = plan_fixes(&make_result(vec![]), &oversized);
+        assert!(empty.edits.is_empty());
+        assert!(!empty.overlap_rejected);
+        assert_eq!(empty.withheld, 0);
+    }
+
+    #[test]
+    fn planner_keeps_a_batch_above_the_fallback_cap_without_the_comment_fix() {
+        let block = "@if true:\n@end\n";
+        let prefix = "@if true:\n@# note\n@end\n";
+        let source = format!("{prefix}{}", block.repeat(FALLBACK_MAX_EDITS + 1));
+        let mut findings = vec![make_diag("empty-block", 0, prefix.len())
+            .with_fix_removals(vec![FixLineSpan::range_inclusive(0, prefix.len() - 1)])];
+        findings.extend((0..=FALLBACK_MAX_EDITS).map(|i| {
+            let start = prefix.len() + i * block.len();
+            make_diag("empty-block", start, block.len()).with_fix_removals(vec![
+                FixLineSpan::range_inclusive(start, start + block.len() - 1),
+            ])
+        }));
+        let findings = make_result(findings);
+        let plan = plan_fixes(&findings, &source);
+        assert_eq!(plan.edits.len(), FALLBACK_MAX_EDITS + 1);
+        assert_eq!(plan.withheld, 1);
+        let outcome =
+            apply_fixes_incremental(&source, plan, &findings, |_| Ok(make_result(vec![])));
+        match outcome {
+            FixOutcome::Fixed { source: fixed, .. } => assert_eq!(fixed, prefix),
+            other => panic!("expected accepted batch; got: {other:?}"),
+        }
+    }
+
+    const COMMENT_GATE_REASON: &str = "Could not verify that the fix preserves comments.";
+
+    fn assert_gate_refuses_on_both_paths(source: &str, edit: ByteEdit) {
+        let plan = FixPlan {
+            edits: vec![edit],
+            ..FixPlan::default()
+        };
+        let original = make_result(vec![]);
+        let calls = std::cell::Cell::new(0);
+        let outcome = apply_fixes_incremental(source, plan, &original, |_| {
+            calls.set(calls.get() + 1);
+            Ok(make_result(vec![]))
+        });
+        assert_eq!(
+            calls.get(),
+            0,
+            "neither path may reverify a refused candidate"
+        );
+        match outcome {
+            FixOutcome::Rejected {
+                source: unchanged,
+                reason,
+            } => {
+                assert_eq!(reason, COMMENT_GATE_REASON);
+                assert!(unchanged == source, "a refused fix must keep the source");
+            }
+            _ => panic!("expected the comment gate to refuse the edit"),
+        }
+    }
+
+    #[test]
+    fn gate_refuses_a_changed_comment_on_both_paths() {
+        let source = "text\n@# note\r\n";
+        let start = "text\n".len();
+        for (from, to, replacement) in [
+            (start, source.len(), ""),
+            (start + 3, start + 7, "changed"),
+            (start, start, "text "),
+            (source.len() - 2, source.len() - 2, " "),
+            (source.len() - 2, source.len() - 1, ""),
+        ] {
+            let edit = ByteEdit::replacement(from, to, "empty-block", replacement);
+            assert_gate_refuses_on_both_paths(source, edit);
+        }
+    }
+
+    #[test]
+    fn gate_refuses_new_or_reordered_comments_on_both_paths() {
+        for (source, candidate) in [
+            ("Body\n", "@# added\nBody\n"),
+            ("@# first\n@# second\nBody\n", "@# second\n@# first\nBody\n"),
+        ] {
+            assert_eq!(
+                crate::compile_str(source).unwrap().output,
+                crate::compile_str(candidate).unwrap().output
+            );
+            let edit = ByteEdit::replacement(0, source.len(), "empty-block", candidate);
+            assert_gate_refuses_on_both_paths(source, edit);
+        }
+    }
+
+    #[test]
+    fn gate_catches_a_removed_newline_before_a_comment_even_after_planning() {
+        use crate::lint::diagnostic::TextEdit;
+
+        let source = "text\n@# note\n";
+        let findings = make_result(vec![replacement_diag(vec![TextEdit::new(4, 5, "")])]);
+        let mut plan = plan_fixes(&findings, source);
+        assert_eq!(
+            plan.edits.len(),
+            1,
+            "the edit does not touch the comment range"
+        );
+        assert_gate_refuses_on_both_paths(source, plan.edits.remove(0));
+    }
+
+    #[test]
+    fn gate_accepts_a_text_edit_that_keeps_comment_crlf_on_both_paths() {
+        let source = "@# note\r\ntext\n";
+        let text = "@# note\r\n".len();
+        let expected = "@# note\r\nnew\n";
+        let original = make_result(vec![]);
+        let safe_edit = ByteEdit::replacement(text, text + 4, "empty-block", "new");
+        let plan = FixPlan {
+            edits: vec![safe_edit.clone()],
+            ..FixPlan::default()
+        };
+        let outcome = apply_fixes_incremental(source, plan, &original, |_| Ok(make_result(vec![])));
+        assert!(matches!(outcome, FixOutcome::Fixed { source, .. } if source == expected));
+
+        let plan = FixPlan {
+            edits: vec![
+                ByteEdit::deletion(text - 2, text - 1, "empty-block"),
+                safe_edit,
+            ],
+            ..FixPlan::default()
+        };
+        let calls = std::cell::Cell::new(0);
+        let outcome = apply_fixes_incremental(source, plan, &original, |candidate| {
+            calls.set(calls.get() + 1);
+            assert_eq!(candidate, expected);
+            Ok(make_result(vec![]))
+        });
+        match outcome {
+            FixOutcome::PartiallyFixed {
+                source, rejected, ..
+            } => {
+                assert_eq!(source, expected);
+                assert_eq!(rejected.len(), 1);
+                assert_eq!(rejected[0].reason, COMMENT_GATE_REASON);
+            }
+            other => panic!("expected only the text edit to pass; got: {other:?}"),
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn gate_refuses_when_the_original_or_candidate_cannot_be_scanned() {
+        let malformed = "@# note\n---\n";
+        let rule = "empty-block";
+        assert_gate_refuses_on_both_paths(malformed, ByteEdit::deletion(8, malformed.len(), rule));
+        assert_gate_refuses_on_both_paths("@# note\n", ByteEdit::replacement(8, 8, rule, "---\n"));
+
+        let oversized = "x".repeat(crate::limits::MAX_FILE_SIZE as usize + 1);
+        assert_gate_refuses_on_both_paths(&oversized, ByteEdit::deletion(1, oversized.len(), rule));
+        assert_gate_refuses_on_both_paths("x", ByteEdit::replacement(0, 1, rule, oversized));
     }
 
     // ── Tier classification ───────────────────────────────────────────────────
@@ -2108,8 +2435,7 @@ mod tests {
                 rule: "duplicate-import".to_string(),
                 replacement: String::new(),
             }],
-            overlap_rejected: false,
-            truncated: false,
+            ..FixPlan::default()
         };
 
         // Capture original compiled output as the baseline.
@@ -2159,11 +2485,7 @@ mod tests {
     fn incremental_nothing_to_fix() {
         let source = "Hello!\n";
         let original = make_result(vec![]);
-        let plan = FixPlan {
-            edits: vec![],
-            overlap_rejected: false,
-            truncated: false,
-        };
+        let plan = plan_fixes(&original, source);
         let outcome = apply_fixes_incremental(source, plan, &original, |_| {
             unreachable!("no calls expected")
         });
@@ -2171,6 +2493,33 @@ mod tests {
             matches!(outcome, FixOutcome::NothingToFix),
             "empty plan must return NothingToFix; got: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn incremental_rejects_a_plan_with_only_withheld_fixes() {
+        let source = "@if true:\n@# note\n@end\n";
+        let original = make_result(vec![make_diag("empty-block", 0, source.len())
+            .with_fix_removals(vec![FixLineSpan::range_inclusive(0, source.len() - 1)])]);
+        let plan = plan_fixes(&original, source);
+        assert!(plan.edits.is_empty());
+        assert_eq!(plan.withheld, 1);
+
+        let outcome = apply_fixes_incremental(source, plan, &original, |_| {
+            unreachable!("no calls expected")
+        });
+        match outcome {
+            FixOutcome::Rejected {
+                source: unchanged,
+                reason,
+            } => {
+                assert_eq!(unchanged, source);
+                assert_eq!(
+                    reason,
+                    "No eligible fix can be verified to preserve comments."
+                );
+            }
+            other => panic!("withheld fixes must return Rejected; got: {other:?}"),
+        }
     }
 
     /// INC-2: overlap_rejected = true → Rejected immediately, no reverify calls.
@@ -2183,9 +2532,8 @@ mod tests {
         let source = "Hello!\n";
         let original = make_result(vec![]);
         let plan = FixPlan {
-            edits: vec![],
             overlap_rejected: true,
-            truncated: false,
+            ..FixPlan::default()
         };
         let outcome = apply_fixes_incremental(source, plan, &original, |_| {
             unreachable!("no calls expected")
@@ -2601,8 +2949,7 @@ mod tests {
                     replacement: String::new(),
                 },
             ],
-            overlap_rejected: false,
-            truncated: false,
+            ..FixPlan::default()
         };
         let outcome = apply_fixes_incremental(source, plan, &original, |_| {
             unreachable!("reverify must not be called when edits are unsorted")

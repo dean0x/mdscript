@@ -2411,6 +2411,67 @@ fn opted_in_fence_map_skips_directive_lines_and_unselected_content() {
     );
 }
 
+#[test]
+fn comments_have_no_map_points_in_markdown_or_a_selected_branch() {
+    for (source, expected_text, source_lines) in [
+        ("First\n@# note\nLast\n", "First\nLast\n", &[0, 2][..]),
+        (
+            "First\n@if 1 == 1:\nBefore\n@# note\nAfter\n@else:\nOther\n@end\nLast\n",
+            "First\nBefore\nAfter\nLast\n",
+            &[0, 2, 4, 8][..],
+        ),
+    ] {
+        let expected = source_lines
+            .iter()
+            .enumerate()
+            .map(|(line, &original)| (line, 0, "src/main.mds".into(), original, 0))
+            .collect::<Vec<_>>();
+        for embed in [false, true] {
+            let result = vfs_opts(
+                HashMap::from([("src/main.mds".into(), source.into())]),
+                "src/main.mds",
+                CompileOptions::default()
+                    .with_source_map(true)
+                    .with_include_sources_content(embed),
+            );
+            let map = result.source_map.as_ref().unwrap();
+            assert_eq!(map.sources, ["src/main.mds"]);
+            assert_eq!(mapped_points(map), expected);
+            let json = serde_json::to_value(map).unwrap();
+            if embed {
+                assert_eq!(json["sourcesContent"], serde_json::json!([source]));
+            } else {
+                assert!(json.get("sourcesContent").is_none());
+                assert!(!json.to_string().contains("@# note"));
+            }
+            assert_eq!(result.into_markdown().unwrap(), expected_text);
+        }
+    }
+}
+
+#[test]
+fn comments_do_not_change_the_no_map_warning_for_messages() {
+    let source = "@message user:\n@# note\nHello\n@end\n";
+    let result = vfs_with_map(
+        HashMap::from([("chat.mds".into(), source.into())]),
+        "chat.mds",
+    );
+    let clean = source.replace("@# note\n", "");
+    let control = vfs_with_map(HashMap::from([("chat.mds".into(), clean)]), "chat.mds");
+    assert!(result.source_map.is_none());
+    assert_eq!(result.warnings, control.warnings);
+    assert_eq!(
+        result.warnings,
+        [
+            "source maps are not supported for messages-mode templates (@message blocks); \
+         no source map will be generated"
+        ]
+    );
+    let messages = result.into_messages().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "Hello");
+}
+
 /// The names of the sources `sm`'s mappings reference.
 fn referenced_sources(sm: &mds::SourceMap) -> std::collections::BTreeSet<String> {
     referenced_src_indices(&sm.mappings)

@@ -212,6 +212,75 @@ fn format_then_check_is_idempotent() {
     );
 }
 
+#[test]
+fn fmt_preserves_a_comment_in_check_diff_and_write_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.mds");
+    let source = "@if 1 == 1:\r\n@# Keep  this\r note \t\r\nBody\r\n@end\r\n";
+    let formatted = "@if 1 == 1:\n@# Keep  this note\nBody\n@end\n";
+    fs::write(&path, source).unwrap();
+
+    for (flag, code) in [("--check", 1), ("--diff", 0)] {
+        let result = fmt_path(&path, &[flag]);
+        assert_eq!(result.status.code(), Some(code), "fmt {flag}");
+        assert!(
+            fs::read(&path).unwrap() == source.as_bytes(),
+            "fmt {flag} wrote to the file"
+        );
+        if flag == "--diff" {
+            assert!(
+                String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .any(|line| line == "+@# Keep  this note"),
+                "the patch must retain the comment after whitespace changes"
+            );
+        }
+    }
+
+    assert!(fmt_path(&path, &[]).status.success());
+    assert!(
+        fs::read(&path).unwrap() == formatted.as_bytes(),
+        "fmt must retain the comment"
+    );
+    let clean = fmt_path(&path, &["--check", "--diff"]);
+    assert!(clean.status.success());
+    assert!(clean.stdout.is_empty(), "a second pass must have no patch");
+}
+
+#[test]
+fn fmt_and_lint_fix_refuse_a_comment_before_frontmatter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.mds");
+    let valid = "---\nname: World\n---\nHello {{name}}\n";
+    let invalid = format!("@# Before the header\r\n{}", valid.replace('\n', "\r\n"));
+    for (args, code) in [(&["fmt"][..], 1), (&["lint", "--fix"][..], 2)] {
+        let run = || mds_bin().args(args).arg(&path).output().unwrap();
+        fs::write(&path, valid).unwrap();
+        assert!(
+            run().status.success(),
+            "the header at byte zero must be accepted"
+        );
+        fs::write(&path, &invalid).unwrap();
+
+        let output = run();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?} must refuse the file"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("mds::syntax"), "expected a syntax error");
+        assert!(
+            stderr.contains("comments cannot precede frontmatter"),
+            "expected the fixed frontmatter error"
+        );
+        assert!(
+            fs::read(&path).unwrap() == invalid.as_bytes(),
+            "refusal must preserve the original file bytes"
+        );
+    }
+}
+
 // ── T1: safety-gate path coverage (Syntax propagation + structural fallback) ──
 //
 // FormatterInvariant end-to-end is deliberately untested here: triggering it

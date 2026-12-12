@@ -154,8 +154,17 @@ fn tree_bytes(tokens: usize, expr: usize, len: usize) -> Option<usize> {
 pub(crate) fn tree_estimate(tokens: &[Token], len: usize) -> Option<usize> {
     let mut expr: usize = 0;
     for token in tokens {
-        if let Token::Interpolation(text, _) | Token::Directive(text, _) = token {
-            expr = expr.checked_add(text.len())?;
+        match token {
+            Token::Interpolation(text, _) | Token::Directive(text, _) => {
+                expr = expr.checked_add(text.len())?;
+            }
+            Token::Comment { .. }
+            | Token::Text(..)
+            | Token::EscapedBrace(..)
+            | Token::FrontmatterFence(..)
+            | Token::FrontmatterContent(..)
+            | Token::CodeFence(..)
+            | Token::CodeContent(..) => {}
         }
     }
     tree_bytes(tokens.len(), expr, len)

@@ -622,7 +622,7 @@ enum FixPipelineOutcome {
     /// No edit applied: the plan was refused (e.g. an overlap), or every candidate was.
     /// Carries the human-readable reason.
     Rejected { reason: String },
-    /// No fixable edit, and no overlap.
+    /// No planned or withheld edits, and no overlap.
     NothingToFix,
 }
 
@@ -643,7 +643,7 @@ enum FixPipelineOutcome {
 /// original does not compile, the output check is skipped; the other checks still apply.
 /// `legacy-interpolation` edits change compiled output on purpose — they turn plain `{x}`
 /// text into `{{x}}` interpolation — so a plan with any such edit skips the output check
-/// for every edit in it, and the original is not compiled at all.
+/// for every edit in it. A plan with no edits also skips the output check.
 struct ReverifyGate<'a> {
     /// The name each candidate is linted under: the original's.
     name: &'a str,
@@ -666,11 +666,12 @@ impl<'a> ReverifyGate<'a> {
         runtime_vars: Option<HashMap<String, mds::Value>>,
         config: &'a mds::LintConfig,
     ) -> Self {
-        let all_output_neutral = plan
-            .edits
-            .iter()
-            .all(|e| mds::fix::is_output_neutral(&e.rule));
-        let original_output = all_output_neutral
+        let check_output = !plan.edits.is_empty()
+            && plan
+                .edits
+                .iter()
+                .all(|e| mds::fix::is_output_neutral(&e.rule));
+        let original_output = check_output
             .then(|| {
                 mds::lint_fix_output(source, base_dir, runtime_vars.as_ref())
                     .ok()
@@ -736,12 +737,6 @@ fn run_fix_pipeline(
     config: &mds::LintConfig,
 ) -> FixPipelineOutcome {
     let plan = mds::fix::plan_fixes_with_options(result, source, result.is_standalone);
-
-    // An overlap clears the plan's edits, yet it is not "nothing to fix":
-    // `apply_fixes_incremental` reports it as a rejection.
-    if plan.edits.is_empty() && !plan.overlap_rejected {
-        return FixPipelineOutcome::NothingToFix;
-    }
 
     // Counted before the plan moves into `apply_fixes_incremental`, for the
     // "{applied} of {total}" summary of a partial fix.
@@ -2252,6 +2247,27 @@ mod tests {
             .expect("fixture source must lint");
         let plan = mds::fix::plan_fixes_with_options(&result, source, result.is_standalone);
         (result, plan)
+    }
+
+    #[test]
+    fn fix_pipeline_refuses_a_plan_with_only_withheld_fixes() {
+        let source = "@if \"a\" == \"a\":\n@# note\n@end\n\nHello\n";
+        let config = mds::LintConfig::default();
+        let (result, plan) = lint_and_plan(source, &config);
+        assert_eq!(plan.withheld, 1);
+        let outcome = run_fix_pipeline(
+            &LintSource::Stdin,
+            &result,
+            source,
+            Path::new("."),
+            None,
+            &config,
+        );
+        assert!(matches!(
+            outcome,
+            FixPipelineOutcome::Rejected { reason }
+                if reason == "No eligible fix can be verified to preserve comments."
+        ));
     }
 
     /// When every planned edit is output-neutral, the gate refuses a candidate that

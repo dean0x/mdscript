@@ -669,6 +669,49 @@ fn watch_edit_entry_updates_output() {
     drop(child);
 }
 
+#[test]
+fn watch_recompiles_a_comment_only_edit_without_changing_output_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = Path::new("src").join("page.mds");
+    let src = dir.path().join(&entry);
+    let out_dir = dir.path().join("out");
+    let out = out_dir.join("page.md");
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(&src, "Before\nAfter\n").unwrap();
+    let (_child, stderr_tap) = spawn_ready(
+        mds_bin()
+            .current_dir(dir.path())
+            .arg("watch")
+            .arg(entry)
+            .args([
+                "--out-dir",
+                "out",
+                "--debounce",
+                "0",
+                "--poll-interval",
+                "0",
+            ])
+            .stdout(Stdio::null()),
+    );
+    let before = std::fs::read(&out).unwrap();
+    assert!(before == b"Before\nAfter\n", "expected startup output");
+
+    // Watch reports writes, not every compile. Move the output directory aside
+    // so the next compile must write its output again.
+    std::fs::rename(&out_dir, dir.path().join("old-out")).unwrap();
+    write_atomic(&src, "Before\n@# Watch note\nAfter\n");
+    let status = format!("Recompiled out{}page.md (", std::path::MAIN_SEPARATOR_STR);
+    poll_tap_until(&stderr_tap, TIMEOUT, |text| {
+        text.split_inclusive('\n')
+            .any(|line| line.starts_with(&status) && line.ends_with('\n'))
+    })
+    .unwrap_or_else(|seen| panic!("expected a Recompiled line; stderr: {seen}"));
+    assert!(
+        std::fs::read(&out).unwrap() == before,
+        "the successful rebuild must keep the original output bytes"
+    );
+}
+
 // ── An output another program holds open is replaced (#160) ──────────────────
 
 /// A rebuild replaces an output that another program holds open as std opens a file —

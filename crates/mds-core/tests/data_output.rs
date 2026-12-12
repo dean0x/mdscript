@@ -43,6 +43,61 @@ fn plain_data_headers_do_not_reach_output() {
 }
 
 #[test]
+fn yaml_comments_stay_in_data_output_but_mds_body_comments_do_not() {
+    let source = format!(
+        "---\ndata:\n# YAML comment stays\n  local: {MARKER}\ninfo: kept\n---\n@# Body comment\n{{{{local}}}}\n"
+    );
+    assert_eq!(
+        compile("main.mds", source).unwrap(),
+        "---\n# YAML comment stays\ninfo: kept\n---\nLocal\n"
+    );
+}
+
+#[test]
+fn a_comment_above_markdown_frontmatter_does_not_enable_imports() {
+    let entry = "@import \"./part.md\" as part\n@include part\n";
+    let part = "---\ntype: mds\nname: Part\n---\n{{name}} text\n";
+    let compile = |prefix| {
+        compile_virtual(
+            [
+                ("main.mds".into(), entry.into()),
+                ("part.md".into(), format!("{prefix}{part}")),
+            ]
+            .into(),
+            "main.mds",
+            None,
+        )
+    };
+    assert_eq!(compile("").unwrap().into_markdown().unwrap(), "Part text\n");
+    let error = compile("@# Before the header\n").unwrap_err();
+    assert_eq!(error.source_name(), Some("main.mds"));
+    let diagnostic = error.serialize();
+    assert_eq!(diagnostic.code, "mds::import");
+    assert!(diagnostic
+        .message
+        .contains("missing opening frontmatter fence"));
+    let span = diagnostic.span.expect("the import must have a location");
+    assert_eq!(span.line, Some(1));
+}
+
+#[test]
+fn a_marker_in_an_okf_page_body_is_literal_data() {
+    let source = "@# MDS comment\n@import \"./part.md\" as part\n{{part.body}}\n";
+    let page = "---\ntype: Rule\n---\n@# literal page text\n";
+    let result = compile_virtual(
+        [
+            ("main.mds".into(), source.into()),
+            ("part.md".into(), page.into()),
+        ]
+        .into(),
+        "main.mds",
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "@# literal page text\n");
+}
+
+#[test]
 fn markdown_with_mds_type_strips_data() {
     let info = format!("info: {MARKER}");
     let source = format!("---\ntype: mds\ndata: {{local: {MARKER}}}\n{info}\n---\n{{{{local}}}}\n");

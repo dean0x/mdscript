@@ -24,6 +24,7 @@ constraints:
     - reporting
     - public
 ---
+@# This note stays in the template, not in the compiled prompt.
 
 @import "./tool-instructions.mds" as tools
 @import "../prompt-library/guardrails.mds" as guard

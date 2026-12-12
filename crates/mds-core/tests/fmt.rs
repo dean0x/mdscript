@@ -768,6 +768,87 @@ fn code_fence_nested_inside_message_body_is_fully_raw_not_just_r1_protected() {
     assert_eq!(before.output, after.output);
 }
 
+#[test]
+fn formats_comments_in_all_directive_bodies() {
+    let templates = [
+        concat!(
+            "---\nitems: [1, 2]\n---\n",
+            "@if 1 == 1:\n@# if \t\nfirst\n",
+            "@elseif 1 == 2:\n@# elseif \t\nsecond\n",
+            "@else:\n@# else \t\nthird\n@end\n",
+            "@for item in items:\n@# for \t\n{{item}}\n@end\n",
+            "@block body:\n@# block \t\ntext\n@end\n",
+        ),
+        concat!(
+            "@define greet(name):\nHello\n@# define \t\n{{name}}\n@end\n",
+            "@message user:\nFirst\n@# message \t\n{{greet(\"World\")}}\n@end\n",
+        ),
+    ];
+    for template in templates {
+        for newline in ["\n", "\r\n"] {
+            let source = template.replace('\n', newline);
+            let formatted = format_str(&source).unwrap();
+            let comments: Vec<_> = formatted
+                .lines()
+                .filter(|line| line.starts_with("@#"))
+                .collect();
+            let expected: Vec<_> = template
+                .lines()
+                .filter(|line| line.starts_with("@#"))
+                .map(str::trim_end)
+                .collect();
+            assert_eq!(comments, expected);
+            assert_eq!(format_str(&formatted).unwrap(), formatted);
+            assert_eq!(
+                mds::compile_str(&source).unwrap().output,
+                mds::compile_str(&formatted).unwrap().output
+            );
+        }
+    }
+}
+
+#[test]
+fn trims_only_carriage_returns_and_trailing_whitespace_in_comments() {
+    let source = "Hello  \n@#  café\r au lait  \t\r\n\n@# last \t";
+    assert_eq!(
+        format_str(source).unwrap(),
+        "Hello  \n@#  café au lait\n\n@# last\n"
+    );
+}
+
+#[test]
+fn strips_carriage_returns_from_comments_but_not_from_raw_content() {
+    for opener in ["@message user:", "@define greet(name):"] {
+        let source = format!("{opener}\r\nHi\r\n@# note\r here \t\r\nthere\r\n@end\r\n");
+        let expected = format!("{opener}\nHi\r\n@# note here\nthere\r\n@end\n");
+        assert_eq!(format_str(&source).unwrap(), expected);
+    }
+}
+
+#[test]
+fn keeps_comments_when_data_output_is_pending() {
+    let source = "---\r\ndata:\r\n  item: ./a.yml\r\n---\r\n@# pending \r\n{{item}}\r\n\r\n";
+    let expected = "---\ndata:\n  item: ./a.yml\n---\n@# pending\n{{item}}\n";
+    assert_eq!(format_str(source).unwrap(), expected);
+}
+
+#[test]
+fn formatter_preserves_comment_syntax_errors() {
+    let hidden = format!("{}@# hidden\n", char::from_u32(0x200b).unwrap());
+    for source in [hidden.as_str(), "@# prefix\r\n---\r\n---\r\n"] {
+        let expected = mds::compile_str(source).unwrap_err().serialize();
+        let actual = format_str(source).unwrap_err().serialize();
+        assert_eq!(expected.code, "mds::syntax");
+        assert_eq!(actual.code, expected.code);
+        assert_eq!(actual.message, expected.message);
+    }
+    assert_eq!(format_str("  @# visible\n").unwrap(), "  @# visible\n");
+    assert_eq!(
+        format_str("---\n---\n@# below\n").unwrap(),
+        "---\n---\n@# below\n"
+    );
+}
+
 // ── Idempotency for malformed/degenerate inputs must still error consistently ─
 
 #[test]

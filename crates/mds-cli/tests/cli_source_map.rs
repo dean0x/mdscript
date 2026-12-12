@@ -189,6 +189,71 @@ fn assert_source_is_contained(s: &str, root: &Path, base: &Path, forbidden: &[&s
     }
 }
 
+const COMMENTED_SOURCE: &str = "Before\n@# Map fixture note\nAfter\n";
+const COMMENTED_MARKDOWN: &str = "Before\nAfter\n";
+
+#[test]
+fn comment_text_is_absent_from_markdown_and_a_map_without_embedded_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("page.mds");
+    let out = dir.path().join("out.md");
+    std::fs::write(&source, COMMENTED_SOURCE).unwrap();
+
+    let result = build_file(&source, &["--source-map", "-o", out.to_str().unwrap()]);
+    assert!(result.status.success(), "the source-map build must succeed");
+    assert!(
+        std::fs::read_to_string(out).unwrap() == COMMENTED_MARKDOWN,
+        "the Markdown must contain only the two visible lines"
+    );
+    let raw_map = std::fs::read_to_string(dir.path().join("out.md.map")).unwrap();
+    assert!(!raw_map.contains("Map fixture note"));
+    let map: serde_json::Value = serde_json::from_str(&raw_map).expect("expected valid map JSON");
+    assert!(map.get("sourcesContent").is_none());
+    assert!(map["sources"] == serde_json::json!(["page.mds"]));
+    // Output lines 0 and 1 map to source lines 0 and 2, both at column zero.
+    assert!(map["mappings"] == "AAAA;AAEA");
+}
+
+#[test]
+fn inline_map_embeds_the_comment_only_in_sources_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("page.mds");
+    let out = dir.path().join("out.md");
+    std::fs::write(&source, COMMENTED_SOURCE).unwrap();
+
+    let result = build_file(
+        &source,
+        &[
+            "--source-map",
+            "--inline",
+            "--embed-sources",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(result.status.success(), "the inline map build must succeed");
+    let content = std::fs::read_to_string(out).unwrap();
+    let (markdown, carrier) = content
+        .split_once("<!--# sourceMappingURL=data:application/json;base64,")
+        .expect("expected the HTML map carrier");
+    assert!(
+        markdown == COMMENTED_MARKDOWN,
+        "the Markdown must omit the comment line"
+    );
+    let payload = carrier
+        .strip_suffix(" -->\n")
+        .expect("expected a closed map carrier");
+    let map: serde_json::Value =
+        serde_json::from_slice(&base64_decode(payload)).expect("expected valid inline map JSON");
+    assert!(map["version"] == 3, "expected a version 3 map");
+    assert!(
+        map["sourcesContent"] == serde_json::json!([COMMENTED_SOURCE]),
+        "the inline map must embed the original source with its comment"
+    );
+    assert!(map["mappings"] == "AAAA;AAEA");
+    assert!(!dir.path().join("out.md.map").exists());
+}
+
 // ── SM-1: --source-map creates a sidecar file (AC-FUNC-01) ───────────────────
 
 #[test]
