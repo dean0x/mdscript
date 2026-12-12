@@ -202,6 +202,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// - `watch_dir_mode_idle_tick_fires_under_event_flood`
 /// - `i19_dir_watch_liveness_self_heal_rebuild_warns_about_vars_file_duplicate`
 /// - `watch_help_example_src_poll_interval_500_self_heals`
+/// - `watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused`
 /// - `watch_dir_failed_rebuild_write_keeps_the_compiled_dependencies`
 /// - `watch_dir_mode_tick_rebuilds_an_md_module_s_importer_and_never_the_module`
 ///
@@ -6783,7 +6784,7 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
         mds_bin()
             .current_dir(dir.path())
             .args(["watch", "root", "--out-dir", "out", "--vars", "vars.json"])
-            .args(["--debounce", "0", "--poll-interval", "0", "-q"])
+            .args(["--debounce", "0", "--poll-interval", "100", "-q"])
             .stdout(Stdio::null()),
     );
     assert!(
@@ -6823,12 +6824,17 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
 
     remove_symlink(&root.join("sub"));
     std::fs::rename(dir.path().join("sub.old"), root.join("sub")).unwrap();
+    // The idle tick detects the edit if it occurs before the OS watch is active again.
     write_atomic(&root.join("sub").join("x.mds"), "Inside {{v}} restored\n");
-    assert!(wait_for_file_contains(&x_out, "Inside 2 restored", TIMEOUT));
+    assert!(
+        wait_for_file_contains(&x_out, "Inside 2 restored", TICK_TIMEOUT),
+        "stderr: {}",
+        tap.text()
+    );
     assert!(wait_for_file_contains(
         &out.join("top.md"),
         "Top 2",
-        TIMEOUT
+        TICK_TIMEOUT
     ));
     drop(child);
 }

@@ -3394,14 +3394,10 @@ fn dir_build_refuses_new_reads_after_admission_but_builds_other_sources() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{stderr}");
         assert!(stderr.contains("mds::io"), "{stderr}");
-        let shown: std::path::PathBuf = target.split('/').collect();
         assert!(
             diagnostic_contains(
                 &stderr,
-                &format!(
-                    "cannot read {}: the read set changed during the run",
-                    shown.display()
-                ),
+                &format!("cannot read {target}: the read set changed during the run"),
             ),
             "{stderr}"
         );
