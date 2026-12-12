@@ -127,7 +127,7 @@ fn tree_factors() -> (usize, usize, usize) {
 /// `tree_estimate_inputs_keep_their_measured_sizes` in `resolver_tests.rs` checks the
 /// lexer against these counts; `compile_peak_heap_stays_within_each_bound` checks
 /// `token_stats` against them and checks that `resolver_tests.rs` holds the same list.
-const LEXER_SAMPLES: [(&str, usize, usize); 8] = [
+const LEXER_SAMPLES: [(&str, usize, usize); 9] = [
     ("\\{{a\\{{a", 4, 0),
     ("@define f():\n\\{{a\\{{a\n@end\n", 6, 16),
     ("---\na: ''\n---\n{{a}}{{ a }}", 5, 2),
@@ -136,11 +136,13 @@ const LEXER_SAMPLES: [(&str, usize, usize); 8] = [
     ("a@b\n@c", 2, 2),
     ("```\n{{a}}\n```\n``` +mds\n @if a:\n@end\n```\n", 7, 11),
     ("---\nindented-directives: true\n---\n\t@if a:", 4, 7),
+    ("@# @if {{a}}\n", 1, 0),
 ];
 
 /// Count tokens and expression bytes for the test shapes, not arbitrary MDS.
-/// Frontmatter is three tokens. Outside a fence, a line that starts with `@` is
-/// one directive, `\{{` is one escape, and `{{x}}` is one interpolation.
+/// Frontmatter is three tokens. Outside a fence, a line that starts with `@#`
+/// is one comment token with no expression bytes. Other lines that start with
+/// `@` are directives. Each `\{{` is one escape, and `{{x}}` is one interpolation.
 /// The backtick fence shapes have one token per delimiter line. Their contents are
 /// raw text, except for `@if` and `@end` lines in marked fences. The file key makes
 /// the same indented lines directives outside fences.
@@ -170,6 +172,10 @@ fn token_stats(source: &str) -> (usize, usize) {
                     None => Some(info.ends_with(" +mds")),
                     Some(_) => None,
                 };
+                (tokens, in_text, i) = (tokens + 1, false, next);
+                continue;
+            }
+            if fence.is_none() && line.starts_with("@#") {
                 (tokens, in_text, i) = (tokens + 1, false, next);
                 continue;
             }
@@ -1200,7 +1206,13 @@ fn assert_syntax_tree_peaks() {
     let label = "dense indented conditionals";
     assert_lexer_peak(label, &format!("{indented_prefix}@x\n{pairs}"));
     shapes.push((label.to_owned(), true, format!("{indented_prefix}{pairs}")));
-    assert_eq!(shapes.len(), 65);
+
+    let long_line = format!("@#{}\n", " @if {{a}}".repeat((1 << 13) + 1));
+    let comments = "@#\n".repeat(n) + &long_line.repeat(4);
+    let label = "dense and long comment lines";
+    assert_lexer_peak(label, &format!("@x\n{comments}"));
+    shapes.push((label.to_owned(), false, comments));
+    assert_eq!(shapes.len(), 66);
 
     // One compile charges the estimate and the read text (one byte per source byte)
     // together before the parse; the source file cap also applies. A reused cache keeps
@@ -1244,12 +1256,13 @@ fn assert_syntax_tree_peaks() {
         }
     }
     eprintln!(
-        "tree estimate: least margin {} B ({})",
+        "least tree estimate margin: {} B ({})",
         least_margin.0, least_margin.1
     );
     let (k_tok, k_expr, k_text) = tree_factors();
     let units = [
         ("dense \\{{a", 2, 0, 4, 3),
+        ("shortest comment lines", 1, 0, 3, 0),
         ("{{a}} with a = ''", 1, 1, 5, 0),
         ("prose", 0, 0, 1, 1),
         ("prose, one {{a}} per 80 bytes", 2, 1, 80, 75),

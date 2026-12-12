@@ -138,14 +138,21 @@ def test_par2_live_cli_markdown_byte_parity(
         assert py["output"] == cli_out, f"payload mismatch for {src!r}"
 
 
-def test_par2_live_cli_fence_optin_byte_parity(mds_cli: pathlib.Path) -> None:
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_par2_live_cli_fence_optin_byte_parity(
+    mds_cli: pathlib.Path, tmp_path: pathlib.Path, newline: str
+) -> None:
+    source = FENCE_SOURCE.replace("\r\n", "\n").replace("\n", newline)
+    fixture = tmp_path / FENCE_INPUT.name
+    fixture.write_bytes(source.encode("utf-8"))
     cli = subprocess.run(
-        [str(mds_cli), "build", str(FENCE_INPUT), "-o", "-"],
+        [str(mds_cli), "build", str(fixture), "-o", "-"],
         capture_output=True,
         check=True,
     )
+    assert m.compile.__module__ == "markdown_script._markdown_script"
     assert cli.stdout == FENCE_EXPECTED.encode("utf-8")
-    assert m.compile(FENCE_SOURCE).output == cli.stdout.decode("utf-8")
+    assert m.compile(source).output == cli.stdout.decode("utf-8")
 
 
 def test_par2_live_cli_messages_byte_parity(
@@ -155,6 +162,44 @@ def test_par2_live_cli_messages_byte_parity(
     cli_out = cli_build(mds_cli, src, tmp_path, "--set", "who=Sam")
     py = m.compile(src, vars={"who": "Sam"}).to_dict()
     assert py["messages"] == json.loads(cli_out)
+
+
+VISIBLE_COMMENT_LIKE = "Before\n \t@# Note\nAfter\n"
+CRLF_HEADER = "---\r\nname: Ada\r\n---\r\nHello {{name}}!\r\n"
+
+
+@pytest.mark.parametrize(
+    "valid,refused,output,message",
+    [
+        (
+            VISIBLE_COMMENT_LIKE,
+            VISIBLE_COMMENT_LIKE.replace("@#", chr(0x200B) + "@#"),
+            VISIBLE_COMMENT_LIKE,
+            "syntax error: invalid invisible prefix before a comment marker",
+        ),
+        (
+            CRLF_HEADER,
+            "@# Note\r\n" + CRLF_HEADER,
+            "---\nname: Ada\n---\nHello Ada!\n",
+            "syntax error: comments cannot precede frontmatter",
+        ),
+    ],
+    ids=["hidden-prefix", "before-frontmatter"],
+)
+def test_comment_syntax_error_matches_cli(
+    mds_cli: pathlib.Path, valid: str, refused: str, output: str, message: str
+) -> None:
+    assert m.compile.__module__ == "markdown_script._markdown_script"
+    cmd = [str(mds_cli), "build", "-", "-o", "-"]
+    control = subprocess.run(cmd, input=valid.encode("utf-8"), capture_output=True, check=True)
+    assert m.compile(valid).output == control.stdout.decode("utf-8") == output
+
+    with pytest.raises(m.MdsError) as error:
+        m.compile(refused)
+    assert (error.value.code, error.value.message) == ("mds::syntax", message)
+    cli = subprocess.run(cmd, input=refused.encode("utf-8"), capture_output=True)
+    assert (cli.returncode, cli.stdout) == (1, b"")
+    assert cli.stderr.decode("utf-8").splitlines()[:1] == [error.value.code]
 
 
 # ── PAR3: error code parity with the napi binding ───────────────────────────────
@@ -195,6 +240,19 @@ def test_par3_error_code_parity_with_napi(code: str, thunk) -> None:  # type: ig
     with pytest.raises(m.MdsError) as ei:
         thunk()
     assert ei.value.code == code
+
+
+def test_comment_source_above_byte_limit_is_refused() -> None:
+    limit = 10 * 1024 * 1024
+    source = "@# " + "x" * (limit - 3) + "\n"
+    assert m.compile.__module__ == "markdown_script._markdown_script"
+    assert m.compile("@# Note\n").output == ""
+    with pytest.raises(m.MdsError) as error:
+        m.compile(source)
+    assert error.value.code == "mds::resource_limit"
+    assert error.value.message == (
+        f"source exceeds maximum size of {limit} bytes ({limit + 1} bytes provided)"
+    )
 
 
 # ── PAR7: compile memory limits on Python and the live CLI ──────────────────────

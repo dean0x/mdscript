@@ -45,7 +45,13 @@ pub(crate) fn check(
             Token::Directive(line, offset) => {
                 check_directive(line, *offset, source, filename, severity, builder);
             }
-            _ => {}
+            Token::Comment { .. }
+            | Token::Interpolation(..)
+            | Token::EscapedBrace(..)
+            | Token::FrontmatterFence(..)
+            | Token::FrontmatterContent(..)
+            | Token::CodeFence(..)
+            | Token::CodeContent(..) => {}
         }
     }
 }
@@ -350,6 +356,22 @@ mod tests {
         assert_eq!(diags.len(), 1, "should detect one legacy interpolation");
         assert_eq!(diags[0].rule, RULE);
         assert!(diags[0].fix_edits.is_some(), "should have fix_edits");
+    }
+
+    #[test]
+    fn ignores_legacy_patterns_in_comments_but_not_in_live_tokens() {
+        let source = "@# {name}\n@# @message {role}:\n@message {role}:\nHello {name}\n@end\n";
+        let spans: Vec<_> = check_src(source)
+            .into_iter()
+            .map(|diag| diag.span.unwrap().offset)
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                source.rfind("{role}").unwrap(),
+                source.rfind("{name}").unwrap()
+            ]
+        );
     }
 
     #[test]

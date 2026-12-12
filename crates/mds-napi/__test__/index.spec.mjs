@@ -131,6 +131,29 @@ describe('compile', () => {
     assert.deepEqual(result.warnings, []);
     assert.deepEqual(result.dependencies, []);
   });
+
+  test('the addon refuses an invisible comment prefix but accepts a visible indent', () => {
+    const visible = ' \t@# Note\nAfter\n';
+    const hidden = visible.replace('@#', `${String.fromCodePoint(0x200b)}@#`);
+    assert.equal(compile(visible).output, visible);
+    for (const run of [compile, check, addon.lint]) {
+      assert.throws(() => run(hidden), {
+        code: 'mds::syntax',
+        message: 'syntax error: invalid invisible prefix before a comment marker',
+      });
+    }
+  });
+
+  test('the addon refuses a comment before CRLF frontmatter', () => {
+    const header = '---\r\nname: Ada\r\n---\r\nHello {{name}}!\r\n';
+    assert.equal(compile(header).output, '---\nname: Ada\n---\nHello Ada!\n');
+    for (const run of [compile, check, addon.lint]) {
+      assert.throws(() => run(`@# Note\r\n${header}`), {
+        code: 'mds::syntax',
+        message: 'syntax error: comments cannot precede frontmatter',
+      });
+    }
+  });
 });
 
 // ── CompileFile tests ─────────────────────────────────────────────────────────
@@ -1622,6 +1645,17 @@ describe('source maps (F-SM)', () => {
     );
     for (const sc of sm.sourcesContent) {
       assert.equal(typeof sc, 'string', 'each sourcesContent element must be a string');
+    }
+  });
+
+  test('the addon skips a CRLF comment and keeps it only in embedded source', () => {
+    const source = 'First\r\n@# Map note {{missing}}\r\nLast\r\n';
+    const sourceMap = { version: 3, sources: ['input.mds'], names: [], mappings: 'AAAA;AAEA' };
+    for (const sourcesContent of [false, true]) {
+      const result = compile(source, { sourceMap: true, sourcesContent });
+      assert.equal(result.kind, 'markdown');
+      assert.equal(result.output, 'First\nLast\n');
+      assert.deepEqual(result.sourceMap, sourcesContent ? { ...sourceMap, sourcesContent: [source] } : sourceMap);
     }
   });
 

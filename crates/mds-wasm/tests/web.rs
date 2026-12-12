@@ -516,6 +516,28 @@ fn compile_source_too_large_returns_resource_limit() {
 }
 
 #[wasm_bindgen_test]
+fn compile_comment_lines_over_the_file_cap_refuses_the_source() {
+    let small = mds_wasm::compile("@# Note\n", JsValue::NULL).unwrap();
+    let empty = mds_wasm::compile("", JsValue::NULL).unwrap();
+    assert_eq!(get_str(&empty, "output"), "");
+    assert_eq!(get_str(&small, "output"), get_str(&empty, "output"));
+
+    let limit = mds::MAX_FILE_SIZE as usize;
+    let line = format!("@# {}\n", "x".repeat(1020));
+    let mut source = line.repeat(limit / line.len());
+    source.insert(source.len() - 1, 'x');
+    assert_eq!(source.len(), limit + 1);
+    let err = mds_wasm::compile(&source, JsValue::NULL)
+        .expect_err("WASM must refuse source above the file size limit");
+    assert_eq!(get_str(&err, "code"), "mds::resource_limit");
+    let message = get_str(&err, "message");
+    assert!(
+        message.starts_with("source exceeds maximum size"),
+        "{message}"
+    );
+}
+
+#[wasm_bindgen_test]
 fn check_source_too_large_returns_resource_limit() {
     // Same guard is enforced on the check() path.
     let big = "x".repeat(mds::MAX_FILE_SIZE as usize + 1);

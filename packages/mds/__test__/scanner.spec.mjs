@@ -417,6 +417,70 @@ describe('buildModulesMap', () => {
     );
   });
 
+  test('the WASM file scan follows live dependencies, not commented directives', async () => {
+    assert.notEqual(wasmEngine, null, 'Build the WASM engine first');
+    await withNestedProject(async (proj) => {
+      await writeFixture(proj, 'base.mds', 'Base\n@block body:\nDefault\n@end\n');
+      await writeFixture(proj, 'part.mds', 'Part\n');
+      const entry = await writeFixture(proj, 'main.mds',
+        '@# @import "./ignored-part.mds"\n@import "./part.mds" as part\n@# @include part\n@include part\n');
+      const child = await writeFixture(proj, 'child.mds',
+        '@# @extends "./ignored-base.mds"\n@extends "./base.mds"\n@block body:\nChild\n@end\n');
+      const entries = [entry, child];
+
+      const scanned = await Promise.all(entries.map((file) => buildModulesMapWith(file, wasmEngine)));
+      assert.deepEqual(scanned.map(({ modules }) => Object.keys(modules).sort()), [
+        ['main.mds', 'part.mds'],
+        ['base.mds', 'child.mds'],
+      ]);
+      const outcomes = await compileFileOutcomes('wasm', entries, { sourceMap: true });
+      assert.deepEqual(outcomes.map((result) => {
+        assert.ok(result.dependencies, result.message);
+        return { output: result.output, dependencies: result.dependencies };
+      }), [
+        { output: 'Part\n', dependencies: ['part.mds'] },
+        { output: 'Base\nChild\n', dependencies: ['base.mds'] },
+      ]);
+    });
+  });
+
+  test('the WASM file scan refuses a comment before CRLF frontmatter in an import', async () => {
+    assert.notEqual(wasmEngine, null, 'Build the WASM engine first');
+    const header = '---\r\ntype: mds\r\n---\r\nPart\r\n';
+    await withNestedProject(async (proj) => {
+      const entry = await writeFixture(proj, 'main.mds', importLine('./part.mds'));
+      await writeFixture(proj, 'part.mds', header);
+      const { modules } = await buildModulesMapWith(entry, wasmEngine);
+      assert.equal(modules['part.mds'], header);
+
+      await writeFixture(proj, 'part.mds', `@# Note\r\n${header}`);
+      await assert.rejects(buildModulesMapWith(entry, wasmEngine), {
+        code: 'mds::syntax', message: 'syntax error: comments cannot precede frontmatter',
+      });
+    });
+  });
+
+  test('a comment above a Markdown header leaves a page candidate, not a module', async () => {
+    assert.notEqual(wasmEngine, null, 'Build the WASM engine first');
+    await withNestedProject(async (proj) => {
+      const entry = await writeFixture(proj, 'main.mds', importLine('./part.md') + '@include z\n');
+      const header = '---\r\ntype: mds\r\n---\r\nPart\r\n';
+      const part = await writeFixture(proj, 'part.md', header);
+      const entries = [entry, part];
+      assert.deepEqual(await compileFileOutcomes('wasm', entries), [
+        { output: 'Part\n' }, { output: 'Part\n' },
+      ]);
+
+      // The scanner keeps a page as a leaf. The resolver checks the page header.
+      const source = `@# Note\r\n${header}`;
+      await writeFixture(proj, 'part.md', source);
+      const { modules } = await buildModulesMapWith(entry, wasmEngine);
+      assert.equal(modules['part.md'], source);
+      const outcomes = await compileFileOutcomes('wasm', entries);
+      assert.deepEqual(outcomes.map(({ code }) => code), ['mds::import', 'mds::not_mds']);
+    });
+  });
+
   test('U-SM4: shallow import chain succeeds within depth limit', async () => {
     // The fixtures/imports chain has depth 2 (entry → lib → deep).
     // This must succeed well within MAX_IMPORT_DEPTH=64.

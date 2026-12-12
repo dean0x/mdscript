@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 
 import pytest
 
@@ -80,6 +81,33 @@ def test_l9_lint_result_to_json_roundtrip() -> None:
     parsed = json.loads(r.to_json())
     assert parsed["version"] == 1
     assert isinstance(parsed["files"], list)
+
+
+def test_comment_lint_diagnostics_match_cli(mds_cli: pathlib.Path) -> None:
+    source = '@if "a" == "a":\n@# café {ignored} {{missing}}\n@end\n  @# Literal\n'
+    data = source.encode("utf-8")
+    cli = subprocess.run(
+        [str(mds_cli), "lint", "-", "--format", "json"], input=data, capture_output=True
+    )
+    assert cli.returncode == 1, cli.stderr.decode("utf-8")
+    assert m.lint.__module__ == "markdown_script._markdown_script"
+    [cli_file] = json.loads(cli.stdout)["files"]
+    [py_file] = json.loads(m.lint(source).to_json())["files"]
+    assert (cli_file["file"], py_file["file"]) == ("<stdin>", "input.mds")
+    diagnostics = py_file["diagnostics"]
+    assert diagnostics == cli_file["diagnostics"]
+
+    findings: list[tuple[str, bool, str]] = []
+    for diagnostic in diagnostics:
+        span = diagnostic["span"]
+        offset = span["offset"]
+        text = data[offset : offset + span["length"]].decode("utf-8")
+        findings.append((diagnostic["rule"], diagnostic["fixable"], text))
+    # A withheld fix still has fixable=True. The look-alike has no fix.
+    assert findings == [
+        ("empty-block", True, "@if"),
+        ("literal-directive", False, "  @# Literal"),
+    ]
 
 
 # ── lint_file ────────────────────────────────────────────────────────────────────

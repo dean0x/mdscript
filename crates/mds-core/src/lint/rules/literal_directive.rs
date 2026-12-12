@@ -1,7 +1,7 @@
-//! Report conditional lines that stay literal in text or in unmarked code fences.
+//! Report conditional and comment-like lines that stay literal.
 
 use crate::error::SerializedSpan;
-use crate::lexer::Token;
+use crate::lexer::{is_invisible_comment_prefix_char, Token};
 use crate::lint::config::LintConfig;
 use crate::lint::diagnostic::{LintDiagnostic, LintResultBuilder, Severity};
 
@@ -57,21 +57,22 @@ fn complete_lines<'a>(
     })
 }
 
-fn is_unmarked_example_candidate(opener: &str, offset: usize, source: &str) -> bool {
-    // A marked opener stops before the marker or its separator. An unmarked
-    // opener stops at a line break, since the fence has content and a closer.
-    if !source
-        .get(offset + opener.len()..)
-        .is_some_and(|rest| rest.starts_with(['\r', '\n']))
-    {
-        return false;
-    }
+fn is_marked_opener(opener: &str, offset: usize, source: &str) -> bool {
+    // A marked opener stops before its marker or the blanks before it.
+    // An unmarked opener stops at a line break, since it has a closer.
+    !matches!(
+        source.as_bytes().get(offset + opener.len()),
+        Some(b'\r' | b'\n')
+    )
+}
+
+fn is_mds_labelled(opener: &str) -> bool {
     let fence = opener.trim_start_matches([' ', '\t', '>']);
     let Some(delimiter) = fence.chars().next() else {
         return false;
     };
     let info = fence.trim_start_matches(delimiter);
-    info.split([' ', '\t']).find(|word| !word.is_empty()) != Some("mds")
+    info.split([' ', '\t']).find(|word| !word.is_empty()) == Some("mds")
 }
 
 /// Emit all conditional lines only if the same fence has an `@if` before an `@end`.
@@ -91,6 +92,78 @@ fn check_fence(
     !has_pair || candidates().all(|(offset, line, _)| report(offset, line))
 }
 
+const COMMENT_MESSAGE: &str = "This comment-like line is literal text.";
+const COMMENT_HELP: &str = "Start `@#` at column 0 outside code fences to write a comment.";
+
+#[derive(Clone, Copy)]
+enum Finding {
+    Conditional,
+    Comment,
+}
+
+#[derive(Default)]
+struct CommentCursor {
+    last_line_end: usize,
+    #[cfg(test)]
+    steps: usize,
+    #[cfg(test)]
+    line_bound_bytes: usize,
+}
+
+impl CommentCursor {
+    /// Visit each character once. Search for line bounds only for a new finding.
+    fn scan(
+        &mut self,
+        text: &str,
+        base: usize,
+        source: &str,
+        report: &mut impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        let mut prefix =
+            base == 0 || matches!(source.as_bytes().get(base - 1), Some(b'\r' | b'\n'));
+        for (local, ch) in text.char_indices() {
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+            match ch {
+                '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => prefix = true,
+                ' ' | '\t' | '>' => (),
+                '@' if prefix && text.as_bytes().get(local + 1) == Some(&b'#') => {
+                    prefix = false;
+                    let offset = base + local;
+                    if offset < self.last_line_end {
+                        continue;
+                    }
+                    let previous_lf = source[..offset].rfind('\n');
+                    let next_lf = source[offset..].find('\n');
+                    #[cfg(test)]
+                    {
+                        // Count each search through its match or the end of its slice.
+                        self.line_bound_bytes += previous_lf.map_or(offset, |i| offset - i)
+                            + next_lf.map_or(source.len() - offset, |i| i + 1);
+                    }
+                    let start = previous_lf.map_or(0, |i| i + 1);
+                    let end = if let Some(lf) = next_lf {
+                        let lf = offset + lf;
+                        self.last_line_end = lf + 1;
+                        lf - usize::from(source.as_bytes()[lf - 1] == b'\r')
+                    } else {
+                        self.last_line_end = source.len();
+                        source.len()
+                    };
+                    if !report(start, end - start) {
+                        return false;
+                    }
+                }
+                ch if prefix && is_invisible_comment_prefix_char(ch) => (),
+                _ => prefix = false,
+            }
+        }
+        true
+    }
+}
+
 /// Check text and code content tokens. Never inspect directive tokens.
 pub(crate) fn check(
     tokens: &[Token],
@@ -104,49 +177,78 @@ pub(crate) fn check(
         return;
     }
 
-    let mut report = |offset, line: &str| {
+    check_literals(tokens, source, |kind, offset, length| {
+        let (message, help) = match kind {
+            Finding::Conditional => (
+                "This conditional line is literal text.",
+                "Set `indented-directives: true` in frontmatter to evaluate indented conditionals. \
+                 Use `+mds` to evaluate fence conditionals. Use the `mds` label for literal fence examples.",
+            ),
+            Finding::Comment => (COMMENT_MESSAGE, COMMENT_HELP),
+        };
         builder.push(
-            LintDiagnostic::new(RULE, severity, "This conditional line is literal text.")
-                .with_help(
-                    "Set `indented-directives: true` in frontmatter to evaluate indented conditionals. \
-                     Use `+mds` to evaluate fence conditionals. Use the `mds` label for literal fence examples.",
-                )
+            LintDiagnostic::new(RULE, severity, message)
+                .with_help(help)
                 .with_span(SerializedSpan {
                     offset,
-                    length: line.len(),
+                    length,
                     line: None,
                     column: None,
                 })
                 .with_file(filename),
         )
-    };
+    });
+}
 
+fn check_literals(
+    tokens: &[Token],
+    source: &str,
+    mut report: impl FnMut(Finding, usize, usize) -> bool,
+) {
+    let mut cursor = CommentCursor::default();
+    let mut fence = None;
     for (index, token) in tokens.iter().enumerate() {
-        match token {
+        let (text, base) = match token {
             Token::Text(text, base) => {
                 for (offset, line) in complete_lines(text, *base, source) {
                     if line.starts_with([' ', '\t'])
                         && conditional(line).is_some()
-                        && !report(offset, line)
+                        && !report(Finding::Conditional, offset, line.len())
                     {
                         return;
                     }
                 }
+                (text, base)
             }
             Token::CodeFence(opener, offset) => {
+                if fence.take().is_some() {
+                    continue;
+                }
+                let eligible = !is_mds_labelled(opener);
+                fence = Some(eligible);
+                if !eligible || is_marked_opener(opener, *offset, source) {
+                    continue;
+                }
                 // An unmarked fence with content has one CodeContent token.
                 let Some([Token::CodeContent(text, base), Token::CodeFence(..)]) =
                     tokens.get(index + 1..index + 3)
                 else {
                     continue;
                 };
-                if is_unmarked_example_candidate(opener, *offset, source)
-                    && !check_fence(text, *base, source, &mut report)
-                {
+                if !check_fence(text, *base, source, &mut |offset, line| {
+                    report(Finding::Conditional, offset, line.len())
+                }) {
                     return;
                 }
+                continue;
             }
-            _ => {}
+            Token::CodeContent(text, base) if fence == Some(true) => (text, base),
+            _ => continue,
+        };
+        if !cursor.scan(text, *base, source, &mut |offset, length| {
+            report(Finding::Comment, offset, length)
+        }) {
+            return;
         }
     }
 }
@@ -313,6 +415,162 @@ mod tests {
         let cap = crate::limits::MAX_DIAGNOSTICS;
         let result = lint(&"  @end\n".repeat(cap + 1));
         assert_eq!(result.diagnostics.len(), cap);
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn warns_on_visible_comment_look_alikes_with_physical_line_spans() {
+        let [nel, ls, ps, zwsp] =
+            [0x85, 0x2028, 0x2029, 0x200b].map(|n| char::from_u32(n).unwrap());
+        let separated = format!("é\r@# bare CR\né{nel}@# NEL\né{ls} {zwsp}@# LS\né{ps}@# PS");
+        let indent = " \t@# indented";
+        let quote = "> > @# quoted";
+        for frontmatter in ["", "---\nindented-directives: true\n---\n"] {
+            let source = format!("{frontmatter}@# actual\n{indent}\r\n{quote}\r\n{separated}\ntext @# inline\n{{\"@\"}}# escaped\n- @# list item\n");
+            let mut expected = vec![indent, quote];
+            expected.extend(separated.split('\n'));
+            assert_eq!(flagged_lines(&source, &lint(&source)), expected);
+        }
+    }
+
+    #[test]
+    fn warns_on_a_default_ignorable_prefix_after_a_literal_separator() {
+        let [ls, zwsp, filler] = [0x2028, 0x200b, 0x3164].map(|n| char::from_u32(n).unwrap());
+        let control = format!("é{ls} {zwsp}@# zero-width space");
+        let line = format!("é{ls} {filler}@# Hangul filler");
+        let source = format!("{control}\n{line}\n");
+        assert_eq!(flagged_lines(&source, &lint(&source)), [control, line]);
+    }
+
+    #[test]
+    fn reports_one_comment_look_alike_per_line_across_literal_ranges() {
+        let source = concat!(
+            "  @# before {{x}}\r@# same line\r\n",
+            "{{x}}\r> @# after interpolation\n",
+            "{{echo(\"value\n@# inside expression\")}}\n",
+            "  {{x}} @# no prefix\n",
+            "  @{{x}}# split marker\n",
+        );
+        assert_eq!(
+            flagged_lines(source, &lint(source)),
+            [
+                "  @# before {{x}}\r@# same line",
+                "{{x}}\r> @# after interpolation"
+            ]
+        );
+    }
+
+    #[test]
+    fn warns_in_each_eligible_fence_fragment_but_not_in_mds_examples() {
+        let source = concat!(
+            "```text +mds\n@# first\n@if 1 == 1:\n@# second\n@end\n@# third\n```\n",
+            "```mds\n@# labelled\n```\n",
+            "```mds +mds\n@# labelled with marker\n```\n",
+            "```text\n@# unmarked\n@if x:\n@end\n```\n",
+            "    @end\n",
+        );
+        assert_eq!(
+            flagged_lines(source, &lint(source)),
+            [
+                "@# first",
+                "@# second",
+                "@# third",
+                "@# unmarked",
+                "@if x:",
+                "@end",
+                "    @end"
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_markers_after_a_bare_cr_that_the_fence_token_consumed() {
+        let source = "```text\r@# after opener\n```\r@# after closer\n```mds\r@# exempt\n```\n";
+        assert_eq!(
+            flagged_lines(source, &lint(source)),
+            ["```text\r@# after opener", "```\r@# after closer"]
+        );
+        let output = crate::compile_str(source).unwrap().into_markdown().unwrap();
+        for marker in ["@# after opener", "@# after closer", "@# exempt"] {
+            assert!(output.contains(marker));
+        }
+    }
+
+    #[test]
+    fn comment_look_alike_diagnostics_use_fixed_text_and_have_no_fix() {
+        let source = format!(
+            "  @# first{}\n  @# second{}\n",
+            char::from(27),
+            char::from_u32(0x202e).unwrap()
+        );
+        let result = lint(&source);
+        assert_eq!(flagged_lines(&source, &result).len(), 2);
+        for diag in &result.diagnostics {
+            assert_eq!(diag.severity, Severity::Warn);
+            assert_eq!(diag.message, "This comment-like line is literal text.");
+            assert_eq!(
+                diag.help.as_deref(),
+                Some("Start `@#` at column 0 outside code fences to write a comment.")
+            );
+            assert!(diag.fix_edits.is_none());
+            assert!(diag.fix_removals.is_none());
+        }
+        let (off, _) =
+            LintConfig::from_rules_checked([(RULE_NAME.to_owned(), Severity::Off)].into());
+        assert!(lint_source(&source, "test.mds", &off, None)
+            .unwrap()
+            .diagnostics
+            .is_empty());
+    }
+
+    #[test]
+    fn visits_each_character_once_in_a_long_comment_prefix() {
+        let ls = char::from_u32(0x2028).unwrap();
+        let prefix = format!("prose{}", format!(" \r{ls}").repeat(1024 * 1024 / 5));
+        for suffix in ["", "@# note"] {
+            let source = format!("{prefix}{suffix}");
+            let mut cursor = super::CommentCursor::default();
+            let mut spans = Vec::new();
+            assert!(cursor.scan(&source, 0, &source, &mut |offset, length| {
+                spans.push((offset, length));
+                true
+            }));
+            assert_eq!(cursor.steps, source.chars().count());
+            if suffix.is_empty() {
+                assert!(spans.is_empty());
+                assert_eq!(cursor.line_bound_bytes, 0);
+            } else {
+                assert_eq!(spans, [(0, source.len())]);
+                assert_eq!(cursor.line_bound_bytes, source.len());
+            }
+        }
+    }
+
+    #[test]
+    fn line_bound_searches_stay_linear_with_repeated_comment_markers() {
+        let line = format!("  @# first{}", "\r@# next".repeat(255));
+        let source = format!("{line}\n{line}\n");
+        let mut cursor = super::CommentCursor::default();
+        let mut spans = Vec::new();
+        assert!(cursor.scan(&source, 0, &source, &mut |offset, length| {
+            spans.push((offset, length));
+            true
+        }));
+        assert_eq!(spans, [(0, line.len()), (line.len() + 1, line.len())]);
+        assert!(
+            (source.len()..=2 * source.len()).contains(&cursor.line_bound_bytes),
+            "searched {} bytes for {} source bytes",
+            cursor.line_bound_bytes,
+            source.len(),
+        );
+    }
+
+    #[test]
+    fn comment_look_alike_findings_stop_at_the_diagnostic_cap() {
+        let cap = crate::limits::MAX_DIAGNOSTICS;
+        let source = "  @# literal\n".repeat(cap + 1);
+        let result = lint(&source);
+        assert_eq!(flagged_lines(&source, &result).len(), cap);
         assert!(result.truncated);
     }
 

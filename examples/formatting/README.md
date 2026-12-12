@@ -1,9 +1,7 @@
 # Formatting with `mds fmt`
 
-`mds fmt` is an opinionated, **safety-gated** auto-formatter for MDS source. It
-makes small, mechanical fixes to directive lines and the file's trailing edge —
-and nothing else. Every rewrite is re-compiled and refused if it would change
-the compiled output, so formatting a file can never alter what it produces.
+`mds fmt` adjusts whitespace in MDS source. It keeps [MDS comments](../../spec.md#comments).
+See [the safety gate](#the-safety-gate) for the checks on a rewrite.
 
 > **Upgrading a legacy project?** Run `mds lint --fix` first to auto-migrate
 > `{x}` → `{{x}}` interpolation syntax (the `legacy-interpolation` rule), then
@@ -21,24 +19,15 @@ formatter removes. See [needs-formatting/ (exits 1 by design)](#needs-formatting
 
 ## What it changes
 
-- **Line endings** — `CRLF` / `CR` normalized to `LF` (everywhere except the
-  verbatim body of `@message` / `@define`).
-- **Directive lines** — trailing whitespace stripped (e.g. `@if ready:  ` →
-  `@if ready:`). Only directive lines; see below.
-- **Final newline** — the file ends with exactly one `\n` (missing one is
-  added; extra trailing blank lines are trimmed). An empty or whitespace-only
-  source formats to 0 bytes (empty output file).
+- **CRs** — Removes CRs outside raw `@message` and `@define` content.
+- **Directive and comment lines** — Removes CRs and trailing whitespace, even in those bodies. Keeps the lines in the source.
+- **Final newline** — Sets exactly one final LF. An empty or whitespace-only source gives 0 bytes.
 
-## What it preserves byte-for-byte
+## What it preserves
 
-- **Body text** — including Markdown hard breaks (two trailing spaces on a prose
-  line survive) and whitespace-only lines.
-- **Interior blank lines** — blank runs anywhere in the document are never
-  collapsed (the old blank-collapse rule was removed in v0.4.0).
-- **Code fences and frontmatter internals** — blank-line structure inside them
-  is untouched (only `CRLF` → `LF` applies).
-- **`@message` / `@define` bodies** — copied completely verbatim, including
-  trailing whitespace and even `CRLF`.
+- **Body text** — Keeps trailing whitespace, such as two spaces for a Markdown hard line break.
+- **Interior blank lines** — Keeps blank lines in the body, frontmatter and code fences.
+- **Raw `@message` and `@define` content** — Keeps the original bytes, except on directive and comment lines.
 
 ## Try it
 
@@ -142,16 +131,12 @@ second pass finds nothing to change.
 
 ## The safety gate
 
-Every change the formatter applies is re-compiled and compared against the
-original compiled output. If they ever diverged, the write would be refused
-with `mds::formatter_invariant` — naming the file — rather than silently
-writing a file that compiles differently.
+The formatter checks the order and text of directive and comment lines after the permitted whitespace changes.
+That check cannot detect a comment that moves across ordinary prose. The formatter copies lines in place.
 
-Because every rule the formatter applies is **provably output-preserving**,
-valid MDS source can never trip the gate. The gate exists to catch formatter
-bugs: if a future change accidentally altered compiled output, the write would
-be refused. Triggering it requires a bug in the formatter, not a bug in the
-template — no fixture demonstrates it.
+The gate compares compiled output when available. If data is pending or a later compile step fails, it compares token structure.
+A failed rewrite check gives `mds::formatter_invariant` and leaves the file intact.
+Use `mds fmt --diff` to review the source edits. Use `mds diff` to compare compiled output from two revisions.
 
 ## Exit codes
 

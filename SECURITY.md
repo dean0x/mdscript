@@ -29,6 +29,12 @@ only; please upgrade to the newest release before reporting.
 
 MDS treats template sources, imported modules, local data files, OKF pages, and runtime variables as untrusted input.
 See [data files](spec.md#412-data-sources-data) and [OKF page imports](spec.md#okf-page-imports).
+
+An [MDS comment](spec.md#comments) stays in the source file and can appear in diagnostic frames.
+`--embed-sources` includes comments in the source map.
+If you also use `--inline`, the map is inside the output file.
+Do not put secrets in comments.
+
 The compiler enforces several defense-in-depth controls:
 
 ### Filesystem boundary (`crates/mds-core/src/fs.rs`, `resolver/import_paths.rs`, `resolver/imports.rs`, `resolver/extends.rs`)
@@ -539,7 +545,7 @@ parse, so it never builds a tree that does not fit. An import scan (`scan_import
 estimate against its own new budget, so a scan of a very large or dense module stops
 with `mds::resource_limit`. A cached module keeps its estimate
 charged. A module resolved first as an `@extends` base and then as an import keeps one
-estimate. The factors are measured on a 64-bit host: for each of the 65 shapes in
+estimate. The factors are measured on a 64-bit host: for each of the 66 shapes in
 `crates/mds-core/tests/memory_bound.rs`, the estimate is at least the compile peak and
 the bytes that a cached module keeps. On wasm32 the estimate is high, so a compile is
 refused earlier. The table gives about the largest source of each shape for a module

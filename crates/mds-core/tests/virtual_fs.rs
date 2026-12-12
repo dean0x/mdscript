@@ -2487,3 +2487,385 @@ fn r6_e_vfs_read_missing_key_not_file_not_found() {
         "R6-E: VirtualFs missing key must not produce FileNotFound, got {err:?}"
     );
 }
+
+#[test]
+fn comments_remove_only_their_own_lines() {
+    for (source, expected) in [
+        ("First\n@# note\nSecond\n", "First\nSecond\n"),
+        ("First\n@# note\n\nSecond\n", "First\n\nSecond\n"),
+        (
+            "@# lead\n\nFirst\n\n@# one\n@# two\n\nSecond\n@# tail",
+            "\nFirst\n\n\nSecond\n",
+        ),
+    ] {
+        assert_eq!(entry_markdown(source), expected);
+        assert_eq!(entry_markdown(&source.replace('\n', "\r\n")), expected);
+    }
+}
+
+#[test]
+fn comment_only_module_compiles_like_an_empty_module() {
+    let empty = entry_markdown("");
+    assert_eq!(entry_markdown("@# first\r\n@# last"), empty);
+    assert_eq!(entry_markdown(" @# last"), " @# last\n");
+}
+
+#[test]
+fn comments_do_not_change_the_output_of_directive_bodies() {
+    let branches = "@if PICK == 1:\n@# note\nfirst\n@elseif PICK == 2:\n@# note\nsecond\n@else:\n@# note\nthird\n@end\n";
+    for (source, expected) in [
+        (branches.replace("PICK", "1"), "first\n"),
+        (branches.replace("PICK", "2"), "second\n"),
+        (branches.replace("PICK", "3"), "third\n"),
+        (
+            "---\nitems: [1, 2]\n---\n@for item in items:\n@# note\nItem {{item}}\n@end\n".into(),
+            "---\nitems: [1, 2]\n---\nItem 1\nItem 2\n",
+        ),
+        (
+            "@define greet():\n@# note\nHello\n@end\n{{greet()}}\n".into(),
+            "Hello\n",
+        ),
+        ("@block body:\n@# note\nBody\n@end\n".into(), "Body\n"),
+    ] {
+        assert_eq!(entry_markdown(&source), expected);
+        assert_eq!(entry_markdown(&source.replace("@# note\n", "")), expected);
+    }
+}
+
+#[test]
+fn comments_leave_crlf_messages_and_their_boundaries_unchanged() {
+    let first = "@message system:\r\nFirst\r\n";
+    let rest = "Second\r\n@end\r\n";
+    let last = "@message user:\r\nThird\r\n@end\r\n";
+    let compile = |source: String| {
+        mds::compile_virtual(
+            HashMap::from([("chat.mds".into(), source)]),
+            "chat.mds",
+            None,
+        )
+    };
+    let messages = compile(format!("{first}@# inside\r\n{rest}@# between\r\n{last}"))
+        .unwrap()
+        .into_messages()
+        .unwrap();
+    let plain = compile(format!("{first}{rest}{last}"))
+        .unwrap()
+        .into_messages()
+        .unwrap();
+    assert_eq!(messages, plain);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        (&*messages[0].role, &*messages[0].content),
+        ("system", "First\r\nSecond")
+    );
+    assert_eq!(
+        (&*messages[1].role, &*messages[1].content),
+        ("user", "Third")
+    );
+    let error = compile(format!("{first}{rest}Prose\r\n{last}")).unwrap_err();
+    assert!(matches!(error, MdsError::MixedContent { .. }), "{error}");
+}
+
+#[test]
+fn comments_do_not_change_include_import_or_extends_output() {
+    let files = [
+        (
+            "main.mds",
+            "@# entry\n@import \"./lib.mds\" as lib\n@import \"./part.mds\" as part\n@include part\n{{lib.greet()}}\n",
+        ),
+        ("lib.mds", "@define greet():\n@# define\nHello\n@end\n"),
+        ("part.mds", "@# partial\nPart text\n"),
+        (
+            "child.mds",
+            "@# child\n@extends \"./base.mds\"\n@block first:\nChild first\n@end\n@# between\n@block last:\nChild last\n@end\n",
+        ),
+        (
+            "base.mds",
+            "Base text\n@# base\n@block first:\nBase first\n@end\n@block last:\nBase last\n@end\n",
+        ),
+    ];
+    for (entry, expected) in [
+        ("main.mds", "Part text\nHello\n"),
+        ("child.mds", "Base text\nChild first\nChild last\n"),
+    ] {
+        let modules = files
+            .map(|(key, source)| (key.into(), source.into()))
+            .into();
+        assert_eq!(compile_vfs(modules, entry).unwrap(), expected);
+    }
+}
+
+#[test]
+fn comment_lookalikes_stay_text_in_markdown() {
+    let hidden = char::from_u32(0x200B).unwrap();
+    let lookalikes = " \t@# indented\n> @# quoted\nfirst\r@# after CR\n";
+    for header in ["", "---\nindented-directives: true\n---\n"] {
+        let text = format!("{lookalikes}{hidden}Text\n{hidden}@if 1 == 1:\n");
+        assert_eq!(
+            entry_markdown(&format!("{header}@# note\n{text}")),
+            text.replace('\r', "")
+        );
+    }
+    for code in [0x85, 0x2028, 0x2029] {
+        let separator = char::from_u32(code).unwrap();
+        let line = format!("First{separator}@# still text\n");
+        assert_eq!(entry_markdown(&format!("@# note\n{line}")), line);
+    }
+}
+
+#[test]
+fn comment_lookalikes_stay_text_in_both_fence_types() {
+    let hidden = char::from_u32(0x200B).unwrap();
+    let plain = format!("```txt\n@# code\n{hidden}@# code with a prefix\n```\n");
+    assert_eq!(entry_markdown(&format!("{plain}@# note\n")), plain);
+    assert_eq!(
+        entry_markdown("```txt +mds\n@if 1 == 1:\n@# code\n@end\n```\n@# note\n"),
+        "```txt\n@# code\n```\n"
+    );
+}
+
+#[test]
+fn comment_marker_in_a_multiline_argument_stays_text() {
+    let source = "@define echo(value):\n{{value}}\n@end\n{{echo(\"First\n@# string text\nLast\")}}\n@# note\n";
+    assert_eq!(entry_markdown(source), "First\n@# string text\nLast\n");
+}
+
+#[test]
+fn frontmatter_at_sign_writes_a_literal_comment_marker() {
+    let header = "---\nat: \"@\"\n---\n";
+    let escaped = format!("{header}{{{{at}}}}# literal\nBody\n");
+    let control = format!("{header}@# literal\nBody\n");
+    assert_eq!(
+        entry_markdown(&escaped),
+        format!("{header}@# literal\nBody\n")
+    );
+    assert_eq!(entry_markdown(&control), format!("{header}Body\n"));
+}
+
+#[test]
+fn hidden_comment_prefix_is_refused_in_markdown_and_in_an_opted_in_fence() {
+    let hidden = char::from_u32(0x200B).unwrap();
+    for (prefix, suffix) in [("First\n", ""), ("```txt +mds\n", "```\n")] {
+        let visible = format!("{prefix} \t@# note\n{suffix}");
+        assert_eq!(entry_markdown(&visible), visible.replace(" +mds", ""));
+        let source = format!("{prefix} \t{hidden}@# note\n{suffix}");
+        let error = compile_vfs_err(HashMap::from([("main.mds".into(), source)]), "main.mds");
+        let span = assert_syntax(
+            &error,
+            "invalid invisible prefix before a comment marker",
+            prefix.len(),
+        );
+        assert_eq!(span.line, Some(2));
+    }
+}
+
+#[test]
+fn comment_before_frontmatter_fails_at_the_same_fence_across_entry_apis() {
+    let header = "---\nname: World\n---\n";
+    let body = "Hello {{name}}\n";
+    let valid = format!("{header}{body}");
+    assert_eq!(entry_markdown(&valid), format!("{header}Hello World\n"));
+    assert_eq!(mds::format_str(&valid).unwrap(), valid);
+    assert!(mds::lint_str(&valid).is_ok());
+    for prefix in ["@# note\n", "@# note\r\n"] {
+        let source = if prefix.ends_with("\r\n") {
+            format!("{prefix}{}", valid.replace('\n', "\r\n"))
+        } else {
+            format!("{prefix}{valid}")
+        };
+        for error in [
+            compile_vfs_err(
+                HashMap::from([("main.mds".into(), source.clone())]),
+                "main.mds",
+            ),
+            mds::format_str(&source).unwrap_err(),
+            mds::lint_str(&source).unwrap_err(),
+            mds::scan_import_records(&source, mds::ResolveAs::Standalone).unwrap_err(),
+        ] {
+            let span = assert_syntax(&error, "comments cannot precede frontmatter", prefix.len());
+            assert_eq!(span.line, Some(2));
+        }
+    }
+}
+
+#[test]
+fn comment_before_frontmatter_fails_in_an_import_and_an_extends_base() {
+    for (entry, output) in [
+        (
+            "@import \"./part.mds\" as part\n@include part\n",
+            "Part text\n",
+        ),
+        (
+            "@extends \"./part.mds\"\n",
+            "---\nname: Part\n---\nPart text\n",
+        ),
+    ] {
+        let header = "---\nname: Part\n---\n{{name}} text\n";
+        let modules = |prefix| {
+            HashMap::from([
+                ("main.mds".into(), entry.into()),
+                ("part.mds".into(), format!("{prefix}{header}")),
+            ])
+        };
+        assert_eq!(compile_vfs(modules(""), "main.mds").unwrap(), output);
+        let prefix = "@# module note\n";
+        let error = compile_vfs_err(modules(prefix), "main.mds");
+        let span = assert_syntax(&error, "comments cannot precede frontmatter", prefix.len());
+        assert_eq!(error.source_name(), Some("part.mds"));
+        assert_eq!(span.line, Some(2));
+    }
+}
+
+#[test]
+fn oversized_comment_is_refused_at_the_file_limit() {
+    let cap = mds::MAX_FILE_SIZE;
+    let source = format!("@#{}", "x".repeat(cap as usize - 1));
+    let compile =
+        |source: &str| mds::compile_str(source).and_then(mds::CompileResult::into_markdown);
+    assert_eq!(compile("@# x").unwrap(), compile("").unwrap());
+    let error = compile(&source).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::resource_limit");
+    assert_eq!(
+        error.message,
+        format!(
+            "resource limit exceeded: file too large ({} bytes, max {cap} bytes): <source>",
+            cap + 1
+        )
+    );
+}
+
+#[test]
+fn import_records_ignore_commented_imports_and_extends() {
+    use mds::{scan_import_records, ImportKind, ResolveAs};
+
+    let source = "@# @extends \"./skip-base.mds\"\n@extends \"./base.mds\"\n@# @import \"./skip-lib.mds\"\n@import \"./lib.mds\"\n";
+    let scan = |source| {
+        scan_import_records(source, ResolveAs::Standalone)
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.kind, record.path))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        scan(source),
+        [
+            (ImportKind::Extends, "./base.mds".into()),
+            (ImportKind::Import, "./lib.mds".into()),
+        ]
+    );
+    assert_eq!(
+        scan("@extends \"./skip-base.mds\"\n@import \"./skip-lib.mds\"\n"),
+        [
+            (ImportKind::Extends, "./skip-base.mds".into()),
+            (ImportKind::Import, "./skip-lib.mds".into()),
+        ]
+    );
+}
+
+#[test]
+fn commented_directives_do_not_add_dependencies_or_expand_a_bound_alias() {
+    let compile = |entry| {
+        mds::compile_virtual(
+            HashMap::from([
+                ("main.mds".into(), entry),
+                (
+                    "base.mds".into(),
+                    "Base text\n@block body:\nDefault\n@end\n".into(),
+                ),
+                ("part.mds".into(), "Part text\n".into()),
+                ("extra.mds".into(), "Extra text\n".into()),
+            ]),
+            "main.mds",
+            None,
+        )
+        .unwrap()
+    };
+    let import = "@import \"./part.mds\" as part\n";
+    let commented = compile(format!(
+        "{import}@# @import \"./extra.mds\"\n@# @include part\nEntry text\n"
+    ));
+    assert_eq!(commented.dependencies, ["part.mds"]);
+    assert_eq!(commented.into_markdown().unwrap(), "Entry text\n");
+    let live = compile(format!(
+        "{import}@import \"./extra.mds\"\n@include part\nEntry text\n"
+    ));
+    assert_eq!(live.dependencies, ["part.mds", "extra.mds"]);
+    assert_eq!(live.into_markdown().unwrap(), "Part text\nEntry text\n");
+
+    let child = "@extends \"./base.mds\"\n@block body:\nEntry text\n@end\n";
+    let commented = compile(format!("@# {child}"));
+    assert!(commented.dependencies.is_empty());
+    assert_eq!(commented.into_markdown().unwrap(), "Entry text\n");
+    let live = compile(child.into());
+    assert_eq!(live.dependencies, ["base.mds"]);
+    assert_eq!(live.into_markdown().unwrap(), "Base text\nEntry text\n");
+}
+
+#[test]
+fn lint_withholds_a_block_removal_that_would_delete_a_comment() {
+    let before = "@if 1 == 1:\n";
+    let after = "@end\nBody\n";
+    let control = format!("{before}{after}");
+    let lint = mds::lint_str(&control).unwrap();
+    let plan = mds::fix::plan_fixes(&lint, &control);
+    assert_eq!(plan.withheld, 0);
+    assert_eq!(mds::fix::apply_plan_unchecked(&control, &plan), "Body\n");
+
+    let source = format!("{before}@# keep this note\n{after}");
+    let lint = mds::lint_str(&source).unwrap();
+    assert!(lint
+        .diagnostics
+        .iter()
+        .any(|finding| finding.rule == "empty-block"));
+    let plan = mds::fix::plan_fixes(&lint, &source);
+    assert_eq!(plan.withheld, 1);
+    assert!(plan.edits.is_empty());
+    assert_eq!(entry_markdown(&source), "Body\n");
+}
+
+#[test]
+fn lint_fix_gate_keeps_comment_line_endings_even_when_output_is_equal() {
+    use mds::fix::{apply_fixes_incremental, plan_fixes, ByteEdit, FixOutcome};
+
+    let comment = "@# keep this note\r\n";
+    let source = format!("{comment}@if 1 == 1:\n@end\nBody\n");
+    let lint = mds::lint_str(&source).unwrap();
+    let control =
+        apply_fixes_incremental(&source, plan_fixes(&lint, &source), &lint, mds::lint_str);
+    let FixOutcome::Fixed { source: fixed, .. } = control else {
+        panic!("expected the edit next to the comment to pass: {control:?}");
+    };
+    assert_eq!(fixed, format!("{comment}Body\n"));
+    assert_eq!(entry_markdown(&fixed.replace("\r\n", "\n")), "Body\n");
+
+    let mut plan = plan_fixes(&lint, &source);
+    plan.edits.insert(
+        0,
+        ByteEdit::deletion(comment.len() - 2, comment.len() - 1, "empty-block"),
+    );
+    let result = apply_fixes_incremental(&source, plan, &lint, mds::lint_str);
+    let FixOutcome::PartiallyFixed {
+        source: kept,
+        rejected,
+        ..
+    } = result
+    else {
+        panic!("expected only the edit to the comment to fail: {result:?}");
+    };
+    assert_eq!(kept, fixed);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(
+        rejected[0].reason,
+        "Could not verify that the fix preserves comments."
+    );
+}
+
+#[test]
+fn formatter_keeps_comment_text_when_the_template_needs_a_runtime_value() {
+    let source = "@if enabled: \t\r\n@# keep\r this note \t\r\nBody\r\n@end \t\r\n";
+    let error = mds::compile_str(source).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::undefined_var");
+    let formatted = mds::format_str(source).unwrap();
+    assert_eq!(formatted, "@if enabled:\n@# keep this note\nBody\n@end\n");
+    assert_eq!(mds::format_str(&formatted).unwrap(), formatted);
+}

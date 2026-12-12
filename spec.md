@@ -309,6 +309,79 @@ Hello {{name}}!
 
 ---
 
+### Comments
+
+Start a body line with `@#` at column 0, outside code fences. Column 0 means byte 0 of the file or the byte after LF.
+The marker must start a body token. It is not a comment inside frontmatter or an open interpolation.
+MDS skips the whole line, through its LF or to the end of the file. A CR in the comment, also in CRLF, does not reach the output.
+The comment adds no blank line and removes no other line. The usual output edge rules still apply (§5).
+
+The lexer stores only the byte range. The parser adds no node. A file with only comments compiles like an empty file.
+The compiler still checks the 10 MiB source limit before tokenization.
+Each comment costs one token and no expression bytes in the tree estimate.
+
+```mds
+First line.
+@# This note stays in the source.
+Second line.
+```
+
+Comments can occur in entry files and in `@import`, `@include` and `@extends` modules.
+Use them in `@if`, `@elseif`, `@else:`, `@for`, `@define`, `@message` and `@block` bodies.
+They can occur before `@extends`, between child blocks and between messages. They do not cause a mixed-content error.
+An `@import` or `@extends` inside a comment adds no dependency. Import scans ignore it.
+An `@include` inside a comment does not expand, even for an alias in scope.
+
+**Literal text.** An ASCII space or tab indent keeps `@#` literal, even with `indented-directives: true`.
+So do `>` quote markers and list markers such as `- `.
+A bare CR, U+0085, U+2028 or U+2029 inside a text line does not start a comment line.
+The marker stays literal in plain and `+mds` fences. It stays string content in a quoted multiline interpolation argument.
+An [OKF page](#okf-page-imports) supplies data, not MDS source. A line that starts with `@#` in its body stays literal.
+HTML comments are not MDS comments. There is no inline or block comment form.
+A future block form can use a keyword directive with `@end`. There is no comment-specific hint for forms such as `@//`.
+
+To emit a literal `@#` at column 0, define `at: "@"` in frontmatter and use `{{at}}#`:
+
+```mds
+---
+at: "@"
+---
+{{at}}# This line reaches the output.
+```
+
+**Syntax errors and compatibility.** A column-0 `@#` at a body-token boundary outside fences was an unknown directive. It is now a comment.
+At a body line start or the start of a line in `+mds` fence content, an invisible prefix before `@#` gives `mds::syntax`.
+This line was valid text or code before. The prefix contains only spaces, tabs, and the invisible characters listed below.
+It must contain at least one of these invisible characters:
+
+- Whitespace other than space, tab and LF.
+- C0 controls other than tab and LF, DEL, and C1 controls.
+- All code points with the `Default_Ignorable_Code_Point` property in [Unicode 17.0.0](https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt).
+
+The error message has fixed text. Plain fences and the rules for conditional directives do not change.
+An exact `---` line after a prefix of comments and optional blank lines gives `mds::syntax` in an MDS source, as before.
+The fence line can end in LF or EOF, with one optional CR before either. Prefix blank lines can contain only spaces, tabs and CRs.
+This also applies to a Markdown thematic break. Use `***` instead. A prefix of blank lines alone does not trigger this error.
+Frontmatter must start at byte 0. Put `@#` below the final `---`. YAML `#` comments can reach standalone output (§5).
+A `.md` file with a comment above its `type: mds` header is plain Markdown (§10.2). No other syntax changes.
+
+**Output and source maps.** An MDS comment does not reach the compiled Markdown or message JSON.
+HTML comments (`<!-- ... -->`) pass through to the compiled output.
+In a Markdown source map, a comment has no segment. Later output maps to the actual source lines, so the map can show a gap.
+Without embedded sources, the map omits the comment text. With `--embed-sources`, `sourcesContent` contains the full source.
+If you also use `--inline`, the output file contains that map. Messages still give a warning instead of a source map.
+The source file and diagnostic frames can show comment text. Do not put secrets in comments.
+
+**Tools.** `mds fmt` keeps comments, removes CRs, trims their trailing whitespace and applies the normal file-end rule (§7.4).
+`mds lint --fix` leaves comment bytes and line ends intact (§7.5).
+`literal-directive` can report comment look-alikes but has no fix for them (§8).
+`mds check` accepts valid comments. `mds watch` recompiles a comment-only source edit without a change to the compiled Markdown or message JSON.
+Reviewers check [`mds diff`](#713-mds-diff) for changes to compiled output. They check the source diff for changes to comments.
+A comment-only revision gives exit 0 and no patch. A difference in compiled bytes gives exit 4.
+Equal variant output also gives exit 0 and no patch. A comment-only edit still changes the manifest input hash (§7.12).
+
+---
+
 ### 4.3 Conditionals
 
 ```mds
@@ -483,6 +556,7 @@ Only `@if`, `@elseif`, `@else:` and `@end` can use this opt-in. Use ASCII spaces
 Four or more spaces also count. If the key is absent or `false`, indented conditional lines are text, not directives.
 
 The key does not affect `>`-prefixed lines or unmarked fences. Other indented `@` lines are not directives.
+An `@#` line with an ASCII space or tab indent stays literal. See [Comments](#comments).
 Markdown list structure does not affect these directives. Outside fences, an indented `@end` closes the innermost open MDS block of any kind.
 An indented conditional in an invalid form, such as `@else` without its colon, causes a syntax error under this opt-in.
 
@@ -547,10 +621,6 @@ Hello {{name}}!
 {{greet()}}
 {{greet("Alice")}}
 ```
-
-> **Note — no comment syntax:** MDS has no comment syntax. Unknown `@directives` (any
-> `@word` not recognized by the compiler) are **syntax errors**, not comments. The `@#`
-> annotation style used in some older examples is not valid MDS.
 
 Invocation:
 
@@ -2637,7 +2707,7 @@ charged, and the entry holds its estimate until it resolves. A module that a com
 resolves first as an `@extends` base and then as an import keeps one estimate. The
 estimate counts the tokens during the parse, the syntax tree, and the copy of a
 `@define` or `@block` body that the compiler keeps. Its factors are measured on a
-64-bit host: for each of the 65 source shapes that `crates/mds-core/tests/memory_bound.rs`
+64-bit host: for each of the 66 source shapes that `crates/mds-core/tests/memory_bound.rs`
 measures, the estimate is at least the peak heap of a compile and at least the bytes
 that a cached module keeps. On wasm32 the estimate is higher than the memory that it
 counts, so a compile there is refused earlier.
@@ -2733,7 +2803,8 @@ For standalone Markdown output, MDS removes the [plain reserved output keys](#re
 MDS removes each key line and the indented and blank lines that follow it.
 A YAML-only line break (U+0085, U+2028, or U+2029) can end a removed key line.
 `reserved_keys_preserve_fields_after_yaml_only_line_breaks` checks that the next field stays.
-A YAML comment at the start of a line stays and does not end the block.
+A YAML `#` comment at the start of a line does not end the block. It stays in standalone Markdown output.
+For a source-only note, put an [MDS comment](#comments) below the final `---`.
 `plain_reserved_keys_are_removed_without_changing_other_bytes` checks this rule.
 MDS reports `mds::yaml` if those lines cannot stay as comments without a change to the original mapping.
 `folded_import_path_cannot_leave_a_scalar_line_in_output` and
@@ -3088,7 +3159,7 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 | `--source-map` | Generate a source-map sidecar (`<output>.map`, e.g. `-o out.md` → `out.md.map`). Ignored for messages-mode templates (a warning is emitted and no source map is produced). Conflicts with `--no-source-map`. Also enabled globally via `build.source_map = true` in `mds.json`. |
 | `--no-source-map` | Disable source-map generation. Overrides `build.source_map = true` in `mds.json`. Conflicts with `--source-map`. |
 | `--inline` | Embed the source map as a data-URI comment in the compiled output instead of a sidecar. Requires `--source-map`. |
-| `--embed-sources` | Embed source file contents in `sourcesContent[]`. Ships full source text — use with care. Requires `--source-map`. |
+| `--embed-sources` | Embed full source text in `sourcesContent[]`, with [MDS comments](#comments). With `--inline`, the map goes in the output file. Requires `--source-map`. |
 | `-q, --quiet` | Suppress status messages on stderr on a successful run. The directory-mode summary is suppressed on a fully-successful run; it is still emitted when any file fails. (The directory-depth warning is emitted regardless of `--quiet`. `--quiet` suppresses the warning that keeps a stale output or sidecar; one that cannot be read or removed is an error, and `--quiet` never suppresses an error.) |
 | `--allow-net <ORIGINS>` | Send the requests of URL data entries to these origins (§4.12 "Network access"). A comma-separated list of 1 to 64 allow items: `host`, `host:port`, `https://host[:port]` or `http://host:port`. Without this flag the network stays off, whatever `mds.json` holds, and a URL entry with no runtime value fails with `mds::network_denied`. A refused item fails with `mds::invalid_options` (exit 2) before the compile starts: `--allow-net item "<item>": <reason>`. |
 | `--allow-net-imports` | Let the URL entries of imported modules and `@extends` bases send. Requires `--allow-net`. |
@@ -3280,9 +3351,22 @@ mds fmt template.mds --check              # Exit non-zero if file would change
 mds fmt template.mds --diff               # Print unified diff without writing
 ```
 
-Formats `.mds` templates: normalizes CRLF to LF (everywhere, including inside frontmatter and code fences), strips trailing whitespace on directive lines, and ensures exactly one trailing newline. An empty or whitespace-only source formats to 0 bytes (an empty output file). Interior blank lines and blank-line structure within frontmatter and code fences are left verbatim (blank-line collapsing was removed in v0.4.0 to preserve the interior-verbatim whitespace contract). Body-text trailing whitespace (Markdown hard breaks) and the byte-for-byte content of `@message`/`@define` bodies are left untouched.
+`mds fmt` removes CRs (R1), trims trailing whitespace from directive and [comment](#comments) lines (R4), and sets one final LF (R2).
+An empty or whitespace-only source gives 0 bytes. The formatter keeps interior blank lines and body-text trailing whitespace.
+It keeps raw `@message` and `@define` content byte for byte, but applies R1 and R4 to directive and comment lines in those bodies.
+It applies R1 to frontmatter and code fences outside that raw content.
 
-Every rewrite is **safety-gated**: the formatter re-compiles both the original and formatted sources and refuses to write if compiled output would change (`mds::formatter_invariant`), so a formatting bug can never corrupt a template. The gate reads no data file (§4.12). For a template with a data entry, the gate has no output to compare, so it compares the structure of the two sources (`pending_output_requires_structural_equivalence` in `crates/mds-core/src/formatter.rs`). A data file that is absent or does not parse thus does not stop a format (`tooling_reads_no_data_file` in `crates/mds-cli/tests/cli_data.rs`). The base directory the gate compiles against (the file's directory; the working directory for stdin) is resolved first, as `mds check` resolves it: one that is refused (§4.6) or cannot be resolved fails `mds fmt` with that error (`mds::io`, exit 2).
+**Rewrite checks.** The formatter checks that the rewrite tokenizes and has the same sequence of directive and comment marks.
+For that comparison, it removes CRs, trims both edges of directive lines, and trims only the end of comment lines.
+The mark check cannot detect a comment that moves across ordinary prose. The rewrite itself copies lines in place.
+
+The formatter compares compiled output when the original compiles to an output. Otherwise it can compare token structure.
+The structural check applies when data is pending or a later compile step fails, for example when a runtime variable is absent.
+The gate reads no data file (§4.12). A data file that is absent or invalid does not stop a format.
+See `pending_output_requires_structural_equivalence` and `tooling_reads_no_data_file`.
+An original syntax error or a frontmatter form error stops the format. A failed rewrite check gives `mds::formatter_invariant`.
+For the compile check, the formatter resolves the base directory as `mds check` does.
+If it refuses the directory (§4.6) or cannot resolve it, `mds fmt` gives `mds::io` (exit 2).
 
 A failed rewrite gives `mds::io`, exit 2. In directory mode, a source read or rewrite failure counts that file as failed. The formatter continues with the other files. See §5 "Streams and I/O failures" for the exit codes. `--diff` output and stdin filter-mode output follow §5 "Streams and I/O failures": into a closed pipe they end without an error and the exit code stands (`--check` still exits 1 when a file would change), and any other stdout failure is `mds::io`, exit 2 (#157). In directory mode that failure is reported once while stdout keeps failing, and every file whose diff it lost counts as failed.
 
@@ -3323,14 +3407,26 @@ cat template.mds | mds lint --fix -       # Fix from stdin, write fixed source t
 
 | Option | Description |
 |--------|-------------|
-| `--fix` | Apply auto-fixable issues in place. Tier A fixes apply always; Tier B fixes apply only to standalone (non-importing) files. |
-| `--check` | With `--fix`: never writes; exit is `max(1, residual severity)` — 1 when a fix is pending and the post-fix residual would be clean or warn-only, 2 when findings the fix cannot remove would remain at error severity. The emitted diagnostics stay pre-fix (the preview reports what is wrong now); only the exit code looks through to the residual. Useful for CI. |
-| `--diff` | With `--fix`: print unified diff of pending changes without writing. Exit follows the same `max(1, residual severity)` preview rule as `--check`. |
+| `--fix` | Apply eligible fixes in place. Tier B fixes require a standalone file. Both Tier A and Tier B fixes must pass the checks below. |
+| `--check` | With `--fix`, write nothing. If a fix is pending, exit with `max(1, residual severity)`. If none is pending, exit with the severity of the original findings. Diagnostics show the original findings in both cases. |
+| `--diff` | With `--fix`, print a unified diff of pending changes. Write no file. Use the same exit rule as `--check`. |
 | `--format <FORMAT>` | Output format: `human` (default, stderr) or `json` (stdout). |
 | `--vars <FILE>` | JSON file with runtime variable overrides (forwarded to the check gate). A key repeated at any depth warns with its dotted/bracketed path; the last value wins. |
 | `--set KEY=VALUE` | Set a single variable. Repeatable. Type coercion applies. Repeating a key emits a warning; the last value wins. |
 | `--set-string KEY=VALUE` | Set a single variable as a string, bypassing type coercion. Repeatable. Repeating a key emits a warning; the last value wins. |
 | `-q, --quiet` | Suppress warning/info human diagnostics and the directory summary on clean/warn-only runs; errors still print and the summary still appears when error- or resource-limited files are present. (The directory-depth warning — fires on trees deeper than MAX_DEPTH=64 — is emitted regardless of `--quiet`.) |
+
+**Comment protection.** If one edit of a diagnostic touches a comment or its line end, the planner withholds all edits of that diagnostic.
+An insertion at the end of a comment without LF touches it. An insertion after a comment's LF does not, unless another comment starts there.
+If the source exceeds the file limit or cannot tokenize, the planner withholds all eligible edits.
+The fix gate compares the exact comment bytes in order, with line ends, for the batch and for each fallback edit.
+It refuses a candidate over the file limit or a comparison in which either source cannot tokenize.
+
+`empty-block` still reports a block that has only comments. If its fix would remove a comment, the planner withholds the fix.
+In JSON, `fixable` still means a fix exists, not that the current run can apply it.
+If the planner withholds every eligible fix for comment protection, the CLI gives `fix rejected: No eligible fix can be verified to preserve comments.`
+`--quiet` hides that reason. A partial plan has no separate note for withheld fixes. The findings for those fixes remain.
+Under `--fix --check`, a withheld fix does not count as pending. An info-only run with no pending fix exits 0.
 
 **Directory mode** (`mds lint <dir>`):
 
@@ -4117,6 +4213,9 @@ A failed build of a variant does not replace the manifest. See `a_failed_variant
 
 `mds` recompiles in memory and compares the output, input, page, HTTP answer and variable records.
 It also compares the bytes on disk at the current build's output paths with the rebuilt bytes.
+If an edit changes only a comment, the input hash changes. Without source maps, the output hash stays the same.
+The lock check reports input drift and exits 4. See `a_comment_only_edit_causes_input_drift_but_keeps_the_output_hash`.
+With source maps, line positions or embedded source can change. An inline map is part of the main output hash.
 A path found only in the old manifest is a label, not a file to open.
 For `stdout`, the check compares the rebuilt record and emits no compiled bytes.
 See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`, `a_removed_output_key_is_not_opened`,
@@ -4289,13 +4388,13 @@ Rules default to the severities shown below — **not all rules default to `warn
 | `unused-import` | warn | suggestion¹ | B | An `@import` statement imports a name that the file does not use. Use of a page member counts as use of its alias. |
 | `unused-function` | warn | suggestion¹ | B | A `@define` function is defined but never called in the file. |
 | `shadow-variable` | info (default-off²) | no | C | A variable declared in an inner scope (e.g. `@for`) shadows an outer-scope variable or data entry of the same name. |
-| `empty-block` | warn | yes (A)³ | A | A control-flow block (`@if`, `@elseif`, `@else`, `@for`, `@define`, `@message`) has an empty or whitespace-only body. |
+| `empty-block` | warn | yes (A)³ | A | An `@if`, `@elseif`, `@else`, `@for`, `@define` or `@message` body has no content other than whitespace or comments. The fix must preserve comments (§7.5). |
 | `redundant-else` | warn | no | C | An `@else` block whose body is structurally identical to the preceding `@if`/`@elseif` then-body (detected via structural equality). Tier C — never auto-fixed. |
 | `unreachable-branch` | **error** | yes (A)³ | A | A branch condition (`@if`/`@elseif`) is always-true (with later branches) or always-false, making some code dead. |
 | `duplicate-import` | **error** | yes (A) | A | The same file is imported more than once in a single file (modulo alias). |
 | `duplicate-export` | **error** | yes (A) | A | The same export name is defined more than once in a single file. |
 | `legacy-interpolation` | warn | yes (A) | A | A legacy `{x}` interpolation can use `{{x}}` instead. |
-| `literal-directive` | warn | no | C | A conditional line stays literal: an indented line outside a fence without `indented-directives: true`, or a line in an unmarked fence with `@if …:` before `@end`. The rule skips fences with `mds` as the first info word. |
+| `literal-directive` | warn | no | C | A conditional line stays literal without the indent opt-in, or in an unmarked fence with `@if …:` before `@end`. The rule also reports literal [comment look-alikes](#comments). It skips fences with `mds` as the first info word. |
 | `insecure-data-origin` | warn | no | C | A request map of a URL data entry (§4.12) names an `http://` URL. The http scheme does not encrypt the request or the response. The rule reads the declarations only and sends no request. |
 | `literal-credential-header` | warn | no | C | A URL data entry (§4.12) sets a header to literal text, and the lower-case header name contains `token`, `secret`, `api-key`, `apikey` or `password`. A value with a `{{…}}` reference is not reported. The message names the entry and the header, never the value. Use the secret form `{secret: NAME, prefix: ''}`. |
 | `cross-origin-reference` | warn | no | C | A URL data entry (§4.12) with a secret header or an effect method (any method but GET and HEAD) references a URL entry of the module with another literal origin, or a name that is not a frontmatter key or an entry of the module (a runtime value). The rule reads direct references only, and it reports a name that the host never sets as a runtime value. The message names the entries and the variable, never a value. The strict origin option of a host refuses the same references in a step compile with `mds::network_denied` at the `reference-origin` check. |
@@ -4305,6 +4404,18 @@ Rules default to the severities shown below — **not all rules default to `warn
 ² **`shadow-variable` is default-off**: it emits at `info` severity but is suppressed at the `info` level by default (only shown when explicitly enabled via `mds.json`). `info`-severity findings never affect the exit code.
 
 ³ **Tier A block-spanning fixes**: The fix planner uses `end_offset` (threaded into `IfBlock`, `ForBlock`, `DefineBlock` AST nodes) to perform whole-block removal — the complete span from the opening directive through the matching `@end`. The reverify gate still applies fail-closed: if the resulting source does not recompile cleanly or produces different output, the fix is reported but not written to disk. Previously (before the `end_offset` work landed) the planner could only remove the opening directive line, leaving `@end` orphaned and causing the gate to always refuse; that limitation is now resolved.
+
+**Comment look-alikes.** `literal-directive` checks literal text and code content, not interpolation contents.
+It reports `@#` after an ASCII indent, quote markers, or a bare CR, U+0085, U+2028 or U+2029 within literal text.
+It also recognizes the invisible prefix characters in [Comments](#comments) where the marker stays literal.
+In fences, it checks comment look-alikes with or without `+mds`. The `mds` label still exempts the fence.
+A comment look-alike does not need an `@if` and `@end` pair to get a warning in an unmarked fence.
+The rule reports at most one comment look-alike per physical source line, within the diagnostic cap.
+Its span covers that line without its LF or CRLF. The message and help use fixed text. There is no fix.
+
+A list item such as `- @#` does not get this warning.
+A prefix that an interpolation supplies at runtime does not get this warning either.
+An interpolation later on a line does not hide a literal prefix that the rule can see.
 
 **Tier concepts:**
 
@@ -4456,13 +4567,21 @@ If neither marker identifies a module, only a [page alias import](#okf-page-impo
 The bundler plugins use a separate regex on the first 512 bytes to decide whether to transform a `.md` entry.
 That early check can select different files. It does not replace the compiler's marker check.
 
+The opening `---` must start at byte 0. Put [MDS comments](#comments) below the final `---`.
+A `.md` file with a comment above the header is plain Markdown.
+As an entry, it gives `mds::not_mds` (exit 2). As an import, it gives `mds::import` (exit 1).
+An alias import cannot read it as an [OKF page](#okf-page-imports) either. A page also needs `---` at byte 0.
+The file does not get the MDS module protection against output replacement (§7.2).
+
 ### 10.3 MDS-Specific Highlighting (Roadmap)
 
 File association gives standard Markdown highlighting, but `@` directives and `{{var}}` interpolation appear as plain text. Full MDS highlighting requires dedicated editor support:
 
 **Phase 1 - TextMate injection grammar (VS Code, Sublime Text)**
 
-A single JSON file (`mds.tmLanguage.json`) that injects into the Markdown grammar scope, adding keyword highlighting for `@import`, `@if`, `@elseif`, `@else`, `@for`, `@define`, `@end`, `@export`, `@include` and interpolation highlighting for `{{var}}`. Shipped as a VS Code extension.
+A VS Code extension adds `mds.tmLanguage.json` to the Markdown grammar scope.
+It marks directive keywords such as `@import`, `@if` and `@end`, and interpolations such as `{{var}}`.
+It marks `@#` as a comment only at column 0 in the body, outside fences and open interpolations.
 
 **Phase 2 - Tree-sitter grammar (Neovim, Helix, Zed)**
 
@@ -4495,7 +4614,11 @@ These are intentionally deferred to keep the language simple and the compiler fo
 ## 12. Grammar Summary
 
 ```
-file            := frontmatter? extends? (directive | text)*
+file            := frontmatter? ((blank_line | comment_line)* extends)? body
+blank_line      := <zero or more whitespace characters other than LF> LF
+body            := (directive | text | comment_line)*
+comment_line    := "@#" <bytes up to but not including LF> (LF | EOF)
+                   (* at column 0, at a body-token boundary, outside fences; see Comments *)
 frontmatter     := "---\n" yaml_content "---\n"
 indented_key    := "indented-directives:" [ \t]+ ("true" | "false") ([ \t]+ "#" <rest of line>)? [ \t]*
                    (* optional top-level line in yaml_content; see §4.3 *)

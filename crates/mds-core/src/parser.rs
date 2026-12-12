@@ -124,23 +124,22 @@ impl Parser<'_> {
 
     /// Consume a leading `@extends "path"` directive if present.
     ///
-    /// "Leading" means: before any non-blank-text node. Blank-line `Text` nodes
-    /// (whitespace-only) are tolerated before `@extends`.
+    /// "Leading" means: before any token other than blank text or comments.
     ///
     /// If `@extends` is found, returns `Ok(Some(ExtendsDirective))` and advances
     /// `self.pos` past that token. If the next meaningful token is not `@extends`,
     /// returns `Ok(None)` without advancing. A later stray `@extends` is surfaced
     /// as an error in `parse_directive`.
     fn parse_extends_if_present(&mut self) -> Result<Option<ExtendsDirective>, MdsError> {
-        // Peek ahead over any blank Text tokens.
         let mut scan = self.pos;
         loop {
             match self.tokens.get(scan) {
                 Some(Token::Text(t, _)) if t.trim().is_empty() => scan += 1,
+                Some(Token::Comment { .. }) => scan += 1,
                 Some(Token::Directive(d, offset)) => {
                     let trimmed = d.trim();
                     if trimmed == "@extends" || trimmed.starts_with("@extends ") {
-                        // Consume the blank text tokens we scanned over.
+                        // Consume the prefix and the @extends token.
                         self.pos = scan + 1;
                         let offset = *offset;
                         // Parse the path.
@@ -285,6 +284,7 @@ impl Parser<'_> {
             let token = &self.tokens[self.pos];
 
             match token {
+                Token::Comment { .. } => self.pos += 1,
                 Token::Directive(dir, _offset) => {
                     let trimmed = dir.trim();
                     if exact_terminators.contains(&trimmed) {

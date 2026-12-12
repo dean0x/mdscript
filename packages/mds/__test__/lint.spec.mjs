@@ -10,13 +10,14 @@
  */
 import { test, describe, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { SIMPLE_MDS, FIXTURES } from './helpers.mjs';
+import { SIMPLE_MDS, FIXTURES, loadEngines } from './helpers.mjs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { lint, lintFile, lintVirtual, isMdsError, init, LINT_RULE_NAMES } from '../dist/node.js';
 import { assertResultShape } from '../dist/backend/contract.js';
+import { createNativeBackend } from '../dist/backend/native.js';
 import { initWasmNode, createWasmBackend } from '../dist/backend/wasm.js';
 
 // ---------------------------------------------------------------------------
@@ -535,6 +536,38 @@ describe('lint', () => {
         `  CLI:  ${JSON.stringify(cliNorm)}`,
     );
   });
+});
+
+test('native, WASM and CLI agree on diagnostics for comments and look-alikes', async () => {
+  const cli = findMdsCli();
+  assert.ok(cli, 'Build the CLI with cargo build -p mds-cli');
+  const engines = await loadEngines();
+  assert.ok(engines.native, 'Build the native addon first');
+  assert.ok(engines.wasm, 'Build the WASM package first');
+  const native = createNativeBackend(engines.native);
+  const wasm = createWasmBackend(engines.wasm);
+  const source = '@if "a" == "a":\n@# café {ignored} {{missing}}\n@end\n  @# Literal\n';
+
+  const proc = spawnSync(cli, ['lint', '-', '--format', 'json'], { input: source, encoding: 'utf8' });
+  assert.equal(proc.status, 1, proc.error?.message ?? proc.stderr);
+  const [nativeFile, wasmFile, cliFile] = [native.lint(source), wasm.lint(source), JSON.parse(proc.stdout)]
+    .map(({ files }) => {
+      assert.equal(files.length, 1);
+      return files[0];
+    });
+  assert.deepEqual([native.getBackend(), wasm.getBackend(), cliFile.file], ['native', 'wasm', '<stdin>']);
+  assert.deepEqual([wasmFile.diagnostics, cliFile.diagnostics], [nativeFile.diagnostics, nativeFile.diagnostics]);
+
+  // Spans count UTF-8 bytes, not JS string indices.
+  const bytes = Buffer.from(source);
+  assert.deepEqual(nativeFile.diagnostics.map(({ rule, fixable, span }) => ({
+    rule,
+    fixable,
+    text: bytes.subarray(span.offset, span.offset + span.length).toString(),
+  })), [
+    { rule: 'empty-block', fixable: true, text: '@if' },
+    { rule: 'literal-directive', fixable: false, text: '  @# Literal' },
+  ]);
 });
 
 // ---------------------------------------------------------------------------

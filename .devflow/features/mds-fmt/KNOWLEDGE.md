@@ -21,10 +21,14 @@ referencedFiles:
   - crates/mds-cli/src/build/config.rs
   - crates/mds-cli/src/watch.rs
 created: 2026-07-03
-updated: 2026-09-15
+updated: 2026-12-12
 ---
 
 # mds fmt — Opinionated Safety-Gated Formatter
+
+## Rules
+
+- **KB-INV-1** Check ordered directive and comment marks before either equivalence path. Compiled output alone cannot detect a lost comment. Details: State Transitions.
 
 ## Overview
 
@@ -92,7 +96,7 @@ That's a plain `.trim()` — edge-trim once, per spec §4.11 — with **no `clea
 
 `@if`/`@for`/`@block` do **not** bypass `clean_output` — they are **not** raw-content spans; only `@message`/`@define` bodies are. A standalone `@block` body therefore still flows through `clean_output` (it gets R1 `\r` strip + R2 trailing-edge normalization), whereas `@message`/`@define` bodies get **neither**. **Under the interior-verbatim contract (#150/#151), `clean_output` no longer caps blank-line runs, so a standalone `@block` body's *interior* blank runs are now preserved verbatim too** — the same observable blank-run behavior as `@message`/`@define`, reached by a different mechanism. This is locked in by `ec_blank_lines_inside_define_message_block_bodies_preserved` (`mds-core/tests/fmt.rs`), whose `@block instructions:\nStep one\n\n\n\nStep two\n@end\n` case now asserts the 4-newline run **survives** and recompiles identically. `@if`/`@for`/`@block` only inherit raw-content status when lexically nested inside a `@message`/`@define` span (the outer span's byte range structurally covers them). And critically, `@block` **cannot** nest inside a `@message` at all — the parser rejects it at parse time (`crates/mds-core/src/parser.rs:565-568`, one of three explicit top-level-only guards) — so a message body can never contain a nested `@block`.
 
-**Region priority** (`rewrite_body`, `formatter.rs:382-507`), checked in this exact order per line: **directive line > raw-content (`@message`/`@define` body) > protected (frontmatter/code-fence) > ordinary content.** Directive lines win even inside a raw-content span because directive text (the `@message user:` line itself) is never part of *any* compiled output, markdown or messages mode — R4 always applies there.
+**Region priority** (`rewrite_body`): Check mark lines first, then raw content (`@message` and `@define` bodies), then other body lines. Marks are lexer-recognized directive and comment lines. R1 and R4 apply to marks even inside raw content. Literal `@#` in a fence is not a mark. The rewrite handles frontmatter separately.
 
 ### Rule 3 — the v2 safe ruleset (R1, R2, R4) and what was removed
 
@@ -101,7 +105,7 @@ That's a plain `.trim()` — edge-trim once, per spec §4.11 — with **no `clea
 | **R1** | Strip every `\r`, including inside protected regions (the one rule allowed to cross that boundary) | `clean_output` strips `\r` unconditionally (Rule 1 above); frontmatter lexing already filters `\r` from its own captured content; directive matching trims `\r` before comparison. No downstream consumer of a `\r` byte can ever observe it, so removing it up front changes nothing. Not applied inside raw-content (`@message`/`@define`) spans. |
 | **R2** | Exactly one final `\n`; whitespace-only/empty input → `""` | Matches `clean_output`'s `trim_end` + forced final `\n` exactly (`clean_output("   \n") == ""`, verified). |
 | ~~**R3**~~ | ~~A run of N raw `\n` keeps `min(N, 2)`; leading blank lines at body start are elided entirely~~ | **REMOVED in v2 (#150, #151).** `clean_output` no longer caps blank-line runs or strips leading blank lines. Applying R3 would change compiled output under the interior-verbatim contract. |
-| **R4** | Strip trailing whitespace on directive lines | The parser calls `dir.trim()` before matching a directive keyword, so trailing whitespace on that line is discarded pre-parse and never reaches any output — safe even inside a `@message`/`@define` body. |
+| **R4** | Strip trailing whitespace on directive and comment lines | The parser trims directives and skips comment tokens. R4 also applies inside `@message` and `@define` bodies. |
 
 **Deliberately deferred** (see `formatter.rs` module doc): frontmatter key sorting, `@import` grouping/reordering, interpolation `{ x }` → `{x}` trimming, blank-line insertion around directive blocks, body hard-break normalization, and directive-internal spacing.
 
@@ -109,11 +113,13 @@ That's a plain `.trim()` — edge-trim once, per spec §4.11 — with **no `clea
 
 ## State Transitions — the safety-gate decision tree
 
-`assert_equivalent` (`formatter.rs:446-492`) is called once per `format_str_named` invocation, after the rewrite, and is the actual enforcement point:
+`verify_rewrite` in `formatter.rs` tokenizes the candidate before it calls `assert_equivalent`. `same_marks` compares the ordered sequence of directive and comment lines by kind and text. It strips CR, trims both ends of directives, and trims only the end of comment slices. This check must pass on both the compile and structural paths. It cannot detect a comment that moves across ordinary prose without a change in mark order. The rewrite copies mark lines in place.
 
-1. **Original compiles standalone** (`compile_str_collecting_warnings(source, base_dir, None)` succeeds) → compile the *formatted* string the same way. Outputs equal → `Ok`. Outputs differ, or formatted now fails to compile → `Err(MdsError::FormatterInvariant)`. This is the strong path: a real recompile-and-diff.
-2. **Original fails with `MdsError::Syntax`** → propagate that exact error, unconditionally. The `Syntax` error is rebuilt as `MdsError::Syntax { src: Some(NamedSource::new(file_name, source)) }` so the diagnostic names the file (using the `file_name` parameter threaded from `format_str_named`). This means an unclosed block or unmatched code fence is surfaced as the real author-facing syntax error, not misreported as `FormatterInvariant`. Locked in by `mds-core/tests/fmt.rs::syntax_error_unclosed_directive_blocks_surface_syntax_not_formatter_invariant`.
-3. **Original fails with anything else** (undefined runtime variable/function is the common case) → the token stream is well-formed, only later analysis failed, so the template is still legitimately formattable. Falls back to `structural_equivalent` (`formatter.rs:565-615`): re-tokenize both strings, compare token-for-token using rule-aware normalization.
+After the mark check, `assert_equivalent` selects a path:
+
+1. **Original compiles standalone**: `tooling_output_in_dir` returns `Ok(Some(output))`. Compile the candidate the same way. A different or unavailable output gives `MdsError::FormatterInvariant`.
+2. **Original has a syntax error or a reserved-key frontmatter form error**: Report that error without a structural fallback. Keep imported syntax spans with their own files. Use the supplied file name for a syntax span in the entry.
+3. **Original has no standalone output or fails for another reason**: `structural_equivalent` compares the two existing token streams with rule-aware normalization. It relies on the mark check for comment text.
 
    **`structural_equivalent` post-v0.4.0 remediation** has two key behaviors worth knowing:
 
