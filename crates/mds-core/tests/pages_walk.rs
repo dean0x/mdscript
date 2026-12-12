@@ -769,3 +769,28 @@ fn runtime_replacement_lists_nothing_in_preflight() {
         "mds::file_not_found",
     );
 }
+
+#[test]
+fn compile_reports_each_walked_directory_and_its_sorted_names() {
+    let modules = std::collections::HashMap::from([
+        ("main.mds".to_owned(), "---\ndata:\n  first: {pages: ./rules, root: ./rules}\n  second: {pages: ./rules, root: ./rules}\n---\nOutput\n".to_owned()),
+        ("rules/a.md".to_owned(), RULE.to_owned()),
+        ("rules/sub/b.md".to_owned(), RULE.to_owned()),
+        ("rules/log.md".to_owned(), "log".to_owned()),
+        ("rules/asset".to_owned(), "asset".to_owned()),
+    ]);
+    let result = mds::compile_virtual(modules, "main.mds", None).unwrap();
+    let dirs: std::collections::BTreeMap<_, _> = result
+        .dependency_dirs
+        .iter()
+        .map(|dir| (dir.path(), dir.names()))
+        .collect();
+    assert_eq!(result.dependency_dirs.len(), 2);
+    assert_eq!(dirs["rules"], ["a.md", "sub"]);
+    assert_eq!(dirs["rules/sub"], ["b.md"]);
+    assert!(serde_json::to_value(&result)
+        .unwrap()
+        .get("dependency_dirs")
+        .is_none());
+    assert!(result.to_canonical_json().get("dependencyDirs").is_none());
+}

@@ -241,6 +241,11 @@ impl ListingPreflight<'_> {
         }
         let mut scan = Scan::new(self.fs, mem, Some(self.set), self.memo.as_deref_mut());
         scan.enter(&dir, &dir, 0)?;
+        let entries = MAX_PAGE_WALK_ENTRIES - scan.remaining;
+        if let Some(set) = &mut scan.set {
+            set.start(&dir, scan.mem)?;
+            set.complete_collection_root(entries)?;
+        }
         if root.is_none() {
             self.registry.bundle_root_from_dir(
                 self.fs,
@@ -487,6 +492,18 @@ impl<'a> Scan<'a> {
         }
         Ok(())
     }
+}
+
+pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option<usize> {
+    names.iter().try_fold(
+        dir.len()
+            .checked_add(2 * size_of::<(String, Vec<String>)>())?,
+        |bytes, name| {
+            bytes
+                .checked_add(name.len())?
+                .checked_add(2 * size_of::<String>())
+        },
+    )
 }
 
 fn entry_limit() -> MdsError {

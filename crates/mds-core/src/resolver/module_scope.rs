@@ -315,6 +315,7 @@ impl ModuleCache {
         let page_bytes_before = self.pages.retained_bytes();
         let fs = &*self.fs;
         let pages_registry = &mut self.pages;
+        let walked_directories = &mut self.walked_directories;
         let check_pages = &mut self.check_pages;
         let data = &mut self.data;
         let analyze_data = self.analyze_data;
@@ -389,7 +390,7 @@ impl ModuleCache {
                         Source::File(written) => written,
                         Source::Collection { pages, root } => {
                             let mark = mem.mark();
-                            let (items, _) = super::walk::Walk::read_collection(
+                            let (items, walk) = super::walk::Walk::read_collection(
                                 fs,
                                 node.dir,
                                 pages,
@@ -398,6 +399,16 @@ impl ModuleCache {
                                 mem,
                             )?;
                             let has_pages = !items.is_empty();
+                            for (dir, names) in walk.directories {
+                                // Keep the first observation if this compile walks it again.
+                                if !walked_directories.contains_key(&dir) {
+                                    mem.charge(
+                                        Part::Buffers,
+                                        super::walk::directory_observation_bytes(&dir, &names),
+                                    )?;
+                                    walked_directories.insert(dir, names);
+                                }
+                            }
                             // Count the array's Arc and each owned item before cloning.
                             let bytes = items.iter().try_fold(
                                 size_of::<Value>() + 2 * size_of::<usize>(),

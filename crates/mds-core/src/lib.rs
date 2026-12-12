@@ -199,6 +199,34 @@ impl PageRecord {
     }
 }
 
+/// A directory entered by a page collection walk.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyDir {
+    path: String,
+    names: Vec<String>,
+}
+
+impl DependencyDir {
+    /// Create a directory record from its dependency path and sorted names.
+    #[must_use]
+    pub fn new(path: String, names: Vec<String>) -> Self {
+        Self { path, names }
+    }
+
+    /// The directory path, in the same form as [`CompileResult::dependencies`].
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The sorted names that the walk would read or enter, as listed.
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+}
+
 /// The result of compiling an MDS template with full dependency tracking.
 ///
 /// Returned by every `compile*` entry point. The `output` is intrinsic to the
@@ -253,11 +281,14 @@ pub struct CompileResult {
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
     pub watch_paths: Vec<String>,
+    /// Each directory entered by a page collection. Not serialized.
+    #[serde(skip)]
+    pub dependency_dirs: Vec<DependencyDir>,
 }
 
 impl CompileResult {
     fn from_cache(
-        cache: &ModuleCache,
+        cache: &mut ModuleCache,
         output: CompiledOutput,
         warnings: Vec<String>,
         source_map: Option<SourceMap>,
@@ -287,6 +318,10 @@ impl CompileResult {
                 })
                 .collect(),
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
+            dependency_dirs: cache
+                .take_walked_directories()
+                .map(|(path, names)| DependencyDir::new(path_form(&path), names))
+                .collect(),
         }
     }
 
@@ -973,7 +1008,7 @@ pub fn compile_collecting_warnings(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| path_str.to_owned());
     Ok(CompileResult::from_cache(
-        &cache,
+        &mut cache,
         output,
         warnings,
         None,
@@ -1009,7 +1044,7 @@ fn compile_source_in_dir(
     // resolve_source_intrinsic does not insert the inline source into the modules cache,
     // so cache.dependencies() contains only imported files — no entry-key filtering needed.
     Ok(CompileResult::from_cache(
-        &cache,
+        &mut cache,
         output,
         warnings,
         None,
@@ -1692,7 +1727,7 @@ pub fn compile_virtual_collecting_warnings(
     let mut warnings = vec![];
     let output = cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
     Ok(CompileResult::from_cache(
-        &cache,
+        &mut cache,
         output,
         warnings,
         None,

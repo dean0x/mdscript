@@ -198,6 +198,7 @@ pub struct ModuleCache {
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
     pages: page::PageRegistry,
+    walked_directories: IndexMap<String, Vec<String>>,
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
     lint_page_aliases: Option<HashSet<String>>,
@@ -276,6 +277,7 @@ impl ModuleCache {
             analyze_data: false,
             source_snapshot: None,
             pages: page::PageRegistry::default(),
+            walked_directories: IndexMap::new(),
             check_pages: None,
             lint_page_aliases: None,
             graph_refusal: None,
@@ -433,6 +435,12 @@ impl ModuleCache {
 
     pub(crate) fn page_records(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
         self.pages.records()
+    }
+
+    pub(crate) fn take_walked_directories(
+        &mut self,
+    ) -> impl Iterator<Item = (String, Vec<String>)> {
+        std::mem::take(&mut self.walked_directories).into_iter()
     }
 
     pub(crate) fn absent_page_probes(&self) -> impl Iterator<Item = &str> {

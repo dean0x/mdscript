@@ -13,12 +13,14 @@ pub(super) enum ReadClass {
     FailedAttempt = 16,
     WalkedDirectory = 32,
     Candidate = 64,
+    CollectionRoot = 128,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Observation {
     classes: u8,
     entries: usize,
+    tree_entries: usize,
 }
 
 /// The paths observed by [`crate::page_read_set_native_fs`].
@@ -79,6 +81,21 @@ impl PageReadSet {
             (obs.classes & ReadClass::WalkedDirectory as u8 != 0)
                 .then_some((key.as_str(), obs.entries))
         })
+    }
+
+    /// Canonical collection roots and their total entry counts, across all depths.
+    pub fn collection_roots(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.paths.iter().filter_map(|(key, obs)| {
+            (obs.classes & ReadClass::CollectionRoot as u8 != 0)
+                .then_some((key.as_str(), obs.tree_entries))
+        })
+    }
+
+    pub(super) fn complete_collection_root(&mut self, entries: usize) -> Result<(), MdsError> {
+        let key = self.pending.take().ok_or_else(MdsError::internal)?;
+        let obs = self.record(key, ReadClass::CollectionRoot);
+        obs.tree_entries = obs.tree_entries.max(entries);
+        Ok(())
     }
 
     /// Canonical keys of listed page candidates. The walk did not read their bodies.
@@ -145,6 +162,7 @@ impl PageReadSet {
             if let Some(current) = self.paths.get_mut(key) {
                 current.classes |= observation.classes;
                 current.entries = current.entries.max(observation.entries);
+                current.tree_entries = current.tree_entries.max(observation.tree_entries);
             } else {
                 self.paths.insert(key.clone(), observation);
             }
