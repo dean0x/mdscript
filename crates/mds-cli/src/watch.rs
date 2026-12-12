@@ -4668,7 +4668,8 @@ struct LivenessState {
     /// last look for lost events. macOS restarts its event stream for each such call: the
     /// events not yet given are dropped, and so are those that land meanwhile. The next
     /// tick, or the loop's next reconcile turn with the tick off, then walks the root once
-    /// ([`reconcile_dir`]).
+    /// ([`reconcile_dir`]). Only a watch that succeeds sets it, so a directory whose watch
+    /// keeps failing does not make every tick walk the root.
     watch_changed: bool,
 }
 
@@ -5087,7 +5088,7 @@ fn arm_external_dirs_after_rebuild(
     if !unarmed.is_empty() && !state.page_watches.is_empty() {
         startup_race_probe();
     }
-    liveness.watch_changed |= !unarmed.is_empty();
+    let armed_before = liveness.armed_dirs.len();
     arm_external_dep_dirs(
         unarmed,
         &mut liveness.armed_dirs,
@@ -5099,6 +5100,7 @@ fn arm_external_dirs_after_rebuild(
             ctx.vars_path_typed.as_deref(),
         ),
     );
+    liveness.watch_changed |= liveness.armed_dirs.len() > armed_before;
 }
 
 /// Run the idle-tick liveness probe for directory mode (reconcile rule, DD1).
@@ -5166,10 +5168,10 @@ fn liveness_probe_dir(
                     // Already armed and healthy — skip the syscall.
                     true
                 } else {
-                    liveness.watch_changed = true;
                     let ok = watcher.watch(ext_dir, RecursiveMode::NonRecursive).is_ok();
                     if ok {
                         // A watch that succeeds ends a run of failed ones (`arm_dir`).
+                        liveness.watch_changed = true;
                         liveness.armed_dirs.insert(ext_dir.clone());
                         liveness.failing_dirs.remove(ext_dir);
                     }
@@ -5191,11 +5193,11 @@ fn liveness_probe_dir(
     if let Some(vd) = ctx.vars_dir_extra.as_deref() {
         if !vd.exists() {
             liveness.armed_dirs.remove(vd);
-        } else if !liveness.armed_dirs.contains(vd) {
+        } else if !liveness.armed_dirs.contains(vd)
+            && watcher.watch(vd, RecursiveMode::NonRecursive).is_ok()
+        {
             liveness.watch_changed = true;
-            if watcher.watch(vd, RecursiveMode::NonRecursive).is_ok() {
-                liveness.armed_dirs.insert(vd.to_path_buf());
-            }
+            liveness.armed_dirs.insert(vd.to_path_buf());
         }
     }
 
@@ -5259,8 +5261,8 @@ fn reconcile_dir(
     if ctx.clear {
         crate::output::ask_clear();
     }
-    let due = state.hold.deadline();
-    rebuild_dir_batch(ctx, &found.paths, found.vars_changed, state, due);
+    // The loop gives a reconcile turn only when no hold is open, so it ends no hold.
+    rebuild_dir_batch(ctx, &found.paths, found.vars_changed, state, None);
     arm_external_dirs_after_rebuild(ctx, watcher, liveness, state);
     state.reconcile_page_inputs();
 }
@@ -6236,6 +6238,12 @@ mod dir_startup {
         state.last_mtimes = last_mtimes;
         state.reconcile_page_inputs();
 
+        // The dependencies' folders are watched after the startup compile. With the tick
+        // off, only the loop's first reconcile turn can find what that watch dropped.
+        let watch_changed = state
+            .external_dep_dirs
+            .iter()
+            .any(|dir| armed_dirs.contains(dir));
         let liveness = LivenessState {
             first_tick: true,
             root_was_missing: !root.exists(),
@@ -6254,8 +6262,7 @@ mod dir_startup {
             armed_dirs,
             // The dependencies' directories whose startup watch failed, warned about.
             failing_dirs,
-            // The startup baseline predates every startup watch, and the first tick walks.
-            watch_changed: false,
+            watch_changed,
         };
 
         let ctx = DirWatchCtx {
@@ -10082,6 +10089,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingWatcher {
         calls: Vec<WatchCall>,
+        /// Fail every watch, as notify reports one the OS refused.
+        refuse: bool,
     }
 
     impl Watcher for RecordingWatcher {
@@ -10091,6 +10100,9 @@ mod tests {
 
         fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
             self.calls.push(WatchCall::Watch(path.to_path_buf()));
+            if self.refuse {
+                return Err(notify::Error::generic("refused"));
+            }
             Ok(())
         }
 
@@ -10197,6 +10209,17 @@ mod tests {
             false,
             &mut state,
             None,
+        );
+        let mut refusing = RecordingWatcher {
+            refuse: true,
+            ..RecordingWatcher::default()
+        };
+        arm_external_dirs_after_rebuild(&ctx, &mut refusing, &mut liveness, &state);
+        assert!(
+            !refusing.calls.is_empty() && !liveness.watch_changed,
+            "a watch that fails asks for no walk, so a directory whose watch keeps \
+             failing does not make every turn walk the root: {:?}",
+            refusing.calls
         );
         arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
         state.reconcile_page_inputs();
