@@ -13,7 +13,7 @@ categories = ["network-programming", "template-engine"]
 # The HTTP, TLS and root list crates live here only. mds-core and mds-wasm never depend
 # on this crate: `crates/mds-core/tests/supply_chain.rs` fails if they do.
 [dependencies]
-mds = { package = "mds-core", path = "../mds-core", version = "0.10.0" }
+mds = { package = "mds-core", path = "../mds-core", version = "0.11.0" }
 ureq = { workspace = true }
 rustls = { workspace = true }
 webpki-root-certs = { workspace = true }
