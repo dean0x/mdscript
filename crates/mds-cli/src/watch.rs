@@ -10299,34 +10299,15 @@ mod tests {
         assert!(state.reconcile_pages.is_empty());
         assert_eq!(watcher.calls, [WatchCall::Watch(collection.clone())]);
 
-        let asset = collection.join("image.bin");
-        let dot = collection.join(".draft.md");
-        for path in [&asset, &dot] {
-            std::fs::write(path, "first").unwrap();
+        for name in ["image.bin", ".draft.md"] {
+            let path = collection.join(name);
+            std::fs::write(&path, "first").unwrap();
             assert!(!state
                 .page_watches
                 .get_mut(&source)
                 .unwrap()
-                .collection_event([path], false));
-            std::fs::write(path, "updated").unwrap();
-            assert!(!state
-                .page_watches
-                .get_mut(&source)
-                .unwrap()
-                .collection_event([path], false));
+                .collection_event([&path], false));
         }
-        std::fs::remove_file(asset).unwrap();
-        assert!(state
-            .page_watches
-            .get_mut(&source)
-            .unwrap()
-            .collection_event([&collection], false));
-        assert!(!state
-            .page_watches
-            .get_mut(&source)
-            .unwrap()
-            .collection_event([&collection], false));
-
         std::fs::create_dir(&child).unwrap();
         state.reconcile_page_inputs();
         assert_eq!(state.reconcile_pages, BTreeSet::from([source]));
@@ -10341,6 +10322,132 @@ mod tests {
             [WatchCall::Watch(collection), WatchCall::Watch(child)]
         );
         assert_eq!(watcher.modes, [RecursiveMode::NonRecursive; 2]);
+    }
+
+    #[test]
+    fn watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete() {
+        for directory_mode in [false, true] {
+            let (_base_dir, base) = canonical_tempdir();
+            let (_out_dir, out) = canonical_tempdir();
+            let root = base.join("src");
+            let collection = base.join("rules");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&collection).unwrap();
+            std::fs::write(base.join(".mdsroot"), "").unwrap();
+            let asset = collection.join("asset.txt");
+            let hidden = collection.join(".draft.md");
+            for path in [&asset, &hidden] {
+                std::fs::write(path, "Initial\n").unwrap();
+            }
+            let source = root.join("a.mds");
+            std::fs::write(
+                &source,
+                "---\ndata:\n  rules: {pages: ../rules, root: ../rules}\n---\nReady\n",
+            )
+            .unwrap();
+            let ctx = dir_ctx(&root, &out);
+            let mut state = empty_dir_state();
+            rebuild_dir_batch(
+                &ctx,
+                &BTreeSet::from([source.clone()]),
+                false,
+                &mut state,
+                None,
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("a.md")).unwrap(),
+                "Ready\n"
+            );
+            state.reconcile_page_inputs();
+            assert!(state.reconcile_pages.is_empty());
+
+            // Inject one event at a time. A late event for a source cannot
+            // account for the result of either handler.
+            let (_tx, rx) = mpsc::channel();
+            let mut rebuild = |path: &Path| {
+                let event = modify_event(path.to_str().unwrap());
+                if directory_mode {
+                    matches!(
+                        handle_fs_event_dir(event, &ctx, &rx, &mut state),
+                        DirEventOutcome::Done
+                    )
+                } else {
+                    let pages = state.page_watches.get_mut(&source).unwrap();
+                    matches!(
+                        handle_fs_event_file(event, &HashSet::new(), pages, &rx, 0, false),
+                        FileEventAction::Rebuild
+                    )
+                }
+            };
+            for path in [&asset, &hidden] {
+                std::fs::write(path, "Updated\n").unwrap();
+                assert!(
+                    !rebuild(path),
+                    "edit of {path:?}; directory mode: {directory_mode}"
+                );
+            }
+            std::fs::remove_file(asset).unwrap();
+            assert!(
+                rebuild(&collection),
+                "deletion; directory mode: {directory_mode}"
+            );
+            assert!(
+                !rebuild(&collection),
+                "repeat; directory mode: {directory_mode}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_collection_holds_an_unrelated_source_until_listing_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid reads the effective user id and takes no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_base_dir, base) = canonical_tempdir();
+        let (_out_dir, out) = canonical_tempdir();
+        let root = base.join("src");
+        let collection = base.join("rules");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&collection).unwrap();
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
+        let source = root.join("a.mds");
+        std::fs::write(
+            &source,
+            "---\ndata:\n  rules: {pages: ../rules, root: ../rules}\n---\nReady\n",
+        )
+        .unwrap();
+        let ctx = dir_ctx(&root, &out);
+        let mut state = empty_dir_state();
+        let mut watcher = RecordingWatcher::default();
+        let mut liveness = idle_liveness();
+        rebuild_dir_batch(&ctx, &BTreeSet::from([source]), false, &mut state, None);
+        arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+        state.reconcile_page_inputs();
+        assert_eq!(
+            std::fs::read_to_string(out.join("a.md")).unwrap(),
+            "Ready\n"
+        );
+
+        let perms = std::fs::metadata(&collection).unwrap().permissions();
+        std::fs::set_permissions(&collection, std::fs::Permissions::from_mode(0o100)).unwrap();
+        liveness_probe_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        let unrelated = root.join("b.mds");
+        let output = out.join("b.md");
+        std::fs::write(&unrelated, "Unrelated source\n").unwrap();
+        rebuild_dir_batch(&ctx, &BTreeSet::from([unrelated]), false, &mut state, None);
+        let stopped = !output.exists();
+        std::fs::set_permissions(collection, perms).unwrap();
+        assert!(stopped, "an incomplete preflight must stop the run");
+
+        liveness_probe_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            "Unrelated source\n"
+        );
     }
 
     #[test]

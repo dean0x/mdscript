@@ -205,6 +205,10 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// - `watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused`
 /// - `watch_dir_failed_rebuild_write_keeps_the_compiled_dependencies`
 /// - `watch_dir_mode_tick_rebuilds_an_md_module_s_importer_and_never_the_module`
+/// - `watch_admission_keeps_an_idle_readers_page_on_kind_change`
+/// - `watch_admission_keeps_a_new_readers_page_on_generator_deletion`
+/// - `watch_admission_builds_a_new_reader_beside_an_unchanged_generator`
+/// - `watch_admission_blocks_every_output_when_an_idle_source_reads_the_page`
 /// - `watch_collection_rebuilds_for_new_pages_in_both_modes`
 /// - `watch_collection_refuses_outputs_before_the_first_write`
 /// - `watch_collection_refuses_file_mode_candidate_on_rebuild`
@@ -212,7 +216,6 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// - `watch_collection_recovers_from_a_file_mode_walk_entry_fault`
 /// - `watch_collection_reports_a_persistent_listing_fault_once`
 /// - `watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild`
-/// - `watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete`
 /// - `watch_collection_keeps_a_retired_candidate`
 /// - `watch_collection_reconciles_a_new_bundle_root`
 /// - `watch_collection_refuses_a_late_candidate_and_recovers`
@@ -9887,53 +9890,6 @@ fn check_collection_arm_window(args: &[&str], startup: bool, change: &str) {
     assert!(!stderr.contains("mds::"), "{stderr}");
 }
 
-#[cfg(debug_assertions)]
-#[test]
-fn watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete() {
-    for args in ENTRY_AND_DIRECTORY {
-        let base = page_watch_fixture(WATCH_COLLECTION);
-        let root = base.path();
-        let asset = root.join("bundle/pages/asset.txt");
-        let hidden = root.join("bundle/pages/.hidden.md");
-        let go = root.join("go");
-        let paused = root.join("go.paused");
-        for path in [&asset, &hidden, &go] {
-            std::fs::write(path, "").unwrap();
-        }
-        let (mut child, tap) = spawn_ready(
-            mds_bin()
-                .current_dir(root)
-                .args(args)
-                .args(["--debounce", "100", "--poll-interval", "100"])
-                .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
-                .stdout(Stdio::null()),
-        );
-        assert!(text_of(&root.join("src/a.md")).is_some_and(|text| text.contains("First body")));
-        write_atomic(&asset, "Updated asset");
-        write_atomic(&hidden, WATCH_PAGE);
-        // A late source event can rewrite the pause marker without changing the output.
-        // The unit test checks that the collection events alone do not start a rebuild.
-        let marker = || {
-            std::fs::metadata(&paused)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-        };
-        std::thread::sleep(Duration::from_millis(350));
-        let before_delete = marker();
-        assert!(!tap.text().contains("Recompiled "));
-        std::fs::remove_file(asset).unwrap();
-        let end = Instant::now() + TICK_TIMEOUT;
-        for _ in 0..TICK_TIMEOUT.as_millis() / 10 {
-            if marker() != before_delete || Instant::now() >= end {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_ne!(marker(), before_delete, "{args:?}: {}", tap.text());
-        assert!(!tap.finish_text(&mut child).contains("mds::"));
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn watch_collection_reports_a_persistent_listing_fault_once() {
@@ -9959,18 +9915,17 @@ fn watch_collection_reports_a_persistent_listing_fault_once() {
         // Search permission stays. The page itself can still be statted.
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o100)).unwrap();
         let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| text.contains("mds::io"));
-        write_atomic(&root.join("src/b.mds"), "Unrelated source\n");
-        std::thread::sleep(Duration::from_millis(350));
-        let stopped = !root.join("src/b.md").exists();
         std::fs::set_permissions(&pages, perms).unwrap();
-        if args[1] == "src" {
-            assert!(stopped, "an incomplete preflight must stop the run");
-            assert!(wait_for_file_contains(
-                &root.join("src/b.md"),
-                "Unrelated source",
-                TICK_TIMEOUT
-            ));
-        }
+        // An edit needs a new write of the output, not a check of its startup bytes.
+        write_atomic(
+            &root.join("src/a.mds"),
+            format!("{WATCH_COLLECTION}\nRecovered\n"),
+        );
+        assert!(
+            wait_for_file_contains(&root.join("src/a.md"), "Recovered", TICK_TIMEOUT),
+            "{args:?}: {}",
+            tap.text()
+        );
         let stderr = tap.finish_text(&mut child);
         assert!(reported.is_ok(), "{args:?}: {stderr}");
         assert_eq!(
@@ -10040,37 +9995,44 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
 
 #[test]
 fn watch_collection_keeps_a_retired_candidate() {
-    let base = page_watch_fixture("Reader before the walk\n");
+    const BEFORE: &str = r#"{"rules":[],"phase":"Before"}"#;
+    const AFTER: &str = r#"{"phase":"After"}"#;
+    const KEPT: &str = "kept: another source reads it";
+    let base = page_watch_fixture(
+        "---\ndata:\n  rules: {pages: ../out/n, root: ../out/n}\n---\n{{phase}}\n",
+    );
     let root = base.path();
     let out = root.join("out");
-    std::fs::create_dir(&out).unwrap();
-    // Place the reader's output outside the collection, but the old writer's
-    // Markdown output inside it. A plain Markdown file is still a candidate.
+    let reader = out.join("a.md");
+    let old = out.join("n/writer.md");
     let writer = root.join("src/n/writer.mds");
+    let vars = root.join("vars.json");
+    std::fs::create_dir(&out).unwrap();
     std::fs::create_dir(writer.parent().unwrap()).unwrap();
     std::fs::write(&writer, "Writer output\n").unwrap();
-    let (mut child, tap) = spawn_ready(admission_watch_ticked(root).args(["--out-dir", "out"]));
-    let old = out.join("n/writer.md");
+    std::fs::write(&vars, BEFORE).unwrap();
+    let (mut child, tap) =
+        spawn_ready(admission_watch_ticked(root).args(["--out-dir", "out", "--vars", "vars.json"]));
+    assert_eq!(text_of(&reader).as_deref(), Some("Before\n"));
     assert_eq!(text_of(&old).as_deref(), Some("Writer output\n"));
-    write_atomic(
-        &root.join("src/a.mds"),
-        "---\ndata:\n  rules: {pages: ../out/n, root: ../out/n}\n---\nReader after the walk\n",
-    );
-    assert!(
-        wait_for_file_contains(&out.join("a.md"), "Reader after the walk", TICK_TIMEOUT),
-        "{}",
-        tap.text()
-    );
+
+    // A vars edit selects both sources, as a late writer event can do. The
+    // writer's target makes this batch stop before the reader writes.
+    write_atomic(&vars, AFTER);
+    let refusal = "would write a page candidate inside a walked collection";
+    let report = poll_tap_until(&tap, TICK_TIMEOUT, |text| {
+        common::diagnostic_contains(text, refusal)
+    });
+    assert!(report.is_ok(), "{}", tap.text());
+    assert_eq!(text_of(&reader).as_deref(), Some("Before\n"));
+
+    // The next batch can build the reader, but must keep the old candidate.
     std::fs::remove_file(&writer).unwrap();
-    wait_for_tap(&tap, "kept: another source reads it", TICK_TIMEOUT);
+    wait_for_tap(&tap, KEPT, TICK_TIMEOUT);
+    assert_eq!(text_of(&reader).as_deref(), Some("After\n"));
     assert_eq!(text_of(&old).as_deref(), Some("Writer output\n"));
-    assert_eq!(
-        count_occurrences(
-            &tap.finish_text(&mut child),
-            "kept: another source reads it"
-        ),
-        1
-    );
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, KEPT), 1, "{stderr}");
 }
 
 #[test]

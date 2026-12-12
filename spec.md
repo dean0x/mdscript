@@ -3469,7 +3469,9 @@ At startup and after a rebuild, watch lists the entered directories again and co
 This reconcile shares the entry budget across each tree. A name or stamp change schedules a rebuild even without an event from that interval.
 An unchanged listing fault does not repeat its report or rebuild. A fault can hold a directory batch until repair.
 See `watch_collection_reconciles_the_arm_window`, `watch_collection_rebuilds_for_new_pages_in_both_modes`,
-`watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete` and `watch_collection_reports_a_persistent_listing_fault_once` in `cli_watch.rs`.
+and `watch_collection_reports_a_persistent_listing_fault_once` in `cli_watch.rs`.
+See `watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete` and
+`watch_collection_holds_an_unrelated_source_until_listing_recovers` in `watch.rs`.
 
 **Directory watch after a refusal.** If a graph check or target check refuses a batch, watch writes and removes nothing.
 The session stays live. It retries those sources and pending removals on the next real change.
