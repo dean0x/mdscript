@@ -241,7 +241,11 @@ fn admit_directory_variants<'a, 'config>(
         }
         passes.push((name, reads));
     }
-    let boundary = DirectoryBoundary::from_reads(&union)
+    let roots = RootPaths {
+        typed: input,
+        walked: &setup.canonical_dir,
+    };
+    let boundary = DirectoryBoundary::from_reads(&union, roots)
         .unwrap_or_else(|error| crate::output::exit(refuse_directory_run([error])));
     if let Err(errors) = boundary.check_manifest(manifest) {
         crate::output::exit(refuse_directory_run(errors));

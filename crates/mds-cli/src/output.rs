@@ -1664,7 +1664,7 @@ mod walk_pause_trigger {
         pause_for_marker("MDS_TEST_PAUSE_AFTER_ADMISSION");
     }
 
-    fn pause_for_marker(variable: &str) {
+    pub(crate) fn pause_for_marker(variable: &str) {
         let Some(go) = std::env::var_os(variable).map(PathBuf::from) else {
             return;
         };
@@ -1691,7 +1691,7 @@ mod walk_pause_trigger {
 }
 
 #[cfg(debug_assertions)]
-pub(crate) use walk_pause_trigger::{pause_after_admission, pause_after_walk};
+pub(crate) use walk_pause_trigger::{pause_after_admission, pause_after_walk, pause_for_marker};
 
 #[cfg(not(debug_assertions))]
 pub(crate) fn pause_after_walk() {}

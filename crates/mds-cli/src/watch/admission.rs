@@ -251,7 +251,8 @@ impl DirAdmission {
         ctx: &BatchCtx<'_>,
         state: &mut DirWatchState,
     ) -> Result<Self, CompileFailure> {
-        let boundary = ProtectedPaths::from_run_reads(&reads).map_err(miette::Report::new)?;
+        let boundary = ProtectedPaths::from_run_reads(&reads, ctx.watch_root.root_paths())
+            .map_err(miette::Report::new)?;
         let modules = readset::module_keys(&reads);
         let mut checked = HashMap::new();
         let mut candidates = BTreeMap::new();

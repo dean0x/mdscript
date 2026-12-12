@@ -660,7 +660,12 @@ fn run_build_directory(
                 Err(verdict) => return Ok(BuildPass::Finished(verdict)),
             };
             let targets = (|| {
-                let boundary = DirectoryBoundary::from_reads(&reads.union).map_err(|e| vec![e])?;
+                let roots = crate::output::RootPaths {
+                    typed: dir,
+                    walked: &setup.canonical_dir,
+                };
+                let boundary =
+                    DirectoryBoundary::from_reads(&reads.union, roots).map_err(|e| vec![e])?;
                 boundary.check_manifest(writer.manifest.as_ref().map(|record| record.target()))?;
                 DirectoryCompile::admit_directory_targets(
                     dir,
@@ -914,9 +919,12 @@ struct DirectoryBoundary<'a> {
 }
 
 impl<'a> DirectoryBoundary<'a> {
-    fn from_reads(reads: &'a mds::PageReadSet) -> Result<Self, MdsError> {
+    fn from_reads(
+        reads: &'a mds::PageReadSet,
+        roots: crate::output::RootPaths<'_>,
+    ) -> Result<Self, MdsError> {
         Ok(Self {
-            paths: readset::ProtectedPaths::from_run_reads(reads)?,
+            paths: readset::ProtectedPaths::from_run_reads(reads, roots)?,
             modules: readset::module_keys(reads),
         })
     }

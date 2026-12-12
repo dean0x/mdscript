@@ -2817,6 +2817,78 @@ fn assert_run_refusal(stderr: &str, target: &Path, reason: &str) {
     assert!(stderr.contains("0 built, 1 failed"), "{stderr}");
 }
 
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn directory_read_lookup_fault_names_the_typed_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    // SAFETY: geteuid reads the effective user id and takes no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for command in ["build", "watch"] {
+        let dir = net_listener::project(&[("mds.json", "{}")]);
+        let root = dir.path();
+        let canonical = root.canonicalize().unwrap();
+        let pages = root.join("src/pages");
+        put(root, "src/pages/rule.md", OKF_PAGE);
+        put(root, "src/main.mds", "@import \"./pages/rule.md\" as p\n");
+        let original_mode = fs::metadata(&pages).unwrap().permissions();
+        let go = root.join("go");
+        let paused = root.join("go.paused");
+        let mut child = common::ChildGuard(
+            mds_bin()
+                .current_dir(root)
+                .args([command, "src", "--quiet"])
+                .env("MDS_TEST_PAUSE_BEFORE_RUN_READ_LOOKUP", &go)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let tap = common::tap_reader(child.0.stderr.take().unwrap());
+        for _ in 0..2_000 {
+            if paused.is_file() || child.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(paused.is_file(), "{command}: read lookup did not pause");
+
+        // The page walk must finish before the ancestor loses search access.
+        fs::set_permissions(&pages, fs::Permissions::from_mode(0o000)).unwrap();
+        let released = fs::write(&go, "");
+        let report = common::poll_tap_until(&tap, Duration::from_secs(10), |text| {
+            diagnostic_contains(text, "Permission denied")
+        });
+        let stderr = tap.finish_text(&mut child);
+        fs::set_permissions(&pages, original_mode).unwrap();
+        released.unwrap();
+
+        for base in [root, &canonical] {
+            assert!(
+                !diagnostic_contains(&stderr, &base.to_string_lossy()),
+                "{command}: diagnostic must not show the absolute path"
+            );
+        }
+        assert!(
+            report.is_ok(),
+            "{command}: read lookup did not report a fault"
+        );
+        assert!(
+            stderr.contains("mds::io"),
+            "{command}: expected an I/O error"
+        );
+        assert!(
+            diagnostic_contains(&stderr, "cannot check src/pages/rule.md: Permission denied"),
+            "{command}: expected the typed path and cause"
+        );
+        assert!(!root.join("src/main.md").exists());
+    }
+}
+
 #[test]
 fn dir_build_keeps_another_sources_page_in_both_source_orders() {
     for reader in ["a-first-reader", "z-reader"] {

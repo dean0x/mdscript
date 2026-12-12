@@ -172,12 +172,18 @@ pub(crate) struct ProtectedPaths {
 }
 
 impl ProtectedPaths {
-    pub(crate) fn from_run_reads(reads: &PageReadSet) -> Result<Self, MdsError> {
-        Self::look_up_run_reads(reads, look_up_path)
+    pub(crate) fn from_run_reads(
+        reads: &PageReadSet,
+        roots: RootPaths<'_>,
+    ) -> Result<Self, MdsError> {
+        #[cfg(debug_assertions)]
+        crate::output::pause_for_marker("MDS_TEST_PAUSE_BEFORE_RUN_READ_LOOKUP");
+        Self::look_up_run_reads(reads, roots, look_up_path)
     }
 
     fn look_up_run_reads(
         reads: &PageReadSet,
+        roots: RootPaths<'_>,
         mut look: impl FnMut(&Path) -> std::io::Result<PathLook>,
     ) -> Result<Self, MdsError> {
         let mut protected = Self {
@@ -196,7 +202,14 @@ impl ProtectedPaths {
                 continue;
             }
             let path = Path::new(key);
-            let found = look(path).map_err(|error| look_error(path, &error))?;
+            let found = look(path).map_err(|error| {
+                // The union can span project roots; outside the walk, use only the name.
+                let typed = roots.typed_below(path);
+                let shown = typed
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(path.file_name().unwrap_or_default()));
+                look_error(shown, &error)
+            })?;
             protected.names.insert(OutputName::of(path));
             protected.names.insert(OutputName::of(&found.path));
             #[cfg(unix)]
@@ -645,7 +658,8 @@ mod tests {
         merge_run_reads(&mut run, &reads).unwrap();
         merge_run_reads(&mut run, &reads).unwrap();
         let mut looked = HashSet::new();
-        let protected = ProtectedPaths::look_up_run_reads(&run, |path| {
+        let roots = RootPaths::as_typed(dir.path());
+        let protected = ProtectedPaths::look_up_run_reads(&run, roots, |path| {
             assert!(
                 looked.insert(path.to_path_buf()),
                 "looked twice at {path:?}"
@@ -661,6 +675,37 @@ mod tests {
         });
         assert_eq!(count, 1);
         assert_eq!(outcome.unwrap_err().serialize().code, "mds::io");
+    }
+
+    #[test]
+    fn rule_three_refuses_a_case_variant_of_an_absent_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.mds");
+        let bundle = dir.path().join("kb");
+        std::fs::write(dir.path().join(".mdsroot"), "").unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("rule.md"), "---\ntype: Rule\n---\nText\n").unwrap();
+        std::fs::write(&source, "@import \"./kb/rule.md\" as p\n").unwrap();
+        let (reads, result) = walk(&source);
+        result.unwrap();
+        let index = bundle.canonicalize().unwrap().join("index.md");
+        assert!(reads.absent_probes().any(|key| Path::new(key) == index));
+
+        let protected =
+            ProtectedPaths::from_run_reads(&reads, RootPaths::as_typed(dir.path())).unwrap();
+        let variant = WriteTarget::as_typed(bundle.join("Index.md"));
+        assert!(!variant.path.try_exists().unwrap());
+        assert!(
+            protected.check_run_target(&variant).is_err_and(|error| {
+                error.serialize().code == "mds::io"
+                    && error
+                        .to_string()
+                        .contains("refusing to replace a file this run reads")
+            }),
+            "a case variant of an absent index must be refused"
+        );
+        let other = WriteTarget::as_typed(bundle.join("other.md"));
+        assert!(protected.check_run_target(&other).is_ok());
     }
 
     #[test]
