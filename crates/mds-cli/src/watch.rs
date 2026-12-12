@@ -540,31 +540,28 @@ pub(crate) fn resync_watches(
 
 // ── Small shared helpers ──────────────────────────────────────────────────────
 
-/// Why a watch session stops, which its last status line names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a watch session stops.
 enum StopReason {
     /// Ctrl+C — or the event channel closing, which ends the loop the same way.
     Interrupted,
     /// `-o -` and stdout's reader is gone: nothing can receive the output any more
     /// (#157).
     StdoutClosed,
+    /// The next output would exceed a collection's entry limit.
+    OutputEntryLimit(miette::Report),
 }
 
-/// Emit the session's last status line to stderr (unless quiet): `Stopped watching.`, or
-/// `Stopped watching (stdout closed).` when `-o -` lost its reader.
-///
-/// Called at every point where a watch session ends without an error: Ctrl+C in the watch
-/// loop both modes share, and a gone stdout reader in file mode, at startup or on a
-/// rebuild. The verdict is 0 — the exit code of a live session ([`live::run_session`]); a
-/// session that stops at startup exits as a batch run with that verdict does (#157).
-fn stop_watching(quiet: bool, why: StopReason) {
-    if quiet {
-        return;
-    }
+/// Return the session's final error, or print its stop reason unless quiet.
+fn stop_watching(quiet: bool, why: StopReason) -> Result<()> {
     match why {
-        StopReason::Interrupted => crate::output::ewriteln!("Stopped watching."),
-        StopReason::StdoutClosed => crate::output::ewriteln!("Stopped watching (stdout closed)."),
+        StopReason::OutputEntryLimit(error) => return Err(error),
+        StopReason::Interrupted if !quiet => crate::output::ewriteln!("Stopped watching."),
+        StopReason::StdoutClosed if !quiet => {
+            crate::output::ewriteln!("Stopped watching (stdout closed).")
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 /// Test-only delay injected right after the startup output is published.
@@ -2220,10 +2217,10 @@ mod live {
         rx: mpsc::Receiver<Msg>,
         tick: Option<Duration>,
         mut session: impl Session,
-    ) {
+    ) -> miette::Result<()> {
         go_live(&tx);
         let why = watch_loop(&rx, tick, &mut session);
-        stop_watching(session.is_quiet(), why);
+        stop_watching(session.is_quiet(), why)
     }
 
     /// The session is live: Ctrl+C is wired, every watched directory is armed and every
@@ -2503,12 +2500,9 @@ fn announce_recompiled(shown: &Path, dep_count: usize, since: Instant, emptied: 
 /// Returns a [`CompileWriteOutcome`]. `CompileFailed` and `WriteFailed` are failures
 /// `mds watch` reports and keeps watching through — a failed write still carries the
 /// dependencies its compile reported (#257); `StdoutClosed` ends the
-/// session before it goes live, with exit 0 (#157). The `Err` this function
-/// itself returns is an output route no rebuild can use, which ends `mds watch` at
-/// startup (exit 2), since every rebuild writes where startup resolved: a route that
-/// fails to resolve — `mds.json` `build.output_dir` with a `..` component, refused with
-/// the error `mds build` gives for it — or an output that is the entry file itself
-/// ([`admit_output`], #425).
+/// session before it goes live, with exit 0 (#157).
+/// An unusable output route ends startup with exit 2 ([`admit_output`], #425).
+/// An output that would exceed a collection's entry limit ends startup with exit 3.
 ///
 /// The output path is derived AFTER compiling (compile-then-route) so the kind
 /// (and thus extension: `.json` for messages, `.md` for markdown) is known before
@@ -2553,7 +2547,11 @@ fn compile_and_write(
         &compiled.dependency_dirs,
         &compiled.watch_paths,
         output_path.iter(),
+        Some(entry.dir_paths()),
     ) {
+        if matches!(error, mds::MdsError::ResourceLimit { .. }) {
+            return Err(error.into());
+        }
         return Ok(CompileWriteOutcome::WriteFailed {
             deps: watch,
             failure: Some(error.into()),
@@ -3032,9 +3030,19 @@ fn run_file_rebuild(
     } = match loaded {
         Ok(done) => done,
         Err((failure, how)) => {
+            state.page_watch.track_failed_walk(&reads);
             let failure = state
                 .page_watch
                 .report_failure(failure, reads.listing_fault());
+            if state
+                .page_watch
+                .collection_dirs()
+                .any(|dir| !state.watched_dirs.contains(dir))
+            {
+                let mut dirs = state.watched_dirs.clone();
+                dirs.extend(state.page_watch.collection_dirs().cloned());
+                *next_dirs = Some(dirs);
+            }
             settle(SettleInto::File(state), failure, how);
             return ControlFlow::Continue(());
         }
@@ -3106,7 +3114,11 @@ fn run_file_rebuild(
         &compiled.dependency_dirs,
         &compiled.watch_paths,
         output_path.iter(),
+        Some(entry.dir_paths()),
     ) {
+        if matches!(error, mds::MdsError::ResourceLimit { .. }) {
+            return ControlFlow::Break(StopReason::OutputEntryLimit(error.into()));
+        }
         settle(
             SettleInto::File(state),
             Some(error.into()),
@@ -3195,6 +3207,7 @@ fn run_file_rebuild(
                     &compiled.dependency_dirs,
                     &compiled.watch_paths,
                     [&stale],
+                    None,
                 )
                 .is_err()
                 {
@@ -3465,12 +3478,10 @@ fn run_watch_file(entry: WatchedPath, output: Option<String>, args: SessionArgs)
         // verdict is 0 — a closed pipe never changes the exit code (#157). The armed
         // watches it hands back are dropped after the stop line.
         ControlFlow::Break((why, _armed)) => {
-            stop_watching(quiet, why);
-            return Ok(());
+            return stop_watching(quiet, why);
         }
     };
-    file_startup::arm_deps_and_seed(compiled)?.go_live();
-    Ok(())
+    file_startup::arm_deps_and_seed(compiled)?.go_live()
 }
 
 /// File mode's startup, in phases whose order the types enforce (#256).
@@ -4048,14 +4059,14 @@ mod file_startup {
     impl Seeded {
         /// Every watch armed and every baseline taken: go live — Ctrl+C wired last — and
         /// watch until the session stops ([`live::run_session`]).
-        pub(super) fn go_live(self) {
+        pub(super) fn go_live(self) -> Result<()> {
             let Seeded {
                 tx,
                 rx,
                 tick,
                 session,
             } = self;
-            live::run_session(tx, rx, tick, session);
+            live::run_session(tx, rx, tick, session)
         }
     }
 
@@ -4476,7 +4487,7 @@ impl DirWatchState {
                 self.page_watches
                     .values()
                     .flat_map(PageWatch::collection_dirs)
-                    .filter(|dir| dir.as_path() != root)
+                    .filter(|dir| !dir.starts_with(root))
                     .map(PathBuf::as_path),
             )
             .map(Path::to_path_buf)
@@ -5707,8 +5718,7 @@ fn handle_fs_event_dir(
 fn run_watch_dir(root: WatchedPath, args: SessionArgs) -> Result<()> {
     let armed = dir_startup::arm_pre_read(root, args)?;
     let compiled = dir_startup::startup_compile(armed)?;
-    dir_startup::arm_deps_and_seed(compiled).go_live();
-    Ok(())
+    dir_startup::arm_deps_and_seed(compiled).go_live()
 }
 
 /// Directory mode's startup, in phases whose order the types enforce (#429).
@@ -6363,14 +6373,14 @@ mod dir_startup {
     impl Seeded {
         /// Every watch armed and every baseline taken: go live — Ctrl+C wired last — and
         /// watch until the session stops ([`live::run_session`]).
-        pub(super) fn go_live(self) {
+        pub(super) fn go_live(self) -> Result<()> {
             let Seeded {
                 tx,
                 rx,
                 tick,
                 session,
             } = self;
-            live::run_session(tx, rx, tick, session);
+            live::run_session(tx, rx, tick, session)
         }
     }
 
@@ -10335,13 +10345,18 @@ mod tests {
 
     #[test]
     fn watch_collection_reuses_the_recursive_root_watch() {
-        let (_root_dir, root) = canonical_tempdir();
+        let (_base_dir, base) = canonical_tempdir();
         let (_out_dir, out) = canonical_tempdir();
-        std::fs::write(root.join(".mdsroot"), "").unwrap();
+        let root = base.join("src");
+        let child = root.join("docs");
+        let external = base.join("external");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
         let source = root.join("a.mds");
         std::fs::write(
             &source,
-            "---\ndata:\n  rules: {pages: ./, root: ./}\n---\nReady\n",
+            "---\ndata:\n  internal: {pages: ./, root: ./}\n  external: {pages: ../external, root: ../external}\n---\nReady\n",
         )
         .unwrap();
         let ctx = dir_ctx(&root, &out);
@@ -10359,14 +10374,23 @@ mod tests {
             &mut state,
             None,
         );
-        assert!(state.page_watches[&source].collection_dirs().eq([&root]));
+        assert!(state.page_watches[&source]
+            .collection_dirs()
+            .eq([&external, &root, &child]));
+        assert_eq!(
+            state.dep_dirs_outside(&root),
+            BTreeSet::from([external.clone()])
+        );
         liveness_probe_dir(&ctx, &mut watcher, &mut liveness, &mut state);
         for _ in 0..3 {
             arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
         }
         assert_eq!(
             (watcher.calls, watcher.modes),
-            (vec![WatchCall::Watch(root)], vec![RecursiveMode::Recursive])
+            (
+                vec![WatchCall::Watch(root), WatchCall::Watch(external)],
+                vec![RecursiveMode::Recursive, RecursiveMode::NonRecursive],
+            )
         );
     }
 

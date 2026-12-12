@@ -245,30 +245,28 @@ fn page_candidate_name(name: &std::ffi::OsStr) -> bool {
         && !name.eq_ignore_ascii_case("log.md")
 }
 
-/// Single builds use the directory observations of the compile they will publish.
+/// Use the compile's directory observations. Only writes can add entries.
 pub(crate) fn guard_collection_outputs<'a>(
     dirs: &[DependencyDir],
     probes: &[String],
     targets: impl IntoIterator<Item = &'a WriteTarget>,
+    new_entries: Option<RootPaths<'_>>,
 ) -> Result<(), MdsError> {
     let mut targets = targets.into_iter().peekable();
     if dirs.is_empty() || targets.peek().is_none() {
         return Ok(());
     }
-    let paths = dirs
-        .iter()
-        .map(|dir| {
-            let path = Path::new(dir.path());
-            path.canonicalize().map(|path| (path, 0)).map_err(|error| {
-                let shown = path.file_name().unwrap_or_default();
-                look_error(Path::new(shown), &error)
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let walked = WalkedPaths {
-        roots: paths,
-        entered: HashSet::new(),
-    };
+    let mut walked = WalkedPaths::default();
+    for dir in dirs {
+        let path = Path::new(dir.path());
+        let key = path
+            .canonicalize()
+            .map_err(|error| look_error(Path::new(path.file_name().unwrap_or_default()), &error))?;
+        if let Some(count) = dir.collection_entries() {
+            walked.roots.insert(key.clone(), count);
+        }
+        walked.entered.insert(key);
+    }
     let mut probe_names = HashSet::new();
     for probe in probes {
         let path = Path::new(probe);
@@ -276,6 +274,7 @@ pub(crate) fn guard_collection_outputs<'a>(
             .map_err(|error| look_error(Path::new(path.file_name().unwrap_or_default()), &error))?;
         probe_names.insert(OutputName::of(&key.path));
     }
+    let mut entries = RunOutputEntries::default();
     for target in targets {
         let found = walked.check_write(target)?;
         if probe_names.contains(&OutputName::of(&found.path)) {
@@ -283,6 +282,9 @@ pub(crate) fn guard_collection_outputs<'a>(
                 target,
                 "refusing to replace an index this compile probes",
             ));
+        }
+        if let Some(roots) = new_entries {
+            entries.count(&found, &walked, roots)?;
         }
     }
     Ok(())

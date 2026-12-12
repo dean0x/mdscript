@@ -3422,10 +3422,12 @@ or a target whose write would create a directory below such a root. This include
 For this rule, a candidate name ends in `.md` in any ASCII case, does not start with `.`, and is not `index.md` or `log.md` in any ASCII case.
 Index read and probe paths have separate checks. See `build_refuses_collection_candidate_outputs`, `build_checks_the_collection_at_the_resolved_output_parent` and `collection_index_output_requires_an_explicit_root` in `cli_pages.rs`.
 
-For each collection tree, run admission adds distinct possible new targets in entered directories to the count of listed entries.
-It counts Markdown and messages targets even if one is not used or a compile later fails. Build also counts applicable map and manifest targets.
+For each collection tree, admission adds distinct new targets in entered directories to the count of listed entries.
+Directory runs count both Markdown and messages targets, even if a compile does not use one or fails later.
+Single-file commands count the target for the compiled output. Build also counts applicable map and manifest targets.
 Watch does not write source maps. A replacement of an existing file adds no entry.
-If the total exceeds 10,000, admission gives `mds::resource_limit` (exit 3) before the first write.
+If the total exceeds 10,000, admission gives `mds::resource_limit` before the first write of the run or rebuild.
+A build or a file watch exits with code 3 for this error.
 See `dir_build_collection_counts_possible_outputs_at_the_walk_cap` in `dir_build.rs` and `watch_collection_counts_possible_outputs_before_startup_writes` in `cli_watch.rs`.
 
 **Private cache writes.** A response entry uses the same write path as a compiled output

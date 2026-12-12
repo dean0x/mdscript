@@ -205,13 +205,28 @@ impl PageRecord {
 pub struct DependencyDir {
     path: String,
     names: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    collection_entries: Option<usize>,
 }
 
 impl DependencyDir {
     /// Create a directory record from its dependency path and sorted names.
     #[must_use]
     pub fn new(path: String, names: Vec<String>) -> Self {
-        Self { path, names }
+        Self {
+            path,
+            names,
+            #[cfg(not(target_arch = "wasm32"))]
+            collection_entries: None,
+        }
+    }
+
+    /// The total number of children listed in this tree, if a collection starts here.
+    /// This count includes assets, skipped names and every entered subdirectory's children.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn collection_entries(&self) -> Option<usize> {
+        self.collection_entries
     }
 
     /// The directory path, in the same form as [`CompileResult::dependencies`].
@@ -323,7 +338,11 @@ impl CompileResult {
             #[cfg(not(target_arch = "wasm32"))]
             dependency_dirs: cache
                 .take_walked_directories()
-                .map(|(path, names)| DependencyDir::new(path_form(&path), names))
+                .map(|(path, dir)| DependencyDir {
+                    path: path_form(&path),
+                    names: dir.names,
+                    collection_entries: dir.collection_entries,
+                })
                 .collect(),
         }
     }

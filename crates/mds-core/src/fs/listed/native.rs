@@ -318,6 +318,12 @@ impl NativeFs {
             .lock()
             .map_err(|_| not_resolved(&display))?
             .install(children, &display)?;
+        if let Some(log) = &self.read_log {
+            log.listed_directories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.to_owned());
+        }
         Ok(entries.into_iter().map(|(entry, _)| entry).collect())
     }
 

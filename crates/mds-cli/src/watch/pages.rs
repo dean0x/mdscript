@@ -250,6 +250,12 @@ impl PageWatch {
         self.collections.paths()
     }
 
+    pub(super) fn track_failed_walk(&mut self, reads: &mds::ReadLog) {
+        for path in reads.listed_directories() {
+            self.collections.track_directory(path);
+        }
+    }
+
     pub(super) fn collection_event<'a>(
         &mut self,
         paths: impl IntoIterator<Item = &'a PathBuf>,

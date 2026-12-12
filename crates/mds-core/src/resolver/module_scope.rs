@@ -401,14 +401,29 @@ impl ModuleCache {
                             )?;
                             let has_pages = !items.is_empty();
                             #[cfg(not(target_arch = "wasm32"))]
-                            for (dir, names) in _walk.directories {
-                                // Keep the first observation if this compile walks it again.
-                                if !walked_directories.contains_key(&dir) {
-                                    mem.charge(
-                                        Part::Buffers,
-                                        super::walk::directory_observation_bytes(&dir, &names),
-                                    )?;
-                                    walked_directories.insert(dir, names);
+                            {
+                                // The walk records directories in postorder, with its root last.
+                                let total = _walk.directories.len();
+                                for (index, (dir, names)) in
+                                    _walk.directories.into_iter().enumerate()
+                                {
+                                    let entries = (index + 1 == total).then_some(_walk.entry_count);
+                                    if let Some(prior) = walked_directories.get_mut(&dir) {
+                                        prior.collection_entries =
+                                            prior.collection_entries.max(entries);
+                                    } else {
+                                        mem.charge(
+                                            Part::Buffers,
+                                            super::walk::directory_observation_bytes(&dir, &names),
+                                        )?;
+                                        walked_directories.insert(
+                                            dir,
+                                            super::DirectoryObservation {
+                                                names,
+                                                collection_entries: entries,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             // Count the array's Arc and each owned item before cloning.

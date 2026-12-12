@@ -443,6 +443,37 @@ fn build_checks_the_collection_at_the_resolved_output_parent() {
 }
 
 #[test]
+fn single_build_counts_sidecar_and_manifest_before_any_write() {
+    let source = format!("{COLLECTION_HEADER}Built\n");
+    let p = project(&[("main.mds", &source), ("rules/sub/log.md", "Old\n")]);
+    let root = p.path();
+    for i in 2..mds::MAX_PAGE_WALK_ENTRIES {
+        fs::write(root.join(format!("rules/sub/{i}.txt")), "").unwrap();
+    }
+    let args = ["build", "main.mds", "-o", "rules/sub/log.md"];
+    let run_with = |extra: &[&str]| run(root, &[args.as_slice(), extra].concat());
+    let main = root.join("rules/sub/log.md");
+    let map = root.join("rules/sub/log.md.map");
+    let manifest = root.join("rules/sub/run.json");
+    for extra in [
+        &["--source-map"][..],
+        &["--manifest", "rules/sub/run.json"][..],
+    ] {
+        let out = run_with(extra);
+        expect_exit(
+            &out,
+            3,
+            "exceeds its entry limit when outputs of the run count",
+        );
+        assert_eq!(fs::read(&main).unwrap(), b"Old\n");
+        assert!(!map.exists());
+        assert!(!manifest.exists());
+    }
+    expect_success(&run_with(&[]));
+    assert_eq!(fs::read(&main).unwrap(), b"Built\n");
+}
+
+#[test]
 fn collection_index_output_requires_an_explicit_root() {
     const INDEX: &str = "---\ntitle: Prior index\n---\n";
     for mode in ["kb/index.mds", "kb"] {

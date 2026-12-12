@@ -1400,6 +1400,8 @@ pub struct ReadLog {
     digests: Option<ReadDigests>,
     #[cfg(not(target_arch = "wasm32"))]
     listing_fault: Mutex<Option<(PathBuf, String)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    listed_directories: Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -1467,6 +1469,16 @@ impl ReadLog {
     #[must_use]
     pub fn listing_fault(&self) -> Option<(PathBuf, String)> {
         self.listing_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The canonical directory paths that the compile listed, even if it failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn listed_directories(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.listed_directories
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()

@@ -364,6 +364,9 @@ fn build_single(
                 .iter()
                 .chain(sidecar_target.iter())
                 .chain(manifest.map(|manifest| &manifest.target)),
+            Some(crate::output::RootPaths::as_typed(mds::effective_parent(
+                input,
+            ))),
         )?;
     }
     let written_path = output.as_ref().map(|t| t.path.as_path());

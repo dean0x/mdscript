@@ -206,7 +206,12 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// - `watch_dir_failed_rebuild_write_keeps_the_compiled_dependencies`
 /// - `watch_dir_mode_tick_rebuilds_an_md_module_s_importer_and_never_the_module`
 /// - `watch_collection_rebuilds_for_new_pages_in_both_modes`
+/// - `watch_collection_refuses_outputs_before_the_first_write`
+/// - `watch_collection_refuses_file_mode_candidate_on_rebuild`
+/// - `watch_collection_keeps_file_mode_retired_candidate`
+/// - `watch_collection_recovers_from_a_file_mode_walk_entry_fault`
 /// - `watch_collection_reports_a_persistent_listing_fault_once`
+/// - `watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild`
 /// - `watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete`
 /// - `watch_collection_keeps_a_retired_candidate`
 /// - `watch_collection_reconciles_a_new_bundle_root`
@@ -9541,6 +9546,249 @@ fn watch_collection_refuses_outputs_before_the_first_write() {
     }
 }
 
+fn collection_file_watch(root: &Path) -> Command {
+    let mut cmd = mds_bin();
+    cmd.current_dir(root)
+        .args([
+            "watch",
+            "src/a.mds",
+            "--debounce",
+            "100",
+            "--poll-interval",
+            "100",
+        ])
+        .stdout(Stdio::null());
+    cmd
+}
+
+const FILE_COLLECTION_CANDIDATE: &str = "would write a page candidate inside a walked collection";
+const FILE_COLLECTION_MESSAGES: &str =
+    "---\ndata:\n  rules: {pages: ../bundle/pages}\n---\n@message user:\nNext kind\n@end\n";
+
+#[test]
+fn watch_collection_refuses_file_mode_targets_at_startup() {
+    for (target, reason, control) in [
+        (
+            "bundle/pages/start.md",
+            FILE_COLLECTION_CANDIDATE,
+            "Before\n",
+        ),
+        (
+            "bundle/index.md",
+            "refusing to replace an index this compile probes",
+            "---\ndata:\n  rules: {pages: ../bundle/pages, root: ../bundle/pages}\n---\nBefore\n",
+        ),
+    ] {
+        let base = page_watch_fixture(WATCH_COLLECTION);
+        let root = base.path();
+        let mut watch = collection_file_watch(root);
+        watch.args(["-o", target]);
+        let (mut child, tap) = spawn_ready(&mut watch);
+        let stderr = tap.finish_text(&mut child);
+        assert!(common::diagnostic_contains(&stderr, reason), "{stderr}");
+        assert!(!root.join(target).exists());
+
+        write_atomic(&root.join("src/a.mds"), control);
+        let (mut child, tap) = spawn_ready(&mut watch);
+        assert_eq!(text_of(&root.join(target)).as_deref(), Some("Before\n"));
+        let stderr = tap.finish_text(&mut child);
+        assert!(!common::diagnostic_contains(&stderr, reason), "{stderr}");
+    }
+}
+
+#[test]
+fn watch_collection_refuses_file_mode_candidate_on_rebuild() {
+    let base = page_watch_fixture("Old output\n");
+    let root = base.path();
+    let target = "bundle/pages/rebuild.md";
+    let (mut child, tap) = spawn_ready(collection_file_watch(root).args(["-o", target]));
+    assert_eq!(text_of(&root.join(target)).as_deref(), Some("Old output\n"));
+    write_atomic(&root.join("src/a.mds"), WATCH_COLLECTION);
+    poll_tap_until(&tap, TICK_TIMEOUT, |text| {
+        common::diagnostic_contains(text, FILE_COLLECTION_CANDIDATE)
+    })
+    .unwrap();
+    let _ = tap.finish_text(&mut child);
+    assert_eq!(text_of(&root.join(target)).as_deref(), Some("Old output\n"));
+}
+
+#[test]
+fn watch_collection_keeps_file_mode_retired_candidate() {
+    const KEPT: &str = "kept: another source reads it";
+    let base = page_watch_fixture("Old output\n");
+    let root = base.path();
+    let out = root.join("bundle/pages");
+    let (mut child, tap) =
+        spawn_ready(collection_file_watch(root).args(["--out-dir", "bundle/pages"]));
+    assert_eq!(text_of(&out.join("a.md")).as_deref(), Some("Old output\n"));
+    write_atomic(&root.join("src/a.mds"), FILE_COLLECTION_MESSAGES);
+    wait_for_tap(&tap, KEPT, TICK_TIMEOUT);
+    assert!(text_of(&out.join("a.json")).is_some_and(|text| text.contains("Next kind")));
+    assert_eq!(text_of(&out.join("a.md")).as_deref(), Some("Old output\n"));
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, KEPT), 1, "{stderr}");
+}
+
+#[test]
+fn watch_collection_counts_file_mode_output_at_startup() {
+    assert_file_watch_output_entry_limit(true);
+}
+
+#[test]
+fn watch_collection_counts_file_mode_output_on_rebuild() {
+    assert_file_watch_output_entry_limit(false);
+}
+
+fn assert_file_watch_output_entry_limit(startup: bool) {
+    let base = page_watch_fixture("Old output\n");
+    let root = base.path();
+    let out = root.join("bundle/pages");
+    for i in 2..mds::MAX_PAGE_WALK_ENTRIES {
+        std::fs::write(out.join(format!("{i}.txt")), "").unwrap();
+    }
+    let source = root.join("src/a.mds");
+    let mut cmd = collection_file_watch(root);
+    cmd.args(["--out-dir", "bundle/pages"]);
+    let (mut child, tap) = if startup {
+        std::fs::write(out.join("a.md"), "Old output\n").unwrap();
+        std::fs::write(&source, FILE_COLLECTION_MESSAGES).unwrap();
+        spawn_unsynchronized(&mut cmd)
+    } else {
+        let session = spawn_ready(&mut cmd);
+        assert_eq!(text_of(&out.join("a.md")).as_deref(), Some("Old output\n"));
+        write_atomic(&source, FILE_COLLECTION_MESSAGES);
+        session
+    };
+    let (code, stderr) = startup_refusal_exit(&mut child, tap, "file watch entry limit");
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(
+        common::diagnostic_contains(
+            &stderr,
+            "exceeds its entry limit when outputs of the run count"
+        ),
+        "{stderr}"
+    );
+    assert!(!out.join("a.json").exists());
+    assert_eq!(text_of(&out.join("a.md")).as_deref(), Some("Old output\n"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
+    let base = page_watch_fixture(WATCH_COLLECTION);
+    let root = base.path();
+    let pages = root.join("bundle/pages");
+    let staged = root.join("staged");
+    for dir in [&pages.join("a"), &pages.join("b"), &staged] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let existing_assets = mds::MAX_PAGE_WALK_ENTRIES / 2;
+    for i in 0..existing_assets {
+        std::fs::write(pages.join(format!("b/{i}.txt")), "").unwrap();
+    }
+    // The root lists three names, and a/ lists new/. Add one entry over the limit.
+    for i in 0..mds::MAX_PAGE_WALK_ENTRIES - existing_assets - 3 {
+        std::fs::write(staged.join(format!("{i}.txt")), "").unwrap();
+    }
+
+    let go = root.join("go");
+    let paused = root.join("go.paused");
+    let output = root.join("src/a.md");
+    let (mut child, tap) = spawn_ready(
+        mds_bin()
+            .current_dir(root)
+            .args(ENTRY_AND_DIRECTORY[0])
+            .args(["--poll-interval", "0", "--debounce", "100"])
+            .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+            .stdout(Stdio::null()),
+    );
+    assert!(text_of(&output).is_some_and(|text| text.contains("First body")));
+    write_atomic(
+        &root.join("src/a.mds"),
+        format!("{WATCH_COLLECTION}Recovered\n"),
+    );
+    wait_paused(
+        &paused,
+        &mut child,
+        &tap,
+        "before the over-limit collection walk",
+    );
+    let new = pages.join("a/new");
+    std::fs::rename(staged, &new).unwrap();
+    std::fs::remove_file(&paused).unwrap();
+    std::fs::write(&go, "").unwrap();
+    wait_for_tap(&tap, "mds::resource_limit", TICK_TIMEOUT);
+    assert!(common::diagnostic_contains(
+        &tap.text(),
+        "exceeds remaining page walk entry budget"
+    ));
+    // The newly seen name can schedule one more compile, but not a third.
+    let settle_window = Duration::from_secs(1);
+    if wait_for_file_contains(&paused, "", settle_window) {
+        std::fs::remove_file(&paused).unwrap();
+        assert!(
+            !wait_for_file_contains(&paused, "", settle_window),
+            "the unchanged collection started a third compile: {}",
+            tap.text()
+        );
+    }
+
+    // Change only the newly discovered directory. No idle tick can find this edit.
+    std::fs::remove_file(new.join("0.txt")).unwrap();
+    assert!(
+        wait_for_file_contains(&output, "Recovered", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        count_occurrences(&stderr, "mds::resource_limit"),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(count_occurrences(&stderr, "Recompiled "), 1, "{stderr}");
+}
+
+#[test]
+fn watch_collection_keeps_recursive_coverage_after_removal() {
+    let base = page_watch_fixture(
+        "---\ndata:\n  rules: {pages: ./docs, root: ./docs}\n---\nWith collection\n",
+    );
+    let root = base.path();
+    let docs = root.join("src/docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("existing.mds"), "Before\n").unwrap();
+    // Keep generated Markdown outside the walk.
+    let (mut child, tap) = spawn_ready(admission_watch(root).args(["--out-dir", "out"]));
+    let out = root.join("out");
+    assert_eq!(
+        text_of(&out.join("docs/existing.md")).as_deref(),
+        Some("Before\n")
+    );
+    write_atomic(&root.join("src/a.mds"), "Without collection\n");
+    assert!(wait_for_file_contains(
+        &out.join("a.md"),
+        "Without collection",
+        TIMEOUT
+    ));
+    wait_for_tap(&tap, "Recompiled ", TIMEOUT);
+    // Let unwatch and its follow-up scan finish before the edits.
+    std::thread::sleep(Duration::from_millis(350));
+    write_atomic(&docs.join("new.mds"), "New source\n");
+    assert!(
+        wait_for_file_contains(&out.join("docs/new.md"), "New source", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+    write_atomic(&docs.join("existing.mds"), "Edited source\n");
+    assert!(
+        wait_for_file_contains(&out.join("docs/existing.md"), "Edited source", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+    let _ = tap.finish_text(&mut child);
+}
+
 #[test]
 fn watch_collection_counts_possible_outputs_before_startup_writes() {
     let base =
@@ -9572,59 +9820,71 @@ fn watch_collection_counts_possible_outputs_before_startup_writes() {
 #[cfg(all(debug_assertions, feature = "startup-race-probe"))]
 #[test]
 fn watch_collection_reconciles_the_arm_window() {
-    for startup in [true, false] {
-        for change in ["new", "edit", "none"] {
-            let base = page_watch_fixture(if startup {
-                WATCH_COLLECTION
-            } else {
-                "No collection\n"
-            });
-            let root = base.path();
-            let go = root.join("go");
-            let paused = root.join("go.paused");
-            let mut cmd = admission_watch(root);
-            cmd.env(READ_PAUSE, &go);
-            let (mut child, tap) = if startup {
-                spawn_unsynchronized(&mut cmd)
-            } else {
-                let session = spawn_ready(&mut cmd);
-                write_atomic(&root.join("src/a.mds"), WATCH_COLLECTION);
-                session
-            };
-            wait_paused(&paused, &mut child, &tap, "collection read");
-            let output = root.join("src/a.md");
-            std::fs::write(&go, "").unwrap();
-            assert!(wait_for_file_contains_tight(
-                &output,
-                "First body",
-                STARTUP_WINDOW_TIMEOUT
-            ));
-            // The race probe delays the arm after publication. Edit in place so a
-            // directory's name list alone cannot detect the edit.
-            let page = root.join(if change == "new" {
-                "bundle/pages/new.MD"
-            } else {
-                "bundle/pages/rule.md"
-            });
-            if change != "none" {
-                std::fs::write(page, "---\ntype: Rule\n---\nPage after the read\n").unwrap();
-                assert!(
-                    wait_for_file_contains(&output, "Page after the read", TIMEOUT),
-                    "{startup} {change}: {}",
-                    tap.text()
-                );
+    for args in ENTRY_AND_DIRECTORY {
+        for startup in [true, false] {
+            for change in ["new", "edit", "none"] {
+                check_collection_arm_window(args, startup, change);
             }
-            std::thread::sleep(Duration::from_millis(350));
-            let stderr = tap.finish_text(&mut child);
-            let count = usize::from(!startup) + usize::from(change != "none");
-            assert_eq!(
-                count_occurrences(&stderr, "Recompiled "),
-                count,
-                "{startup} {change}: {stderr}"
-            );
-            assert!(!stderr.contains("mds::"), "{stderr}");
         }
     }
+}
+
+#[cfg(all(debug_assertions, feature = "startup-race-probe"))]
+fn check_collection_arm_window(args: &[&str], startup: bool, change: &str) {
+    let base = page_watch_fixture(if startup {
+        WATCH_COLLECTION
+    } else {
+        "No collection\n"
+    });
+    let root = base.path();
+    let go = root.join("go");
+    let mut cmd = mds_bin();
+    cmd.current_dir(root)
+        .args(args)
+        .args(["--poll-interval", "0", "--debounce", "100"])
+        .env(READ_PAUSE, &go)
+        .stdout(Stdio::null());
+    let (mut child, tap) = if startup {
+        spawn_unsynchronized(&mut cmd)
+    } else {
+        let session = spawn_ready(&mut cmd);
+        write_atomic(&root.join("src/a.mds"), WATCH_COLLECTION);
+        session
+    };
+    let output = root.join("src/a.md");
+    // File startup has no read pause. The published output signals its arm window.
+    if !startup || args == ENTRY_AND_DIRECTORY[1] {
+        wait_paused(&root.join("go.paused"), &mut child, &tap, "collection read");
+    }
+    std::fs::write(&go, "").unwrap();
+    assert!(wait_for_file_contains_tight(
+        &output,
+        "First body",
+        STARTUP_WINDOW_TIMEOUT
+    ));
+    // Edit in place so a directory's name list alone cannot detect the edit.
+    if change != "none" {
+        let page = root.join(if change == "new" {
+            "bundle/pages/new.MD"
+        } else {
+            "bundle/pages/rule.md"
+        });
+        std::fs::write(page, "---\ntype: Rule\n---\nPage after the read\n").unwrap();
+        assert!(
+            wait_for_file_contains(&output, "Page after the read", TIMEOUT),
+            "{args:?} {startup} {change}: {}",
+            tap.text()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    let stderr = tap.finish_text(&mut child);
+    let count = usize::from(!startup) + usize::from(change != "none");
+    assert_eq!(
+        count_occurrences(&stderr, "Recompiled "),
+        count,
+        "{args:?} {startup} {change}: {stderr}"
+    );
+    assert!(!stderr.contains("mds::"), "{stderr}");
 }
 
 #[cfg(debug_assertions)]

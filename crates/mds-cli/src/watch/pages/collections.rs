@@ -17,13 +17,8 @@ struct Directory {
     seen: Option<BTreeMap<OsString, DirEntryKind>>,
     candidate_stamps: BTreeMap<OsString, Observation>,
     absent: bool,
-    fault: Option<ListingFault>,
-}
-
-#[derive(Debug)]
-struct ListingFault {
-    observation: String,
-    reported: bool,
+    observed_fault: Option<String>,
+    reported_fault: Option<String>,
 }
 
 impl Collections {
@@ -128,31 +123,36 @@ impl Collections {
     /// Consume the fault that already stopped a rebuild. Leave all successful
     /// listing and candidate observations at their prior baseline.
     pub(super) fn report_fault(&mut self, path: &Path, observation: String) -> bool {
-        self.0
-            .get_mut(path)
-            .is_none_or(|dir| dir.note_fault(observation, true))
+        let dir = self.0.entry(path.to_path_buf()).or_default();
+        if dir.reported_fault.as_ref() == Some(&observation) {
+            return false;
+        }
+        dir.reported_fault = Some(observation);
+        true
     }
 
     pub(super) fn has_reported_fault(&self) -> bool {
-        self.0
-            .values()
-            .any(|dir| dir.fault.as_ref().is_some_and(|fault| fault.reported))
+        self.0.values().any(|dir| dir.reported_fault.is_some())
     }
 }
 
 impl Directory {
-    fn note_fault(&mut self, observation: String, report: bool) -> bool {
-        if let Some(fault) = &mut self.fault {
-            if fault.observation == observation {
-                return report && !std::mem::replace(&mut fault.reported, true);
-            }
-        }
-        self.fault = Some(ListingFault {
-            observation,
-            reported: report,
-        });
+    fn note_fault(&mut self, observation: String) -> bool {
+        let changed = self.observed_fault.as_ref() != Some(&observation)
+            && self.reported_fault.as_ref() != Some(&observation);
+        self.observed_fault = Some(observation);
         self.absent = false;
-        true
+        changed
+    }
+
+    fn clear_fault(&mut self) -> bool {
+        let observed = self.observed_fault.take();
+        // A successful watch listing cannot disprove a fault under a different budget.
+        if observed.is_some() && observed == self.reported_fault {
+            self.reported_fault = None;
+            return true;
+        }
+        false
     }
 
     fn compare_listing(&mut self, path: &Path, budget: usize) -> (bool, Option<usize>) {
@@ -162,13 +162,13 @@ impl Directory {
                 (self.compare_entries(path, entries), Some(left))
             }
             Ok(None) => {
-                let changed = !self.absent
-                    && (self.expected.is_some() || self.seen.is_some() || self.fault.is_some());
+                let recovered = self.clear_fault();
+                let changed =
+                    recovered || (!self.absent && (self.expected.is_some() || self.seen.is_some()));
                 self.absent = true;
-                self.fault = None;
                 (changed, Some(budget))
             }
-            Err(error) => (self.note_fault(error.to_string(), false), None),
+            Err(error) => (self.note_fault(error.to_string()), None),
         }
     }
 
@@ -190,6 +190,7 @@ impl Directory {
                 seen.insert(entry.name, entry.kind);
             }
         }
+        let recovered = self.clear_fault();
         let changed = self
             .expected
             .as_ref()
@@ -205,12 +206,11 @@ impl Directory {
                 .iter()
                 .any(|(name, stamp)| stamps.get(name) != Some(stamp))
             || self.absent
-            || self.fault.is_some();
+            || recovered;
         self.expected = Some(relevant);
         self.seen = Some(seen);
         self.candidate_stamps = stamps;
         self.absent = false;
-        self.fault = None;
         changed
     }
 }
