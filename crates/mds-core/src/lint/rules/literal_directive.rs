@@ -106,6 +106,8 @@ struct CommentCursor {
     last_line_end: usize,
     #[cfg(test)]
     steps: usize,
+    #[cfg(test)]
+    line_bound_bytes: usize,
 }
 
 impl CommentCursor {
@@ -133,8 +135,16 @@ impl CommentCursor {
                     if offset < self.last_line_end {
                         continue;
                     }
-                    let start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
-                    let end = if let Some(lf) = source[offset..].find('\n') {
+                    let previous_lf = source[..offset].rfind('\n');
+                    let next_lf = source[offset..].find('\n');
+                    #[cfg(test)]
+                    {
+                        // Count each search through its match or the end of its slice.
+                        self.line_bound_bytes += previous_lf.map_or(offset, |i| offset - i)
+                            + next_lf.map_or(source.len() - offset, |i| i + 1);
+                    }
+                    let start = previous_lf.map_or(0, |i| i + 1);
+                    let end = if let Some(lf) = next_lf {
                         let lf = offset + lf;
                         self.last_line_end = lf + 1;
                         lf - usize::from(source.as_bytes()[lf - 1] == b'\r')
@@ -424,6 +434,15 @@ mod tests {
     }
 
     #[test]
+    fn warns_on_a_default_ignorable_prefix_after_a_literal_separator() {
+        let [ls, zwsp, filler] = [0x2028, 0x200b, 0x3164].map(|n| char::from_u32(n).unwrap());
+        let control = format!("é{ls} {zwsp}@# zero-width space");
+        let line = format!("é{ls} {filler}@# Hangul filler");
+        let source = format!("{control}\n{line}\n");
+        assert_eq!(flagged_lines(&source, &lint(&source)), [control, line]);
+    }
+
+    #[test]
     fn reports_one_comment_look_alike_per_line_across_literal_ranges() {
         let source = concat!(
             "  @# before {{x}}\r@# same line\r\n",
@@ -519,10 +538,31 @@ mod tests {
             assert_eq!(cursor.steps, source.chars().count());
             if suffix.is_empty() {
                 assert!(spans.is_empty());
+                assert_eq!(cursor.line_bound_bytes, 0);
             } else {
                 assert_eq!(spans, [(0, source.len())]);
+                assert_eq!(cursor.line_bound_bytes, source.len());
             }
         }
+    }
+
+    #[test]
+    fn line_bound_searches_stay_linear_with_repeated_comment_markers() {
+        let line = format!("  @# first{}", "\r@# next".repeat(255));
+        let source = format!("{line}\n{line}\n");
+        let mut cursor = super::CommentCursor::default();
+        let mut spans = Vec::new();
+        assert!(cursor.scan(&source, 0, &source, &mut |offset, length| {
+            spans.push((offset, length));
+            true
+        }));
+        assert_eq!(spans, [(0, line.len()), (line.len() + 1, line.len())]);
+        assert!(
+            (source.len()..=2 * source.len()).contains(&cursor.line_bound_bytes),
+            "searched {} bytes for {} source bytes",
+            cursor.line_bound_bytes,
+            source.len(),
+        );
     }
 
     #[test]

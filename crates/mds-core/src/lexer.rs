@@ -36,7 +36,14 @@ enum LineClass {
 pub(crate) fn is_invisible_comment_prefix_char(ch: char) -> bool {
     (!matches!(ch, ' ' | '\t' | '\n') && ch.is_whitespace())
         || is_control_char(ch)
-        || matches!(ch, '\u{200b}'..='\u{200d}' | '\u{2060}')
+        // Unicode 17.0.0 DerivedCoreProperties.txt: Default_Ignorable_Code_Point.
+        || matches!(ch,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
 fn hidden_comment_prefix(chars: &[char], pos: usize) -> bool {
@@ -1287,10 +1294,27 @@ mod tests {
 
     #[test]
     fn hidden_comment_prefixes_report_fixed_syntax_at_the_line_start() {
+        let plain = "@# comment text";
+        assert_eq!(
+            tokenize(plain, "test.mds").unwrap(),
+            [Token::Comment {
+                start: 0,
+                end: plain.len(),
+            }]
+        );
+        let indented = " \t@# literal text";
+        assert_eq!(
+            tokenize(indented, "test.mds").unwrap(),
+            [Token::Text(indented.into(), 0)]
+        );
         let message = "invalid invisible prefix before a comment marker";
         for code in [
             0xfeff, 0x00a0, 0x2007, 0x3000, 0x0085, 0x200e, 0x202e, 0x2066, 0x200b, 0x200c, 0x200d,
             0x2060, 0x0001, 0x000d,
+            // Unicode default-ignorable characters outside the control set.
+            0x00ad, 0x034f, 0x115f, 0x1160, 0x17b4, 0x180b, 0x180e, 0x180f, 0x2061, 0x2065, 0x206f,
+            0x3164, 0xfe00, 0xfe0f, 0xffa0, 0xfff0, 0x1bca0, 0x1d173, 0xe0000, 0xe0001, 0xe0002,
+            0xe0020, 0xe0080, 0xe0100, 0xe0fff,
         ] {
             let ch = char::from_u32(code).unwrap();
             let line = format!(" \t{ch}\t @# comment text");

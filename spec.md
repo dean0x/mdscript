@@ -351,12 +351,12 @@ at: "@"
 
 **Syntax errors and compatibility.** A column-0 `@#` at a body-token boundary outside fences was an unknown directive. It is now a comment.
 At a body line start or the start of a line in `+mds` fence content, an invisible prefix before `@#` gives `mds::syntax`.
-This line was valid text or code before. The prefix can include spaces and tabs but must contain at least one invisible character.
-Invisible characters for this check are:
+This line was valid text or code before. The prefix contains only spaces, tabs, and the invisible characters listed below.
+It must contain at least one of these invisible characters:
 
 - Whitespace other than space, tab and LF.
 - C0 controls other than tab and LF, DEL, and C1 controls.
-- U+061C, U+200B–U+200F, U+2028–U+202E, U+2060, U+2066–U+2069, and U+FEFF.
+- All code points with the `Default_Ignorable_Code_Point` property in [Unicode 17.0.0](https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt).
 
 The error message has fixed text. Plain fences and the rules for conditional directives do not change.
 An exact `---` line after a prefix of comments and optional blank lines gives `mds::syntax` in an MDS source, as before.
@@ -4407,6 +4407,7 @@ Rules default to the severities shown below — **not all rules default to `warn
 
 **Comment look-alikes.** `literal-directive` checks literal text and code content, not interpolation contents.
 It reports `@#` after an ASCII indent, quote markers, or a bare CR, U+0085, U+2028 or U+2029 within literal text.
+It also recognizes the invisible prefix characters in [Comments](#comments) where the marker stays literal.
 In fences, it checks comment look-alikes with or without `+mds`. The `mds` label still exempts the fence.
 A comment look-alike does not need an `@if` and `@end` pair to get a warning in an unmarked fence.
 The rule reports at most one comment look-alike per physical source line, within the diagnostic cap.

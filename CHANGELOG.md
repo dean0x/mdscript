@@ -14,8 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mds fmt` keeps comments and applies its whitespace rules. `mds lint --fix` withholds edits that touch comments.
 - **Compatibility:** A column-0 `@#` at a body-token boundary outside fences was a syntax error. It is now a comment.
   A comment before frontmatter still gives an error in an MDS source. A marker inside a quoted interpolation argument stays literal.
-  At a line start in body text or `+mds` fence content, an invisible prefix before `@#` now gives `mds::syntax`.
+  At a line start in body text or `+mds` fence content, an [invisible prefix](spec.md#comments) before `@#` now gives `mds::syntax`.
   That form was valid text or code before. Plain fences and all other syntax stay the same.
+  The prefix contains only spaces, tabs, and characters from the following set.
+  It must contain at least one character from the set:
+  - Whitespace other than space, tab and LF.
+  - C0 controls other than tab and LF, DEL, and C1 controls.
+  - Code points with the Unicode 17.0.0 `Default_Ignorable_Code_Point` property.
 - Import individual [OKF pages](spec.md#okf-page-imports) with `@import "./rule.md" as rule` (#567, part 1).
   Use their metadata and literal body in a prompt. Watch rebuilds importers after a page or bundle index changes.
   Compile results and build manifests list the pages that the compile reads. Lock checks compare page records.

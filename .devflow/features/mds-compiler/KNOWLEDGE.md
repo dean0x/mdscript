@@ -620,7 +620,12 @@ Code fences are literal by default: the lexer emits `Token::CodeFence` and raw `
 - `lexer.rs` emits `Token::Comment { start, end }` for `@#` at column 0 at a body-token boundary outside fences. The UTF-8 byte range is `[start, end)` in the original source. It includes the marker and goes through LF (including CR in CRLF) or to EOF. The token owns no text.
 - `parser.rs` skips the token in both the leading `@extends` scan and the body parser. It adds no node or blank line. Format and lint still need the token, so do not discard it in the lexer. See [[mds-fmt]] and [[mds-lint]].
 - `Lexer::check_comment_before_frontmatter` runs before the main token loop. It rejects an exact `---` line after a prefix of comments and optional blank lines. Blank lines alone do not trigger it. Keep frontmatter at byte 0 and put comments below its closing fence.
-- The lexer returns `mds::syntax` at the line start for an invisible prefix before `@#` in body text or a `+mds` fence. It uses `is_invisible_comment_prefix_char`, which the lint look-alike rule also uses. Spaces and tabs alone do not cause this error. A bare `@#` stays literal in fences, even with `+mds`.
+- The lexer returns `mds::syntax` at the line start for an invisible prefix before `@#` in body text or a `+mds` fence.
+  The prefix must include a character from the set in [Comments](../../../spec.md#comments).
+  The set contains whitespace other than space, tab and LF; C0 controls other than tab and LF, DEL, and C1 controls.
+  It also contains all code points with the Unicode 17.0.0 `Default_Ignorable_Code_Point` property.
+  The lexer and the lint look-alike rule share `is_invisible_comment_prefix_char`.
+  Spaces and tabs alone do not cause this error. A bare `@#` stays literal in fences, even with `+mds`.
 - To emit `@#` at column 0, put `at: "@"` in frontmatter and write `{{at}}#` in the body. `{{"@"}}#` does not parse because a string literal alone is not an interpolation expression. See [Comments in the spec](../../../spec.md#comments) for output and source-map limits.
 
 ## State Transitions
