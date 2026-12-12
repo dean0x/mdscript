@@ -366,6 +366,7 @@ Frontmatter must start at byte 0. Put `@#` below the final `---`. YAML `#` comme
 A `.md` file with a comment above its `type: mds` header is plain Markdown (§10.2). No other syntax changes.
 
 **Output and source maps.** An MDS comment does not reach the compiled Markdown or message JSON.
+HTML comments (`<!-- ... -->`) pass through to the compiled output.
 In a Markdown source map, a comment has no segment. Later output maps to the actual source lines, so the map can show a gap.
 Without embedded sources, the map omits the comment text. With `--embed-sources`, `sourcesContent` contains the full source.
 If you also use `--inline`, the output file contains that map. Messages still give a warning instead of a source map.

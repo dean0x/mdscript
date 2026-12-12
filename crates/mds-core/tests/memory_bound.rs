@@ -1207,11 +1207,15 @@ fn assert_syntax_tree_peaks() {
     assert_lexer_peak(label, &format!("{indented_prefix}@x\n{pairs}"));
     shapes.push((label.to_owned(), true, format!("{indented_prefix}{pairs}")));
 
-    let comments = "@#\n".repeat((1 << 14) + 1);
-    let label = "dense comment lines";
-    assert_lexer_peak(label, &format!("@x\n{comments}"));
-    shapes.push((label.to_owned(), false, comments));
-    assert_eq!(shapes.len(), 66);
+    let long_line = format!("@#{}\n", " @if {{a}}".repeat((1 << 13) + 1));
+    let grouped_shapes = [[
+        ("dense comment lines".to_owned(), false, "@#\n".repeat(n)),
+        ("long comment lines".to_owned(), false, long_line.repeat(9)),
+    ]];
+    for (label, _, source) in grouped_shapes.iter().flatten() {
+        assert_lexer_peak(label, &format!("@x\n{source}"));
+    }
+    assert_eq!(shapes.len() + grouped_shapes.len(), 66);
 
     // One compile charges the estimate and the read text (one byte per source byte)
     // together before the parse; the source file cap also applies. A reused cache keeps
@@ -1224,7 +1228,10 @@ fn assert_syntax_tree_peaks() {
     };
     let mut lowest = (usize::MAX, String::new(), usize::MAX);
     let mut least_margin = (usize::MAX, String::new());
-    for (label, expression, source) in shapes {
+    let inputs = shapes
+        .into_iter()
+        .chain(grouped_shapes.into_iter().flatten());
+    for (label, expression, source) in inputs {
         let (tokens, expr) = token_stats(&source);
         let est = tree_estimate(&source);
         let (result, entry) = compile_measured(source.clone());
