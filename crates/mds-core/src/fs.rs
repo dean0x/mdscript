@@ -1259,19 +1259,27 @@ impl EntryPin {
 #[derive(Debug)]
 pub struct NativeFs {
     root_dir: OnceLock<PathBuf>,
-    ids: Mutex<HashMap<String, FileId>>,
+    resolved: Mutex<HashMap<String, ResolvedRead>>,
     entry_pin: Option<EntryPin>,
     read_log: Option<Arc<ReadLog>>,
     read_admission: Option<Arc<crate::PageReadSet>>,
-    entry_retry: Option<Mutex<Option<EntryRetry>>>,
+    retry_source_reads: bool,
     #[cfg(debug_assertions)]
     entry_resolved_hook: Option<fn()>,
+    #[cfg(debug_assertions)]
+    import_resolved_hook: Option<fn()>,
 }
 
 #[derive(Debug)]
-struct EntryRetry {
-    key: String,
-    typed: String,
+struct ResolvedRead {
+    id: FileId,
+    route: Option<ReadRoute>,
+}
+
+#[derive(Clone, Debug)]
+enum ReadRoute {
+    Entry(String),
+    Import { dir: PathBuf, relative: String },
 }
 
 /// The byte count, open-handle stamp and optional digest of each file read, by key.
@@ -1427,13 +1435,15 @@ impl NativeFs {
     pub fn new() -> Self {
         Self {
             root_dir: OnceLock::new(),
-            ids: Mutex::new(HashMap::new()),
+            resolved: Mutex::new(HashMap::new()),
             entry_pin: None,
             read_log: None,
             read_admission: None,
-            entry_retry: None,
+            retry_source_reads: false,
             #[cfg(debug_assertions)]
             entry_resolved_hook: None,
+            #[cfg(debug_assertions)]
+            import_resolved_hook: None,
         }
     }
 
@@ -1448,6 +1458,17 @@ impl NativeFs {
         }
     }
 
+    /// Set a test hook that runs after import resolution and before the read.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_import_resolved_hook(self, hook: fn()) -> Self {
+        Self {
+            import_resolved_hook: Some(hook),
+            ..self
+        }
+    }
+
     /// Require subsequent entry resolution to satisfy `pin`.
     #[must_use]
     pub fn with_entry_pin(self, pin: EntryPin) -> Self {
@@ -1457,17 +1478,13 @@ impl NativeFs {
         }
     }
 
-    /// On Unix, retry the entry read once if another regular file replaces it.
-    /// The retry must pass the same path, pin and open identity checks.
-    /// This does not retry imports, data files or other read errors.
+    /// On Unix, retry a source read once if another regular file replaces it.
+    /// The entry, imports and bundle indexes use the same checks on the retry.
+    /// Data files and other read errors do not cause a retry.
     #[must_use]
-    pub fn with_entry_read_retry(self) -> Self {
+    pub fn with_source_read_retry(self) -> Self {
         Self {
-            entry_retry: if cfg!(unix) {
-                Some(Mutex::new(None))
-            } else {
-                None
-            },
+            retry_source_reads: cfg!(unix),
             ..self
         }
     }
@@ -1705,14 +1722,7 @@ impl NativeFs {
     /// forbidden path character (#265): a parent directory followed through a
     /// symlink can have a hostile name the caller never typed.
     fn check_symlink_named(path: &Path, shown: &str) -> Result<PathBuf, MdsError> {
-        Self::check_symlink_named_id(path, shown).map(|(canonical, _)| canonical)
-    }
-
-    /// Keep the identity from the same lookup that checks the final component's type.
-    fn check_symlink_named_id(path: &Path, shown: &str) -> Result<(PathBuf, FileId), MdsError> {
-        let (canonical, metadata) = Self::check_symlink_named_metadata(path, shown)?;
-        let id = lookup_file_id(&metadata, &canonical);
-        Ok((canonical, id))
+        Self::check_symlink_named_metadata(path, shown).map(|(canonical, _)| canonical)
     }
 
     fn lookup_error(shown: &str, error: std::io::Error) -> MdsError {
@@ -1765,13 +1775,17 @@ impl NativeFs {
     /// Validates `relative` (empty, null byte, forbidden path characters, segment
     /// cap), refuses one whose last component is `..` as not found, joins with `dir`
     /// via `Path::join` (verbatim-path-safe on Windows; avoids PF-003 / #133), then
-    /// runs `check_symlink_named` (which also refuses a forbidden character anywhere
+    /// runs `check_symlink_named_metadata` (which also refuses a forbidden character anywhere
     /// in the canonical path) and `check_path_traversal` before returning the
-    /// canonical key string.
+    /// canonical key, identity and regular-file status.
     ///
     /// Does NOT call `init_root` — only entry-point resolution
     /// ([`FileSystem::resolve_entry`]) anchors the security root.
-    fn normalize_in_dir_impl(&self, dir: &Path, relative: &str) -> Result<String, MdsError> {
+    fn resolve_import_file(
+        &self,
+        dir: &Path,
+        relative: &str,
+    ) -> Result<(String, FileId, bool), MdsError> {
         validate_relative_import(relative)?;
         check_segment_count(relative)?;
         // A path whose last component is `..` (`../`, `./sub/..`, and `sub\..` on
@@ -1783,14 +1797,24 @@ impl NativeFs {
             return Err(MdsError::file_not_found(relative));
         }
         let path = dir.join(relative);
-        let (canonical, id) = Self::check_symlink_named_id(&path, relative)?;
+        let (canonical, metadata) = Self::check_symlink_named_metadata(&path, relative)?;
         self.check_path_traversal(&canonical, relative)?;
         let key = key_of(&canonical, relative)?;
-        self.ids
+        let id = lookup_file_id(&metadata, &canonical);
+        Ok((key, id, metadata.is_file()))
+    }
+
+    fn record_resolution(
+        &self,
+        key: &str,
+        id: FileId,
+        route: Option<ReadRoute>,
+    ) -> Result<(), MdsError> {
+        self.resolved
             .lock()
-            .map_err(|_| not_resolved(&self.display_of(&canonical)))?
-            .insert(key.clone(), id);
-        Ok(key)
+            .map_err(|_| not_resolved(&self.display_of(Path::new(key))))?
+            .insert(key.to_owned(), ResolvedRead { id, route });
+        Ok(())
     }
 
     fn read_text(
@@ -1806,16 +1830,19 @@ impl NativeFs {
             crate::data::path::check_data_key(normalized, Some(root), &display)?;
         }
         let id = self
-            .ids
+            .resolved
             .lock()
             .map_err(|_| not_resolved(&display))?
             .get(normalized)
+            .map(|read| &read.id)
             .cloned()
             .ok_or_else(|| not_resolved(&display))?;
         let read = match read_verified_capped(path, &display, &id, cap, rule)? {
             Some(read) => read,
-            None if matches!(rule, ReadRule::Module | ReadRule::Markdown) => {
-                self.retry_entry_read(normalized, &display, cap, rule)?
+            None if self.retry_source_reads
+                && matches!(rule, ReadRule::Module | ReadRule::Markdown) =>
+            {
+                self.retry_read(normalized, &display, &id, cap, rule)?
             }
             None => return Err(file_changed(&display)),
         };
@@ -1830,23 +1857,34 @@ impl NativeFs {
         }
     }
 
-    /// Use the original path once more and accept only the same entry key.
-    fn retry_entry_read(
+    /// Use the original route once more and accept only the same key.
+    fn retry_read(
         &self,
         key: &str,
         display: &str,
+        expected: &FileId,
         cap: u64,
         rule: ReadRule<'_>,
     ) -> Result<Capped, MdsError> {
-        let Some(retry) = &self.entry_retry else {
-            return Err(file_changed(display));
-        };
-        let entry = retry
+        let route = self
+            .resolved
             .lock()
             .map_err(|_| not_resolved(display))?
-            .take_if(|entry| entry.key == key)
+            .get(key)
+            .filter(|read| &read.id == expected)
+            .and_then(|read| read.route.clone())
             .ok_or_else(|| file_changed(display))?;
-        let (fresh_key, id, regular) = self.resolve_entry_file(&entry.typed)?;
+        let (fresh_key, id, regular) = match route {
+            ReadRoute::Entry(typed) => self.resolve_entry_file(&typed)?,
+            ReadRoute::Import { dir, relative } => self
+                .resolve_import_file(&dir, &relative)
+                .map_err(|error| match error {
+                    // A file that disappears during a read is not an absent probe.
+                    MdsError::FileNotFound { .. } => file_changed(display),
+                    other => other,
+                })?,
+        };
+        // The retry can use only the key that the original read admitted.
         if fresh_key != key {
             return Err(file_changed(display));
         }
@@ -1855,10 +1893,15 @@ impl NativeFs {
         }
         let read = read_verified_capped(Path::new(key), display, &id, cap, rule)?
             .ok_or_else(|| file_changed(display))?;
-        self.ids
+        if let Some(record) = self
+            .resolved
             .lock()
             .map_err(|_| not_resolved(display))?
-            .insert(fresh_key, id);
+            .get_mut(key)
+            .filter(|read| &read.id == expected)
+        {
+            record.id = id;
+        }
         Ok(read)
     }
 
@@ -1903,19 +1946,8 @@ impl Default for NativeFs {
 impl FileSystem for NativeFs {
     fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
         let (key, id, regular) = self.resolve_entry_file(path)?;
-        self.ids
-            .lock()
-            .map_err(|_| not_resolved(&self.display_of(Path::new(&key))))?
-            .insert(key.clone(), id);
-        if let Some(retry) = &self.entry_retry {
-            *retry
-                .lock()
-                .map_err(|_| not_resolved(&self.display_of(Path::new(&key))))? =
-                regular.then(|| EntryRetry {
-                    key: key.clone(),
-                    typed: path.to_owned(),
-                });
-        }
+        let route = (self.retry_source_reads && regular).then(|| ReadRoute::Entry(path.to_owned()));
+        self.record_resolution(&key, id, route)?;
         #[cfg(debug_assertions)]
         if let Some(hook) = self.entry_resolved_hook {
             hook();
@@ -1924,7 +1956,18 @@ impl FileSystem for NativeFs {
     }
 
     fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
-        self.normalize_in_dir_impl(Path::new(dir), relative)
+        let dir = Path::new(dir);
+        let (key, id, regular) = self.resolve_import_file(dir, relative)?;
+        let route = (self.retry_source_reads && regular).then(|| ReadRoute::Import {
+            dir: dir.to_owned(),
+            relative: relative.to_owned(),
+        });
+        self.record_resolution(&key, id, route)?;
+        #[cfg(debug_assertions)]
+        if let Some(hook) = self.import_resolved_hook {
+            hook();
+        }
+        Ok(key)
     }
 
     fn parent_dir(&self, key: &str) -> String {
@@ -2756,7 +2799,7 @@ mod tests {
         let poisoned = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    let _guard = fs.ids.lock().unwrap();
+                    let _guard = fs.resolved.lock().unwrap();
                     panic!("test: the resolve record is unavailable");
                 })
                 .join()
@@ -2811,6 +2854,27 @@ mod tests {
             .starts_with("invalid UTF-8 in sub/changed.mds"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn native_import_retry_logs_the_replacement() {
+        let dir = TempDir::new().unwrap();
+        let module = dir.path().join("module.mds");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&module, "Old\n").unwrap();
+        std::fs::write(&replacement, "New module text\n").unwrap();
+        let log = Arc::new(ReadLog::new());
+        let fs = NativeFs::new()
+            .with_source_read_retry()
+            .with_read_log(Arc::clone(&log));
+        let base = fs.anchor_base_dir(dir.path().to_str().unwrap()).unwrap();
+        let key = fs.normalize_in_dir(&base, "./module.mds").unwrap();
+        std::fs::rename(&replacement, &module).unwrap();
+        let saved = std::fs::metadata(&module).unwrap();
+
+        assert_eq!(fs.read(&key).unwrap(), "New module text\n");
+        assert_eq!(log.stamp(&key), Some((saved.modified().ok(), saved.len())));
+    }
+
     #[test]
     fn final_path_query_refuses_zero_and_unbounded_or_repeated_growth() {
         for replies in [[0, 0], [260, 0], [260, 260], [32_769, 0], [260, 32_769]] {
@@ -2860,20 +2924,15 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let metadata = file.metadata().unwrap();
         for expected in [&path, &conventional] {
-            verify_opened_file(&file, &metadata, expected, "hello.mds").unwrap();
+            assert!(opened_file_matches(&file, &metadata, expected, "hello.mds").unwrap());
         }
-        let error = verify_opened_file(
+        assert!(!opened_file_matches(
             &file,
             &metadata,
             &path.with_file_name("other.mds"),
             "hello.mds",
         )
-        .unwrap_err();
-        assert_eq!(code_of(&error).as_deref(), Some("mds::io"));
-        assert_eq!(
-            error.to_string(),
-            "cannot read hello.mds: the file changed while it was opened"
-        );
+        .unwrap());
     }
 
     #[test]

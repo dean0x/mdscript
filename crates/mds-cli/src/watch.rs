@@ -2015,7 +2015,7 @@ impl From<miette::Report> for CompileFailure {
 fn watch_source_fs(canonical: &Path, reads: &Arc<mds::ReadLog>) -> mds::NativeFs {
     mds::NativeFs::new()
         .with_entry_pin(mds::EntryPin::parent_dir(mds::effective_parent(canonical)))
-        .with_entry_read_retry()
+        .with_source_read_retry()
         .with_read_log(Arc::clone(reads))
 }
 
@@ -2037,7 +2037,9 @@ fn compile_caught(
     }
     pause_before_compile();
     #[cfg(debug_assertions)]
-    let fs = fs.with_entry_resolved_hook(batch_pause_trigger::pause_after_entry_resolve);
+    let fs = fs
+        .with_entry_resolved_hook(batch_pause_trigger::pause_after_entry_resolve)
+        .with_import_resolved_hook(batch_pause_trigger::pause_after_import_resolve);
     let compiled = crate::output::catch_compile(
         path,
         AssertUnwindSafe(|| {
@@ -6736,6 +6738,11 @@ mod batch_pause_trigger {
     /// Stop after entry resolution when the test names a pause file ([`pause_on`]).
     pub(super) fn pause_after_entry_resolve() {
         pause_on("MDS_TEST_PAUSE_AFTER_WATCH_ENTRY_RESOLVE");
+    }
+
+    /// Stop after import resolution when the test names a pause file ([`pause_on`]).
+    pub(super) fn pause_after_import_resolve() {
+        pause_on("MDS_TEST_PAUSE_AFTER_WATCH_IMPORT_RESOLVE");
     }
 
     /// Stop here when `MDS_TEST_PAUSE_BEFORE_LATE_LOOK` names a file ([`pause_on`]).

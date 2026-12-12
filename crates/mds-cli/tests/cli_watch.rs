@@ -12698,6 +12698,46 @@ fn watch_dir_keeps_a_save_after_entry_resolution() {
     watch_saves_after_entry_resolution(CHAT_SESSIONS[1]);
 }
 
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn watch_dir_keeps_a_save_after_import_resolution() {
+    let template = "@import \"./module.md\" as m\n@include m\n";
+    let base = notes_with(&[("chat.mds", template), ("module.md", MODULE)]);
+    let notes = base.path().join("notes");
+    let (src, module, out) = (
+        notes.join("chat.mds"),
+        notes.join("module.md"),
+        notes.join("chat.md"),
+    );
+    let (go, paused) = (base.path().join("go"), base.path().join("go.paused"));
+    std::fs::write(&go, "").unwrap();
+    let (mut child, tap) = spawn_ready(
+        mds_bin()
+            .current_dir(base.path())
+            .args(["watch", "notes", "--debounce", "0", "--poll-interval", "0"])
+            .env("MDS_TEST_PAUSE_AFTER_WATCH_IMPORT_RESOLVE", &go)
+            .stdout(Stdio::null()),
+    );
+    assert!(text_of(&out).unwrap().contains("Hi X"));
+    std::fs::remove_file(&paused).unwrap();
+    std::fs::remove_file(&go).unwrap();
+    write_atomic(&src, format!("Start a rebuild\n{template}"));
+    wait_paused(&paused, &mut child, &tap, "after import resolution");
+    write_atomic(&module, "---\ntype: mds\n---\nSaved module text\n");
+    std::fs::write(&go, "").unwrap();
+
+    let saved = wait_for_file_contains(&out, "Saved module text", TIMEOUT);
+    let stderr = tap.finish_text(&mut child);
+    assert!(
+        !squash(&stderr).contains(&squash("the file changed while it was opened")),
+        "an atomic save must not report an import read error; stderr: {stderr}"
+    );
+    assert!(
+        saved,
+        "the saved module must reach the output; stderr: {stderr}"
+    );
+}
+
 // ── #425: an output never replaces an MDS module ─────────────────────────────
 
 /// An MDS module: a `.md` file whose frontmatter declares `type: mds`.
