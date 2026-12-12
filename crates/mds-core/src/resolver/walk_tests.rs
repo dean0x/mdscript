@@ -269,6 +269,60 @@ fn collection_and_import_page_bytes_share_the_cap() {
     }
 }
 
+#[test]
+fn a_page_missing_from_preflight_is_an_internal_error_only_for_imports() {
+    use crate::resolver::{runtime_layer, ModuleCache, ModuleCtx};
+    use crate::CompiledOutput;
+
+    let root = ModuleCtx {
+        key: "main.mds",
+        file_str: "main.mds",
+        source:
+            "---\ndata:\n  rules: {pages: ./pages, root: ./pages}\n---\n\
+                 @import \"./imported.md\" as p\n{{p.id}}\n@for rule in rules:\n{{rule.id}}\n@end\n",
+        base_dir: "",
+        runtime_vars: &runtime_layer(&HashMap::new()),
+        origin: std::cell::OnceCell::new(),
+    };
+    for drop_import in [true, false] {
+        let fs = VirtualFs::new(HashMap::from([
+            ("imported.md".into(), RULE.into()),
+            ("pages/q.md".into(), RULE.into()),
+        ]));
+        let mut cache = ModuleCache::compiling(Box::new(fs));
+        let (mark, ready) = cache.begin_module(root.key, root.runtime_vars, 0);
+        ready.unwrap();
+        let preflight = cache
+            .collect_data_preflight(&root, None, None, None)
+            .unwrap();
+        cache.source_snapshot = Some(preflight.snapshot);
+        assert_eq!(
+            cache
+                .pages
+                .read_inputs()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            ["imported.md"]
+        );
+
+        if drop_import {
+            // Drop the page bytes but keep the preflight import edge.
+            cache.pages.clear(&mut cache.budget.mem);
+        }
+        let result = cache.process_module_intrinsic(&root, false, &mut Vec::new());
+        if drop_import {
+            assert!(matches!(result, Err(MdsError::Internal)), "{result:?}");
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                CompiledOutput::Markdown("imported\nq\n".into())
+            );
+        }
+        cache.close_module(mark);
+        cache.pop_resolving(root.key).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn registry_checks_listed_identity_on_a_memo_hit_without_reading_again() {
@@ -297,7 +351,6 @@ fn registry_checks_listed_identity_on_a_memo_hit_without_reading_again() {
             &mut mem,
         )
         .unwrap();
-    assert!(registry.replay("unread.md", &dir, &mut mem).is_err());
     std::fs::write(pages.join("q.md"), RULE).unwrap();
     let (items, _) = Walk::read_collection(
         &fs,

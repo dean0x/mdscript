@@ -10330,6 +10330,44 @@ mod tests {
             watcher.calls,
             [WatchCall::Watch(collection), WatchCall::Watch(child)]
         );
+        assert_eq!(watcher.modes, [RecursiveMode::NonRecursive; 2]);
+    }
+
+    #[test]
+    fn watch_collection_reuses_the_recursive_root_watch() {
+        let (_root_dir, root) = canonical_tempdir();
+        let (_out_dir, out) = canonical_tempdir();
+        std::fs::write(root.join(".mdsroot"), "").unwrap();
+        let source = root.join("a.mds");
+        std::fs::write(
+            &source,
+            "---\ndata:\n  rules: {pages: ./, root: ./}\n---\nReady\n",
+        )
+        .unwrap();
+        let ctx = dir_ctx(&root, &out);
+        let mut state = empty_dir_state();
+        let mut liveness = LivenessState {
+            root_armed: false,
+            ..idle_liveness()
+        };
+        let mut watcher = RecordingWatcher::default();
+
+        rebuild_dir_batch(
+            &ctx,
+            &BTreeSet::from([source.clone()]),
+            false,
+            &mut state,
+            None,
+        );
+        assert!(state.page_watches[&source].collection_dirs().eq([&root]));
+        liveness_probe_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        for _ in 0..3 {
+            arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+        }
+        assert_eq!(
+            (watcher.calls, watcher.modes),
+            (vec![WatchCall::Watch(root)], vec![RecursiveMode::Recursive])
+        );
     }
 
     /// A rebuild that watches or unwatches a directory outside the root makes the next
