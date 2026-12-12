@@ -378,3 +378,78 @@ fn build_exits_three_at_one_page_over_the_file_cap() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("too many OKF page inputs"));
     assert!(!output.exists());
 }
+
+#[test]
+fn build_refuses_collection_candidate_outputs() {
+    let p = project(&[
+        ("main.mds", &format!("{COLLECTION_HEADER}Outside\n")),
+        ("rules/deep/rule.md", PAGE),
+    ]);
+    let root = p.path();
+    for target in [
+        "rules/new.md",
+        "rules/deep/new.MD",
+        "rules/missing/new.md",
+        "rules/deep/../new.md",
+        "rules/deep/rule.md/new.md",
+    ] {
+        let out = run(root, &["build", "main.mds", "-o", target]);
+        expect_exit(&out, 2, "mds::io");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("collection"));
+        assert!(!root.join("rules/new.md").exists());
+        assert!(!root.join("rules/deep/new.MD").exists());
+        assert!(!root.join("rules/missing").exists());
+    }
+    expect_success(&run(root, &["build", "main.mds", "-o", "out/result.md"]));
+    assert_eq!(fs::read(root.join("out/result.md")).unwrap(), b"Outside\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_checks_the_collection_at_the_resolved_output_parent() {
+    let p = project(&[
+        ("main.mds", &format!("{COLLECTION_HEADER}Outside\n")),
+        ("rules/deep/rule.md", PAGE),
+    ]);
+    let root = p.path();
+    std::os::unix::fs::symlink("rules/deep", root.join("alias")).unwrap();
+    for target in ["alias/new.md", "rules/missing/../../outside.json"] {
+        let out = run(root, &["build", "main.mds", "-o", target]);
+        expect_exit(&out, 2, "collection");
+    }
+    assert!(!root.join("rules/deep/new.md").exists());
+    assert!(!root.join("rules/missing").exists());
+    assert!(!root.join("outside.json").exists());
+}
+
+#[test]
+fn collection_index_output_requires_an_explicit_root() {
+    const INDEX: &str = "---\ntitle: Prior index\n---\n";
+    for mode in ["kb/index.mds", "kb"] {
+        let p = project(&[("kb/index.md", INDEX), ("kb/rule.md", PAGE)]);
+        let root = p.path();
+        let entry = root.join("kb/index.mds");
+        if mode == "kb" {
+            fs::write(root.join("kb/log.mds"), "Other\n").unwrap();
+        }
+        for (declaration, allowed) in [("{pages: ./}", false), ("{pages: ./, root: ./}", true)] {
+            fs::write(
+                &entry,
+                format!("---\ndata:\n  rules: {declaration}\n---\n# Index\n"),
+            )
+            .unwrap();
+            let out = run(root, &["build", mode]);
+            if allowed {
+                expect_success(&out);
+                assert_eq!(fs::read(root.join("kb/index.md")).unwrap(), b"# Index\n");
+            } else {
+                expect_exit(&out, 2, "mds::io");
+                assert!(!root.join("kb/log.md").exists());
+                assert_eq!(
+                    fs::read(root.join("kb/index.md")).unwrap(),
+                    INDEX.as_bytes()
+                );
+            }
+        }
+    }
+}

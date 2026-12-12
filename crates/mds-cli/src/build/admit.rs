@@ -77,12 +77,19 @@ pub(super) fn file_identity(path: &Path) -> Option<PathBuf> {
 /// `mds watch` resolves its out-dir this way before each write, to tell the directory
 /// the session started with from one the path now leads to (#160).
 pub(crate) fn resolve_dir_as_created(dir: &Path) -> Option<PathBuf> {
+    dir.canonicalize()
+        .ok()
+        .or_else(|| walk_created_dir(dir, |path| Ok(path.canonicalize().ok()), |_| {}).ok())
+}
+
+fn walk_created_dir(
+    dir: &Path,
+    mut existing: impl FnMut(&Path) -> std::io::Result<Option<PathBuf>>,
+    mut first_created: impl FnMut(&Path),
+) -> std::io::Result<PathBuf> {
     use std::path::Component;
 
-    if let Ok(canonical) = dir.canonicalize() {
-        return Some(canonical);
-    }
-    let absolute = std::path::absolute(dir).ok()?;
+    let absolute = std::path::absolute(dir)?;
     let mut resolved = PathBuf::new();
     // How many trailing components of `resolved` the write creates.
     let mut created: usize = 0;
@@ -99,16 +106,68 @@ pub(crate) fn resolve_dir_as_created(dir: &Path) -> Option<PathBuf> {
                 if created > 0 {
                     resolved = next;
                     created += 1;
-                } else if let Ok(existing) = next.canonicalize() {
+                } else if let Some(existing) = existing(&next)? {
                     resolved = existing;
                 } else {
+                    first_created(&next);
                     resolved = next;
                     created = 1;
                 }
             }
         }
     }
-    Some(resolved)
+    Ok(resolved)
+}
+
+/// Resolve the writer's anchor and the no-follow components below it, without
+/// creating anything. Report the first directory of each new branch, even if
+/// a later `..` leads the write back out of that branch.
+pub(super) fn resolve_write_parent(
+    below: &crate::write::Below<'_>,
+    mut first_created: impl FnMut(&Path),
+) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
+
+    let canonical_dir = |path: &Path| -> std::io::Result<PathBuf> {
+        let path = path.canonicalize()?;
+        if !std::fs::metadata(&path)?.is_dir() {
+            return Err(NotADirectory.into());
+        }
+        Ok(path)
+    };
+    let mut parent = match canonical_dir(&below.anchor) {
+        Ok(path) => path,
+        Err(e) if e.kind() == NotFound => walk_created_dir(
+            &below.anchor,
+            |path| match canonical_dir(path) {
+                Ok(path) => Ok(Some(path)),
+                Err(e) if e.kind() == NotFound => match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == NotFound => Ok(None),
+                    Err(e) => Err(e),
+                    Ok(_) => Err(InvalidInput.into()),
+                },
+                Err(e) => Err(e),
+            },
+            &mut first_created,
+        )?,
+        Err(e) => return Err(e),
+    };
+    let mut dirs = below.dirs.iter();
+    for name in dirs.by_ref() {
+        parent.push(name);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(InvalidInput.into()),
+            Ok(meta) if meta.is_dir() => parent = parent.canonicalize()?,
+            Ok(_) => return Err(NotADirectory.into()),
+            Err(e) if e.kind() == NotFound => {
+                first_created(&parent);
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    parent.extend(dirs);
+    Ok(parent)
 }
 
 /// Refuse to write the compiled entry over the entry file itself (#425): `mds::io`,

@@ -1311,10 +1311,10 @@ impl From<rustix::io::Errno> for Failure {
 /// A target split at its anchor: the directory the write resolves by path, the directories
 /// below it in order, and the file's name.
 #[derive(Debug, PartialEq, Eq)]
-struct Below<'a> {
-    anchor: PathBuf,
-    dirs: Vec<&'a OsStr>,
-    name: &'a OsStr,
+pub(crate) struct Below<'a> {
+    pub(crate) anchor: PathBuf,
+    pub(crate) dirs: Vec<&'a OsStr>,
+    pub(crate) name: &'a OsStr,
 }
 
 impl<'a> Below<'a> {
@@ -1329,7 +1329,7 @@ impl<'a> Below<'a> {
     /// it is not a name, or when the path has fewer components than the target says lie
     /// below its anchor; and on Windows "invalid filename" when the name is in stream
     /// syntax ([`names_a_stream`]).
-    fn of(target: &'a WriteTarget) -> std::io::Result<Self> {
+    pub(crate) fn of(target: &'a WriteTarget) -> std::io::Result<Self> {
         if ends_as_a_directory(&target.path) {
             return Err(std::io::ErrorKind::IsADirectory.into());
         }
@@ -1390,7 +1390,7 @@ fn ends_as_a_directory(path: &Path) -> bool {
 /// Whether `name` can be a `.md` file's: an MDS module when its frontmatter declares
 /// `type: mds` (#425). The extension is taken in any case, since on a case-insensitive
 /// volume `LIB.MD` is the file `lib.md`, which mds-core judges by its name on disk.
-fn names_markdown(name: &OsStr) -> bool {
+pub(crate) fn names_markdown(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
