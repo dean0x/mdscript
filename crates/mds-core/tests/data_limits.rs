@@ -145,6 +145,72 @@ fn compile_entry_cap_counts_entries_across_modules_not_files() {
     );
 }
 
+fn compile_with_replayed_collection(
+    mut files: HashMap<String, String>,
+    main: String,
+) -> Result<CompileResult, MdsError> {
+    files.insert(
+        "main.mds".into(),
+        main + "@import \"./page.md\" as page\n{{page.meta.title}} {{rules}}\n",
+    );
+    files.insert(
+        "page.md".into(),
+        "---\ntype: Rule\ntitle: Page\n---\nText.\n".into(),
+    );
+    files.insert("v.json".into(), "1".into());
+    compile_virtual_fs(
+        VirtualFs::new(files),
+        "main.mds",
+        Some(HashMap::from([(
+            "rules".into(),
+            mds::Value::from("replay"),
+        )])),
+        CompileOptions::default(),
+    )
+}
+
+#[test]
+fn module_entry_cap_counts_a_collection_but_not_a_page_alias() {
+    let with_collection = |count| {
+        let source = declarations("e", count, |_| "./v.json".into());
+        let header = source.strip_suffix("---\n").unwrap();
+        compile_with_replayed_collection(
+            HashMap::new(),
+            format!("{header}  rules: {{pages: ./absent}}\n---\n"),
+        )
+    };
+    assert_eq!(
+        rendered(with_collection(ENTRIES_PER_MODULE - 1)),
+        "Page replay\n"
+    );
+    assert_eq!(
+        limit_message(with_collection(ENTRIES_PER_MODULE)),
+        format!(
+            "resource limit exceeded: \"main.mds\": too many data entries (max {ENTRIES_PER_MODULE} per module)"
+        )
+    );
+}
+
+#[test]
+fn compile_entry_cap_counts_a_collection_but_not_a_page_alias() {
+    let with_collection = |last| {
+        let mut files = modules(&[64, 64, 64, last], |_, _| "./v.json".into());
+        let main = files.remove("main.mds").unwrap();
+        let imports = main.strip_suffix("ok\n").unwrap();
+        compile_with_replayed_collection(
+            files,
+            format!("---\ndata:\n  rules: {{pages: ./absent}}\n---\n{imports}"),
+        )
+    };
+    assert_eq!(rendered(with_collection(63)), "Page replay\n");
+    assert_eq!(
+        limit_message(with_collection(64)),
+        format!(
+            "resource limit exceeded: too many data entries (max {ENTRIES_PER_COMPILE} per compile)"
+        )
+    );
+}
+
 #[test]
 fn distinct_file_cap_passes_and_the_entry_cap_binds_before_the_file_cap() {
     // Each read needs an entry, and the entry cap counts entries before reads. So the

@@ -2720,7 +2720,7 @@ pub fn scan_import_records(
         {
             data.extend(entries.into_iter().filter_map(|entry| match entry.source {
                 data::decl::Source::File(path) => Some(path),
-                data::decl::Source::Url(_) => None,
+                data::decl::Source::Url(_) | data::decl::Source::Collection { .. } => None,
             }));
         }
     }

@@ -380,6 +380,10 @@ impl ModuleCache {
                 for node in graph.in_level_order() {
                     let written = match &node.entry.source {
                         Source::File(written) => written,
+                        Source::Collection { pages, .. } => {
+                            crate::data::path::normalize_directory(fs, node.dir, pages)?;
+                            return Err(MdsError::io("page collection binding is unavailable"));
+                        }
                         Source::Url(template) => {
                             let ctx = data.net.as_mut().ok_or_else(MdsError::internal)?;
                             let scope = step::EntryScope {

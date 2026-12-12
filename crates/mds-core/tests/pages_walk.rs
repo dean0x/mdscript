@@ -61,6 +61,110 @@ impl Project {
     }
 }
 
+fn collection_source(path: &str) -> String {
+    format!("---\ndata:\n  rules: {{pages: {path:?}}}\n---\nHello.\n")
+}
+
+#[test]
+fn collection_compile_distinguishes_files_from_missing_directories() {
+    let p = Project::new();
+    fs::write(p.child("item.json"), "true").unwrap();
+    assert!(p.fs.list_dir(&p.pages(), 1).is_ok());
+    let main = p.temp.path().join("main.mds");
+    for (path, code, reason) in [
+        ("./pages/item.json", "mds::data", "not a directory"),
+        ("./pages/item.json/", "mds::data", "not a directory"),
+        ("./absent", "mds::file_not_found", "./absent"),
+    ] {
+        let source = collection_source(path);
+        fs::write(&main, &source).unwrap();
+        let fs = VirtualFs::new(std::collections::HashMap::from([
+            ("main.mds".into(), source),
+            ("pages/item.json".into(), "true".into()),
+        ]));
+        for result in [
+            mds::compile_with_deps(&main, None),
+            mds::compile_virtual_fs(fs, "main.mds", None, Default::default()),
+        ] {
+            let error = result.unwrap_err().serialize();
+            assert_eq!(error.code, code);
+            assert!(error.message.contains(reason), "{}", error.message);
+        }
+    }
+}
+
+#[test]
+fn collection_directory_paths_keep_the_data_path_rules_without_an_extension() {
+    let p = Project::new();
+    assert!(p.fs.list_dir(&p.pages(), 0).unwrap().is_empty());
+    let main = p.temp.path().join("main.mds");
+    let forbidden = format!("./pages/bad{}name", char::from(0x1b));
+    for (path, reason) in [
+        ("pages", "must start with"),
+        ("./{{name}}", "references are not allowed"),
+        ("./.hidden", "dot-prefixed"),
+        ("./NoDe_MoDuLeS", "node_modules"),
+        (&forbidden, "U+001B"),
+    ] {
+        // YAML needs an explicit escape for the control character.
+        let source = collection_source(path).replace("\\u{1b}", "\\x1b");
+        fs::write(&main, source).unwrap();
+        let error = mds::compile_with_deps(&main, None).unwrap_err().serialize();
+        assert_eq!(error.code, "mds::import");
+        assert!(error.message.contains(reason), "{}", error.message);
+        assert!(!error.message.contains(char::from(0x1b)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_directory_checks_the_segments_of_the_resolved_key() {
+    let p = Project::new();
+    let hidden = p.temp.path().join(".hidden");
+    fs::create_dir_all(hidden.join("rules")).unwrap();
+    std::os::unix::fs::symlink(&hidden, p.temp.path().join("alias")).unwrap();
+    let key = p.fs.normalize_list_dir(&p.base, "./alias/rules").unwrap();
+    assert!(Path::new(&key).ends_with(".hidden/rules"));
+    let main = p.temp.path().join("main.mds");
+    fs::write(&main, collection_source("./alias/rules")).unwrap();
+    let error = mds::compile_with_deps(&main, None).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::import");
+    assert!(error.message.contains("dot-prefixed"));
+    assert!(error.message.contains("./alias/rules"));
+}
+
+#[test]
+fn collection_directory_can_name_the_project_root() {
+    let p = Project::new();
+    assert_eq!(p.fs.normalize_list_dir(&p.base, "./").unwrap(), p.base);
+    let fs = VirtualFs::new(std::collections::HashMap::from([(
+        "sub/template.mds".into(),
+        "Hello.".into(),
+    )]));
+    assert_eq!(fs.normalize_list_dir("", "./").unwrap(), "");
+    assert_eq!(fs.normalize_list_dir("sub", "../").unwrap(), "");
+    assert_eq!(fs.list_dir("", 1).unwrap()[0].name, "sub");
+}
+
+#[test]
+fn url_references_to_collections_fail_before_request_derivation() {
+    let compile = |entry| {
+        let source = format!("---\ndata:\n  rules: {entry}\n  request: 'https://example.test/{{{{rules.title}}}}'\n---\nHello.\n");
+        let fs = VirtualFs::new(std::collections::HashMap::from([
+            ("main.mds".into(), source),
+            ("rules.json".into(), "{\"title\":\"ok\"}".into()),
+        ]));
+        mds::compile_virtual_fs(fs, "main.mds", None, Default::default())
+            .unwrap_err()
+            .serialize()
+    };
+    assert_eq!(compile("./rules.json").code, "mds::network_denied");
+    let error = compile("{pages: ./absent}");
+    assert_eq!(error.code, "mds::data");
+    assert!(error.message.contains("cannot reference a collection"));
+    assert!(error.message.contains("entry \"request\""));
+}
+
 #[test]
 fn native_limit_counts_assets_and_accepts_empty_at_zero() {
     let p = Project::new();

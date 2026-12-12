@@ -182,7 +182,8 @@ pub trait FileSystem: Send + Sync {
     ///
     /// # Errors
     ///
-    /// The default refuses with `mds::io`.
+    /// A missing directory gives `mds::file_not_found`. A path to a file gives
+    /// `mds::data`. The default refuses with `mds::io`.
     fn normalize_list_dir(&self, _dir: &str, _relative: &str) -> Result<String, MdsError> {
         Err(listed::unsupported())
     }
@@ -885,13 +886,14 @@ pub fn read_at_most(
 ///
 /// Returns the resolved key (joined by `/`) or an error for:
 /// - traversal above root (`..` when segments is empty)
-/// - empty resolved key
+/// - empty resolved key (unless a directory path can name the root)
 /// - exceeding [`MAX_PATH_SEGMENTS`]
 ///
 /// The path-resolution core of [`VirtualFs::normalize_in_dir`].
 fn resolve_relative_segments<'a>(
     mut dir_segments: Vec<&'a str>,
     relative: &'a str,
+    allow_root: bool,
 ) -> Result<String, MdsError> {
     for part in relative.split('/') {
         match part {
@@ -917,7 +919,7 @@ fn resolve_relative_segments<'a>(
         }
     }
 
-    if dir_segments.is_empty() {
+    if dir_segments.is_empty() && !allow_root {
         return Err(MdsError::import_error(format!(
             "import path resolves to empty key: \"{relative}\""
         )));
@@ -1166,7 +1168,7 @@ impl FileSystem for VirtualFs {
         // `join("/")` inside `resolve_relative_segments` allocates.
         let dir_segments: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
 
-        let key = resolve_relative_segments(dir_segments, relative)?;
+        let key = resolve_relative_segments(dir_segments, relative, false)?;
         // An alias resolves to the key of the module it names (`with_aliases`).
         Ok(match self.aliases.get(&key) {
             Some(target) => target.clone(),
@@ -2623,7 +2625,10 @@ mod tests {
         ];
         for key in keys {
             let resolves_to_itself = first_forbidden_char(key).is_none()
-                && resolve_relative_segments(Vec::new(), key).ok().as_deref() == Some(key);
+                && resolve_relative_segments(Vec::new(), key, false)
+                    .ok()
+                    .as_deref()
+                    == Some(key);
             assert_eq!(
                 module_key_violation(key).is_none(),
                 resolves_to_itself,

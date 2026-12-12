@@ -98,16 +98,25 @@ pub(crate) fn analyze<'a>(
     let waiting = &mut waiting[..nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         let mut deps = NodeSet::default();
-        if has_runtime(&node.entry.name) {
-            // Replay satisfies the node without use of its outgoing references.
-            // The declaration parser already checked the source form.
+        let is_replayed = has_runtime(&node.entry.name);
+        if is_replayed {
             replayed.insert(index);
-        } else if let Source::Url(template) = &node.entry.source {
+        }
+        if let Source::Url(template) = &node.entry.source {
             for path in &template.refs {
                 let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
                 if let Ok(slot) = indices.binary_search_by_key(&root, |&i| name_at(i)) {
-                    deps.insert(indices[slot]);
-                } else if !has_frontmatter(root) && !has_runtime(root) {
+                    let target = indices[slot];
+                    // This source rule applies before replay or network policy.
+                    if matches!(nodes[target].entry.source, Source::Collection { .. }) {
+                        return Err(node
+                            .label()
+                            .error(None, "a URL entry cannot reference a collection"));
+                    }
+                    if !is_replayed {
+                        deps.insert(target);
+                    }
+                } else if !is_replayed && !has_frontmatter(root) && !has_runtime(root) {
                     return Err(node.label().error(
                         None,
                         &format!(

@@ -54,6 +54,16 @@ fn too_many_entries(display: &str, budget: usize) -> MdsError {
     ))
 }
 
+fn not_a_collection_dir(shown: &str) -> MdsError {
+    MdsError::data(
+        shown,
+        None,
+        None,
+        "collection path is not a directory",
+        None,
+    )
+}
+
 fn validate_relative(relative: &str) -> Result<(), MdsError> {
     validate_entry_path(relative)?;
     check_segment_count(relative)?;
@@ -78,9 +88,9 @@ impl VirtualFs {
         validate_relative(relative)?;
         reject_forbidden_path_chars("directory key", dir)?;
         let segments = dir.split('/').filter(|s| !s.is_empty()).collect();
-        let key = resolve_relative_segments(segments, relative)?;
+        let key = resolve_relative_segments(segments, relative, true)?;
         if self.modules.contains_key(&key) {
-            return Err(not_a_directory(relative));
+            return Err(not_a_collection_dir(relative));
         }
         if !key.is_empty()
             && !self

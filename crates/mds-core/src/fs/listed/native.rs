@@ -1,8 +1,8 @@
 //! Native listing pins. A path names a handle; only the verified handle grants access.
 
-use super::{too_many_entries, validate_relative, DirEntry, DirEntryKind};
+use super::{not_a_collection_dir, too_many_entries, validate_relative, DirEntry, DirEntryKind};
 use crate::fs::{
-    checked_text, file_changed, file_too_large, key_of, not_a_directory, not_resolved, read_error,
+    checked_text, file_changed, file_too_large, key_of, not_resolved, read_error,
     read_opened_capped, validate_entry_path, Capped, NativeFs,
 };
 use crate::limits::{MAX_COMPILE_MEMORY, MAX_FILE_SIZE, MAX_PAGE_WALK_ENTRIES};
@@ -113,7 +113,7 @@ impl NativeFs {
         let metadata =
             std::fs::symlink_metadata(&canonical).map_err(|e| Self::lookup_error(relative, e))?;
         if !metadata.is_dir() {
-            return Err(not_a_directory(relative));
+            return Err(not_a_collection_dir(relative));
         }
         // Open the original spelling without following the final component, then
         // prove that its canonical key still names the same opened directory.

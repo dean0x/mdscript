@@ -39,6 +39,62 @@ fn refs(raw: &str) -> Vec<String> {
 }
 
 #[test]
+fn collection_forms_accept_pages_and_an_optional_root() {
+    for (raw, root) in [
+        ("{rules: {pages: ./knowledge/rules}}", None),
+        (
+            "{rules: {root: ../knowledge, pages: ./knowledge/rules}}",
+            Some("../knowledge"),
+        ),
+    ] {
+        assert_eq!(
+            parse(raw).unwrap(),
+            [Entry {
+                name: "rules".into(),
+                source: Source::Collection {
+                    pages: "./knowledge/rules".into(),
+                    root: root.map(str::to_owned),
+                },
+            }]
+        );
+    }
+}
+
+#[test]
+fn collection_forms_refuse_request_and_unknown_fields() {
+    for (raw, field) in [
+        (
+            "{rules: {pages: ./rules, url: https://example.test/path}}",
+            "url",
+        ),
+        (
+            "{rules: {url: https://example.test/path, pages: ./rules}}",
+            "url",
+        ),
+        ("{rules: {pages: ./rules, where: inactive}}", "where"),
+    ] {
+        let error = refusal(raw, Some(field));
+        assert!(
+            error.message.contains("unknown collection field"),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn collection_forms_require_string_paths_and_string_keys() {
+    for (raw, field) in [
+        ("{rules: {pages: null}}", Some("pages")),
+        ("{rules: {pages: [./rules]}}", Some("pages")),
+        ("{rules: {pages: ./rules, root: 1}}", Some("root")),
+        ("{rules: {pages: ./rules, 1: ./rules}}", None),
+    ] {
+        let error = refusal(raw, field);
+        assert!(error.message.contains("string"), "{error:?}");
+    }
+}
+
+#[test]
 fn unknown_forms_have_rename_help() {
     assert_eq!(
         parse("{info: ./info.json}").unwrap()[0].source,
