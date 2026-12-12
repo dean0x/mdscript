@@ -2860,6 +2860,7 @@ fn fix_api_incremental_exists() {
     let source = "Hello!\n";
     let original = LintResult::new(vec![]);
     let plan = plan_fixes(&original, source);
+    assert_eq!(plan.withheld, 0);
     let outcome = apply_fixes_incremental(
         source,
         plan,

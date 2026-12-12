@@ -740,6 +740,11 @@ fn run_fix_pipeline(
     // An overlap clears the plan's edits, yet it is not "nothing to fix":
     // `apply_fixes_incremental` reports it as a rejection.
     if plan.edits.is_empty() && !plan.overlap_rejected {
+        if plan.withheld > 0 {
+            return FixPipelineOutcome::Rejected {
+                reason: "No eligible fix can be verified to preserve comments.".to_string(),
+            };
+        }
         return FixPipelineOutcome::NothingToFix;
     }
 
@@ -2252,6 +2257,27 @@ mod tests {
             .expect("fixture source must lint");
         let plan = mds::fix::plan_fixes_with_options(&result, source, result.is_standalone);
         (result, plan)
+    }
+
+    #[test]
+    fn fix_pipeline_refuses_a_plan_with_only_withheld_fixes() {
+        let source = "@if \"a\" == \"a\":\n@# note\n@end\n\nHello\n";
+        let config = mds::LintConfig::default();
+        let (result, plan) = lint_and_plan(source, &config);
+        assert_eq!(plan.withheld, 1);
+        let outcome = run_fix_pipeline(
+            &LintSource::Stdin,
+            &result,
+            source,
+            Path::new("."),
+            None,
+            &config,
+        );
+        assert!(matches!(
+            outcome,
+            FixPipelineOutcome::Rejected { reason }
+                if reason == "No eligible fix can be verified to preserve comments."
+        ));
     }
 
     /// When every planned edit is output-neutral, the gate refuses a candidate that

@@ -7248,6 +7248,113 @@ fn d1_fix_diff_residual_clean_info_only_exits_1() {
     );
 }
 
+const WITHHELD_COMMENT_REASON: &str =
+    "fix rejected: No eligible fix can be verified to preserve comments.";
+
+#[test]
+fn lint_fix_preserves_comments_in_empty_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    write_rules_config(
+        dir.path(),
+        serde_json::json!({ "unused-function": "off", "unused-variable": "off" }),
+    );
+    let target = dir.path().join("empty.mds");
+    for (prefix, opener) in [
+        ("", "@if \"a\" == \"a\":"),
+        ("---\nitems: [one]\n---\n", "@for item in items:"),
+        ("", "@define helper():"),
+    ] {
+        let source = format!("{prefix}{opener}\n@# note\n@end\nHello\n");
+        fs::write(&target, &source).unwrap();
+        let out = lint_path(&target, &["--fix"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("empty-block"),
+            "expected a finding: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), source);
+
+        fs::write(&target, source.replace("@# note\n", "")).unwrap();
+        let out = lint_path(&target, &["--fix"]);
+        assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{prefix}Hello\n")
+        );
+    }
+}
+
+#[test]
+fn lint_fix_keeps_an_unreachable_branch_that_contains_a_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("branch.mds");
+    let source = "@if \"x\" == \"x\":\nhello\n@else:\n@# note\nworld\n@end\n";
+    fs::write(&target, source).unwrap();
+    let out = lint_path(&target, &["--fix"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unreachable-branch"),
+        "expected a finding: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), source);
+
+    fs::write(&target, source.replace("@# note\n", "")).unwrap();
+    let out = lint_path(&target, &["--fix"]);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "hello\n");
+}
+
+#[test]
+fn lint_fix_check_does_not_count_a_withheld_info_finding_as_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    write_rules_config(dir.path(), serde_json::json!({ "empty-block": "info" }));
+    let target = dir.path().join("info.mds");
+    let source = "@if \"a\" == \"a\":\n@# note\n@end\nHello\n";
+    fs::write(&target, source).unwrap();
+    let out = lint_path(&target, &["--fix", "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("empty-block"),
+        "expected a finding: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .find(|line| line.starts_with("fix rejected:")),
+        Some(WITHHELD_COMMENT_REASON),
+    );
+
+    let quiet = lint_path(&target, &["--fix", "--check", "--quiet"]);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("fix rejected:"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), source);
+
+    let control = source.replace("@# note\n", "");
+    fs::write(&target, &control).unwrap();
+    let out = lint_path(&target, &["--fix", "--check"]);
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.stderr);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Would fix:"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), control);
+}
+
+#[test]
+fn lint_fix_json_keeps_withheld_empty_block_fixable() {
+    let dir = tempfile::tempdir().unwrap();
+    write_rules_config(dir.path(), serde_json::json!({ "empty-block": "info" }));
+    let target = dir.path().join("info.mds");
+    let source = "@if \"a\" == \"a\":\n@# note\n@end\nHello\n";
+    fs::write(&target, source).unwrap();
+    let out = lint_path(&target, &["--fix", "--check", "--format", "json"]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diagnostics = json["files"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["rule"], "empty-block");
+    assert_eq!(diagnostics[0]["severity"], "info");
+    assert_eq!(diagnostics[0]["fixable"], true);
+    assert_eq!(out.status.code(), Some(0));
+}
+
 #[test]
 fn d1_fix_check_nothing_fixable_error_exits_2() {
     // No fixable finding at all + an error-severity finding: the NothingToFix
