@@ -464,6 +464,34 @@ pub enum MdsError {
         src: Option<Arc<miette::NamedSource<String>>>,
     },
 
+    /// A Markdown page was requested in a form that needs an MDS module.
+    #[error("import error: {path}: expected a module, found a Markdown page")]
+    #[diagnostic(
+        code(mds::import),
+        help("a page is data; use @import \"<path>\" as <name>")
+    )]
+    #[non_exhaustive]
+    PageImportForm {
+        path: String,
+        #[label("imported here")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
+    /// A page header could not be decoded as YAML.
+    #[error("YAML error: page \"{path}\": {reason}")]
+    #[diagnostic(code(mds::yaml))]
+    #[non_exhaustive]
+    PageYaml {
+        path: String,
+        reason: &'static str,
+        #[label("imported here")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
     #[error("name collision: '{name}' is already defined")]
     #[diagnostic(code(mds::name_collision))]
     NameCollision {
@@ -510,6 +538,10 @@ pub enum MdsError {
         message: String,
         #[help]
         help: Option<String>,
+        #[label("imported here")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
     },
 
     /// Data entries need network access but have no replay value, or a step compile
@@ -1092,7 +1124,50 @@ impl MdsError {
         Self::Data {
             message: format!("{location}: {reason}"),
             help,
+            span: None,
+            src: None,
         }
+    }
+
+    /// Refuse a module-only use of a page. Pass the path as the caller typed it.
+    pub fn page_import_form(path: &str) -> Self {
+        Self::PageImportForm {
+            path: crate::escape_path_for_message(path).into_owned(),
+            span: None,
+            src: None,
+        }
+    }
+
+    /// Construct a page YAML diagnostic. Pass the project-relative page path.
+    /// Use fixed diagnostic text for `reason`, never the page text.
+    pub fn page_yaml(path: &str, reason: &'static str) -> Self {
+        Self::PageYaml {
+            path: crate::escape_path_for_message(path).into_owned(),
+            reason,
+            span: None,
+            src: None,
+        }
+    }
+
+    /// Attach a page refusal at the immediate import site, before recursion.
+    pub(crate) fn with_page_import_span(mut self, file: &str, source: &str, offset: usize) -> Self {
+        match &mut self {
+            Self::ImportError { span, src, .. }
+            | Self::PageImportForm { span, src, .. }
+            | Self::PageYaml { span, src, .. }
+            | Self::Data { span, src, .. }
+                if span.is_none() =>
+            {
+                (*span, *src) = at(
+                    file,
+                    source,
+                    offset,
+                    crate::resolver::line_len_at(source, offset),
+                );
+            }
+            _ => {}
+        }
+        self
     }
 
     /// Construct a spanless denial for the ordered list of entries with no replay value.
@@ -1374,6 +1449,9 @@ impl MdsError {
             | MdsError::NotMdsFile { span, src, .. }
             | MdsError::ModuleNotFound { span, src, .. }
             | MdsError::ImportError { span, src, .. }
+            | MdsError::PageImportForm { span, src, .. }
+            | MdsError::PageYaml { span, src, .. }
+            | MdsError::Data { span, src, .. }
             | MdsError::NameCollision { span, src, .. }
             | MdsError::Recursion { span, src, .. }
             | MdsError::ExportError { span, src, .. }
@@ -1401,7 +1479,6 @@ impl MdsError {
             MdsError::Io { .. }
             | MdsError::DataFileNotFound { .. }
             | MdsError::ResourceLimit { .. }
-            | MdsError::Data { .. }
             | MdsError::NetworkDenied { .. }
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
@@ -1492,6 +1569,9 @@ impl MdsError {
             | MdsError::NotMdsFile { src, .. }
             | MdsError::ModuleNotFound { src, .. }
             | MdsError::ImportError { src, .. }
+            | MdsError::PageImportForm { src, .. }
+            | MdsError::PageYaml { src, .. }
+            | MdsError::Data { src, .. }
             | MdsError::NameCollision { src, .. }
             | MdsError::Recursion { src, .. }
             | MdsError::ExportError { src, .. }
@@ -1501,7 +1581,6 @@ impl MdsError {
             MdsError::Io { .. }
             | MdsError::DataFileNotFound { .. }
             | MdsError::ResourceLimit { .. }
-            | MdsError::Data { .. }
             | MdsError::NetworkDenied { .. }
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }

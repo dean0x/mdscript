@@ -8,6 +8,7 @@ output; and a virtual map counts modules and data files apart.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 
@@ -42,6 +43,8 @@ DATA_COUNT = "modules exceeds maximum data file count of 256 (257 provided)"
 MODULE_COUNT = "modules exceeds maximum module count of 257 (258 provided)"
 DATA_BYTES = "modules data aggregate size exceeds maximum of 33554432 bytes"
 MODULE_BYTES = "modules aggregate size exceeds maximum of 10485760 bytes"
+PAGE_COUNT = "modules exceeds maximum page file count of 1024 (1025 provided)"
+PAGE_BYTES = "modules page aggregate size exceeds maximum of 33554432 bytes"
 
 VIRTUAL_CALLS = pytest.mark.parametrize(
     "fn",
@@ -371,3 +374,31 @@ def test_d18_map_bounds_module_and_data_text_apart(fn: object) -> None:
     fn(modules, "m0.mds")  # type: ignore[operator]
     assert_refused(fn, {**modules, "d0.json": "x" * (8 * MIB + 1)}, DATA_BYTES)
     assert_refused(fn, {**modules, "big.mds": "x" * (10 * MIB - 2)}, MODULE_BYTES)
+
+
+@VIRTUAL_CALLS
+def test_virtual_map_counts_pages_apart_from_modules(fn: object) -> None:
+    pages = {f"p{i}.md": "Page" for i in range(1024)}
+    modules = {**map_of(257, 0), **pages}
+    fn(modules, "m0.mds")  # type: ignore[operator]
+    assert_refused(fn, {**modules, "extra.md": "Page"}, PAGE_COUNT)
+    assert_refused(fn, {**modules, "extra.md": "---\ntype: mds\n---\n"}, MODULE_COUNT)
+
+
+@VIRTUAL_CALLS
+def test_virtual_map_bounds_page_text_in_utf8_bytes(fn: object) -> None:
+    text = "é" * (4 * MIB)
+    modules = {**map_of(1, 0), **{f"p{i}.md": text for i in range(4)}}
+    fn(modules, "m0.mds")  # type: ignore[operator]
+    assert_refused(fn, {**modules, "p0.md": text + "x"}, PAGE_BYTES)
+
+
+def test_file_data_cannot_make_a_module_but_override_can() -> None:
+    source = "---\ndata: {local: ./value.json}\n---\n{{local}}"
+    module_text = "---\ntype: mds\n---\nBody\n"
+    files = {"main.mds": source, "value.json": json.dumps(module_text)}
+    err = raises(m.compile_virtual, files, "main.mds")
+    assert err.code == "mds::data"
+    control = m.compile_virtual(files, "main.mds", vars={"local": module_text})
+    assert control.output == module_text
+    assert control.dependencies == []

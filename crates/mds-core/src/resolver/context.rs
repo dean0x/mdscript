@@ -61,7 +61,16 @@ pub(super) struct ImportSite<'a> {
 }
 
 impl ImportSite<'_> {
-    pub(super) fn attach_type_error(self, err: MdsError) -> MdsError {
+    pub(super) fn attach_page_error(&self, err: MdsError) -> MdsError {
+        err.with_page_import_span(self.file_str, self.source, self.offset)
+    }
+
+    pub(super) fn attach_target_error(&self, err: MdsError) -> MdsError {
+        let err = self.attach_page_error(err);
+        self.attach_type_error(err)
+    }
+
+    pub(super) fn attach_type_error(&self, err: MdsError) -> MdsError {
         match err {
             MdsError::NotMdsFile {
                 path, span: None, ..

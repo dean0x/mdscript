@@ -27,9 +27,9 @@ only; please upgrade to the newest release before reporting.
 
 ## Security model & built-in controls
 
-MDS treats template sources, imported modules, local data files (`data:` entries,
-[spec §4.12](spec.md#412-data-sources-data)), and runtime variables as untrusted
-input. The compiler enforces several defense-in-depth controls:
+MDS treats template sources, imported modules, local data files, OKF pages, and runtime variables as untrusted input.
+See [data files](spec.md#412-data-sources-data) and [OKF page imports](spec.md#okf-page-imports).
+The compiler enforces several defense-in-depth controls:
 
 ### Filesystem boundary (`crates/mds-core/src/fs.rs`, `resolver/import_paths.rs`, `resolver/imports.rs`, `resolver/extends.rs`)
 
@@ -61,7 +61,12 @@ input. The compiler enforces several defense-in-depth controls:
   that the check gate read. Imported-module reads can still select a same-named file from
   another directory. On Windows, a replacement regular file at the same path is still read.
   Some overlay or network filesystems report different identities and refuse the read.
-  A source open can still wait indefinitely for a named pipe.
+  Other source opens can still wait for a named pipe. On Unix, a native or Node WASM `.md` open does not wait on a pipe.
+- **OKF pages**: An alias import accepts a page in place of a module. MDS does not interpret the body of a page as template text.
+  A `.md` file can still declare itself an MDS module. See [marker agreement](spec.md#102-frontmatter-detection).
+  A hard link to a file outside the bundle is read if it otherwise qualifies as a page.
+  Page strings and keys follow the data character class, which also refuses U+200E and U+200F.
+  See the [page rules](spec.md#okf-page-imports) for index lookup and page errors.
 - **Local data files**: a `data:` file path must start with `./` or `../` and end in exactly
   `.json`, `.yaml` or `.yml`. It must stay inside the project root, and its final component
   must not be a symbolic link. No segment of it may start with `.` (other than `.` and `..`)
@@ -375,7 +380,7 @@ input. The compiler enforces several defense-in-depth controls:
   file the run reads: the entry, an imported module, the `--vars` file, the
   `mds.json` in force — in directory mode also the `mds.json` nearest each source,
   which a file-mode build of it would hold in force.
-  In directory mode, this input rule applies per source: its own compile's entry and imported modules.
+  The write checks the source's own entry, imported modules, data files, pages and read indexes.
   The `--vars` file and the `mds.json` files named above count too.
   Just before the rename the
   file at the output path is looked at in the directory the write walked to: a
@@ -387,8 +392,12 @@ input. The compiler enforces several defense-in-depth controls:
   there in the instant between that look and the rename is replaced. An output that
   itself declares `type: mds` — a module a template generates — replaces a module,
   its own or one written by hand, though never a file the run reads.
-  A generator may replace a module that another source of the same directory run imports.
-  A source compiled before the generator reads the module as it was. On Windows a
+  A generator can replace a module that another source of the same directory run imports.
+  See [directory read checks](spec.md#directory-build-and-watch-read-checks) for the generator order.
+  In directory mode, a failed static import check leaves every output in place.
+  All possible output paths get a check against the run's page and index paths before the first write.
+  Directory watch also keeps an old output when another source reads it as a page or index.
+  On Windows a
   name holding a `:` — NTFS stream syntax, `lib.mds::$DATA` being `lib.mds` itself —
   is refused before anything is written (`invalid filename`), so no write reaches a
   module by a name the check does not take for one.
@@ -448,6 +457,9 @@ See `remote_digests_hide_secret_requests_and_answers`,
 `remote_digests_stay_unrecorded_after_a_cross_origin_redirect`, and
 `shared_remote_answer_stays_unrecorded_after_a_cross_origin_redirect`.
 
+Page records include the page ID, type and status, but not the body or other metadata.
+A lock difference on a page record identifies the field and shows no page value.
+
 These tests are in [`cli_manifest.rs`](crates/mds-cli/tests/cli_manifest.rs).
 See the [manifest specification](spec.md#712-build-manifest) for the format.
 
@@ -495,6 +507,9 @@ See the [diff command rules](spec.md#713-mds-diff) for the Git version and limit
 | Max data file size | 10 MiB (10,485,760 bytes) per local data file | `limits.rs` (`MAX_DATA_FILE_BYTES`) |
 | Max data file nodes | 200,000 per data file (YAML alias expansion counted) | `limits.rs` (`MAX_DATA_NODES_PER_FILE`) |
 | Max data files | 256 distinct data files per compile | `limits.rs` (`MAX_DATA_FILES`) |
+| Max page inputs | 1,024 distinct pages and read indexes per compile, 32 MiB total, and 10 MiB per file | [Page limits](spec.md#okf-page-imports) |
+| Max directory read set | 100,000 paths and 32 MiB of path bytes per build or watch batch | [Directory read checks](spec.md#directory-build-and-watch-read-checks) |
+| Max held generator output | 64 MiB per build or watch batch, with any sidecars | [Directory read checks](spec.md#directory-build-and-watch-read-checks) |
 | Max data entries | 64 per module, 256 per compile | `limits.rs` (`MAX_DATA_ENTRIES_PER_MODULE`, `MAX_DATA_ENTRIES_PER_COMPILE`) |
 | Max data references | 256 per data entry, in its URL, headers and body together, before the data graph check | `limits.rs` (`MAX_DATA_REFS_PER_ENTRY`) |
 | Max data graph depth | 16 levels of references between data entries | `limits.rs` (`MAX_DATA_LEVELS`) |
