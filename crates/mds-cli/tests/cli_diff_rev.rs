@@ -228,6 +228,38 @@ fn revision_diff_keeps_its_standard_streams() {
 }
 
 #[test]
+fn revision_diff_ignores_comment_only_changes() {
+    let fixture = simple_repo();
+    fixture.write("main.mds", "@# Revision note\none\n");
+    fixture.commit("commented");
+    fixture.write("main.mds", "@# Revision note\ntwo\n");
+    fixture.commit("edited");
+
+    let equal = fixture
+        .diff("main.mds", ["first", "commented"])
+        .output()
+        .unwrap();
+    assert_eq!(equal.status.code(), Some(0));
+    assert!(
+        equal.stdout.is_empty(),
+        "a comment must not produce a patch"
+    );
+    assert!(stderr_of(&equal).contains("No differences: main.mds"));
+
+    let different = fixture
+        .diff("main.mds", ["commented", "edited"])
+        .output()
+        .unwrap();
+    assert_eq!(different.status.code(), Some(4));
+    assert!(
+        different.stdout
+            == b"--- main.mds (commented)\n+++ main.mds (edited)\n@@ -1 +1 @@\n-one\n+two\n",
+        "only the rendered text edit must appear in the patch"
+    );
+    assert!(!fixture.repo.join("main.md").exists());
+}
+
+#[test]
 fn revision_diff_accepts_a_relative_entry_after_its_directory_became_a_file() {
     let fixture = Fixture::two_commits("docs/deeper/main.mds");
     fs::remove_dir_all(fixture.repo.join("docs")).unwrap();

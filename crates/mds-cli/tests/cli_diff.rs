@@ -93,10 +93,24 @@ fn diff_rejects_a_key_in_both_flags_before_compile_or_write() {
 
 #[test]
 fn equal_outputs_exit_zero_without_a_patch() {
-    let dir = project(&[("mds.json", CONFIG), ("main.mds", "{{name}}\n")]);
-    let out = diff(dir.path(), "main.mds", &["--set", "name=same"]);
-    assert_eq!(code_and_stdout(&out), (Some(0), String::new()));
-    assert!(stderr_of(&out).contains("No differences: main.mds"));
+    let source = "@if count == 1:\n@# Variant note {{missing}}\n{{name}}\n@else:\n{{name}}\n@end\n";
+    let dir = project(&[("mds.json", CONFIG), ("main.mds", source)]);
+
+    let equal = diff(dir.path(), "main.mds", &["--set", "name=same"]);
+    assert_eq!(equal.status.code(), Some(0));
+    assert!(
+        equal.stdout.is_empty(),
+        "equal outputs must not print a patch"
+    );
+    assert!(stderr_of(&equal).contains("No differences: main.mds"));
+
+    let different = diff(dir.path(), "main.mds", &[]);
+    assert_eq!(different.status.code(), Some(4));
+    assert!(
+        different.stdout
+            == b"--- main.mds (first)\n+++ main.mds (second)\n@@ -1 +1 @@\n-one\n+two\n",
+        "only the rendered name must differ without the override"
+    );
 }
 
 #[test]
