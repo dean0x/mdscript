@@ -9945,13 +9945,16 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    for args in ENTRY_AND_DIRECTORY {
+    // In directory mode, the root watch already covers the collection. A new
+    // external watch can deliver old source events, which can start another batch.
+    for args in [ENTRY_AND_DIRECTORY[0], &["watch", "."]] {
         let base = page_watch_fixture(WATCH_COLLECTION);
         let root = base.path();
         let pages = root.join("bundle/pages");
         let perms = std::fs::metadata(&pages).unwrap().permissions();
-        let go = root.join("go");
-        let paused = root.join("go.paused");
+        let control = tempfile::tempdir().unwrap();
+        let go = control.path().join("go");
+        let paused = control.path().join("go.paused");
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
@@ -9960,10 +9963,14 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
                 .stdout(Stdio::null()),
         );
-        // Let a source edit start the rebuild before the directory loses read access.
+        let output = root.join("src/a.md");
+        let before = text_of(&output).unwrap();
+        assert!(before.contains("First body"));
+        // A new page changes the listing once, even if the tick finds it before notify.
+        // A source edit could start a second rebuild when its event arrives later.
         write_atomic(
-            &root.join("src/a.mds"),
-            format!("{WATCH_COLLECTION}\nEdited\n"),
+            &pages.join("new.md"),
+            "---\ntype: Rule\n---\nNew page after recovery\n",
         );
         wait_paused(
             &paused,
@@ -9974,22 +9981,36 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o100)).unwrap();
         std::fs::remove_file(&paused).unwrap();
         std::fs::write(&go, "").unwrap();
-        let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| text.contains("mds::io"));
+        let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| {
+            common::diagnostic_contains(text, "cannot read ../bundle/pages: Permission denied")
+        });
         let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        let unchanged = text_of(&output).as_deref() == Some(before.as_str());
         std::fs::set_permissions(&pages, perms).unwrap();
-        assert!(wait_for_file_contains(
-            &root.join("src/a.md"),
-            "Edited",
-            TICK_TIMEOUT
-        ));
+        assert!(reported.is_ok(), "{args:?}: {}", tap.text());
+        assert!(
+            !rebuilt_again,
+            "{args:?}: a second rebuild ran; {}",
+            tap.text()
+        );
+        assert!(unchanged, "{args:?}: output changed during the fault");
+        assert!(
+            wait_for_file_contains(&output, "New page after recovery", TICK_TIMEOUT),
+            "{args:?}: {}",
+            tap.text()
+        );
+        wait_for_tap(&tap, "Recompiled ", TICK_TIMEOUT);
         let stderr = tap.finish_text(&mut child);
-        assert!(reported.is_ok(), "{args:?}: {stderr}");
         assert_eq!(
             count_occurrences(&stderr, "mds::io"),
             1,
             "{args:?}: {stderr}"
         );
-        assert!(!rebuilt_again, "{args:?}: a second rebuild ran; {stderr}");
+        assert_eq!(
+            count_occurrences(&stderr, "Recompiled "),
+            1,
+            "{args:?}: {stderr}"
+        );
     }
 }
 
