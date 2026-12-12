@@ -3517,11 +3517,11 @@ mod file_startup {
 
     use super::{
         baseline_path, canonicalize_vars_path, compile_and_write, dirs_to_watch, files_of_interest,
-        handle_fs_event_file, live, liveness_probe_file, rebuild_file, settle_startup_error,
-        shown_watched_dir, snapshot_state, startup_race_probe, vars_dir_paths, written_path,
-        CompileWriteOutcome, EmptyHold, FileCompileCtx, FileEventAction, FileWatchState, Msg,
-        OutDirAnchor, OutputKey, OutputRoute, SessionArgs, StampMap, StartupInto, StopReason,
-        WatchInputs, WatchedPath, WorkingDir,
+        handle_fs_event_file, live, liveness_probe_file, note_tick_rebuild, rebuild_file,
+        settle_startup_error, shown_watched_dir, snapshot_state, startup_race_probe,
+        vars_dir_paths, written_path, CompileWriteOutcome, EmptyHold, FileCompileCtx,
+        FileEventAction, FileWatchState, Msg, OutDirAnchor, OutputKey, OutputRoute, SessionArgs,
+        StampMap, StartupInto, StopReason, WatchInputs, WatchedPath, WorkingDir,
     };
 
     /// The session's first watches armed and its first baseline taken, before anything is
