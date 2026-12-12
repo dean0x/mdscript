@@ -723,6 +723,18 @@ mod tests {
         structural_equivalent(source_tokens, formatted_tokens, formatted, raw_content)
     }
 
+    fn assert_mark_change_rejected(source: &str, candidate: &str) {
+        assert_eq!(
+            crate::compile_str(source).unwrap().output,
+            crate::compile_str(candidate).unwrap().output
+        );
+        let err = check_rewrite(source, candidate).expect_err("rewrite must preserve marks");
+        assert!(
+            matches!(err, MdsError::FormatterInvariant { ref message } if message == "formatted source changes the sequence of directive and comment lines"),
+            "unexpected error: {err:?}"
+        );
+    }
+
     #[test]
     fn gate_rejects_dropped_changed_or_reordered_marks() {
         let source = "@if 1 == 1:\n@# note\nHi\n@end\n";
@@ -732,16 +744,24 @@ mod tests {
             "@# note\n@if 1 == 1:\nHi\n@end\n",
             "@if 2 == 2:\n@# note\nHi\n@end\n",
         ] {
-            assert_eq!(
-                crate::compile_str(source).unwrap().output,
-                crate::compile_str(candidate).unwrap().output
-            );
-            let err = check_rewrite(source, candidate).unwrap_err();
-            assert!(
-                matches!(err, MdsError::FormatterInvariant { message } if message == "formatted source changes the sequence of directive and comment lines")
-            );
+            assert_mark_change_rejected(source, candidate);
         }
         check_rewrite(source, source).unwrap();
+    }
+
+    #[test]
+    fn gate_rejects_dropped_final_comment_with_lf() {
+        assert_mark_change_rejected("Body\n@# tail\n", "Body\n");
+    }
+
+    #[test]
+    fn gate_rejects_dropped_final_comment_without_lf() {
+        assert_mark_change_rejected("Body\n@# tail", "Body\n");
+    }
+
+    #[test]
+    fn gate_rejects_added_final_comment() {
+        assert_mark_change_rejected("Body\n", "Body\n@# extra\n");
     }
 
     #[test]
