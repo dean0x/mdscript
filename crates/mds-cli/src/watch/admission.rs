@@ -189,6 +189,52 @@ pub(super) struct DirAdmission {
     reads: HashMap<PathBuf, Arc<PageReadSet>>,
     text: HeldModules,
     generators: BTreeMap<PathBuf, HeldCompile>,
+    /// The compiles of sources whose output this run reads and that write nothing: the
+    /// same output path and the same bytes as the session last wrote there.
+    unchanged: BTreeMap<PathBuf, WatchCompiled>,
+}
+
+/// Whether `source`, whose output this run reads, writes nothing in this batch. A source
+/// can be in a batch without a change, for example from an event that the system gives
+/// late. Its compile then gives the same output path and the same bytes that the session
+/// last wrote there for it, so the write is skipped as unchanged and replaces no file.
+/// Such a compile is held in `unchanged`, so the write step sees the same bytes. A failed
+/// compile, a change of kind or new bytes returns `false`, and the batch is refused.
+fn hold_unchanged_output(
+    source: &Path,
+    ctx: &BatchCtx<'_>,
+    state: &DirWatchState,
+    unchanged: &mut BTreeMap<PathBuf, WatchCompiled>,
+) -> bool {
+    if unchanged.contains_key(source) {
+        return true;
+    }
+    let Ok(reads) = state.admission_reads.dir_source_reads(source) else {
+        return false;
+    };
+    let start = Instant::now();
+    let log = Arc::new(ReadLog::new());
+    let Ok(compiled) =
+        ctx.watch_root
+            .compile_source(source, ctx.vars.map.clone(), ctx.quiet, &log, reads)
+    else {
+        return false;
+    };
+    let out = output_path_for(
+        source,
+        ctx.watch_root.root_paths(),
+        ctx.output_base,
+        compiled.kind.extension(),
+    );
+    let writes_nothing = state
+        .outputs
+        .get(source)
+        .is_some_and(|last| last.path == out.path)
+        && state.record(&out.path, source) == super::Record::Own(&compiled.content);
+    if writes_nothing {
+        unchanged.insert(source.to_path_buf(), (compiled, log, start));
+    }
+    writes_nothing
 }
 
 pub(super) type WatchCompiled = (CompileOutput, Arc<ReadLog>, Instant);
@@ -212,6 +258,7 @@ impl DirAdmission {
         let mut checked = HashMap::new();
         let mut candidates = BTreeMap::new();
         let mut unproved_modules = readset::UnprovedModuleTargets::default();
+        let mut unchanged = BTreeMap::new();
         for source in sources.iter().filter(|source| !is_partial(source)) {
             for kind in [OutputKind::Markdown, OutputKind::Messages] {
                 let target = output_path_for(
@@ -230,6 +277,9 @@ impl DirAdmission {
                     }
                 };
                 let Some(resolved) = resolved else {
+                    if hold_unchanged_output(source, ctx, state, &mut unchanged) {
+                        continue;
+                    }
                     if state
                         .outputs
                         .get(source)
@@ -337,6 +387,7 @@ impl DirAdmission {
                 .collect(),
             text,
             generators,
+            unchanged,
         })
     }
 
@@ -366,6 +417,9 @@ impl DirAdmission {
                 .take_module_text(&held.key)
                 .ok_or_else(|| miette::Report::new(MdsError::Internal))?;
             return Ok((compiled, log, start));
+        }
+        if let Some(held) = self.unchanged.remove(source) {
+            return Ok(held);
         }
         let start = Instant::now();
         let compiled = ctx.watch_root.compile_source(

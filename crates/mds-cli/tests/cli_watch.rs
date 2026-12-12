@@ -8974,6 +8974,27 @@ fn admission_watch(root: &Path) -> Command {
     cmd
 }
 
+/// [`admission_watch`] with a short idle tick. macOS FSEvents can lose the events of a
+/// file that the fixture wrote just before the watch armed: its later edits and its
+/// deletion included. The product recovers such a change with the idle tick, so a test
+/// that waits for an edit of such a file uses this session and [`TICK_TIMEOUT`]. The tick
+/// can split edits into more batches, so a test that needs one batch for several edits
+/// uses [`admission_watch`].
+fn admission_watch_ticked(root: &Path) -> Command {
+    let mut cmd = mds_bin();
+    cmd.current_dir(root)
+        .args([
+            "watch",
+            "src",
+            "--poll-interval",
+            "100",
+            "--debounce",
+            "100",
+        ])
+        .stdout(Stdio::null());
+    cmd
+}
+
 #[test]
 fn watch_admission_refuses_a_page_target_at_startup_in_both_orders() {
     for (writer, reader) in [("a", "z"), ("z", "a")] {
@@ -9005,17 +9026,17 @@ fn watch_admission_keeps_an_idle_readers_page_on_kind_change() {
     let src = root.join("src");
     let page = src.join("a.md");
     let writer = src.join("a.mds");
-    let (mut child, tap) = spawn_ready(&mut admission_watch(root));
+    let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(root));
     let original = std::fs::read(&page).unwrap();
     write_atomic(&src.join("b.mds"), "@import \"./a.md\" as p\n{{p.body}}\n");
-    assert!(wait_for_file_contains(
-        &src.join("b.md"),
-        "First body",
-        TIMEOUT
-    ));
+    assert!(
+        wait_for_file_contains(&src.join("b.md"), "First body", TIMEOUT),
+        "{}",
+        tap.text()
+    );
 
     write_atomic(&writer, "@message user:\nNew kind\n@end\n");
-    wait_for_tap(&tap, "kept: another source reads it", TIMEOUT);
+    wait_for_tap(&tap, "kept: another source reads it", TICK_TIMEOUT);
     assert!(!src.join("a.json").exists());
     assert_eq!(std::fs::read(&page).unwrap(), original);
 
@@ -9035,14 +9056,14 @@ fn watch_admission_keeps_a_new_readers_page_on_generator_deletion() {
         let page = src.join("a.md");
         let writer = src.join("a.mds");
         let reader = src.join("b.mds");
-        let (mut child, tap) = spawn_ready(&mut admission_watch(base.path()));
+        let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(base.path()));
         assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
         write_atomic(&reader, "@import \"./a.md\" as p\n{{p.body}}\n");
-        assert!(wait_for_file_contains(
-            &src.join("b.md"),
-            "First body",
-            TIMEOUT
-        ));
+        assert!(
+            wait_for_file_contains(&src.join("b.md"), "First body", TIMEOUT),
+            "{}",
+            tap.text()
+        );
         if let Some(text) = replacement {
             write_atomic(&page, text);
             assert!(wait_for_file_contains(
@@ -9054,7 +9075,7 @@ fn watch_admission_keeps_a_new_readers_page_on_generator_deletion() {
         assert!(!tap.text().contains(KEPT));
 
         std::fs::remove_file(&writer).unwrap();
-        wait_for_tap(&tap, KEPT, TIMEOUT);
+        wait_for_tap(&tap, KEPT, TICK_TIMEOUT);
         assert_eq!(
             std::fs::read(&page).unwrap(),
             replacement.unwrap_or(WATCH_PAGE).as_bytes()
@@ -9064,10 +9085,52 @@ fn watch_admission_keeps_a_new_readers_page_on_generator_deletion() {
         std::fs::remove_file(reader).unwrap();
         assert!(wait_for_file_gone(&src.join("b.md"), TIMEOUT));
         write_atomic(&writer, "New output\n");
-        assert!(wait_for_file_contains(&page, "New output", TIMEOUT));
+        assert!(wait_for_file_contains(&page, "New output", TICK_TIMEOUT));
         let stderr = tap.finish_text(&mut child);
         assert_eq!(count_occurrences(&stderr, KEPT), 1, "{stderr}");
     }
+}
+
+/// A batch can name a generator that did not change, for example from an event that the
+/// system gives late. Its output is then the same bytes, so it replaces no file that a
+/// new reader in the same batch reads, and the batch must build the reader.
+#[test]
+fn watch_admission_builds_a_new_reader_beside_an_unchanged_generator() {
+    let base = page_watch_fixture(WATCH_PAGE);
+    let src = base.path().join("src");
+    let page = src.join("a.md");
+    let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(base.path()));
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+
+    // One debounce window: the new reader, and an event for the unchanged generator.
+    write_atomic(&src.join("b.mds"), "@import \"./a.md\" as p\n{{p.body}}\n");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(src.join("a.mds"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    assert!(
+        wait_for_file_contains(&src.join("b.md"), "First body", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+
+    // A real change of the generator is still refused while the reader reads the page.
+    write_atomic(&src.join("a.mds"), "---\ntype: Rule\n---\nSecond body\n");
+    wait_for_tap(
+        &tap,
+        "refusing to replace a file this run reads",
+        TICK_TIMEOUT,
+    );
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        count_occurrences(&stderr, "kept: another source reads it"),
+        1,
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -9135,19 +9198,19 @@ fn watch_admission_blocks_every_output_when_an_idle_source_reads_the_page() {
         "---\ntype: Rule\n---\n@import \"./_body.mds\" as b\n@include b\n",
     )
     .unwrap();
-    let (mut child, tap) = spawn_ready(&mut admission_watch(base.path()));
+    let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(base.path()));
     assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
     write_atomic(&reader, "@import \"./z.md\" as p\nReader: {{p.body}}\n");
-    assert!(wait_for_file_contains(
-        &src.join("b.md"),
-        "Reader: First body",
-        TIMEOUT
-    ));
+    assert!(
+        wait_for_file_contains(&src.join("b.md"), "Reader: First body", TIMEOUT),
+        "{}",
+        tap.text()
+    );
     assert!(!tap.text().contains(REFUSAL));
 
     // One edit puts both generators in the batch, but not the page's reader.
     write_atomic(&part, "Second body\n");
-    wait_for_tap(&tap, REFUSAL, TIMEOUT);
+    wait_for_tap(&tap, REFUSAL, TICK_TIMEOUT);
     for (name, bytes) in [
         ("a.md", "First body\n"),
         ("z.md", WATCH_PAGE),
