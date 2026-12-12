@@ -1,8 +1,9 @@
 use super::{invalid_listing, DirEntry, DirEntryKind, Identity, Listing, ListingError, Pin};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, CWD};
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr};
 use std::fs::{File, Metadata};
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -44,6 +45,16 @@ fn directory_identity(fd: rustix::fd::OwnedFd) -> io::Result<(File, Identity)> {
 }
 
 pub(super) fn enumerate(file: File, _id: Identity, budget: usize) -> Result<Listing, ListingError> {
+    enumerate_with_stat(file, budget, |dir, name| {
+        fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+    })
+}
+
+fn enumerate_with_stat(
+    file: File,
+    budget: usize,
+    mut stat_entry: impl FnMut(BorrowedFd<'_>, &CStr) -> rustix::io::Result<fs::Stat>,
+) -> Result<Listing, ListingError> {
     let io_error = |e: rustix::io::Errno| ListingError::Io(e.into());
     let mut iter = Dir::new(file).map_err(io_error)?;
     let mut result = Vec::new();
@@ -59,16 +70,9 @@ pub(super) fn enumerate(file: File, _id: Identity, budget: usize) -> Result<List
         if result.len() == budget {
             return Err(ListingError::Budget(budget));
         }
-        let stat = fs::statat(
-            iter.fd().map_err(io_error)?,
-            entry.file_name(),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(io_error)?;
+        let stat = stat_entry(iter.fd().map_err(io_error)?, entry.file_name()).map_err(io_error)?;
+        // Use the stat identity. Overlayfs can report a different inode in readdir.
         let id = stat_identity(&stat);
-        if id.1 != entry.ino() {
-            return Err(ListingError::Io(invalid_listing()));
-        }
         let kind = match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile => DirEntryKind::File,
             FileType::Directory => DirEntryKind::Directory,
@@ -100,4 +104,43 @@ pub(super) fn open_candidate(directory: &File, name: &str, expected: Identity) -
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_uses_stat_identity_when_dirent_inode_differs() {
+        let temp = tempfile::tempdir().unwrap();
+        let pages = temp.path().join("pages");
+        std::fs::create_dir(&pages).unwrap();
+        std::fs::write(pages.join("page.md"), "listed").unwrap();
+        let alternate = temp.path().join("alternate.md");
+        std::fs::write(&alternate, "stat target").unwrap();
+        let stat =
+            |dir: BorrowedFd<'_>, name: &CStr| fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW);
+        let (file, _) = open_directory(&pages).unwrap();
+        let Ok(control) = enumerate_with_stat(file, 1, stat) else {
+            panic!("the original listing must succeed");
+        };
+        let alternate = fs::statat(CWD, alternate, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let id = stat_identity(&alternate);
+        assert_ne!(control[0].1.unwrap().id.1, id.1);
+
+        let (file, _) = open_directory(&pages).unwrap();
+        let Ok(listing) = enumerate_with_stat(file, 1, |_, _| Ok(alternate)) else {
+            panic!("the listing must accept the no-follow stat identity");
+        };
+        assert_eq!(
+            listing,
+            [(
+                DirEntry::new("page.md", DirEntryKind::File),
+                Some(Pin {
+                    id,
+                    kind: DirEntryKind::File
+                })
+            )]
+        );
+    }
 }
