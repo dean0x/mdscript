@@ -7268,9 +7268,16 @@ fn lint_fix_preserves_comments_in_empty_blocks() {
         fs::write(&target, &source).unwrap();
         let out = lint_path(&target, &["--fix"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
         assert!(
             stderr.contains("empty-block"),
             "expected a finding: {stderr}"
+        );
+        assert_eq!(
+            stderr
+                .lines()
+                .find(|line| line.starts_with("fix rejected:")),
+            Some(WITHHELD_COMMENT_REASON),
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), source);
 
@@ -7292,9 +7299,16 @@ fn lint_fix_keeps_an_unreachable_branch_that_contains_a_comment() {
     fs::write(&target, source).unwrap();
     let out = lint_path(&target, &["--fix"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(
         stderr.contains("unreachable-branch"),
         "expected a finding: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .find(|line| line.starts_with("fix rejected:")),
+        Some(WITHHELD_COMMENT_REASON),
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), source);
 

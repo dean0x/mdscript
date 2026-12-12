@@ -316,7 +316,7 @@ pub enum FixOutcome {
         /// Edits that were individually rejected by the reverify gate.
         rejected: Vec<RejectedEdit>,
     },
-    /// The edit batch was rejected (overlap detected or reverify failed).
+    /// No edit could be applied. The plan was refused or no candidate passed the gate.
     Rejected {
         /// The original (unchanged) source. Raw — this is the file's bytes, not prose.
         source: String,
@@ -330,7 +330,7 @@ pub enum FixOutcome {
         /// line without further escaping. See `reverify_failure_reason`.
         reason: String,
     },
-    /// No fixable edits were found in the lint result.
+    /// The plan has no edits, no withheld fixes, and no overlap rejection.
     NothingToFix,
 }
 
@@ -789,10 +789,12 @@ pub const FALLBACK_MAX_EDITS: usize = 50;
 /// Returns:
 /// - [`FixOutcome::Fixed`] — all edits accepted (full batch or all-per-edit passes).
 /// - [`FixOutcome::PartiallyFixed`] — at least one edit accepted and at least one rejected.
-/// - [`FixOutcome::Rejected`] — overlap detected, unsorted edits, cap exceeded, or ALL
-///   per-edit retries refused.  The `reason` field includes the actual reverify failure
-///   messages (applies ADR-004).
-/// - [`FixOutcome::NothingToFix`] — empty plan with no overlap.
+/// - [`FixOutcome::Rejected`] — overlap detected, all eligible fixes withheld, unsorted
+///   edits, fallback cap exceeded, or all per-edit retries refused. The `reason` field
+///   includes any reverify failure messages when all per-edit retries fail.
+/// - [`FixOutcome::NothingToFix`] — no edits, no withheld fixes, and no overlap.
+///
+/// A plan with no edits never calls `reverify`.
 ///
 /// # Reverify contract
 ///
@@ -842,6 +844,8 @@ where
 
 // ── apply_fixes_incremental helpers ───────────────────────────────────────────
 
+const WITHHELD_COMMENT_REASON: &str = "No eligible fix can be verified to preserve comments.";
+
 /// The structural fail-closed checks that run before any edit is applied or reverified.
 ///
 /// Returns the outcome to report when the plan cannot be applied at all, or `None` to
@@ -849,7 +853,7 @@ where
 /// 1. Overlap first — `plan_fixes` clears the edits when it detects an overlap, so testing
 ///    emptiness first would report an overlapping batch as `NothingToFix`. Per-edit retry
 ///    cannot rescue an overlap batch, so it is refused fail-closed.
-/// 2. Empty plan — nothing to do.
+/// 2. Empty plan — reject if the planner withheld any fixes. Otherwise, there is nothing to do.
 /// 3. Sortedness (avoids PF-005) — edits must be sorted ascending by start offset for the
 ///    right-to-left application to be correct. A `debug_assert!`-only guard would be
 ///    compiled out in release builds, where unsorted edits silently corrupt the source that
@@ -864,6 +868,12 @@ fn precheck(source: &str, plan: &FixPlan) -> Option<FixOutcome> {
         });
     }
     if plan.edits.is_empty() {
+        if plan.withheld > 0 {
+            return Some(FixOutcome::Rejected {
+                source: source.to_string(),
+                reason: WITHHELD_COMMENT_REASON.to_string(),
+            });
+        }
         return Some(FixOutcome::NothingToFix);
     }
     if plan.edits.windows(2).any(|w| w[0].start > w[1].start) {
@@ -2475,7 +2485,7 @@ mod tests {
     fn incremental_nothing_to_fix() {
         let source = "Hello!\n";
         let original = make_result(vec![]);
-        let plan = FixPlan::default();
+        let plan = plan_fixes(&original, source);
         let outcome = apply_fixes_incremental(source, plan, &original, |_| {
             unreachable!("no calls expected")
         });
@@ -2483,6 +2493,33 @@ mod tests {
             matches!(outcome, FixOutcome::NothingToFix),
             "empty plan must return NothingToFix; got: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn incremental_rejects_a_plan_with_only_withheld_fixes() {
+        let source = "@if true:\n@# note\n@end\n";
+        let original = make_result(vec![make_diag("empty-block", 0, source.len())
+            .with_fix_removals(vec![FixLineSpan::range_inclusive(0, source.len() - 1)])]);
+        let plan = plan_fixes(&original, source);
+        assert!(plan.edits.is_empty());
+        assert_eq!(plan.withheld, 1);
+
+        let outcome = apply_fixes_incremental(source, plan, &original, |_| {
+            unreachable!("no calls expected")
+        });
+        match outcome {
+            FixOutcome::Rejected {
+                source: unchanged,
+                reason,
+            } => {
+                assert_eq!(unchanged, source);
+                assert_eq!(
+                    reason,
+                    "No eligible fix can be verified to preserve comments."
+                );
+            }
+            other => panic!("withheld fixes must return Rejected; got: {other:?}"),
+        }
     }
 
     /// INC-2: overlap_rejected = true → Rejected immediately, no reverify calls.
