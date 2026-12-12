@@ -100,6 +100,7 @@ struct DataGraphWalk<'a> {
     entries: usize,
     pages: &'a mut PageRegistry,
     read_set: Option<&'a mut PageReadSet>,
+    #[cfg(not(target_arch = "wasm32"))]
     listing_memo: Option<&'a mut super::PageWalkMemo>,
     overlay: Option<&'a HashMap<String, String>>,
 }
@@ -163,19 +164,19 @@ impl DataGraphWalk<'_> {
                 return Ok(None);
             };
             if !is_base && labels.is_none() {
-                let fs = self.fs;
-                let overlay = self.overlay;
-                let read_text = |key: &str| read_walk_text(fs, overlay, key);
+                #[cfg(not(target_arch = "wasm32"))]
+                let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);
                 *labels = Some(Self::check_scope(
                     chain,
                     *merged,
                     self.runtime,
                     &mut self.entries,
                     &mut self.kept,
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.read_set
                         .as_deref_mut()
                         .map(|set| super::walk::ListingPreflight {
-                            fs,
+                            fs: self.fs,
                             registry: self.pages,
                             set,
                             memo: self.listing_memo.as_deref_mut(),
@@ -241,7 +242,7 @@ impl DataGraphWalk<'_> {
         runtime: &super::VarLayer,
         entries: &mut usize,
         kept: &mut usize,
-        mut listing: Option<super::walk::ListingPreflight<'_>>,
+        #[cfg(not(target_arch = "wasm32"))] mut listing: Option<super::walk::ListingPreflight<'_>>,
         mem: &mut MemBudget,
     ) -> Result<Vec<Unreplayed>, MdsError> {
         Declarations::with_graph(
@@ -253,6 +254,7 @@ impl DataGraphWalk<'_> {
                 count_data_entries(entries, count)?;
                 let mut labels = Vec::new();
                 for node in graph.unreplayed() {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =
                         (&mut listing, &node.entry.source)
                     {
@@ -484,19 +486,19 @@ impl DataGraphWalk<'_> {
         let labels = if is_base {
             None
         } else {
-            let fs = self.fs;
-            let overlay = self.overlay;
-            let read_text = |key: &str| read_walk_text(fs, overlay, key);
+            #[cfg(not(target_arch = "wasm32"))]
+            let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);
             Some(Self::check_scope(
                 &chain,
                 merged,
                 self.runtime,
                 &mut self.entries,
                 &mut self.kept,
+                #[cfg(not(target_arch = "wasm32"))]
                 self.read_set
                     .as_deref_mut()
                     .map(|set| super::walk::ListingPreflight {
-                        fs,
+                        fs: self.fs,
                         registry: self.pages,
                         set,
                         memo: self.listing_memo.as_deref_mut(),
@@ -644,6 +646,8 @@ impl ModuleCache {
             .buffers
             .checked_sub(self.pages.retained_bytes())
             .ok_or_else(MdsError::internal)?;
+        #[cfg(target_arch = "wasm32")]
+        let _ = listing_memo;
         let mut walk = DataGraphWalk {
             fs: &*self.fs,
             runtime: root.runtime_vars,
@@ -653,6 +657,7 @@ impl ModuleCache {
             entries: 0,
             pages: &mut self.pages,
             read_set,
+            #[cfg(not(target_arch = "wasm32"))]
             listing_memo,
             overlay,
         };

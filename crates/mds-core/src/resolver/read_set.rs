@@ -91,6 +91,7 @@ impl PageReadSet {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn complete_collection_root(&mut self, entries: usize) -> Result<(), MdsError> {
         let key = self.pending.take().ok_or_else(MdsError::internal)?;
         let obs = self.record(key, ReadClass::CollectionRoot);
@@ -103,6 +104,7 @@ impl PageReadSet {
         self.keys(ReadClass::Candidate)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn complete_directory(&mut self, entries: usize) -> Result<(), MdsError> {
         let key = self.pending.take().ok_or_else(MdsError::internal)?;
         let obs = self.record(key, ReadClass::WalkedDirectory);
@@ -243,5 +245,39 @@ impl PageReadSet {
         };
         obs.classes |= class as u8;
         obs
+    }
+}
+
+// A WASM walk cannot record native read observations.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type SetRef<'a> = &'a mut PageReadSet;
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code, reason = "the variant cannot be constructed")]
+pub(super) enum SetRef<'a> {
+    Never(
+        std::convert::Infallible,
+        std::marker::PhantomData<&'a mut PageReadSet>,
+    ),
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SetRef<'_> {
+    fn never(&self) -> ! {
+        match *self {
+            Self::Never(never, _) => match never {},
+        }
+    }
+
+    pub(super) fn start(&mut self, _: &str, _: &mut MemBudget) -> Result<(), MdsError> {
+        self.never()
+    }
+
+    pub(super) fn complete_directory(&mut self, _: usize) -> Result<(), MdsError> {
+        self.never()
+    }
+
+    pub(super) fn complete(&mut self, _: ReadClass) -> Result<(), MdsError> {
+        self.never()
     }
 }

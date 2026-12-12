@@ -5,7 +5,9 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use super::page::{page_id, relative_under, PageRegistry};
-use super::read_set::{PageReadSet, ReadClass};
+#[cfg(not(target_arch = "wasm32"))]
+use super::read_set::PageReadSet;
+use super::read_set::{ReadClass, SetRef};
 use super::{MemBudget, Part};
 use crate::data::path::{normalize_bundle_root, normalize_directory};
 use crate::{
@@ -221,6 +223,7 @@ impl Walk {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct ListingPreflight<'a> {
     pub fs: &'a dyn FileSystem,
     pub registry: &'a mut PageRegistry,
@@ -229,6 +232,7 @@ pub(super) struct ListingPreflight<'a> {
     pub read_text: &'a dyn Fn(&str) -> Result<String, MdsError>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ListingPreflight<'_> {
     pub(super) fn collect(
         &mut self,
@@ -261,7 +265,6 @@ impl ListingPreflight<'_> {
                 self.read_text,
             )?;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(memo) = scan.memo {
             memo.insert_complete(scan.new_listings)?;
         }
@@ -297,7 +300,7 @@ fn explicit_root(
 struct Scan<'a> {
     fs: &'a dyn FileSystem,
     mem: &'a mut MemBudget,
-    set: Option<&'a mut PageReadSet>,
+    set: Option<SetRef<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
     memo: Option<&'a mut PageWalkMemo>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -311,7 +314,7 @@ impl<'a> Scan<'a> {
     fn new(
         fs: &'a dyn FileSystem,
         mem: &'a mut MemBudget,
-        set: Option<&'a mut PageReadSet>,
+        set: Option<SetRef<'a>>,
         memo: Option<&'a mut PageWalkMemo>,
     ) -> Self {
         #[cfg(target_arch = "wasm32")]

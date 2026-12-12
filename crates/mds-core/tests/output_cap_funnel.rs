@@ -234,7 +234,9 @@ const WALK_NATIVE: &[&str] = &[
     "bytes: 0,",
     "limits: (max_paths, max_bytes),",
     "fn insert_complete(&mut self, listings: BTreeMap<String, Listing>) -> Result<(), MdsError> {",
-    "if let Some(memo) = scan.memo {",
+    "use super::read_set::PageReadSet;",
+    "pub(super) struct ListingPreflight<'a> {",
+    "impl ListingPreflight<'_> {",
     "memo: Option<&'a mut PageWalkMemo>,",
     "new_listings: BTreeMap<String, Listing>,",
     "memo,",
@@ -253,19 +255,20 @@ const WALK_WASM: &[&str] = &[
 
 fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
     let mut lines = raw.lines().map(str::trim).peekable();
-    let mut gates = std::collections::HashSet::new();
+    let mut gates = std::collections::HashMap::new();
     while let Some(line) = lines.next() {
         if let Some(key) = TARGET_KEYS.iter().find(|key| line.contains(**key)) {
-            if (name, line)
-                == (
-                    "resolver/walk.rs",
-                    "const OBSERVE: bool = cfg!(not(target_arch = \"wasm32\"));",
-                )
-                && gates.insert((line, ""))
-            {
-                continue;
-            }
-            let allowed: &[&str] = match (name, line) {
+            const OBSERVE: &str = "const OBSERVE: bool = cfg!(not(target_arch = \"wasm32\"));";
+            let (gate, site) =
+                if let Some(site) = line.strip_prefix(NATIVE).and_then(|s| s.strip_prefix(' ')) {
+                    (NATIVE, site)
+                } else if line == OBSERVE {
+                    (line, "")
+                } else {
+                    (line, lines.peek().copied().unwrap_or_default())
+                };
+            let allowed: &[&str] = match (name, gate) {
+                ("resolver/walk.rs", OBSERVE) => &[""],
                 ("resolver/walk.rs", NATIVE) => WALK_NATIVE,
                 ("resolver/walk.rs", WASM) => WALK_WASM,
                 ("resolver.rs", NATIVE) => &[
@@ -277,13 +280,37 @@ fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
                     "let walked_directories = &mut self.walked_directories;",
                     "for (dir, names) in _walk.directories {",
                 ],
+                ("resolver/process.rs", NATIVE) => &[
+                    "listing_memo: Option<&'a mut super::PageWalkMemo>,",
+                    "let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);",
+                    "self.read_set",
+                    "mut listing: Option<super::walk::ListingPreflight<'_>>,",
+                    "if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =",
+                    "let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);",
+                    "self.read_set",
+                    "listing_memo,",
+                ],
+                ("resolver/process.rs", WASM) => &["let _ = listing_memo;"],
+                ("resolver/read_set.rs", NATIVE) => &[
+                    "pub(super) fn complete_collection_root(&mut self, entries: usize) -> Result<(), MdsError> {",
+                    "pub(super) fn complete_directory(&mut self, entries: usize) -> Result<(), MdsError> {",
+                    "pub(super) type SetRef<'a> = &'a mut PageReadSet;",
+                ],
+                ("resolver/read_set.rs", WASM) => &[
+                    "#[allow(dead_code, reason = \"the variant cannot be constructed\")]",
+                    "impl SetRef<'_> {",
+                ],
                 ("lib.rs", NATIVE) => &["dependency_dirs: cache"],
                 ("lib.rs", WASM) => &["dependency_dirs: Vec::new(),"],
                 _ => &[],
             };
-            if !lines
-                .peek()
-                .is_some_and(|site| allowed.contains(site) && gates.insert((line, *site)))
+            let uses = gates.entry((gate, site)).or_insert(0);
+            *uses += 1;
+            if *uses
+                > allowed
+                    .iter()
+                    .filter(|&&allowed_site| allowed_site == site)
+                    .count()
             {
                 return Err(format!("{name}: do not use `{key}`"));
             }
