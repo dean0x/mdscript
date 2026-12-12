@@ -17,7 +17,7 @@
 mod common;
 #[allow(dead_code)] // This target uses a subset of the shared listener harness.
 mod net_listener;
-use common::{make_symlink, mds_bin};
+use common::{diagnostic_contains, make_symlink, mds_bin};
 
 use std::fs;
 use std::path::Path;
@@ -326,10 +326,15 @@ fn dir_build_refuses_misplaced_comments_before_it_writes_outputs() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("mds::syntax") && stderr.contains("comments cannot precede frontmatter")
+        stderr.contains("mds::syntax")
+            && diagnostic_contains(&stderr, "comments cannot precede frontmatter"),
+        "{stderr}"
     );
-    assert!(stderr.contains("mds::import") && stderr.contains("not an OKF page"));
-    assert!(stderr.contains(INCOMPLETE_READS));
+    assert!(
+        stderr.contains("mds::import") && diagnostic_contains(&stderr, "not an OKF page"),
+        "{stderr}"
+    );
+    assert!(diagnostic_contains(&stderr, INCOMPLETE_READS), "{stderr}");
     for name in ["misplaced.md", "bad.md", "good.md"] {
         assert!(
             !out.path().join(name).exists(),
@@ -2833,16 +2838,6 @@ fn build_in(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     )
 }
 
-/// Match a diagnostic across the line breaks in its display frame.
-fn diagnostic_contains(stderr: &str, text: &str) -> bool {
-    let squash = |text: &str| -> String {
-        text.chars()
-            .filter(|c| !c.is_whitespace() && *c != '\u{2502}')
-            .collect()
-    };
-    squash(stderr).contains(&squash(text))
-}
-
 /// Whether stderr refuses a write of `shown` with `cause` as `mds::io`.
 fn refuses(stderr: &str, shown: &Path, cause: &str) -> bool {
     stderr.contains("mds::io")
@@ -3921,7 +3916,7 @@ fn dir_build_collection_refuses_candidate_in_each_source_order() {
         let (code, stderr) = build_in(root, &["src"]);
         assert_eq!(code, Some(2), "{stderr}");
         assert!(
-            stderr.contains("mds::io") && stderr.contains("walked collection"),
+            stderr.contains("mds::io") && diagnostic_contains(&stderr, "walked collection"),
             "{stderr}"
         );
         assert!(!root.join(format!("src/{reader}.md")).exists());
@@ -3941,7 +3936,7 @@ fn dir_build_collection_refuses_new_directory_in_each_source_order() {
         let (code, stderr) = build_in(root, &["src", "--out-dir", "src/rules"]);
         assert_eq!(code, Some(2), "{stderr}");
         assert!(
-            stderr.contains("mds::io") && stderr.contains("walked collection"),
+            stderr.contains("mds::io") && diagnostic_contains(&stderr, "walked collection"),
             "{stderr}"
         );
         assert!(!root.join("src/rules/index.md").exists());
@@ -3963,10 +3958,11 @@ fn dir_build_collection_refuses_a_candidate_added_after_admission() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(
-        stderr.contains("mds::io") && stderr.contains("the read set changed during the run"),
+        stderr.contains("mds::io")
+            && diagnostic_contains(&stderr, "the read set changed during the run"),
         "{stderr}"
     );
-    assert!(stderr.contains("new.md"), "{stderr}");
+    assert!(diagnostic_contains(&stderr, "new.md"), "{stderr}");
     assert!(!root.join("src/reader.md").exists());
 }
 
@@ -4008,7 +4004,8 @@ fn dir_build_collection_counts_possible_outputs_at_the_walk_cap() {
             let (code, stderr) = build_in(root, &args);
             assert_eq!(code, Some(3), "{ext}: {stderr}");
             assert!(
-                stderr.contains("mds::resource_limit") && stderr.contains("outputs of the run"),
+                stderr.contains("mds::resource_limit")
+                    && diagnostic_contains(&stderr, "outputs of the run"),
                 "{stderr}"
             );
             assert!(!root.join(&reader_output).exists());

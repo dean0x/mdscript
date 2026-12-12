@@ -25,6 +25,17 @@ pub fn mds_bin() -> std::process::Command {
     cmd
 }
 
+/// Match a diagnostic across the line breaks in its display frame.
+#[allow(dead_code)]
+pub fn diagnostic_contains(stderr: &str, text: &str) -> bool {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !c.is_whitespace() && *c != '\u{2502}')
+            .collect()
+    };
+    squash(stderr).contains(&squash(text))
+}
+
 #[allow(dead_code)]
 pub const IMPORTS_FORM_MESSAGE: &str = "YAML parse error: write `imports:` at the start of a line";
 

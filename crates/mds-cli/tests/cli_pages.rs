@@ -42,7 +42,10 @@ fn expect_success(out: &Output) {
 fn expect_exit(out: &Output, code: i32, message: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(code), "{stderr}");
-    assert!(stderr.contains(message), "expected {message:?}: {stderr}");
+    assert!(
+        common::diagnostic_contains(&stderr, message),
+        "expected {message:?}: {stderr}"
+    );
 }
 
 const COLLECTION_HEADER: &str = "---\ndata:\n  rules: {pages: ./rules, root: ./rules}\n---\n";
@@ -410,7 +413,11 @@ fn collection_guard_checks_the_name_windows_opens() {
     let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/rule.md", PAGE)]);
     for target in ["rules/new.md.", "rules/new.MD "] {
         let out = run(p.path(), &["build", "main.mds", "-o", target]);
-        expect_exit(&out, 2, "walked collection");
+        expect_exit(
+            &out,
+            2,
+            "would write a page candidate inside a walked collection",
+        );
         assert!(!p.path().join("rules/new.md").exists());
     }
     expect_success(&run(p.path(), &["build", "main.mds", "-o", "rules/log.md"]));
