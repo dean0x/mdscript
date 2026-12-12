@@ -2754,7 +2754,10 @@ For a subdirectory `index.md`, use only reserved keys in the template header. A 
 See `a_generated_page_has_a_fence_and_a_valid_page_header` and `a_generated_subdirectory_index_has_no_frontmatter` in `crates/mds-cli/tests/cli_pages.rs`.
 See the [manual OKF output check](RELEASING.md#check-okf-output) for the release procedure.
 
-A data value can no longer turn an output into a module.
+If a compile binds a page, data file or URL value, MDS refuses root Markdown output that qualifies as an MDS module.
+MDS reports `mds::data` even if the module header is literal.
+To produce a module, pass the values as runtime variables instead.
+See `a_data_file_binding_refuses_a_literal_module_header` in `crates/mds-core/tests/data_output.rs`.
 
 ### Error Format
 

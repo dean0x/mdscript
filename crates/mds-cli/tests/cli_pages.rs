@@ -177,9 +177,7 @@ fn build_refuses_a_module_header_from_a_page_body() {
 
     let out = run(root, &["build", "main.mds"]);
     expect_exit(&out, 1, "mds::data");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("a data value can no longer turn an output")
-    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a compile that binds a page, data file"));
     assert!(!output.exists());
 }
 
@@ -206,9 +204,7 @@ fn build_refuses_a_module_header_from_a_rendered_page_title() {
 
     let out = run(root, &["build", "main.mds"]);
     expect_exit(&out, 1, "mds::data");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("a data value can no longer turn an output")
-    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a compile that binds a page, data file"));
     assert!(!output.exists());
 }
 

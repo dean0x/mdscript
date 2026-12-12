@@ -1054,7 +1054,7 @@ impl ModuleCache {
                 ctx.file_str,
                 None,
                 None,
-                "a data value can no longer turn an output into a module",
+                "a compile that binds a page, data file or URL value cannot produce an MDS module; pass values as runtime variables",
                 None,
             ));
         }

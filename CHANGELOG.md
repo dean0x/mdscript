@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A data value can no longer turn an output into a module.
+- **BREAKING:** A compile that binds a page, data file or URL value cannot produce a root Markdown MDS module.
+  This rule also applies to a literal module header. Pass the values as runtime variables instead.
 - **BREAKING (CLI): `mds build <dir>` and directory watch batches stop before any output write or removal if a static import graph check fails.**
   One syntax error, missing import, unreadable or oversized source, or refused file name is enough.
   The build reports `0 built, N failed` and keeps the exit code for the errors it finds.

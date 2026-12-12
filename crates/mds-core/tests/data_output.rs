@@ -131,6 +131,32 @@ fn file_data_cannot_make_the_final_markdown_a_module() {
 }
 
 #[test]
+fn a_data_file_binding_refuses_a_literal_module_header() {
+    let body = "---\ntype: mds\n---\n{{local}}\n";
+    let vars = [("local".into(), Value::String("Local".into()))].into();
+    let output = compile_virtual(
+        [("main.mds".into(), format!("---\ntype: mds\n---\n{body}"))].into(),
+        "main.mds",
+        Some(vars),
+    )
+    .unwrap()
+    .into_markdown()
+    .unwrap();
+    assert_eq!(output, "---\ntype: mds\n---\nLocal\n");
+
+    let source = format!("---\ntype: mds\ndata: {{local: {MARKER}}}\n---\n{body}");
+    let err = compile("main.mds", source).unwrap_err().serialize();
+    assert_eq!(err.code, "mds::data");
+    assert!(
+        err.message.ends_with(
+            "a compile that binds a page, data file or URL value cannot produce an MDS module; pass values as runtime variables"
+        ),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
 fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
     let main = "---\ndata: {remote: 'https://fixture.example/value'}\n---\n{{remote}}";
     let policy = NetworkPolicy::new(vec![AllowItem::parse("fixture.example").unwrap()]).unwrap();
