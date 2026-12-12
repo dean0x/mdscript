@@ -9978,15 +9978,14 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
         let control = tempfile::tempdir().unwrap();
         let go = control.path().join("go");
         let paused = control.path().join("go.paused");
-        let tick_log = control.path().join("ticks");
-        let tick_rebuilds = || std::fs::read_to_string(&tick_log).map_or(0, |t| t.lines().count());
+        let turn_log = control.path().join("turns");
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
                 .args(args)
                 .args(["--debounce", "100", "--poll-interval", "100"])
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
-                .env("MDS_TEST_TICK_REBUILD_LOG", &tick_log)
+                .env("MDS_TEST_TURN_LOG", &turn_log)
                 .stdout(Stdio::null()),
         );
         let output = root.join("src/a.md");
@@ -10007,20 +10006,18 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o100)).unwrap();
         // The access change is an event too, and it can start a rebuild after this one.
         // Only the ticks that find the unchanged fault must start none (#585).
-        let before_fault = tick_rebuilds();
+        let before_fault = turn_lines(&turn_log).len();
         std::fs::write(&go, "").unwrap();
         let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| {
             common::diagnostic_contains(text, "cannot read ../bundle/pages: Permission denied")
         });
-        // Let three or more ticks run with the fault unchanged.
-        std::thread::sleep(Duration::from_millis(350));
-        let tick_rebuilt = tick_rebuilds() != before_fault;
+        let rebuilds = rebuilds_in_three_ticks(&turn_log, before_fault);
         let unchanged = text_of(&output).as_deref() == Some(before.as_str());
         std::fs::set_permissions(&pages, perms).unwrap();
         assert!(reported.is_ok(), "{args:?}: {}", tap.text());
         assert!(
-            !tick_rebuilt,
-            "{args:?}: a tick rebuilt for the unchanged fault; {}",
+            rebuilds.is_empty(),
+            "{args:?}: {rebuilds:?} for the unchanged fault; {}",
             tap.text()
         );
         assert!(unchanged, "{args:?}: output changed during the fault");
@@ -10433,12 +10430,50 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
     }
 }
 
+/// The lines of a `MDS_TEST_TURN_LOG` file. The session writes `probe` for each idle tick,
+/// `tick` for each rebuild that a tick starts, and `reconcile` for each reconcile turn
+/// that rebuilds. An event rebuild writes no line.
+#[cfg(all(unix, debug_assertions))]
+fn turn_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log).map_or_else(
+        |_| Vec::new(),
+        |text| text.lines().map(str::to_owned).collect(),
+    )
+}
+
+/// Wait for three idle ticks after the first `from` lines of the turn log. Return the
+/// rebuild lines (`tick` and `reconcile`) after line `from`.
+///
+/// The `probe` lines prove that the log works and that the ticks ran. If a loop of
+/// reconcile turns stops the ticks, the wait fails at [`TICK_TIMEOUT`].
+#[cfg(all(unix, debug_assertions))]
+fn rebuilds_in_three_ticks(log: &Path, from: usize) -> Vec<String> {
+    let deadline = Instant::now() + TICK_TIMEOUT;
+    loop {
+        let lines = turn_lines(log);
+        let later = lines.get(from..).unwrap_or_default();
+        if later.iter().filter(|line| *line == "probe").count() >= 3 {
+            return later
+                .iter()
+                .filter(|line| *line != "probe")
+                .cloned()
+                .collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "three idle ticks did not run after line {from}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The first rebuild after an ancestor index fault appears reports the fault once.
-/// The ticks after it find the same fault and start no rebuild (#585). The notify event
-/// for the index can reach the session after the tick's rebuild, and it starts a rebuild
-/// of its own, which reports nothing. So the test counts only the rebuilds that ticks
-/// start (`MDS_TEST_TICK_REBUILD_LOG`). It reads the count while the first rebuild holds
-/// the session in its pause, when no tick can run.
+/// The ticks after it find the same fault and start no rebuild (#585).
+/// The notify event for the index can reach the session after a tick rebuilt.
+/// That event starts one more rebuild, which reports nothing.
+/// So the test counts only the rebuilds in the turn log ([`turn_lines`]).
+/// It reads the log while the first rebuild holds the session in its pause.
+/// No tick can run in the pause.
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
@@ -10454,8 +10489,7 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
         let control = tempfile::tempdir().unwrap();
         let go = control.path().join("go");
         let paused = control.path().join("go.paused");
-        let tick_log = control.path().join("ticks");
-        let tick_rebuilds = || std::fs::read_to_string(&tick_log).map_or(0, |t| t.lines().count());
+        let turn_log = control.path().join("turns");
         let index = root.join("bundle/index.md");
         let staged = root.join("unreadable");
         std::fs::write(&staged, "---\ntitle: Bundle\n---\n").unwrap();
@@ -10466,7 +10500,7 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
                 .args(args)
                 .args(["--debounce", "100", "--poll-interval", "100"])
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
-                .env("MDS_TEST_TICK_REBUILD_LOG", &tick_log)
+                .env("MDS_TEST_TURN_LOG", &turn_log)
                 .stdout(Stdio::null()),
         );
         assert!(text_of(&root.join("src/a.md"))
@@ -10486,12 +10520,10 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
             "first rebuild on the index fault",
         );
         // A tick that started this rebuild has written its line already.
-        let before = tick_rebuilds();
+        let before = turn_lines(&turn_log).len();
         std::fs::write(&go, "").unwrap();
         wait_for_tap(&tap, "cannot probe", TIMEOUT);
-        // Let three or more ticks run with the fault unchanged.
-        std::thread::sleep(Duration::from_millis(350));
-        let after = tick_rebuilds();
+        let rebuilds = rebuilds_in_three_ticks(&turn_log, before);
         let stderr = tap.finish_text(&mut child);
         assert_eq!(
             count_occurrences(&stderr, "mds::io"),
@@ -10503,9 +10535,9 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
             1,
             "{args:?}: {stderr}"
         );
-        assert_eq!(
-            after, before,
-            "{args:?}: a tick rebuilt for the unchanged fault; {stderr}"
+        assert!(
+            rebuilds.is_empty(),
+            "{args:?}: {rebuilds:?} for the unchanged fault; {stderr}"
         );
         assert!(text_of(&root.join("src/a.md"))
             .unwrap()

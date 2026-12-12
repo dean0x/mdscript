@@ -3517,7 +3517,7 @@ mod file_startup {
 
     use super::{
         baseline_path, canonicalize_vars_path, compile_and_write, dirs_to_watch, files_of_interest,
-        handle_fs_event_file, live, liveness_probe_file, note_tick_rebuild, rebuild_file,
+        handle_fs_event_file, live, liveness_probe_file, note_watch_turn, rebuild_file,
         settle_startup_error, shown_watched_dir, snapshot_state, startup_race_probe,
         vars_dir_paths, written_path, CompileWriteOutcome, EmptyHold, FileCompileCtx,
         FileEventAction, FileWatchState, Msg, OutDirAnchor, OutputKey, OutputRoute, SessionArgs,
@@ -4081,8 +4081,9 @@ mod file_startup {
 
         fn on_tick(&mut self) -> ControlFlow<StopReason> {
             // Idle tick — run liveness probe (reconcile rule).
+            note_watch_turn("probe");
             if liveness_probe_file(&self.ctx, &mut self.watcher, &mut self.state) {
-                note_tick_rebuild("tick");
+                note_watch_turn("tick");
                 rebuild_file(&self.ctx, &mut self.watcher, &mut self.state, None)
             } else {
                 ControlFlow::Continue(())
@@ -4102,8 +4103,7 @@ mod file_startup {
         }
 
         fn on_reconcile(&mut self) -> ControlFlow<StopReason> {
-            // Only a tick or a rebuild asks a file session for this reconcile.
-            note_tick_rebuild("reconcile");
+            note_watch_turn("reconcile");
             if self.clear {
                 crate::output::ask_clear();
             }
@@ -5301,7 +5301,7 @@ fn liveness_probe_dir(
         // root delete+recreate) re-reports the vars-file duplicate keys under the same
         // content-changed gate, and one logical edit observed by both paths still warns
         // once — tests I17 and I19.
-        note_tick_rebuild("tick");
+        note_watch_turn("tick");
         rebuild_dir_batch(ctx, &found.paths, found.vars_changed, state, None);
         arm_external_dirs_after_rebuild(ctx, watcher, liveness, state);
         state.reconcile_page_inputs();
@@ -5334,6 +5334,7 @@ fn reconcile_dir(
     if found.paths.is_empty() && !found.vars_changed && state.reconcile_pages.is_empty() {
         return;
     }
+    note_watch_turn("reconcile");
     if ctx.clear {
         crate::output::ask_clear();
     }
@@ -5764,7 +5765,7 @@ mod dir_startup {
     use super::{
         arm_external_dep_dirs, arm_external_dirs_after_rebuild, baseline_path,
         canonicalize_vars_path, extra_vars_dir, graph_key, handle_fs_event_dir, live,
-        liveness_probe_dir, pause_after_read, rebuild_dir_batch, reconcile_dir,
+        liveness_probe_dir, note_watch_turn, pause_after_read, rebuild_dir_batch, reconcile_dir,
         resolve_output_base, settle_startup_error, shown_watched_dir, snapshot_state,
         startup_race_probe, DirEventOutcome, DirReadHistory, DirWatchCtx, DirWatchState, EmptyHold,
         FileStamp, HeldBatch, LivenessState, Msg, OutDirAnchor, SessionArgs, StampMap, StartupInto,
@@ -6399,6 +6400,7 @@ mod dir_startup {
 
         fn on_tick(&mut self) -> ControlFlow<StopReason> {
             // Idle tick — run liveness probe (reconcile rule, DD1).
+            note_watch_turn("probe");
             liveness_probe_dir(
                 &self.ctx,
                 &mut self.watcher,
@@ -6776,10 +6778,11 @@ fn refresh_dependency(
 /// compile has read its files, before the late look
 /// ([`held_after_look`]) — so that a test can write a file the compile read empty
 /// (`tests/cli_watch_truncate.rs`, #380).
-/// `MDS_TEST_TICK_REBUILD_LOG`: the file that gets one line for each rebuild that an idle
-/// tick starts, so that a test can tell those rebuilds from rebuilds that events start
-/// (`tests/cli_watch.rs`, #585).
-/// A release build has none of these pauses and no such line.
+/// `MDS_TEST_TURN_LOG`: the file that gets one line for each idle tick (`probe`), for each
+/// rebuild that a tick starts (`tick`), and for each reconcile turn that rebuilds
+/// (`reconcile`). An event rebuild gets no line. A test uses the lines to find the
+/// rebuilds that are not from events (`tests/cli_watch.rs`, #585).
+/// A release build has none of these pauses and no such lines.
 #[cfg(debug_assertions)]
 mod batch_pause_trigger {
     use std::path::PathBuf;
@@ -6850,27 +6853,28 @@ mod batch_pause_trigger {
         pause_on(LATE_LOOK_VARIABLE);
     }
 
-    /// The variable naming the file that gets one line for each rebuild an idle tick
-    /// starts.
-    const TICK_LOG_VARIABLE: &str = "MDS_TEST_TICK_REBUILD_LOG";
+    /// The variable naming the file that gets one line for each idle tick, for each
+    /// rebuild that a tick starts, and for each reconcile turn that rebuilds.
+    const TURN_LOG_VARIABLE: &str = "MDS_TEST_TURN_LOG";
 
-    /// Add `cause` as a line to the file `MDS_TEST_TICK_REBUILD_LOG` names. An event can
-    /// reach the session after a tick has rebuilt for the same change, and it starts a
-    /// rebuild of its own; the line lets a test tell the tick's rebuilds apart (#585).
-    pub(super) fn note_tick_rebuild(cause: &str) {
+    /// Add `kind` as a line to the file that `MDS_TEST_TURN_LOG` names.
+    ///
+    /// An event can reach the session after a tick rebuilt for the same change. That
+    /// event starts one more rebuild. The lines let a test count only the other
+    /// rebuilds (#585).
+    pub(super) fn note_watch_turn(kind: &str) {
         use std::io::Write as _;
 
-        let Some(log) = std::env::var_os(TICK_LOG_VARIABLE) else {
+        let Some(log) = std::env::var_os(TURN_LOG_VARIABLE) else {
             return;
         };
-        // A line that cannot be written leaves the test without it, which the test
-        // reports as a tick that did not rebuild.
+        // If the line cannot be written, the test finds too few `probe` lines and fails.
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(log)
         {
-            let _ = writeln!(file, "{cause}");
+            let _ = writeln!(file, "{kind}");
         }
     }
 
@@ -6901,13 +6905,13 @@ mod batch_pause_trigger {
 
 #[cfg(debug_assertions)]
 use batch_pause_trigger::{
-    note_tick_rebuild, pause_after_batch_split, pause_after_look, pause_after_read,
+    note_watch_turn, pause_after_batch_split, pause_after_look, pause_after_read,
     pause_before_compile, pause_before_late_look,
 };
 
-/// A release build's record of a tick's rebuild: none.
+/// A release build's record of a watch turn: none.
 #[cfg(not(debug_assertions))]
-fn note_tick_rebuild(_cause: &str) {}
+fn note_watch_turn(_kind: &str) {}
 
 /// A release build's pause between a directory batch's split and its compile: none.
 #[cfg(not(debug_assertions))]
