@@ -100,6 +100,7 @@ struct DataGraphWalk<'a> {
     entries: usize,
     pages: &'a mut PageRegistry,
     read_set: Option<&'a mut PageReadSet>,
+    listing_memo: Option<&'a mut super::PageWalkMemo>,
     overlay: Option<&'a HashMap<String, String>>,
 }
 
@@ -162,12 +163,24 @@ impl DataGraphWalk<'_> {
                 return Ok(None);
             };
             if !is_base && labels.is_none() {
+                let fs = self.fs;
+                let overlay = self.overlay;
+                let read_text = |key: &str| read_walk_text(fs, overlay, key);
                 *labels = Some(Self::check_scope(
                     chain,
                     *merged,
                     self.runtime,
                     &mut self.entries,
                     &mut self.kept,
+                    self.read_set
+                        .as_deref_mut()
+                        .map(|set| super::walk::ListingPreflight {
+                            fs,
+                            registry: self.pages,
+                            set,
+                            memo: self.listing_memo.as_deref_mut(),
+                            read_text: &read_text,
+                        }),
                     mem,
                 )?);
                 if let Some(inc) = deferred_page_include {
@@ -228,6 +241,7 @@ impl DataGraphWalk<'_> {
         runtime: &super::VarLayer,
         entries: &mut usize,
         kept: &mut usize,
+        mut listing: Option<super::walk::ListingPreflight<'_>>,
         mem: &mut MemBudget,
     ) -> Result<Vec<Unreplayed>, MdsError> {
         Declarations::with_graph(
@@ -239,6 +253,14 @@ impl DataGraphWalk<'_> {
                 count_data_entries(entries, count)?;
                 let mut labels = Vec::new();
                 for node in graph.unreplayed() {
+                    if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =
+                        (&mut listing, &node.entry.source)
+                    {
+                        let mark = mem.mark();
+                        let result = listing.collect(node.dir, pages, root.as_deref(), mem);
+                        mem.release_to(mark);
+                        result?;
+                    }
                     let bytes = node
                         .module
                         .len()
@@ -460,12 +482,24 @@ impl DataGraphWalk<'_> {
         let labels = if is_base {
             None
         } else {
+            let fs = self.fs;
+            let overlay = self.overlay;
+            let read_text = |key: &str| read_walk_text(fs, overlay, key);
             Some(Self::check_scope(
                 &chain,
                 merged,
                 self.runtime,
                 &mut self.entries,
                 &mut self.kept,
+                self.read_set
+                    .as_deref_mut()
+                    .map(|set| super::walk::ListingPreflight {
+                        fs,
+                        registry: self.pages,
+                        set,
+                        memo: self.listing_memo.as_deref_mut(),
+                        read_text: &read_text,
+                    }),
                 mem,
             )?)
         };
@@ -561,6 +595,7 @@ impl ModuleCache {
         vars: &super::HashMap<String, crate::Value>,
         overlay: Option<&HashMap<String, String>>,
         set: &mut PageReadSet,
+        listing_memo: Option<&mut super::PageWalkMemo>,
     ) -> Result<(), MdsError> {
         crate::fs::validate_entry_path(path)?;
         set.start(path, &mut self.budget.mem)?;
@@ -585,7 +620,7 @@ impl ModuleCache {
             runtime_vars: &runtime,
             origin: std::cell::OnceCell::new(),
         };
-        self.collect_data_preflight(&root, Some(set), overlay)
+        self.collect_data_preflight(&root, Some(set), overlay, listing_memo)
             .map(drop)
     }
 
@@ -597,6 +632,7 @@ impl ModuleCache {
         root: &ModuleCtx<'_>,
         read_set: Option<&mut PageReadSet>,
         overlay: Option<&HashMap<String, String>>,
+        listing_memo: Option<&mut super::PageWalkMemo>,
     ) -> Result<DataPreflight, MdsError> {
         if self.resolving.first().map(String::as_str) != Some(root.key) {
             return Err(MdsError::internal());
@@ -615,6 +651,7 @@ impl ModuleCache {
             entries: 0,
             pages: &mut self.pages,
             read_set,
+            listing_memo,
             overlay,
         };
         let result = walk.visit(
@@ -657,7 +694,7 @@ impl ModuleCache {
         // The walk reads every module before any evaluates, so a fault that it finds
         // can sit after a fault that the compile meets first. Keep the refusal: the
         // compile runs on, reports its own first fault, and binds no data.
-        let preflight = match self.collect_data_preflight(root, None, None) {
+        let preflight = match self.collect_data_preflight(root, None, None, None) {
             Ok(preflight) => preflight,
             Err(refusal) => {
                 self.graph_refusal = Some(refusal);

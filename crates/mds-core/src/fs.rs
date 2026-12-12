@@ -188,6 +188,16 @@ pub trait FileSystem: Send + Sync {
         Err(listed::unsupported())
     }
 
+    /// Resolve a canonical bundle root without listing it.
+    /// It need not be a walked directory. Apply the same path rules as
+    /// [`Self::normalize_list_dir`], but no listing admission or pin is needed.
+    ///
+    /// # Errors
+    /// Returns the directory resolution error if the key cannot be resolved.
+    fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_list_dir(dir, relative)
+    }
+
     /// List immediate children of a normalized collection root or a listed child.
     /// Keep names lossless. Count all children, including links and assets.
     /// Inspect at most `max_entries + 1` children; do not return a partial list.
@@ -1513,6 +1523,10 @@ fn not_a_directory(shown: &str) -> MdsError {
 }
 
 impl NativeFs {
+    pub(crate) fn has_read_admission(&self) -> bool {
+        self.read_admission.is_some()
+    }
+
     /// Create a new `NativeFs` with no root directory set.
     ///
     /// The root is established on the first call to [`FileSystem::resolve_entry`]
@@ -2153,6 +2167,11 @@ impl FileSystem for NativeFs {
     #[cfg(any(unix, windows))]
     fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
         self.normalize_native_list_dir(dir, relative)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_native_bundle_root(dir, relative)
     }
 
     #[cfg(any(unix, windows))]

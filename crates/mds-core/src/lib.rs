@@ -96,6 +96,7 @@ pub use options::{
 pub use resolver::virtual_modules;
 pub use resolver::{
     check_marker_agreement, check_module_type, ModuleCache, ModuleKey, ModuleRef, PageReadSet,
+    PageWalkMemo,
 };
 pub use source_path::relativize_source;
 pub use sourcemap::{CompileOptions, InvalidOptionsError, SourceMap, STRING_SOURCE_MAP_LABEL};
@@ -1768,8 +1769,9 @@ pub fn compile_native_fs(
 
 /// Record the paths of a native entry's static import graph without a compile.
 ///
-/// The walk reads the entry, modules, pages and bundle indexes. It does not
-/// evaluate the template, read data files or make network requests. Use a fresh
+/// The walk reads the entry, modules, imported pages and bundle indexes. It
+/// lists winning page collections without reading their candidate bodies. It
+/// does not evaluate the template, read data files or make network requests. Use a fresh
 /// filesystem with the same entry pin that the compile will use.
 ///
 /// An optional `overlay` maps canonical keys of existing files to held module
@@ -1791,14 +1793,45 @@ pub fn page_read_set_native_fs(
     runtime_vars: Option<&HashMap<String, Value>>,
     overlay: Option<&HashMap<String, String>>,
 ) -> (PageReadSet, Result<(), MdsError>) {
+    page_read_set_with_memo(fs, path.as_ref(), runtime_vars, overlay, None)
+}
+
+/// Run [`page_read_set_native_fs`] with a caller-owned memo for this run.
+///
+/// Use the same memo for sources in one run. Discard the memo after a refused
+/// preflight and before another run. A walk with an overlay or read admission
+/// does not use the memo.
+///
+/// # Panics
+/// A panic from the read log's digest function propagates to the caller.
+#[must_use = "check the walk result before using the read set"]
+pub fn page_read_set_native_fs_with_memo(
+    fs: NativeFs,
+    path: impl AsRef<Path>,
+    runtime_vars: Option<&HashMap<String, Value>>,
+    overlay: Option<&HashMap<String, String>>,
+    memo: &mut PageWalkMemo,
+) -> (PageReadSet, Result<(), MdsError>) {
+    let memo = (overlay.is_none() && !fs.has_read_admission()).then_some(memo);
+    page_read_set_with_memo(fs, path.as_ref(), runtime_vars, overlay, memo)
+}
+
+fn page_read_set_with_memo(
+    fs: NativeFs,
+    path: &Path,
+    runtime_vars: Option<&HashMap<String, Value>>,
+    overlay: Option<&HashMap<String, String>>,
+    memo: Option<&mut PageWalkMemo>,
+) -> (PageReadSet, Result<(), MdsError>) {
     let mut set = PageReadSet::new();
-    let result = path_to_str(path.as_ref()).and_then(|path| {
+    let result = path_to_str(path).and_then(|path| {
         let mut cache = ModuleCache::tooling(Box::new(fs));
         cache.walk_page_read_set(
             path,
             runtime_vars.unwrap_or(&HashMap::new()),
             overlay,
             &mut set,
+            memo,
         )
     });
     let result = set.finish_walk(result);

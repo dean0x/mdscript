@@ -88,7 +88,7 @@ fn graph_reads_each_page_and_index_once_and_records_no_data_file() {
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
     let preflight = cache
-        .collect_data_preflight(&root, Some(&mut set), None)
+        .collect_data_preflight(&root, Some(&mut set), None, None)
         .unwrap();
     assert!(preflight.has_pending());
     assert!(preflight.snapshot.source("docs/sub/a.md").is_none());
@@ -130,7 +130,7 @@ fn graph_refuses_an_include_of_a_page_before_any_data_read() {
     let mut set = PageReadSet::default();
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
-    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None) else {
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None, None) else {
         panic!("the static graph must refuse the page include");
     };
     let err = err.serialize();
@@ -177,7 +177,7 @@ fn a_base_also_used_as_a_module_rejects_page_includes_in_either_order() {
         let root = root_ctx(&main, &runtime);
         let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
         ready.unwrap();
-        let result = cache.collect_data_preflight(&root, None, None);
+        let result = cache.collect_data_preflight(&root, None, None, None);
         if standalone {
             let Err(err) = result else {
                 panic!("a standalone include must be refused: {main}");
@@ -205,7 +205,7 @@ fn late_lookup_refusal_keeps_attempts_but_drops_the_page_registry() {
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
     let before = cache.budget.mem.buffers;
-    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None) else {
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None, None) else {
         panic!("expected the late lookup to fail");
     };
     let serialized = set.finish_walk(Err(err)).unwrap_err().serialize();
@@ -263,7 +263,7 @@ fn an_index_lookup_fault_is_not_recorded_as_absence() {
     let root = root_ctx(main, &runtime);
     let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
     ready.unwrap();
-    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None) else {
+    let Err(err) = cache.collect_data_preflight(&root, Some(&mut set), None, None) else {
         panic!("expected index lookup to fail");
     };
     assert_eq!(

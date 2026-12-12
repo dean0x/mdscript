@@ -312,6 +312,7 @@ impl ModuleCache {
         }
         let before = self.budget.mem.buffers;
         let fs = &*self.fs;
+        let pages_registry = &mut self.pages;
         let data = &mut self.data;
         let analyze_data = self.analyze_data;
         // The module that the compile starts from: only its entries can send a secret or
@@ -380,8 +381,15 @@ impl ModuleCache {
                 for node in graph.in_level_order() {
                     let written = match &node.entry.source {
                         Source::File(written) => written,
-                        Source::Collection { pages, .. } => {
-                            crate::data::path::normalize_directory(fs, node.dir, pages)?;
+                        Source::Collection { pages, root } => {
+                            super::walk::Walk::read_collection(
+                                fs,
+                                node.dir,
+                                pages,
+                                root.as_deref(),
+                                pages_registry,
+                                mem,
+                            )?;
                             return Err(MdsError::io("page collection binding is unavailable"));
                         }
                         Source::Url(template) => {

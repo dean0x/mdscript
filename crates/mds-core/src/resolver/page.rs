@@ -175,25 +175,48 @@ pub(super) fn read_page(
     source: &str,
     mem: &mut MemBudget,
 ) -> Result<PageContent, MdsError> {
-    let path = display_path_for(fs, module.key);
-    let label = DataLabel::page(&path);
-    let not_page = |reason| {
-        MdsError::import_error(format!(
+    match decode_page(fs, module.key, source, false, mem)? {
+        Ok(content) => Ok(content),
+        Err(reason) => Err(MdsError::import_error(format!(
             "{} is not an OKF page: {reason}",
-            crate::escape_path_for_message(&path),
-        ))
+            crate::escape_path_for_message(&display_path_for(fs, module.key)),
+        ))),
+    }
+}
+
+fn decode_page(
+    fs: &dyn FileSystem,
+    key: &str,
+    source: &str,
+    listed: bool,
+    mem: &mut MemBudget,
+) -> Result<Result<PageContent, &'static str>, MdsError> {
+    let (raw, body) = match split_frontmatter(source) {
+        Ok(parts) => parts,
+        Err(err) => return Ok(Err(err.reason())),
     };
-    let (raw, body) = split_frontmatter(source).map_err(|err| not_page(err.reason()))?;
+    let path = display_path_for(fs, key);
+    let label = DataLabel::page(&path);
     let (yaml, spent) =
         parse_frontmatter_yaml_with(raw, Allowance::in_compile(mem)).map_err(|err| match err {
             MdsError::YamlError { .. } => label.syntax("YAML"),
             other => other,
         })?;
-    let map = yaml
-        .as_mapping()
-        .ok_or_else(|| not_page("frontmatter must be a mapping"))?;
+    let Some(map) = yaml.as_mapping() else {
+        return Ok(Err("frontmatter must be a mapping"));
+    };
+    if listed {
+        let line_marked = has_type_mds_frontmatter(source);
+        let yaml_marked = matches!(map.get("type"), Some(Yaml::String(s)) if s == "mds");
+        if line_marked != yaml_marked {
+            return Ok(Err("ambiguous module marker"));
+        }
+        if yaml_marked {
+            return Ok(Err("MDS module"));
+        }
+    }
     if !matches!(map.get("type"), Some(Yaml::String(s)) if !s.is_empty()) {
-        return Err(not_page("type must be a non-empty string"));
+        return Ok(Err("type must be a non-empty string"));
     }
     let status = map.get("status");
     if status.is_some_and(|v| v.is_mapping() || v.is_sequence()) {
@@ -210,7 +233,7 @@ pub(super) fn read_page(
     let page = page_content(path, body, &yaml, status);
     drop(yaml);
     mem.release_to(mark);
-    page
+    page.map(Ok)
 }
 
 fn page_content(
@@ -263,6 +286,7 @@ struct PageFile {
 enum Input {
     Page(Box<PageFile>),
     Index { fence: bool, bytes: usize },
+    Skipped { reason: &'static str, bytes: usize },
 }
 
 enum Probe {
@@ -311,7 +335,7 @@ impl PageRegistry {
         // such as Index.md. Replace that memo without counting the file twice.
         let index_bytes = match self.inputs.get(module.key) {
             Some(Input::Page(_)) => return Ok(()),
-            Some(Input::Index { bytes, .. }) => Some(*bytes),
+            Some(Input::Index { bytes, .. } | Input::Skipped { bytes, .. }) => Some(*bytes),
             None => None,
         };
         let bytes = next_page_bytes(
@@ -327,13 +351,24 @@ impl PageRegistry {
         drop(source);
         mem.release_to(mark);
         let content = content?;
+        self.keep_page(module.key, content, len, bytes, mem)
+    }
+
+    fn keep_page(
+        &mut self,
+        key: &str,
+        content: PageContent,
+        len: usize,
+        bytes: usize,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
         let payload_bytes = content
             .payload_bytes()
             .ok_or_else(MdsError::compile_memory_exceeded)?;
-        let slot_bytes = if index_bytes.is_some() {
+        let slot_bytes = if self.inputs.contains_key(key) {
             Some(0)
         } else {
-            input_bytes(module.key)
+            input_bytes(key)
         };
         self.charge += mem.charge(
             Part::Buffers,
@@ -348,13 +383,73 @@ impl PageRegistry {
             bytes: len,
             values: IndexMap::new(),
         }));
-        if let Some(slot) = self.inputs.get_mut(module.key) {
+        if let Some(slot) = self.inputs.get_mut(key) {
             *slot = input;
         } else {
-            self.inputs.insert(module.key.to_owned(), input);
+            self.inputs.insert(key.to_owned(), input);
         }
         self.bytes = bytes;
         Ok(())
+    }
+
+    /// Use the listing identity even when an import already supplied the bytes.
+    pub(super) fn listed_page(
+        &mut self,
+        fs: &dyn FileSystem,
+        dir: &str,
+        name: &str,
+        key: &str,
+        root: &str,
+        mem: &mut MemBudget,
+    ) -> Result<Result<Arc<Value>, &'static str>, MdsError> {
+        match self.inputs.get(key) {
+            Some(Input::Page(_) | Input::Skipped { .. }) => {
+                check_listed_key(&fs.verify_listed(dir, name)?, key)?;
+            }
+            _ => self.first_listed_read(fs, dir, name, key, mem)?,
+        }
+        if let Some(Input::Skipped { reason, .. }) = self.inputs.get(key) {
+            return Ok(Err(reason));
+        }
+        self.replay(key, root, mem).map(Ok)
+    }
+
+    fn first_listed_read(
+        &mut self,
+        fs: &dyn FileSystem,
+        dir: &str,
+        name: &str,
+        key: &str,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        let prior = match self.inputs.get(key) {
+            Some(Input::Index { bytes, .. }) => Some(*bytes),
+            _ => None,
+        };
+        let files = self.inputs.len() - usize::from(prior.is_some());
+        let bytes = self.bytes - prior.unwrap_or_default();
+        next_page_bytes(files, bytes, key, 0)?;
+        let (returned, source) = fs.read_listed(dir, name)?;
+        check_listed_key(&returned, key)?;
+        let len = source.len();
+        let bytes = next_page_bytes(files, bytes, key, len)?;
+        let mark = mem.mark();
+        mem.charge(Part::Temp, Some(source.capacity()))?;
+        let decoded = decode_page(fs, key, &source, true, mem);
+        drop(source);
+        mem.release_to(mark);
+        match decoded? {
+            Ok(content) => self.keep_page(key, content, len, bytes, mem),
+            Err(reason) => {
+                if prior.is_none() {
+                    self.charge += mem.charge(Part::Buffers, input_bytes(key))?;
+                }
+                self.inputs
+                    .insert(key.to_owned(), Input::Skipped { reason, bytes: len });
+                self.bytes = bytes;
+                Ok(())
+            }
+        }
     }
 
     /// Serve an import from the memo. A missing key must never cause a second read.
@@ -370,22 +465,22 @@ impl PageRegistry {
         if let Some(value) = file.values.get(root) {
             return Ok(Arc::clone(value));
         }
-        let id = relative_under(key, root)
-            .and_then(|path| path.strip_suffix(".md"))
-            .filter(|id| !id.is_empty())
-            .ok_or_else(MdsError::internal)?;
+        let relative = page_id(key, root).ok_or_else(MdsError::internal)?;
         // The seven field names use 28 bytes in the outer table.
-        let size = file.payload_bytes.checked_add(id.len()).and_then(|n| {
-            n.checked_add(root.len())?
-                .checked_add(table_bytes(7, size_of::<(String, Value)>())?)?
-                .checked_add(28 + size_of::<Value>() + 2 * size_of::<usize>())?
-                .checked_add(2 * size_of::<(String, Arc<Value>)>())
-        });
+        let size = file
+            .payload_bytes
+            .checked_add(relative.len())
+            .and_then(|n| {
+                n.checked_add(root.len())?
+                    .checked_add(table_bytes(7, size_of::<(String, Value)>())?)?
+                    .checked_add(28 + size_of::<Value>() + 2 * size_of::<usize>())?
+                    .checked_add(2 * size_of::<(String, Arc<Value>)>())
+            });
         self.charge += mem.charge(Part::Buffers, size)?;
         let id = if cfg!(windows) && Path::new(key).is_absolute() {
-            id.replace('\\', "/")
+            relative.replace('\\', "/")
         } else {
-            id.to_owned()
+            relative.to_owned()
         };
         let value = Arc::new(file.content.clone().into_value(id));
         file.values.insert(root.to_owned(), Arc::clone(&value));
@@ -407,19 +502,29 @@ impl PageRegistry {
         fs: &dyn FileSystem,
         key: &str,
         mem: &mut MemBudget,
-        mut read_set: Option<&mut PageReadSet>,
+        read_set: Option<&mut PageReadSet>,
         read_text: &dyn Fn(&str) -> Result<String, MdsError>,
     ) -> Result<String, MdsError> {
-        let root = fs.source_root();
-        if let Some(root) = &root {
-            if relative_under(key, root).is_none() {
+        if let Some(root) = fs.source_root() {
+            if relative_under(key, &root).is_none() {
                 return Err(MdsError::io(format!(
                     "page is outside the project root: {}",
                     crate::escape_path_for_message(&display_path_for(fs, key))
                 )));
             }
         }
-        let mut dir = fs.parent_dir(key);
+        self.bundle_root_from_dir(fs, fs.parent_dir(key), mem, read_set, read_text)
+    }
+
+    pub(super) fn bundle_root_from_dir(
+        &mut self,
+        fs: &dyn FileSystem,
+        mut dir: String,
+        mem: &mut MemBudget,
+        mut read_set: Option<&mut PageReadSet>,
+        read_text: &dyn Fn(&str) -> Result<String, MdsError>,
+    ) -> Result<String, MdsError> {
+        let root = fs.source_root();
         // A maximum-depth key can have a probe at the key-space top as well.
         for _ in 0..=MAX_TRAVERSAL_DEPTH {
             let at_root = root.as_deref() == Some(dir.as_str());
@@ -469,7 +574,7 @@ impl PageRegistry {
         }
         let read = fs
             .normalize_in_dir(dir, "index.md")
-            .and_then(|key| self.first_read(key, mem, read_set.as_deref_mut(), read_text));
+            .and_then(|key| self.read_index(key, mem, read_set.as_deref_mut(), read_text));
         let (probe, path_bytes) = match read {
             Ok(true) => (Probe::Fence, 0),
             Ok(false) => (Probe::Plain, 0),
@@ -494,7 +599,7 @@ impl PageRegistry {
     }
 
     /// Read an index once, independent of import replay. Keep its decision, not its body.
-    fn first_read(
+    fn read_index(
         &mut self,
         key: String,
         mem: &mut MemBudget,
@@ -512,6 +617,7 @@ impl PageRegistry {
             return Ok(match input {
                 Input::Page(_) => true,
                 Input::Index { fence, .. } => *fence,
+                Input::Skipped { .. } => false,
             });
         }
         let source = read_text(&key)?;
@@ -539,7 +645,7 @@ impl PageRegistry {
         self.inputs.iter().map(|(key, input)| {
             let bytes = match input {
                 Input::Page(file) => file.bytes,
-                Input::Index { bytes, .. } => *bytes,
+                Input::Index { bytes, .. } | Input::Skipped { bytes, .. } => *bytes,
             };
             (key.as_str(), bytes)
         })
@@ -585,6 +691,17 @@ impl PageRegistry {
     }
 }
 
+fn check_listed_key(returned: &str, key: &str) -> Result<(), MdsError> {
+    if returned == key {
+        Ok(())
+    } else {
+        Err(MdsError::io(format!(
+            "directory backend returned a different key for {}",
+            crate::escape_path_for_message(key_filename(key)),
+        )))
+    }
+}
+
 fn input_bytes(key: &str) -> Option<usize> {
     key.len().checked_add(2 * size_of::<(String, Input)>())
 }
@@ -611,8 +728,20 @@ fn next_page_bytes(files: usize, total: usize, key: &str, len: usize) -> Result<
         })
 }
 
-fn relative_under<'a>(key: &'a str, root: &str) -> Option<&'a str> {
-    if root.is_empty() {
+pub(super) fn page_id<'a>(key: &'a str, root: &str) -> Option<&'a str> {
+    let path = relative_under(key, root)?;
+    let end = path.len().checked_sub(3)?;
+    if path.as_bytes()[end..].eq_ignore_ascii_case(b".md") && end != 0 {
+        path.get(..end)
+    } else {
+        None
+    }
+}
+
+pub(super) fn relative_under<'a>(key: &'a str, root: &str) -> Option<&'a str> {
+    if key == root {
+        Some("")
+    } else if root.is_empty() {
         Some(key)
     } else if Path::new(key).is_absolute() {
         Path::new(key).strip_prefix(root).ok()?.to_str()

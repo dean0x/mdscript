@@ -308,3 +308,146 @@ fn native_candidate_names_cannot_escape_or_bypass_listing() {
     }
     assert!(p.log.digests().is_empty());
 }
+
+const RULE: &str = "---\ntype: Rule\n---\nBody.\n";
+const COLLECTION: &str = "---\ndata:\n  rules: {pages: ./pages, root: ./pages}\n---\nHello.\n";
+
+#[test]
+fn preflight_lists_winners_without_reading_candidate_bodies() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, collection_source("./pages")).unwrap();
+    fs::create_dir(p.child("sub")).unwrap();
+    fs::write(p.child("sub/a.md"), [0xff]).unwrap();
+    fs::write(p.child("index.md"), "---\n").unwrap();
+    let (set, result) = mds::page_read_set_native_fs(p.fs, &entry, None, None);
+    result.unwrap();
+    assert_eq!(set.indexes().count(), 1);
+    assert_eq!(set.pages().count(), 0);
+    assert_eq!(p.log.digests().len(), 2);
+}
+
+#[test]
+fn compile_walk_propagates_page_yaml_and_character_errors() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, COLLECTION).unwrap();
+    let page = p.child("a.md");
+    for (text, code) in [
+        (
+            "---\ntype: Rule\nbad: [\n---\nfixture text\n".to_owned(),
+            "mds::yaml",
+        ),
+        (format!("{RULE}{}", char::from(0x1b)), "mds::data"),
+    ] {
+        fs::write(&page, text).unwrap();
+        let err = mds::compile_with_deps(&entry, None)
+            .unwrap_err()
+            .serialize();
+        assert!(!err.message.contains("fixture text"));
+        assert!(!err.message.contains(char::from(0x1b)));
+        assert_eq!(err.code, code);
+        assert!(err.message.contains("a.md"));
+    }
+}
+
+#[test]
+fn compile_walk_reads_pages_in_id_order_and_checks_the_explicit_root() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, COLLECTION).unwrap();
+    fs::create_dir(p.child("a")).unwrap();
+    for name in ["a/b.md", "a-b.md", "a.md", "B.md"] {
+        fs::write(p.child(name), RULE).unwrap();
+    }
+    fs::write(p.child("a/index.md"), "---\n").unwrap();
+    let err = mds::compile_native_fs(p.fs, &entry, None, Default::default()).unwrap_err();
+    assert!(err.to_string().contains("binding is unavailable"));
+    let keys = p.log.digests();
+    assert_eq!(keys.len(), 5);
+    for path in ["B.md", "a.md", "a-b.md", "a/b.md"] {
+        assert!(keys.iter().any(|(key, _)| Path::new(key).ends_with(path)));
+    }
+}
+
+#[test]
+fn compile_walk_refuses_case_collisions_before_candidate_reads() {
+    for (a, b) in [("A.md", "a.md"), ("Rules/a.md", "rules/a.md")] {
+        let fs = VirtualFs::new(std::collections::HashMap::from([
+            ("entry.mds".into(), COLLECTION.into()),
+            (format!("pages/{a}"), RULE.into()),
+            (format!("pages/{b}"), RULE.into()),
+        ]));
+        assert_code(
+            mds::compile_virtual_fs(fs, "entry.mds", None, Default::default()),
+            "mds::data",
+        );
+    }
+}
+
+#[test]
+fn native_admission_keeps_listings_and_candidate_reads_separate() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, COLLECTION).unwrap();
+    fs::write(p.child("a.md"), RULE).unwrap();
+    let (set, result) = mds::page_read_set_native_fs(p.fs, &entry, None, None);
+    result.unwrap();
+    let set = Arc::new(set);
+    let fs = NativeFs::new().with_read_admission(Arc::clone(&set));
+    fs.resolve_entry(entry.to_str().unwrap()).unwrap();
+    let root = set.project_root().unwrap();
+    let dir = fs.normalize_list_dir(root, "./pages").unwrap();
+    assert_eq!(set.walked_directories().collect::<Vec<_>>(), [(&*dir, 1)]);
+    assert_code(fs.list_dir(root, 10), "mds::io");
+    fs::write(p.temp.path().join("pages/new.md"), RULE).unwrap();
+    fs.list_dir(&dir, 10).unwrap();
+    let (key, text) = fs.read_listed(&dir, "a.md").unwrap();
+    assert_eq!(set.listed_candidates().collect::<Vec<_>>(), [&*key]);
+    assert_eq!(text, RULE);
+    assert_eq!(fs.verify_listed(&dir, "a.md").unwrap(), key);
+    assert_code(fs.read_listed(&dir, "new.md"), "mds::io");
+    assert_code(fs.verify_listed(&dir, "new.md"), "mds::io");
+    assert_code(fs.read(&key), "mds::io");
+}
+
+#[test]
+fn run_memo_reuses_a_listing_across_sources_with_different_roots() {
+    let p = Project::new();
+    let first = p.temp.path().join("first.mds");
+    let second = p.temp.path().join("second.mds");
+    fs::write(&first, COLLECTION).unwrap();
+    fs::write(&second, COLLECTION.replace("root: ./pages", "root: ./")).unwrap();
+    fs::write(p.child("a.md"), RULE).unwrap();
+    let mut memo = mds::PageWalkMemo::new(2, 1024);
+    let run = |path: &Path, memo: &mut _| {
+        mds::page_read_set_native_fs_with_memo(NativeFs::new(), path, None, None, memo)
+    };
+    let (a, result) = run(&first, &mut memo);
+    result.unwrap();
+    fs::write(p.temp.path().join("pages/new.md"), RULE).unwrap();
+    let (b, result) = run(&second, &mut memo);
+    result.unwrap();
+    assert_eq!(
+        a.listed_candidates().collect::<Vec<_>>(),
+        b.listed_candidates().collect::<Vec<_>>()
+    );
+    let (_, result) = run(&second, &mut mds::PageWalkMemo::new(2, 1024));
+    assert_code(result, "mds::resource_limit");
+}
+
+#[test]
+fn runtime_replacement_lists_nothing_in_preflight() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, collection_source("./missing")).unwrap();
+    let vars = std::collections::HashMap::from([("rules".into(), mds::Value::Null)]);
+    let (set, result) = mds::page_read_set_native_fs(NativeFs::new(), &entry, Some(&vars), None);
+    result.unwrap();
+    assert_eq!(set.walked_directories().count(), 0);
+    assert_eq!(set.listed_candidates().count(), 0);
+    assert_code(
+        mds::page_read_set_native_fs(p.fs, &entry, None, None).1,
+        "mds::file_not_found",
+    );
+}

@@ -39,6 +39,8 @@ mod page;
 mod process;
 mod read_set;
 pub mod virtual_modules;
+mod walk;
+pub use walk::PageWalkMemo;
 
 use page::{is_page_target, ImportForm};
 

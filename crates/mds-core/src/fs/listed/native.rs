@@ -97,24 +97,7 @@ impl NativeFs {
         dir: &str,
         relative: &str,
     ) -> Result<String, MdsError> {
-        validate_entry_path(dir)?;
-        validate_relative(relative)?;
-        self.check_unrestricted_listing(relative)?;
-        let path: PathBuf = Path::new(dir).join(relative).components().collect();
-        let canonical = if path.file_name().is_some() {
-            Self::check_symlink_named(&path, relative)?
-        } else {
-            path.canonicalize()
-                .map_err(|e| Self::lookup_error(relative, e))?
-        };
-        crate::fs::reject_forbidden_in_path(&canonical, relative)?;
-        let key = key_of(&canonical, relative)?;
-        self.check_listing_root(&canonical, relative)?;
-        let metadata =
-            std::fs::symlink_metadata(&canonical).map_err(|e| Self::lookup_error(relative, e))?;
-        if !metadata.is_dir() {
-            return Err(not_a_collection_dir(relative));
-        }
+        let (path, canonical, key) = self.collection_dir_key(dir, relative, true)?;
         // Open the original spelling without following the final component, then
         // prove that its canonical key still names the same opened directory.
         let (_, id) = platform::open_directory(&path).map_err(|e| read_error(relative, e))?;
@@ -151,11 +134,59 @@ impl NativeFs {
         Ok(())
     }
 
-    fn check_unrestricted_listing(&self, display: &str) -> Result<(), MdsError> {
-        // A read set that has no directory or candidate admissions cannot grant
-        // either access. The ordinary module admission does not authorize a walk.
-        if self.read_admission.is_some() {
-            return Err(not_resolved(display));
+    pub(in crate::fs) fn normalize_native_bundle_root(
+        &self,
+        dir: &str,
+        relative: &str,
+    ) -> Result<String, MdsError> {
+        self.collection_dir_key(dir, relative, false)
+            .map(|(_, _, key)| key)
+    }
+
+    fn collection_dir_key(
+        &self,
+        dir: &str,
+        relative: &str,
+        walked: bool,
+    ) -> Result<(PathBuf, PathBuf, String), MdsError> {
+        validate_entry_path(dir)?;
+        validate_relative(relative)?;
+        let path: PathBuf = Path::new(dir).join(relative).components().collect();
+        let canonical = if path.file_name().is_some() {
+            Self::check_symlink_named(&path, relative)?
+        } else {
+            path.canonicalize()
+                .map_err(|e| Self::lookup_error(relative, e))?
+        };
+        crate::fs::reject_forbidden_in_path(&canonical, relative)?;
+        let key = key_of(&canonical, relative)?;
+        self.check_listing_root(&canonical, relative)?;
+        if walked {
+            self.check_listing_admission(&key, relative, true)?;
+        }
+        let metadata =
+            std::fs::symlink_metadata(&canonical).map_err(|e| Self::lookup_error(relative, e))?;
+        if !metadata.is_dir() {
+            return Err(not_a_collection_dir(relative));
+        }
+        Ok((path, canonical, key))
+    }
+
+    fn check_listing_admission(
+        &self,
+        key: &str,
+        display: &str,
+        directory: bool,
+    ) -> Result<(), MdsError> {
+        if self
+            .read_admission
+            .as_ref()
+            .is_some_and(|set| !set.admits_listing(key, directory))
+        {
+            return Err(MdsError::io(format!(
+                "cannot access {}: the read set changed during the run",
+                crate::escape_path_for_message(display),
+            )));
         }
         Ok(())
     }
@@ -196,7 +227,7 @@ impl NativeFs {
         let path = Path::new(dir);
         validate_entry_path(dir)?;
         let display = self.display_of(path);
-        self.check_unrestricted_listing(&display)?;
+        self.check_listing_admission(dir, &display, true)?;
         let (file, id) = self.open_pinned_directory(path, &display)?;
         after_open();
         let entries = platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES), &display)?;
@@ -228,8 +259,8 @@ impl NativeFs {
         }
         let path = Path::new(dir).join(name);
         let display = self.display_of(&path);
-        self.check_unrestricted_listing(&display)?;
         let key = key_of(&path, &display)?;
+        self.check_listing_admission(&key, &display, false)?;
         let expected = self
             .listing_pins
             .lock()

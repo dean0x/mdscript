@@ -25,10 +25,26 @@ pub(crate) fn normalize_directory(
     dir: &str,
     relative: &str,
 ) -> Result<String, MdsError> {
+    directory_key(fs, dir, relative, FileSystem::normalize_list_dir)
+}
+
+pub(crate) fn normalize_bundle_root(
+    fs: &dyn FileSystem,
+    dir: &str,
+    relative: &str,
+) -> Result<String, MdsError> {
+    directory_key(fs, dir, relative, FileSystem::normalize_bundle_root)
+}
+
+fn directory_key<F: FileSystem + ?Sized>(
+    fs: &F,
+    dir: &str,
+    relative: &str,
+    normalize: impl FnOnce(&F, &str, &str) -> Result<String, MdsError>,
+) -> Result<String, MdsError> {
     check_relative(relative)?;
     check_segments(relative, relative, true)?;
-
-    let key = fs.normalize_list_dir(dir, relative)?;
+    let key = normalize(fs, dir, relative)?;
     check_key(&key, fs.source_root().as_deref().map(Path::new), relative)?;
     Ok(key)
 }
