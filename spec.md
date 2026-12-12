@@ -694,7 +694,7 @@ These errors point to the import directive, not to a line in the page.
 An import form that requires a module refuses a page with `mds::import` and the help `a page is data; use @import "<path>" as <name>`.
 A page cannot be the entry (`mds::not_mds`). See [module marker agreement](#102-frontmatter-detection) for `.md` files.
 
-Each distinct page or read index counts once against the compile caps: 1,024 files and 32 MiB in total, with 10 MiB per file.
+The [shared page caps](#okf-page-collections) are 1,024 distinct page inputs and 32 MiB in total, with 10 MiB per file. Read indexes count too.
 These caps also apply in the static graph check. Absent indexes do not count. Pages do not use the module count.
 Within one compile, MDS reuses each page read from its graph check. Retained page content and values count against the compile memory budget.
 A cap refusal gives `mds::resource_limit` (exit 3).
@@ -1259,13 +1259,14 @@ compiles `.json`, `.yaml` and `.yml` entries.
 
 #### Entry forms
 
-The value of `data` is a mapping. Each key is an entry name. Each value has one of three forms:
+The value of `data` is a mapping. Each key is an entry name. Each value has one of four forms:
 
 | Form | Example | In this release |
 |------|---------|-----------------|
 | Local file | `./settings.json`, `../shared/rows.yml` | MDS reads and converts the file. |
 | URL | `https://example.com/items/{{id}}` | MDS checks the declaration. A host with a network grant ("Replay and network access" below) sends a `GET` request. |
 | Request map | `{url: "https://example.com/items", method: HEAD, envelope: true}` | MDS checks the declaration. A host with a network grant sends a `GET` or `HEAD` request. A `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS` request also needs the method grant of the host ("Network access" below). |
+| Page collection | `{pages: ./knowledge, root: ./knowledge}` | MDS binds a list of OKF page values. See [OKF page collections](#okf-page-collections). |
 
 - A string that starts with `./` or `../` is a local file entry. The path rules are in §4.6
   "Filesystem constraints", row "Data file path".
@@ -1296,7 +1297,7 @@ The value of `data` is a mapping. Each key is an entry name. Each value has one 
 - A `GET` or `HEAD` request cannot have a body. A `HEAD` request requires `envelope: true`.
 - The headers `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Api-Key`, in any letter
   case, take the secret form only (`use the secret form for this header`).
-- Any other value fails with `mds::data`: `expected a dot-relative path, an HTTPS URL or a request map`.
+- Any other value fails with `mds::data`: `expected a dot-relative path, an HTTPS URL, a request map or a collection map`.
   The help is `` `data` is reserved for data sources; rename the variable ``. A `data` value that
   is not a mapping fails with the same help (`expected a mapping of data entries`).
 
@@ -1309,6 +1310,91 @@ Tests: `unknown_forms_have_rename_help`, `both_url_forms_require_a_literal_https
 `literal_url_at_the_length_cap_passes_and_one_byte_over_fails` in
 `crates/mds-core/src/data/decl_tests.rs`, and `request_map_rules_run_before_replay` in
 `crates/mds-core/tests/data_resolve.rs`.
+
+#### OKF page collections
+
+A collection binds a list of [page values](#okf-page-imports). Use a loop to read the items.
+
+```mds
+---
+data:
+  rules:
+    pages: ./knowledge/rules
+    root: ./knowledge
+---
+@for rule in rules:
+@if contains(rule.tags, stage):
+- {{rule.meta.title}}
+@end
+@end
+```
+
+For example, `mds build rules.mds --set stage=release` selects pages with the `release` tag.
+There is no `where` field. A collection item cannot supply a `@message` role.
+See `build_selects_collection_by_cli_stage` in `cli_pages.rs` and `a_collection_item_cannot_supply_a_message_role` in `data_role.rs`.
+
+- `pages` is required. `root` is optional. MDS refuses other keys, including `url`, with `mds::data`.
+- Both values are directory paths relative to the module that declares them. Use `./` or `../`.
+  The data path rules in §4.6 apply, except that a directory needs no file extension.
+  A `pages` path to a file gives `mds::data`; a missing directory gives `mds::file_not_found`.
+- `root` must resolve to the collection directory or an ancestor inside the project root.
+  An invalid root gives `mds::data`; a resource refusal keeps its code. With `root`, MDS skips the collection's index probes.
+  Without it, MDS starts the [index search](#okf-page-imports) at the collection directory.
+  An `index.md` below that directory does not set a new root for the pages below it.
+- A collection counts as one data entry against the module and compile entry limits. A page alias does not count.
+  A runtime value with the entry's name replaces the collection. MDS does not list its directory or read its pages for that entry.
+  A URL, header or request body reference cannot use a collection entry as its source.
+
+See `collection_compile_distinguishes_files_from_missing_directories`, `compile_walk_reads_pages_in_id_order_and_checks_the_explicit_root`,
+`runtime_replacement_does_not_list_or_read_an_existing_collection` and `url_references_to_collections_fail_before_request_derivation` in `pages_walk.rs`.
+See `module_entry_cap_counts_a_collection_but_not_a_page_alias` and `compile_entry_cap_counts_a_collection_but_not_a_page_alias` in `data_limits.rs`.
+
+**Walk and order.** MDS visits entries in their raw name order, before it reads candidate text.
+It skips names that start with `.` and names equal to `node_modules`, `index.md` or `log.md` in any ASCII case.
+On Windows it ignores final dots and spaces for the `node_modules` comparison.
+It does not enter links or read special files. It ignores regular files that do not end in `.md` in any ASCII case.
+These filters do not need UTF-8 text. A candidate or a directory to enter must have a valid UTF-8 name and obey the path character rules in §4.6.
+An invalid name gives `mds::data` and shows the escaped name.
+
+A candidate with no complete frontmatter fence, no mapping header or no non-empty string `type` does not become an item.
+MDS also skips an MDS module or a candidate with an ambiguous module marker.
+A YAML parse error gives `mds::yaml`. A page character or value conversion error gives `mds::data`.
+The list sorts by the UTF-8 bytes of `id` with `/` separators, without Unicode normalization.
+If two candidate IDs match after ASCII case folding, MDS gives `mds::data` before it reads the candidates.
+See `build_sorts_collection_ids_by_bytes` in `cli_pages.rs`, `native_and_virtual_items_use_the_same_id_order` in `resolver/walk_tests.rs`,
+and `compile_walk_refuses_case_collisions_before_candidate_reads` and `compile_walk_propagates_page_yaml_and_character_errors` in `pages_walk.rs`.
+
+**Limits and reuse.** One walk can inspect up to 10,000 entries across the collection tree, with skipped entries included.
+The depth limit is 16 below the collection directory, at depth zero.
+Imports and collections share the [page file and byte caps](#okf-page-imports).
+A candidate that MDS reads but does not use as an item still counts. It is a dependency but has no page record.
+A page read only by a collection needs a first read in that walk. For a page already in the registry, the walk verifies its listed identity before reuse.
+An alias reuses the page bytes from the static graph check. Each use gets the ID for its own root.
+The one provenance record for a page keeps the ID of its first use. Collection reads follow sorted ID order; earlier reads retain their positions.
+
+The registry keeps its memory charge while it keeps the page values. Each retained list copy also costs memory before allocation.
+An over-cap walk or list copy gives `mds::resource_limit` (exit 3). A late graph refusal keeps its original error before any collection binds.
+MDS drops the registry content and its charge together on that path.
+See `aggregate_entries_include_skipped_assets_and_bound_the_next_listing` and `a_depth_of_sixteen_is_allowed_and_seventeen_is_refused` in `resolver/walk_tests.rs`.
+See `a_collection_and_an_import_read_each_page_once_and_keep_distinct_ids`, `both_collection_roots_bind_their_ids_and_the_first_supplies_provenance`
+and `overlapping_collections_pay_for_each_copy_on_a_valid_graph` in `pages_walk.rs`.
+See `late_graph_refusal_precedes_collection_binding_and_releases_page_bytes` in `resolver/page_tests.rs`.
+
+**Rust filesystem contract.** `FileSystem::normalize_list_dir` resolves the collection directory and pins its identity on mutable backends.
+`normalize_bundle_root` resolves an explicit root without a listing; its default delegates to `normalize_list_dir`.
+`list_dir` returns immediate children with raw names and kinds. Construct entries with `DirEntry::new`.
+The caller supplies the remaining entry budget. The backend inspects at most that budget plus one and does not return a partial list.
+`read_listed` opens a listed regular file without link traversal, checks its identity, then returns its key and UTF-8 text.
+`verify_listed` returns the verified key without a byte read and checks the identity of an earlier read when one exists.
+The defaults of `normalize_list_dir`, `list_dir`, `read_listed` and `verify_listed` refuse with `mds::io`.
+`VirtualFs` implements collection access over the keys in its map.
+
+`NativeFs` pins the root by handle identity. It lists child directories from handles that match their listed identity, without link traversal at the child.
+It checks canonical containment. It checks a candidate's regular file type and listed identity on the open handle before the byte read.
+On Unix it uses device and inode and does not wait on a FIFO. On Windows the pins use file identity, not just the path.
+The Windows listing treats reparse points as links. A missing or changed pin gives `mds::io`.
+See `native_root_replacement_after_normalization_is_refused`, `native_ordinary_replacement_of_listed_directory_is_refused`,
+`native_candidate_read_refuses_replacement_and_logs_only_the_accepted_read` and `native_verification_checks_import_identity_without_reading_bytes` in `pages_walk.rs`.
 
 #### Entry names
 
@@ -2374,19 +2460,21 @@ See §7.5 for the JSON field rules.
 An index probe has no page record. Canonical JSON omits `pages` if it is empty.
 Python's `CompileResult.pages` getter returns an empty list if the compile reads no page.
 Its `to_dict()` and `to_json()` results both omit the empty field.
-Rust also gives `watch_paths` for absent `index.md` probes. These paths and the canonical read keys stay out of the JSON.
+Rust also gives `watch_paths` for absent `index.md` probes and `dependency_dirs` for directories the collection walk entered.
+Each `DependencyDir` gives the directory path and the sorted names of candidates and subdirectories that the walk used.
+These fields and the canonical read keys stay out of the JSON. `PageReadSet` and read admission are also Rust-only APIs.
+See `compile_reports_each_walked_directory_and_its_sorted_names` in `pages_walk.rs`.
 
 The `@mdscript/mds` WASM file scanner passes each unmarked Markdown import and its read ancestor indexes to the resolver.
 It does not scan the page body for imports. The scanner applies its own 1,024-file and 32 MiB caps to these inputs.
 
-`scan_import_records` lists data files as records of the kind `ImportKind::Data`
-(`name()` is `"data"`). The data records come last, in both `ResolveAs` orders. Each record is the
-file path as written, once per path, in declaration order, with no span and no frontmatter index.
-A module record of the same path stays a separate record. URL entries are not listed. The scan does
-not know the file type, so it also lists the entries of a plain `.md` file. A declaration error
-leaves out every data record of the module and fails nothing; the compile reports the error
-(`scan_import_records_list_local_data_files_as_a_separate_kind` in `api_surface.rs`,
-`scan_import_records_leave_data_declaration_errors_to_the_compile` in `crates/mds-core/src/lib.rs`).
+`scan_import_records` lists module records, then `ImportKind::Data` (`"data"`) for local data files,
+then `ImportKind::Pages` (`"pages"`) for collection directories, in both `ResolveAs` orders.
+Each of the two data record kinds gives the path as written, once per path in declaration order, with no span or frontmatter index.
+A module record of the same path stays separate. The scan lists neither URL entries nor collection contents.
+The scan does not know the file type, so it also lists the entries of a plain `.md` file.
+A declaration error omits both data record kinds. The compile reports that error.
+See `scan_import_records_leave_data_declaration_errors_to_the_compile` in `crates/mds-core/src/lib.rs`.
 `scan_imports` lists modules only (`test_d9_scan_imports_lists_modules_only` in `test_data.py`).
 
 #### Check, lint and format read no data file entries
@@ -2418,6 +2506,8 @@ in `test_data.py`; `D-6: check, checkFile, lint, lintFile and lintVirtual read n
 (`evaluator_refuses_pending_variable_reads` in `crates/mds-core/src/evaluator.rs`).
 For `@mdscript/mds`, `checkFile` on the WASM backend gives the same result as the native backend
 (U-WCF15 in `packages/mds/__test__/wasm-compileFile.spec.mjs`).
+Plain check, lint and format do not walk collections. `mds check --pages` and the Rust warning APIs with `CheckOptions::new().with_pages(true)` opt in.
+See [the CLI check](#73-mds-check). The binding check and lint APIs do not have this option.
 
 #### Virtual module maps
 
@@ -2477,6 +2567,18 @@ on a case-insensitive volume, a resolved key with no data extension
 `compile` with an `options.modules` map, bind data
 ('D-1: compile and compileFile bind .json, .yaml and .yml data to the same output' in
 `index.spec.mjs`, `compile_binds_json_and_yaml_data_from_the_modules_map` in `web.rs`).
+
+**Collections on WASM.** The `@mdscript/mds` WASM backend refuses `compileFile` when its file scanner finds a `pages` record.
+The code is `mds::io`: `page collections need the native backend, or list the page files in options.modules`.
+This happens before read-ahead for that module, not before the scanner reads the module itself.
+Other modules can already have reads in progress. `checkFile` and `lintFile` omit the `pages` record.
+
+The raw WASM binding accepts collection page text in `options.modules`. It finds directories from map keys.
+This is not an option of the `@mdscript/mds` file API. Python `compile_virtual` also supports collections.
+The napi `compile` with `basePath` and `compileFile` read a native directory.
+See `collection_modules_match_the_core_result` in `crates/mds-wasm/tests/web.rs`.
+The test `the WASM binding with options.modules yields the same items as the native file compile` in `wasm-backend.spec.mjs` compares the two results.
+Bundler plugins do not register watches for collection directories. Use CLI watch to track new collection pages.
 
 #### Known limits
 
@@ -2750,7 +2852,10 @@ See `reserved_strip_preserves_kept_line_bytes` and `frontmatter_without_reserved
 
 To produce an OKF page, use a non-empty string `type`, such as `Rule`, in the `.mds` header.
 For example, a header with `type: Rule`, `title: X` and a `data:` entry emits the fences, `type` and `title`, but not `data:`.
-For a subdirectory `index.md`, use only reserved keys in the template header. A header with only `data:` emits no frontmatter.
+For an OKF §6.2 subdirectory `index.md`, use only reserved keys in the template header. A header with only `data:` emits no frontmatter.
+If the index template collects its own directory, set an explicit `root`, for example `{pages: ./, root: ./}`.
+Without `root`, the collection probes that `index.md` and the build refuses to write it (`mds::io`, exit 2).
+See `collection_index_output_requires_an_explicit_root` in `crates/mds-cli/tests/cli_pages.rs`.
 See `a_generated_page_has_a_fence_and_a_valid_page_header` and `a_generated_subdirectory_index_has_no_frontmatter` in `crates/mds-cli/tests/cli_pages.rs`.
 See the [manual OKF output check](RELEASING.md#check-okf-output) for the release procedure.
 
@@ -3187,19 +3292,22 @@ Whichever route resolves it, an output that is the entry file itself is refused 
 A directory build with `--locked` takes the [read-only lock path](#712-build-manifest) first and skips the checks below.
 Other directory builds, directory-watch startup, and each directory-watch batch use this order:
 
-1. MDS checks the static import graph before the first compile. It reads modules, pages and ancestor indexes.
-   It reads no `data:` file and sends no request. It combines the paths from all sources into one read set.
+1. MDS checks the static import graph before the first compile. It reads modules, imported pages and ancestor indexes.
+   For collections it lists directories and checks index probes, but does not read candidate bodies for the listing.
+   It keeps listed candidates, entered directories and index probes in distinct classes in the read set.
+   It reads no local data entry file and sends no request. It combines the paths from all sources into one read set.
+   See `preflight_lists_winners_without_reading_candidate_bodies` in `pages_walk.rs`.
    A watch batch checks its affected sources and uses the last read sets of sources outside the batch.
 2. If any graph check fails, stops early, or gives no read record, the run or batch writes and removes nothing.
    The initial check keeps its error code, and a refused build reports zero built outputs. This also applies to projects with no pages.
-3. MDS checks possible output paths against pages, read indexes, absent index paths and any recorded read attempts.
+3. MDS checks possible output paths against pages, read and absent index paths, listed candidates, entered directories and recorded read attempts.
+   It applies the [walked-root rule](#walked-root-rule) to those paths too. A conflict gives `mds::io` (exit 2) before the first write.
    It includes the Markdown and messages targets, even when a source will produce only the other kind.
-   For a build it also checks any possible sidecars and the manifest target. A conflict gives `mds::io` (exit 2) before the first write.
-   Directory watch checks old outputs separately before removal (see **What `mds watch` removes**).
+   For a build it also checks possible sidecars and the manifest target. Directory watch checks old outputs separately before removal.
 4. A source whose Markdown target is a read module is a generator. MDS compiles generators against the modules on disk and holds their outputs in memory.
    MDS checks the import graph of each held module with all held texts in place of the disk files.
-   A held output that is not a module, a failed proof, or a new page, index read or index probe gives `mds::io` before any output write.
-   The proof can add module paths, but it cannot extend the set of page and index inputs.
+   A held output that is not a module or a failed proof gives `mds::io` before any output write.
+   The proof can add module paths, but cannot add unproved pages, index reads, index probes, listed candidates or walked directories.
    If the proof adds a module read for a source, MDS checks whether another source in the run can write that module.
    If the initial check did not select that generator, MDS refuses the run with `mds::io` (build exit 2).
    The run writes and removes nothing.
@@ -3208,7 +3316,9 @@ Other directory builds, directory-watch startup, and each directory-watch batch 
    The run writes and removes nothing. Use the same project root for both, or build the generator first.
 5. MDS publishes the checked generators first. The other sources compile against the modules then on disk.
    Each compile uses its own read set, not the run union. A consumer also uses the proofs of the generated modules that its graph check read.
-   A compile refuses an unproved module, page or index path with `mds::io` before it reads the file. That compile writes no output.
+   A compile refuses an unproved module, page, index, collection listing or candidate with `mds::io` before that access.
+   A collection directory does not by itself admit a candidate. The refused compile writes no output.
+   See `dir_build_collection_only_page_is_admitted` and `dir_build_collection_refuses_a_candidate_added_after_admission` in `dir_build.rs`.
 
 A directory build of multiple variants combines the reads of all variants before any file write.
 Each compile uses the read set for its own source and variant.
@@ -3220,9 +3330,26 @@ The run can hold up to 64 MiB of generator output, with sidecars included.
 MDS checks each cap before it adds to the set or hold. A cap refusal gives `mds::resource_limit` (exit 3) and writes nothing.
 
 The preflight and compile each read and parse the source graph. The extra proof checks each held module once more.
+Normal preflights can reuse a completed listing by canonical directory within the run. Each preflight still applies its own walk limits and root rules.
+Proofs with held module text and compiles do not use that memo. Each source that binds a collection walks it again during compile.
 Generators that the initial check finds use the old module texts, also in a chain. The run does not stage ordinary outputs.
 A later compile or write failure can leave earlier outputs in place. The live writer still checks that source's own inputs.
 If another process changes a target after the run-wide path check, only the live writer's checks apply at the write.
+
+##### Walked-root rule
+
+For a single file, `mds build` and `mds watch` check file targets against the directories in the compile result.
+Directory build and watch check possible targets against the collection roots from the run read set before the first write.
+The check resolves the output path as the writer does. It refuses an unresolved target, a page candidate below a walked root,
+or a target whose write would create a directory below such a root. This includes targets below a directory that does not yet exist.
+For this rule, a candidate name ends in `.md` in any ASCII case, does not start with `.`, and is not `index.md` or `log.md` in any ASCII case.
+Index read and probe paths have separate checks. See `build_refuses_collection_candidate_outputs`, `build_checks_the_collection_at_the_resolved_output_parent` and `collection_index_output_requires_an_explicit_root` in `cli_pages.rs`.
+
+For each collection tree, run admission adds distinct possible new targets in entered directories to the count of listed entries.
+It counts Markdown and messages targets even if one is not used or a compile later fails. Build also counts applicable map and manifest targets.
+Watch does not write source maps. A replacement of an existing file adds no entry.
+If the total exceeds 10,000, admission gives `mds::resource_limit` (exit 3) before the first write.
+See `dir_build_collection_counts_possible_outputs_at_the_walk_cap` in `dir_build.rs` and `watch_collection_counts_possible_outputs_before_startup_writes` in `cli_watch.rs`.
 
 **Private cache writes.** A response entry uses the same write path as a compiled output
 and needs no sync. MDS syncs a new key and never replaces a key. On Unix, new
@@ -3237,8 +3364,9 @@ The key location and checks are in §4.12 "Response cache".
 
 **What `mds watch` removes.** A watch session removes only an output it wrote itself for that source, and only while that file is unchanged (#160). When a source in a watched directory is deleted, the output the session last wrote for it and the other kind's output of the same name — found by the path the session wrote to, never derived from the source's name, so below an out-dir `a.b.mds`'s are `a.b.md` and `a.b.json`, never `a.md`, and a dependency outside the watched directory has none — are each removed, with `Removed <output> (source deleted)`, only if this session last wrote that file for that source and it still holds exactly the bytes it wrote there; a partial has no output and removes nothing. A source the session never wrote an output for — its compile, or every write, failed for the whole session — removes nothing either: a file where a write would put its outputs is kept, with the notice below. Beside their sources `a.b.mds` and `a.mds` both name their output `a.md` or `a.json`, so the session records for each file it writes the source it wrote it for: deleting one of the two never removes a file the session last wrote for the other. When a rebuild changes a source's kind — a template edited into messages, or back — and writes the new kind's output, the old kind's output the session last wrote for that source is removed by the same rule, without a status line, in file mode as in directory mode. A file the rule does not let it remove is kept, with one notice saying why: `Kept <output>: not written by this session` — a hand-written file, one an earlier session or `mds build` left, or one in an out-dir made since the session last wrote there — `Kept <output>: not written by this source` — one the session last wrote for another source — or `Kept <output>: changed since it was written`; `--quiet` prints none of them. The session keeps its record of a file it wrote until the file is removed, it writes another source's output there, or the source is deleted: a file kept because it was changed is told as changed each time, and restored to exactly the bytes the session wrote there it is the session's own again. A source unlinked and created again within one batch, as an editor's save, a branch checkout or `git stash` may do, is an edit and removes nothing. A source deleted while a rebuild is under way — found there by the rebuild, then gone before or while it is compiled — is a deleted source all the same: its outputs follow this rule, and no compile error is reported for it. The proof is the content: a file holding exactly the bytes the session wrote there, copied back by hand say, is removed as the session's own. An output named by an explicit `-o` is never removed.
 
-In directory mode, a deleted source or a change of output kind also checks the old output against the run's page and index paths.
-If the old output is in that set, watch keeps it even if its bytes match what the session wrote.
+In directory mode, removal after a source deletion or a change of output kind also uses the run read set and the walked-root rule.
+Watch keeps a protected output even if its bytes match what the session wrote.
+See `watch_collection_keeps_a_retired_candidate` in `crates/mds-cli/tests/cli_watch.rs`.
 Watch prints `<output> kept: another source reads it` once for that path, unless `--quiet` is set.
 
 **What `mds watch` writes after a change of kind.** When a rebuild compiles a source to the other kind than the output the session last wrote for it — a template edited into messages, or back — in file mode without `-o` as in directory mode, the output of the new kind is written only where nothing is, or over a file this session last wrote there for that source that still holds exactly the bytes it wrote (#160), whatever the source now compiles to — the same bytes included. The write gives its file that name only where nothing has it at that moment, so a file that appears after the session looked is not replaced either, and the session's own file is replaced only while it is still that file, unchanged. Anything else there — a hand-written file, one an earlier session or `mds build` left, one the session wrote for another source, one changed since the session wrote it, a symlink, a directory — is kept, with one notice, `Kept <output>: not written by this session; not overwritten`, `Kept <output>: not written by this source; not overwritten` or `Kept <output>: changed since it was written; not overwritten` (`--quiet` prints none of them); the old kind's output is kept as it was, nothing else is reported, and watching goes on. A file the session wrote there that it cannot read again — one whose mode no longer lets the user read it, say — is neither its own nor changed, as nothing tells which: the write fails, reported as any failed write is (`cannot write <path>: <cause>`, the read's cause), the file is left as it is, and watching goes on. The next save tries again: once the file is gone, the output is written, and the old kind's output removed by the rule above. The session's first write for a source — at startup, for a source created while it runs, or after a startup compile or write that failed — and every write under `-o`, which names the output whatever the kind, write over whatever is there, as `mds build` does.
@@ -3255,6 +3383,15 @@ Thus a change between the read and the arm can cause a rebuild without a file ev
 An edit that keeps both the modification time and size can escape this comparison.
 A lookup fault other than absence causes one rebuild and one report for that fault. An unchanged fault does not repeat them.
 
+For collections, watch arms one non-recursive watch per entered directory path. It reuses the recursive watch at the directory-watch root.
+A new candidate or eligible subdirectory can rebuild the importer. The next walk registers the new directory.
+An edit of an unrelated asset or dot file does not trigger a collection rebuild. A non-dot deletion can trigger one, even for an asset.
+At startup and after a rebuild, watch lists the entered directories again and compares each source's relevant names and its own candidate read stamps.
+This reconcile shares the entry budget across each tree. A name or stamp change schedules a rebuild even without an event from that interval.
+An unchanged listing fault does not repeat its report or rebuild. A fault can hold a directory batch until repair.
+See `watch_collection_reconciles_the_arm_window`, `watch_collection_rebuilds_for_new_pages_in_both_modes`,
+`watch_collection_ignores_asset_edits_but_rebuilds_for_a_delete` and `watch_collection_reports_a_persistent_listing_fault_once` in `cli_watch.rs`.
+
 **Directory watch after a refusal.** If a graph check or target check refuses a batch, watch writes and removes nothing.
 The session stays live. It retries those sources and pending removals on the next real change.
 
@@ -3264,11 +3401,25 @@ The session stays live. It retries those sources and pending removals on the nex
 mds check                                  # Auto-detect single .mds in current dir
 mds check template.mds                     # Validate a specific file
 mds check template.mds --set name=Alice    # Validate with variable overrides
+mds check template.mds --pages             # Inspect OKF page collections
 echo "@if flag:" | mds check -             # Validate from stdin
 mds check src/                             # Validate every non-partial .mds in the tree
 ```
 
 Exits 0 if all templates are valid, non-zero on any error. `mds check` reads no data file (§4.12). For a template with a data entry that no runtime value replays, it evaluates no output and prints one line to stderr before its `OK:` line, with no `warning:` prefix: `data pending; output was not evaluated: "main.mds", entry "rows"; "main.mds", entry "other"`. It then exits 0 (`tooling_reads_no_data_file` in `crates/mds-cli/tests/cli_data.rs`). Same `--vars`/`--set`/`--set-string`/`--quiet` options as `mds build`. Directory mode skips partials and symlinks as `mds build <dir>` does (§7.2). The same three cases with nothing to process (empty tree, all-excluded, and partials-only) exit 1 with `…; nothing was checked`. The check continues after an individual file error and writes no output files. In directory mode the summary line is `N passed, N failed`, emitted under the same `--quiet` rule as `mds build <dir>` (§7.2): suppressed on a fully-successful run, emitted when any file fails.
+
+Use `--pages` to inspect collections that have no runtime replacement. Plain `mds check` skips collection walks.
+This option does not bind collection values. A pending entry still prevents output evaluation.
+The check reads no local data entry file and sends no HTTP request.
+It reports a page or walk error with its normal error code. It can also report these warnings:
+
+| Warning | Condition |
+|---|---|
+| `page-skipped` | An entry the walk skips with a reason, such as a link, a special file or a candidate with no valid page header. |
+| `empty-collection` | No candidate became a page item. |
+| `page-deprecated` | A page has `status: deprecated`. The warning includes `superseded_by` when that key is present. |
+
+See the `check_pages_*` tests and `plain_check_skips_a_bad_collection_page_but_check_pages_refuses_it` in `crates/mds-cli/tests/cli_commands.rs`.
 
 ### 7.4 `mds fmt`
 
@@ -4451,7 +4602,7 @@ For a resolved `.md` entry, import, re-export or `@extends` base, MDS compares t
 A difference gives `mds::import` with `ambiguous module marker`.
 A malformed header on a line-marked file reports its header error. A parser limit gives `mds::resource_limit`.
 The native resolver and the Node WASM file scanner make this check before they scan the body for imports.
-If neither marker identifies a module, only a [page alias import](#okf-page-imports) can accept the file.
+If neither marker identifies a module, a [page alias import](#okf-page-imports) or a [page collection](#okf-page-collections) can accept the file as a page.
 
 The bundler plugins use a separate regex on the first 512 bytes to decide whether to transform a `.md` entry.
 That early check can select different files. It does not replace the compiler's marker check.
@@ -4501,10 +4652,11 @@ indented_key    := "indented-directives:" [ \t]+ ("true" | "false") ([ \t]+ "#" 
                    (* optional top-level line in yaml_content; see §4.3 *)
 data_key        := "data:" <YAML mapping of entry names to sources>
                    (* optional top-level key in yaml_content of an MDS module; see §4.12 *)
-data_entry      := identifier ":" (data_path | data_url | request_map)
+data_entry      := identifier ":" (data_path | data_url | request_map | collection_map)
 data_path       := ("./" | "../") <path with no "{{"> (".json" | ".yaml" | ".yml")
 data_url        := "https://" <literal authority> <path and query; can contain data_ref>
 request_map     := <YAML mapping with "url" and the other request fields of §4.12>
+collection_map  := <YAML mapping with "pages" and optional "root" directory paths; see §4.12>
 data_ref        := "{{" ws dot_path ws "}}"   (* at most 32 segments; "\{{" is a literal "{{" *)
 extends         := "@extends" quoted_path
 directive       := import | export | define | include | if_block | for_block | message_block | block

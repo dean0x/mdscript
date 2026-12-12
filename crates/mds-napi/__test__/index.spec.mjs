@@ -2242,6 +2242,33 @@ describe('virtual map entry limit', () => {
   });
 });
 
+test('native compiles return the same OKF collection as the WASM map fixture', (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'mds-napi-pages-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const root = fs.realpathSync(project);
+  // Use the same source and pages as collection_modules_match_the_core_result in web.rs.
+  const source = '---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n' +
+    '@for rule in rules:\n{{rule.id}}: {{rule.meta.title}}\n@end\n';
+  fs.mkdirSync(path.join(root, 'rules', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.mdsroot'), '');
+  fs.writeFileSync(path.join(root, 'main.mds'), source);
+  fs.writeFileSync(path.join(root, 'rules', 'z.md'), '---\ntype: Rule\ntitle: Last\n---\n');
+  fs.writeFileSync(path.join(root, 'rules', 'sub', 'a.md'), '---\ntype: Rule\ntitle: First\nstatus: review\n---\n');
+
+  const disk = compileFile(path.join(root, 'main.mds'));
+  const fromString = compile(source, { basePath: root });
+  const relative = (file) => path.relative(root, file).split(path.sep).join('/');
+  assert.equal(disk.output, 'sub/a: First\nz: Last\n');
+  assert.equal(fromString.output, disk.output);
+  assert.deepEqual(fromString.pages, disk.pages);
+  assert.deepEqual(fromString.dependencies, disk.dependencies);
+  assert.deepEqual(disk.pages.map((page) => ({ ...page, path: relative(page.path) })), [
+    { path: 'rules/sub/a.md', id: 'sub/a', type: 'Rule', status: 'review' },
+    { path: 'rules/z.md', id: 'z', type: 'Rule', status: 'stable' },
+  ]);
+  assert.deepEqual(disk.dependencies.map(relative), ['rules/sub/a.md', 'rules/z.md']);
+});
+
 // ── Local data (#405) ─────────────────────────────────────────────────────────
 
 describe('local data (#405)', () => {
