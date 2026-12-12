@@ -76,6 +76,8 @@ The compiler enforces several defense-in-depth controls:
 - **OKF page collections**: Native collection walks check the identity of each listed directory and each candidate before access.
   A changed directory or file identity gives `mds::io`. A registry hit still requires the listed identity check.
   The walk skips links and special files. These checks do not exclude a hard link that is itself a listed regular file.
+  A custom wasm32 backend must return names in byte order. The wasm32 walk refuses an unsorted list with `mds::io`.
+  Native walks sort the list.
   See the [collection filesystem contract](spec.md#okf-page-collections) and its named tests.
   Plain check does not walk collections. `mds check --pages` inspects them without local data file reads or HTTP requests.
 - **Local data files**: a `data:` file path must start with `./` or `../` and end in exactly

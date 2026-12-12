@@ -1454,6 +1454,8 @@ See `late_graph_refusal_precedes_collection_binding_and_releases_page_bytes` in 
 `normalize_bundle_root` resolves an explicit root without a listing; its default delegates to `normalize_list_dir`.
 `list_dir` returns immediate children with raw names and kinds. Construct entries with `DirEntry::new`.
 The caller supplies the remaining entry budget. The backend inspects at most that budget plus one and does not return a partial list.
+On wasm32, the backend MUST return names in byte order (`OsStr::as_encoded_bytes`).
+The wasm32 walk refuses an unsorted list with `mds::io`. Native walks sort the list.
 `read_listed` opens a listed regular file without link traversal, checks its identity, then returns its key and UTF-8 text.
 `verify_listed` returns the verified key without a byte read and checks the identity of an earlier read when one exists.
 The defaults of `normalize_list_dir`, `list_dir`, `read_listed` and `verify_listed` refuse with `mds::io`.

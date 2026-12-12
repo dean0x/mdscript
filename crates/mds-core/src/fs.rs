@@ -201,6 +201,8 @@ pub trait FileSystem: Send + Sync {
     /// List immediate children of a normalized collection root or a listed child.
     /// Keep names lossless. Count all children, including links and assets.
     /// Inspect at most `max_entries + 1` children; do not return a partial list.
+    /// On wasm32, return names in byte order (`OsStr::as_encoded_bytes`).
+    /// The wasm32 walk refuses an unsorted list with `mds::io`. Native walks sort the list.
     ///
     /// # Errors
     ///

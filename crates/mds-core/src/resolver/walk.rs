@@ -348,7 +348,7 @@ impl<'a> Scan<'a> {
         let entries = if let Some(listing) = cached {
             listing
         } else {
-            let mut listing = self.fs.list_dir(dir, self.remaining)?;
+            let listing = self.fs.list_dir(dir, self.remaining)?;
             if listing.len() > self.remaining {
                 return Err(entry_limit());
             }
@@ -359,7 +359,14 @@ impl<'a> Scan<'a> {
                     entry.name.len().checked_add(size_of::<DirEntry>()),
                 )?;
             }
-            listing.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            #[cfg(not(target_arch = "wasm32"))]
+            let listing = {
+                let mut listing = listing;
+                listing.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                listing
+            };
+            #[cfg(target_arch = "wasm32")]
+            require_sorted_listing(&listing)?;
             let listing = Arc::new(listing);
             #[cfg(not(target_arch = "wasm32"))]
             if self.memo.is_some() {
@@ -513,6 +520,14 @@ pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option
                 .checked_add(2 * size_of::<String>())
         },
     )
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn require_sorted_listing(entries: &[DirEntry]) -> Result<(), MdsError> {
+    if !entries.is_sorted_by(|a, b| a.name.as_encoded_bytes() <= b.name.as_encoded_bytes()) {
+        return Err(MdsError::io("directory listing is not in byte order"));
+    }
+    Ok(())
 }
 
 fn entry_limit() -> MdsError {

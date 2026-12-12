@@ -513,6 +513,8 @@ pub(crate) fn make_symlink(target: &Path, link: &Path) -> bool {
     } else {
         std::os::windows::fs::symlink_file(target, link)
     };
+    #[cfg(not(any(unix, windows)))]
+    let result = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
 
     match result {
         Ok(()) => true,

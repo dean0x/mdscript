@@ -1,6 +1,7 @@
 //! Lossless directory entries and the bounded virtual directory view.
 
 use super::*;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::ffi::OsString;
 
 #[cfg(any(unix, windows))]
@@ -123,7 +124,7 @@ impl VirtualFs {
         if self.modules.contains_key(dir) {
             return Err(not_a_directory(dir));
         }
-        let mut unique = HashMap::new();
+        let mut unique = BTreeMap::new();
         for suffix in self
             .modules
             .keys()
@@ -135,7 +136,7 @@ impl VirtualFs {
             };
             let full = unique.len() == budget;
             match unique.entry(name) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
+                Entry::Occupied(entry) => {
                     if *entry.get() != kind {
                         return Err(MdsError::io(format!(
                             "virtual entry is both a file and a directory: {}",
@@ -143,7 +144,7 @@ impl VirtualFs {
                         )));
                     }
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
+                Entry::Vacant(entry) => {
                     if full {
                         return Err(too_many_entries(dir, budget));
                     }

@@ -30,6 +30,28 @@ fn virtual_limit_counts_assets_and_distinct_immediate_children() {
     assert_code(fs.list_dir("pages", 0), "mds::resource_limit");
 }
 
+#[test]
+fn virtual_listing_returns_unique_children_in_byte_order() {
+    let fs = VirtualFs::new(HashMap::from([
+        ("pages/é.md".into(), String::new()),
+        ("pages/sub/b.md".into(), String::new()),
+        ("pages/readme.md".into(), String::new()),
+        ("pages/.asset".into(), String::new()),
+        ("pages/sub/a.md".into(), String::new()),
+        ("pages/A.md".into(), String::new()),
+        ("pages/0.txt".into(), String::new()),
+    ]));
+    let entries = fs.list_dir("pages", 6).unwrap();
+    let names: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.name.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [".asset", "0.txt", "A.md", "readme.md", "sub", "é.md"]
+    );
+}
+
 struct Project {
     temp: TempDir,
     fs: NativeFs,

@@ -245,12 +245,14 @@ const WALK_NATIVE: &[&str] = &[
     "if self.memo.is_some() {",
     "pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option<usize> {",
     "fn escaped_name(entry: &DirEntry) -> String {",
+    "let listing = {",
 ];
 const WALK_WASM: &[&str] = &[
     "let _ = (max_paths, max_bytes);",
     "let _ = memo;",
     "let cached = None;",
     "fn escaped_name(entry: &DirEntry) -> String {",
+    "require_sorted_listing(&listing)?;",
 ];
 
 fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
@@ -271,6 +273,9 @@ fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
                 ("resolver/walk.rs", OBSERVE) => &[""],
                 ("resolver/walk.rs", NATIVE) => WALK_NATIVE,
                 ("resolver/walk.rs", WASM) => WALK_WASM,
+                ("resolver/walk.rs", "#[cfg(any(test, target_arch = \"wasm32\"))]") => &[
+                    "fn require_sorted_listing(entries: &[DirEntry]) -> Result<(), MdsError> {",
+                ],
                 ("resolver.rs", NATIVE) => &[
                     "walked_directories: IndexMap<String, Vec<String>>,",
                     "walked_directories: IndexMap::new(),",

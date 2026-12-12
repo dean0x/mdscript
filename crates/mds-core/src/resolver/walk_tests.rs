@@ -318,49 +318,88 @@ fn registry_checks_listed_identity_on_a_memo_hit_without_reading_again() {
     assert_eq!(READS.with(Cell::get), 2);
 }
 
+struct ListOnly<F>(F);
+
+impl<F: Fn(&str, usize) -> Vec<DirEntry> + Send + Sync> FileSystem for ListOnly<F> {
+    fn resolve_entry(&self, _: &str) -> Result<String, MdsError> {
+        unreachable!()
+    }
+    fn normalize_in_dir(&self, _: &str, _: &str) -> Result<String, MdsError> {
+        unreachable!()
+    }
+    fn parent_dir(&self, _: &str) -> String {
+        unreachable!()
+    }
+    fn read(&self, _: &str) -> Result<String, MdsError> {
+        unreachable!()
+    }
+    fn is_markdown(&self, _: &str) -> bool {
+        unreachable!()
+    }
+    fn list_dir(&self, dir: &str, budget: usize) -> Result<Vec<DirEntry>, MdsError> {
+        Ok((self.0)(dir, budget))
+    }
+}
+
 #[test]
 fn listing_backend_gets_the_remaining_budget_and_cannot_return_more() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Counted(AtomicUsize);
-    impl FileSystem for Counted {
-        fn resolve_entry(&self, _: &str) -> Result<String, MdsError> {
-            unreachable!()
+    let calls = AtomicUsize::new(0);
+    let fs = ListOnly(|dir: &str, budget: usize| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        if dir == "pages" {
+            assert_eq!(budget, MAX_PAGE_WALK_ENTRIES);
+            return vec![
+                DirEntry::new(".asset", DirEntryKind::File),
+                DirEntry::new("sub", DirEntryKind::Directory),
+            ];
         }
-        fn normalize_in_dir(&self, _: &str, _: &str) -> Result<String, MdsError> {
-            unreachable!()
-        }
-        fn parent_dir(&self, _: &str) -> String {
-            unreachable!()
-        }
-        fn read(&self, _: &str) -> Result<String, MdsError> {
-            unreachable!()
-        }
-        fn is_markdown(&self, _: &str) -> bool {
-            unreachable!()
-        }
-        fn list_dir(&self, dir: &str, budget: usize) -> Result<Vec<DirEntry>, MdsError> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            if dir == "pages" {
-                assert_eq!(budget, MAX_PAGE_WALK_ENTRIES);
-                return Ok(vec![
-                    DirEntry::new("sub", DirEntryKind::Directory),
-                    DirEntry::new(".asset", DirEntryKind::File),
-                ]);
-            }
-            assert_eq!(dir, "pages/sub");
-            assert_eq!(budget, MAX_PAGE_WALK_ENTRIES - 2);
-            Ok((0..=budget)
-                .map(|i| DirEntry::new(format!(".{i}"), DirEntryKind::File))
-                .collect())
-        }
-    }
-    let fs = Counted(AtomicUsize::new(0));
+        assert_eq!(dir, "pages/sub");
+        assert_eq!(budget, MAX_PAGE_WALK_ENTRIES - 2);
+        (0..=budget)
+            .map(|i| DirEntry::new(format!(".{i}"), DirEntryKind::File))
+            .collect()
+    });
     let mut mem = MemBudget::default();
     let err = Scan::new(&fs, &mut mem, None, None)
         .enter("pages", "pages", 0)
         .unwrap_err();
     assert_eq!(code(err), "mds::resource_limit");
-    assert_eq!(fs.0.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn custom_listing_order_follows_the_target_contract() {
+    let list = |names: [&str; 2]| {
+        let fs = ListOnly(|_: &str, _| {
+            names
+                .map(|name| DirEntry::new(name, DirEntryKind::File))
+                .into()
+        });
+        Scan::new(&fs, &mut MemBudget::default(), None, None).list("pages")
+    };
+    let sorted = list(["Z.md", "é.md"]).unwrap();
+    let unsorted = list(["é.md", "Z.md"]);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let err = unsorted.unwrap_err().serialize();
+        assert_eq!(err.code, "mds::io");
+        assert_eq!(err.message, "directory listing is not in byte order");
+        assert_eq!(sorted.len(), 2);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(unsorted.unwrap(), sorted);
+}
+
+#[test]
+fn byte_order_check_accepts_sorted_names_and_refuses_an_inversion() {
+    let mut entries = ["Z.md", "é.md"].map(|name| DirEntry::new(name, DirEntryKind::File));
+    require_sorted_listing(&entries).unwrap();
+    entries.swap(0, 1);
+    let error = require_sorted_listing(&entries).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::io");
+    assert_eq!(error.message, "directory listing is not in byte order");
 }
 
 #[cfg(unix)]

@@ -142,6 +142,8 @@ Keep page outputs outside the directories they collect. For example, use `mds bu
 
 For `@mdscript/mds` file compiles, collections require the native backend.
 The raw WASM binding can use a virtual collection from `options.modules`.
+On wasm32, custom Rust filesystem backends must list names in byte order. Native walks sort the list.
+See the [filesystem contract](spec.md#okf-page-collections).
 
 ## Features
 
