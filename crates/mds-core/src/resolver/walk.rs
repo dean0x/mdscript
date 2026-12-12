@@ -233,8 +233,10 @@ impl ListingPreflight<'_> {
         root: Option<&str>,
         mem: &mut MemBudget,
     ) -> Result<(), MdsError> {
-        self.set.start(pages, mem)?;
-        let dir = normalize_directory(self.fs, base, pages)?;
+        let dir = crate::data::path::directory_key(self.fs, base, pages, |fs, dir, relative| {
+            self.set.start_in_dir(dir, relative, mem)?;
+            fs.normalize_list_dir(dir, relative)
+        })?;
         self.set.clear_attempt();
         if let Some(root) = root {
             explicit_root(self.fs, base, &dir, root)?;

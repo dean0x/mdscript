@@ -106,8 +106,8 @@ impl NativeFs {
             .and_then(|name| name.to_str())
             .unwrap_or(".");
         let key = path.to_str().ok_or_else(|| not_resolved(display))?;
-        validate_entry_path(key)?;
-        crate::fs::check_segment_count(key)?;
+        crate::fs::reject_forbidden_in_path(path, display)?;
+        crate::fs::check_segment_count_named(key, display)?;
         let (file, id) = match platform::open_canonical_directory(path) {
             Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -127,8 +127,8 @@ impl NativeFs {
         let (path, canonical, key) = self.collection_dir_key(dir, relative, true)?;
         // Open the original spelling without following the final component, then
         // prove that its canonical key still names the same opened directory.
+        crate::fs::check_segment_count_named(&key, relative)?;
         let (_, id) = platform::open_directory(&path).map_err(|e| read_error(relative, e))?;
-        crate::fs::check_segment_count(&key)?;
         let (_, canonical_id) =
             platform::open_canonical_directory(&canonical).map_err(|e| read_error(relative, e))?;
         if id != canonical_id {
@@ -255,6 +255,7 @@ impl NativeFs {
         validate_entry_path(dir)?;
         let display = self.display_of(path);
         self.check_listing_admission(dir, &display, true)?;
+        crate::fs::check_segment_count_named(dir, &display)?;
         let (file, id) = self.open_pinned_directory(path, &display)?;
         after_open();
         let entries = platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES), &display)?;

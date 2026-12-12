@@ -185,6 +185,18 @@ impl PageReadSet {
         })
     }
 
+    // A failed lookup must keep the route from its module, not from the CLI's cwd.
+    pub(super) fn start_in_dir(
+        &mut self,
+        dir: &str,
+        relative: &str,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        let written = std::path::Path::new(dir).join(relative);
+        let written: std::path::PathBuf = written.components().collect();
+        self.start(written.to_str().ok_or_else(MdsError::internal)?, mem)
+    }
+
     pub(super) fn start(&mut self, key: &str, mem: &mut MemBudget) -> Result<(), MdsError> {
         if self.pending.as_deref() != Some(key) {
             // Charge the key and its possible slot before the lookup or read.

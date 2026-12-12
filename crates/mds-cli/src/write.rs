@@ -1528,6 +1528,8 @@ pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
 use unix as imp;
 #[cfg(windows)]
 use windows as imp;
+#[cfg(windows)]
+pub(crate) use windows::opened_name;
 
 #[cfg(unix)]
 mod unix {
@@ -3061,7 +3063,7 @@ mod windows {
     /// The name of the file `target` opens: its last component less the dots and spaces
     /// it ends in, which Windows drops ([`super::as_windows_opens`]) — so `-o "lib.md."`
     /// and `-o "lib.md "`, which write `lib.md`, are judged as `lib.md` (#425).
-    fn opened_name(target: &Path) -> Option<OsString> {
+    pub(crate) fn opened_name(target: &Path) -> Option<OsString> {
         let name: Vec<u16> = target.file_name()?.encode_wide().collect();
         Some(OsString::from_wide(super::as_windows_opens(&name)))
     }

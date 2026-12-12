@@ -147,6 +147,33 @@ fn collection_directory_checks_the_segments_of_the_resolved_key() {
     assert!(error.message.contains("./alias/rules"));
 }
 
+#[cfg(unix)]
+#[test]
+fn collection_segment_errors_do_not_show_the_canonical_parent() {
+    let p = Project::new();
+    let mut path = Path::new(&p.base).join("pages");
+    let mut relative = String::from("./pages");
+    let segments = path.components().count() - 1;
+    for _ in segments..256 {
+        path.push("d");
+        relative.push_str("/d");
+    }
+    fs::create_dir_all(path.join("last")).unwrap();
+    assert!(p.fs.normalize_list_dir(&p.base, &relative).is_ok());
+    let typed = format!("{relative}/last");
+    let deep = path.join("last");
+    for error in [
+        p.fs.normalize_list_dir(&p.base, &typed).unwrap_err(),
+        NativeFs::observe_page_directory(&deep, 1).unwrap_err(),
+    ] {
+        let report = error.serialize();
+        assert!(!report.message.contains(&p.base));
+        assert_eq!(report.code, "mds::resource_limit");
+        assert!(report.message.contains("segment count"));
+        assert!(report.message.contains("last"));
+    }
+}
+
 #[test]
 fn collection_directory_can_name_the_project_root() {
     let p = Project::new();
@@ -312,6 +339,32 @@ fn native_verification_checks_import_identity_without_reading_bytes() {
 }
 
 #[test]
+fn native_listed_candidate_replaced_by_a_link_is_not_read() {
+    let p = Project::new();
+    let pages = p.pages();
+    let candidate = p.child("a.md");
+    fs::write(&candidate, "original").unwrap();
+    p.fs.list_dir(&pages, 1).unwrap();
+    let key = p.fs.verify_listed(&pages, "a.md").unwrap();
+    let moved = p.temp.path().join("moved.md");
+    fs::rename(&candidate, &moved).unwrap();
+    // Even a link to the same file must not serve the read.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&moved, &candidate).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&moved, &candidate).unwrap();
+    assert_code(p.fs.read_listed(&pages, "a.md"), "mds::io");
+    assert_code(p.fs.verify_listed(&pages, "a.md"), "mds::io");
+    assert!(p.log.digests().is_empty());
+    fs::remove_file(&candidate).unwrap();
+    fs::rename(moved, candidate).unwrap();
+    assert_eq!(
+        p.fs.read_listed(&pages, "a.md").unwrap(),
+        (key, "original".into())
+    );
+}
+
+#[test]
 fn native_candidate_names_cannot_escape_or_bypass_listing() {
     let p = Project::new();
     let pages = p.pages();
@@ -339,6 +392,36 @@ fn preflight_lists_winners_without_reading_candidate_bodies() {
     assert_eq!(set.indexes().count(), 1);
     assert_eq!(set.pages().count(), 0);
     assert_eq!(p.log.digests().len(), 2);
+}
+
+#[test]
+fn collection_rejects_forbidden_page_and_directory_names_but_skips_assets() {
+    let p = Project::new();
+    let entry = p.temp.path().join("main.mds");
+    fs::write(&entry, COLLECTION).unwrap();
+    let bad = char::from_u32(0x202e).unwrap();
+    fs::write(p.child(&format!("asset{bad}.png")), "").unwrap();
+    fs::write(p.child("ok.md"), RULE).unwrap();
+    assert_eq!(mds::compile_with_deps(&entry, None).unwrap().pages.len(), 1);
+    for directory in [false, true] {
+        let path = p.child(&format!("bad{bad}.md"));
+        if directory {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, RULE).unwrap();
+        }
+        let error = mds::compile_with_deps(&entry, None)
+            .unwrap_err()
+            .serialize();
+        assert!(!error.message.contains(bad));
+        assert!(!error.message.contains(&p.base));
+        assert_eq!(error.code, "mds::data");
+        let escaped = format!("bad{}u202E.md", char::from(0x5c));
+        assert!(error.message.contains(&escaped));
+        if !directory {
+            fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -579,15 +662,22 @@ fn collection_page_bytes_pass_at_the_unique_input_cap() {
 fn overlapping_collections_pay_for_each_copy_on_a_valid_graph() {
     let page = format!("{RULE}{}", "x".repeat(5 * 1024 * 1024 + 256 * 1024));
     assert!(4 * page.len() < mds::MAX_PAGE_BYTES_PER_COMPILE);
-    for entries in [1, 8] {
+    for (entries, import) in [(1, false), (8, false), (1, true), (8, true)] {
         let mut source = String::from("---\ndata:\n");
         for i in 0..entries {
             use std::fmt::Write;
             writeln!(source, "  rules{i}: {{pages: ./pages, root: ./}}").unwrap();
         }
-        source.push_str(
-            "---\n@import \"./pages/0.md\" as imported\n{{length(rules0)}} {{imported.id}}\n",
-        );
+        source.push_str("---\n");
+        let expected = if import {
+            source.push_str(
+                "@import \"./pages/0.md\" as imported\n{{length(rules0)}} {{imported.id}}\n",
+            );
+            "4 pages/0\n"
+        } else {
+            source.push_str("{{length(rules0)}}\n");
+            "4\n"
+        };
         let mut files = HashMap::from([("entry.mds".into(), source)]);
         for i in 0..4 {
             files.insert(format!("pages/{i}.md"), page.clone());
@@ -596,7 +686,7 @@ fn overlapping_collections_pay_for_each_copy_on_a_valid_graph() {
         if entries == 1 {
             let result = result.unwrap();
             assert_eq!(result.pages.len(), 4);
-            assert_eq!(result.into_markdown().unwrap(), "4 pages/0\n");
+            assert_eq!(result.into_markdown().unwrap(), expected);
         } else {
             let error = result.unwrap_err().serialize();
             assert_eq!(error.code, "mds::resource_limit");
@@ -752,6 +842,29 @@ fn runtime_replacement_does_not_list_or_read_an_existing_collection() {
     assert!(result.pages.is_empty());
     assert_eq!(p.log.digests().len(), 1);
     assert_eq!(result.into_markdown().unwrap(), "runtime\n");
+}
+
+#[test]
+fn failed_collection_lookups_track_the_declaring_directory() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, "@import \"./pages/part.mds\" as part\n{{part}}\n").unwrap();
+    fs::write(p.child("part.mds"), collection_source("./missing")).unwrap();
+    let walk = || mds::page_read_set_native_fs(NativeFs::new(), &entry, None, None);
+    let (set, result) = walk();
+    assert_code(result, "mds::file_not_found");
+    let attempted = Path::new(&p.base).join("pages/missing");
+    assert!(set
+        .failed_attempts()
+        .map(Path::new)
+        .eq([attempted.as_path()]));
+    fs::create_dir(&attempted).unwrap();
+    let (set, result) = walk();
+    result.unwrap();
+    assert!(set.failed_attempts().next().is_none());
+    assert!(set
+        .walked_directories()
+        .any(|(key, _)| Path::new(key) == attempted));
 }
 
 #[test]

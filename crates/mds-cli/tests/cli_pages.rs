@@ -404,6 +404,19 @@ fn build_refuses_collection_candidate_outputs() {
     assert_eq!(fs::read(root.join("out/result.md")).unwrap(), b"Outside\n");
 }
 
+#[cfg(windows)]
+#[test]
+fn collection_guard_checks_the_name_windows_opens() {
+    let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/rule.md", PAGE)]);
+    for target in ["rules/new.md.", "rules/new.MD "] {
+        let out = run(p.path(), &["build", "main.mds", "-o", target]);
+        expect_exit(&out, 2, "walked collection");
+        assert!(!p.path().join("rules/new.md").exists());
+    }
+    expect_success(&run(p.path(), &["build", "main.mds", "-o", "rules/log.md"]));
+    assert!(p.path().join("rules/log.md").is_file());
+}
+
 #[cfg(unix)]
 #[test]
 fn build_checks_the_collection_at_the_resolved_output_parent() {

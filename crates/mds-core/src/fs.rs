@@ -448,6 +448,11 @@ pub(crate) fn validate_entry_path(path: &str) -> Result<(), MdsError> {
 /// backends' `resolve_entry` and by `NativeFs::normalize_in_dir`, so the cap and
 /// its message are the same wherever it applies.
 fn check_segment_count(path: &str) -> Result<(), MdsError> {
+    check_segment_count_named(path, path)
+}
+
+// For a resolved key, count the real segments but report only the caller's label.
+fn check_segment_count_named(path: &str, shown: &str) -> Result<(), MdsError> {
     let segments = path
         .split(std::path::is_separator)
         .filter(|s| !s.is_empty() && *s != ".")
@@ -455,7 +460,7 @@ fn check_segment_count(path: &str) -> Result<(), MdsError> {
     if segments > MAX_PATH_SEGMENTS {
         return Err(MdsError::resource_limit(format!(
             "import path exceeds maximum segment count ({MAX_PATH_SEGMENTS}): \"{}\"",
-            crate::lint::sanitize_control_chars_wire(path)
+            crate::lint::sanitize_control_chars_wire(shown)
         )));
     }
     Ok(())

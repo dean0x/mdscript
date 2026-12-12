@@ -394,9 +394,7 @@ impl DataGraphWalk<'_> {
                         target.to_owned()
                     } else {
                         if let Some(set) = &mut self.read_set {
-                            let written = std::path::Path::new(dir).join(path);
-                            let written: std::path::PathBuf = written.components().collect();
-                            set.start(written.to_str().ok_or_else(MdsError::internal)?, mem)?;
+                            set.start_in_dir(dir, path, mem)?;
                         }
                         let target = self.fs.normalize_in_dir(dir, path)?;
                         let bytes =

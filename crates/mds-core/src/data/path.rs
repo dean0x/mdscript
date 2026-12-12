@@ -36,7 +36,7 @@ pub(crate) fn normalize_bundle_root(
     directory_key(fs, dir, relative, FileSystem::normalize_bundle_root)
 }
 
-fn directory_key<F: FileSystem + ?Sized>(
+pub(crate) fn directory_key<F: FileSystem + ?Sized>(
     fs: &F,
     dir: &str,
     relative: &str,

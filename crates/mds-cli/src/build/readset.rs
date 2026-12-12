@@ -210,7 +210,13 @@ impl WalkedPaths {
                 "would create a directory inside a walked collection",
             ));
         }
-        let found = look_up_leaf(parent.join(below.name), |e| {
+        // A canonical parent has a verbatim Windows prefix. Resolve the original
+        // leaf first, or the new prefix can change the name the writer opens.
+        #[cfg(windows)]
+        let name = crate::write::opened_name(&target.path).ok_or_else(refused)?;
+        #[cfg(unix)]
+        let name = below.name;
+        let found = look_up_leaf(parent.join(name), |e| {
             e.kind() == std::io::ErrorKind::NotFound
         })
         .map_err(|_| refused())?;
