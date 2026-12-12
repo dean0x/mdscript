@@ -22,6 +22,9 @@ use crate::limits::{
 const MAX_PATH_SEGMENTS: usize = 256;
 pub(crate) const SYMLINK_IMPORT_PREFIX: &str = "symlinks are not allowed in imports: ";
 
+mod listed;
+pub use listed::{DirEntry, DirEntryKind};
+
 /// Filesystem abstraction for module resolution.
 ///
 /// Implementations provide entry and import path resolution, base-directory
@@ -170,6 +173,51 @@ pub trait FileSystem: Send + Sync {
     /// rules above.
     fn read_data(&self, _normalized: &str) -> Result<String, MdsError> {
         Err(MdsError::io("this file system does not read data files"))
+    }
+
+    /// Normalize and pin a collection root relative to the directory `dir`.
+    ///
+    /// Pass the returned key to [`Self::list_dir`]. A backend that supports
+    /// listing must pin mutable directory identities before it returns the key.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`.
+    fn normalize_list_dir(&self, _dir: &str, _relative: &str) -> Result<String, MdsError> {
+        Err(listed::unsupported())
+    }
+
+    /// List immediate children of a normalized collection root or a listed child.
+    /// Keep names lossless. Count all children, including links and assets.
+    /// Inspect at most `max_entries + 1` children; do not return a partial list.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`. A directory over budget fails with
+    /// `mds::resource_limit`. A changed or inaccessible directory fails with `mds::io`.
+    fn list_dir(&self, _dir: &str, _max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        Err(listed::unsupported())
+    }
+
+    /// Open a listed regular file without following a link. Check its listed
+    /// identity before the first byte read. Return its key and UTF-8 text.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`, as does a missing or changed identity.
+    /// File content over 10 MiB fails with `mds::resource_limit`.
+    fn read_listed(&self, _dir: &str, _name: &str) -> Result<(String, String), MdsError> {
+        Err(listed::unsupported())
+    }
+
+    /// Return the verified key of a listed regular file, without a byte read.
+    /// If the backend already read the key, require that read's identity too.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`, as does a missing or changed identity.
+    fn verify_listed(&self, _dir: &str, _name: &str) -> Result<String, MdsError> {
+        Err(listed::unsupported())
     }
 
     /// Return `true` if the key refers to a `.md` (Markdown) file rather than `.mds`.
@@ -621,8 +669,15 @@ impl<'a> VarsFile<'a> {
 
     pub(crate) fn read(self, cap: u64) -> Result<Capped, MdsError> {
         let display = NativeFs::new().display_of(&self.canonical);
-        read_verified_capped(&self.canonical, &display, &self.id, cap, self.rule)?
-            .ok_or_else(|| file_changed(&display))
+        read_verified_capped(
+            &self.canonical,
+            &display,
+            &self.id,
+            cap,
+            self.rule,
+            |_, _| Ok(()),
+        )?
+        .ok_or_else(|| file_changed(&display))
     }
 }
 
@@ -634,6 +689,7 @@ fn read_verified_capped(
     expected: &FileId,
     cap: u64,
     rule: ReadRule<'_>,
+    inspect: impl FnOnce(&std::fs::File, &std::fs::Metadata) -> Result<(), MdsError>,
 ) -> Result<Option<Capped>, MdsError> {
     if cfg!(not(any(unix, windows))) {
         return Err(not_resolved(display));
@@ -648,6 +704,7 @@ fn read_verified_capped(
     {
         return Ok(None);
     }
+    inspect(&file, &opened)?;
     read_opened_capped(file, &opened, cap)
         .map(Some)
         .map_err(io_error)
@@ -1151,6 +1208,24 @@ impl FileSystem for VirtualFs {
         Ok(content.to_owned())
     }
 
+    fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_virtual_list_dir(dir, relative)
+    }
+
+    fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        self.list_virtual_dir(dir, max_entries)
+    }
+
+    fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        let key = self.verify_virtual_listed(dir, name)?;
+        let text = self.read(&key)?;
+        Ok((key, text))
+    }
+
+    fn verify_listed(&self, dir: &str, name: &str) -> Result<String, MdsError> {
+        self.verify_virtual_listed(dir, name)
+    }
+
     fn is_markdown(&self, normalized: &str) -> bool {
         Path::new(normalized).extension().and_then(|e| e.to_str()) == Some("md")
     }
@@ -1260,6 +1335,8 @@ impl EntryPin {
 pub struct NativeFs {
     root_dir: OnceLock<PathBuf>,
     resolved: Mutex<HashMap<String, ResolvedRead>>,
+    #[cfg(any(unix, windows))]
+    listing_pins: Mutex<listed::ListingPins>,
     entry_pin: Option<EntryPin>,
     read_log: Option<Arc<ReadLog>>,
     read_admission: Option<Arc<crate::PageReadSet>>,
@@ -1278,6 +1355,8 @@ pub struct NativeFs {
 struct ResolvedRead {
     id: FileId,
     route: Option<ReadRoute>,
+    #[cfg(any(unix, windows))]
+    observed: Option<Result<listed::Identity, ()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1440,6 +1519,8 @@ impl NativeFs {
         Self {
             root_dir: OnceLock::new(),
             resolved: Mutex::new(HashMap::new()),
+            #[cfg(any(unix, windows))]
+            listing_pins: Mutex::default(),
             entry_pin: None,
             read_log: None,
             read_admission: None,
@@ -1818,10 +1899,59 @@ impl NativeFs {
         id: FileId,
         route: Option<ReadRoute>,
     ) -> Result<(), MdsError> {
-        self.resolved
+        use std::collections::hash_map::Entry;
+
+        match self
+            .resolved
             .lock()
             .map_err(|_| not_resolved(&self.display_of(Path::new(key))))?
-            .insert(key.to_owned(), ResolvedRead { id, route });
+            .entry(key.to_owned())
+        {
+            Entry::Occupied(mut entry) => {
+                let record = entry.get_mut();
+                record.id = id;
+                record.route = route;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(ResolvedRead {
+                    id,
+                    route,
+                    #[cfg(any(unix, windows))]
+                    observed: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn record_observed_identity(
+        &self,
+        key: &str,
+        id: Result<listed::Identity, ()>,
+    ) -> Result<(), MdsError> {
+        let unresolved = || not_resolved(&self.display_of(Path::new(key)));
+        let mut resolved = self.resolved.lock().map_err(|_| unresolved())?;
+        let record = resolved.get_mut(key).ok_or_else(unresolved)?;
+        // The page registry keeps the first read, even if the key resolves again.
+        record.observed.get_or_insert(id);
+        Ok(())
+    }
+
+    fn inspect_read(
+        &self,
+        _key: &str,
+        _file: &std::fs::File,
+        _metadata: &std::fs::Metadata,
+        _rule: ReadRule<'_>,
+    ) -> Result<(), MdsError> {
+        #[cfg(any(unix, windows))]
+        if matches!(_rule, ReadRule::Markdown) {
+            self.record_observed_identity(
+                _key,
+                listed::file_identity(_file, _metadata).map_err(|_| ()),
+            )?;
+        }
         Ok(())
     }
 
@@ -1845,7 +1975,9 @@ impl NativeFs {
             .map(|read| &read.id)
             .cloned()
             .ok_or_else(|| not_resolved(&display))?;
-        let read = match read_verified_capped(path, &display, &id, cap, rule)? {
+        let read = match read_verified_capped(path, &display, &id, cap, rule, |file, metadata| {
+            self.inspect_read(normalized, file, metadata, rule)
+        })? {
             Some(read) => read,
             None if self.retry_source_reads
                 && matches!(rule, ReadRule::Module | ReadRule::Markdown) =>
@@ -1907,7 +2039,10 @@ impl NativeFs {
         if let Some(hook) = self.before_retry_read {
             hook(Path::new(key));
         }
-        let read = read_verified_capped(Path::new(key), display, &id, cap, rule)?
+        let read =
+            read_verified_capped(Path::new(key), display, &id, cap, rule, |file, metadata| {
+                self.inspect_read(key, file, metadata, rule)
+            })?
             .ok_or_else(|| file_changed(display))?;
         if let Some(record) = self
             .resolved
@@ -2011,6 +2146,26 @@ impl FileSystem for NativeFs {
 
     fn read_data(&self, normalized: &str) -> Result<String, MdsError> {
         self.read_text(normalized, MAX_DATA_FILE_BYTES, ReadRule::Data)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_native_list_dir(dir, relative)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        self.list_native_dir(dir, max_entries)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        self.read_native_listed(dir, name)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_listed(&self, dir: &str, name: &str) -> Result<String, MdsError> {
+        self.verify_native_listed(dir, name)
     }
 
     fn is_markdown(&self, normalized: &str) -> bool {

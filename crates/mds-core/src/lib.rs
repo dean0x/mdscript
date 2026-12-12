@@ -79,8 +79,8 @@ pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
 pub use formatter::{format_str, format_str_named, format_str_with};
 pub use fs::{
-    check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, EntryPin,
-    FileSystem, ModuleAliasError, NativeFs, ReadLog, VirtualFs,
+    check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, DirEntry,
+    DirEntryKind, EntryPin, FileSystem, ModuleAliasError, NativeFs, ReadLog, VirtualFs,
 };
 pub use lint::{
     escape_path_for_message, find_unknown_rule_names, fix, format_unknown_rule_names_warning,
@@ -548,6 +548,12 @@ pub const MAX_PAGE_FILES: usize = limits::MAX_PAGE_FILES;
 /// Maximum total source bytes of distinct pages and bundle index files one compile
 /// admits: 32 MiB.
 pub const MAX_PAGE_BYTES_PER_COMPILE: usize = limits::MAX_PAGE_BYTES_PER_COMPILE;
+
+/// Maximum entries visited in one collection walk, including skipped entries: 10,000.
+pub const MAX_PAGE_WALK_ENTRIES: usize = limits::MAX_PAGE_WALK_ENTRIES;
+
+/// Maximum directory depth below a collection root: 16. The root is at depth zero.
+pub const MAX_PAGE_DEPTH: usize = limits::MAX_PAGE_DEPTH;
 
 /// Maximum number of references (`{{…}}`) in the URL, headers and body of one data
 /// entry: 256.

@@ -680,6 +680,8 @@ fn constants_have_expected_values() {
     assert_eq!(mds::MAX_DATA_BYTES, 32 * 1024 * 1024);
     assert_eq!(mds::MAX_PAGE_FILES, 1_024);
     assert_eq!(mds::MAX_PAGE_BYTES_PER_COMPILE, 32 * 1024 * 1024);
+    assert_eq!(mds::MAX_PAGE_WALK_ENTRIES, 10_000);
+    assert_eq!(mds::MAX_PAGE_DEPTH, 16);
     assert_eq!(mds::MAX_DATA_REFS_PER_ENTRY, 256);
     assert_eq!(mds::MAX_REQUESTS_PER_COMPILE, 64);
     assert_eq!(mds::MAX_REQUESTS_PER_RUN, 512);
@@ -856,6 +858,79 @@ impl FileSystem for IdentityFs {
     fn is_markdown(&self, key: &str) -> bool {
         self.inner.is_markdown(key)
     }
+}
+
+struct ListingFs;
+
+impl FileSystem for ListingFs {
+    fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
+        Ok(path.into())
+    }
+    fn normalize_in_dir(&self, _dir: &str, relative: &str) -> Result<String, MdsError> {
+        Ok(relative.into())
+    }
+    fn parent_dir(&self, _key: &str) -> String {
+        String::new()
+    }
+    fn read(&self, _key: &str) -> Result<String, MdsError> {
+        Ok("ordinary read succeeds".into())
+    }
+    fn is_markdown(&self, _key: &str) -> bool {
+        true
+    }
+    fn list_dir(&self, _dir: &str, max_entries: usize) -> Result<Vec<mds::DirEntry>, MdsError> {
+        if max_entries == 0 {
+            return Err(MdsError::ResourceLimit {
+                message: "no entries left".into(),
+            });
+        }
+        Ok(vec![mds::DirEntry::new("item.md", mds::DirEntryKind::File)])
+    }
+}
+
+#[test]
+fn external_backend_can_list_but_cannot_read_without_a_listed_read_override() {
+    let fs: &dyn FileSystem = &ListingFs;
+    let entries = fs.list_dir("pages", 1).unwrap();
+    assert_eq!(
+        entries,
+        vec![mds::DirEntry::new("item.md", mds::DirEntryKind::File)]
+    );
+    assert!(fs.read("pages/item.md").is_ok());
+    let read = fs.read_listed("pages", "item.md").unwrap_err();
+    let verify = fs.verify_listed("pages", "item.md").unwrap_err();
+    let (default, _) = IdentityFs::new(HashMap::new());
+    let list = default.list_dir("pages", 1).unwrap_err();
+    for error in [list, read, verify] {
+        assert_eq!(diagnostic_code(&error).as_deref(), Some("mds::io"));
+        assert!(error
+            .to_string()
+            .contains("this file system does not list directories"));
+    }
+}
+
+#[test]
+fn virtual_listed_lookup_uses_real_keys_and_ignores_aliases() {
+    let fs = VirtualFs::new(HashMap::from([("pages/item.md".into(), "body".into())]))
+        .with_aliases(HashMap::from([(
+            "pages/alias.md".into(),
+            "pages/item.md".into(),
+        )]))
+        .unwrap();
+    assert_eq!(
+        fs.list_dir("pages", 1).unwrap(),
+        vec![mds::DirEntry::new("item.md", mds::DirEntryKind::File)]
+    );
+    assert_eq!(
+        fs.verify_listed("pages", "item.md").unwrap(),
+        "pages/item.md"
+    );
+    assert_eq!(
+        fs.read_listed("pages", "item.md").unwrap(),
+        ("pages/item.md".into(), "body".into())
+    );
+    let error = fs.read_listed("pages", "alias.md").unwrap_err();
+    assert_eq!(diagnostic_code(&error).as_deref(), Some("mds::io"));
 }
 
 fn diagnostic_code(err: &MdsError) -> Option<String> {
