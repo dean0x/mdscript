@@ -173,6 +173,16 @@ pub enum Token {
     CodeContent(String, usize),
 }
 
+/// Yield the raw comment ranges in source order, with line endings intact.
+pub(crate) fn comment_ranges(
+    tokens: &[Token],
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    tokens.iter().filter_map(|token| match token {
+        Token::Comment { start, end } => Some(*start..*end),
+        _ => None,
+    })
+}
+
 /// A rejected key-shaped line in the lexer's frontmatter text.
 pub(crate) struct FileKeyError {
     line: usize,

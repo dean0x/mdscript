@@ -113,8 +113,8 @@ struct FmtResult {
 
 /// Format `source` and return a [`FmtResult`] with change detection.
 ///
-/// `file_name` is threaded into lexer and safety-gate errors so diagnostics
-/// name the file rather than showing a blank path.
+/// Use `file_name` for input syntax errors. Reject a rewrite if the formatter
+/// cannot verify its marks and output.
 fn format_source_named(
     source: &str,
     base_dir: Option<&Path>,
@@ -501,6 +501,20 @@ mod tests {
         assert!(
             matches!(err, MdsError::FileNotFound { .. }),
             "must be FileNotFound (not NotMdsFile) for non-existent path; got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn format_source_detects_comment_whitespace_changes() {
+        let source = "@message user:\r\nHi\r\n@# note \t\r\nthere\r\n@end\r\n";
+        let expected = "@message user:\nHi\r\n@# note\nthere\r\n@end\n";
+        let result = format_source_named(source, None, "test.mds").unwrap();
+        assert_eq!(result.formatted, expected);
+        assert!(result.changed);
+        assert!(
+            !format_source_named(expected, None, "test.mds")
+                .unwrap()
+                .changed
         );
     }
 

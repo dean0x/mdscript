@@ -17,28 +17,21 @@
 //! 1. Tokenize the source (surfaces syntax errors; reuses the lexer's fence /
 //!    frontmatter state machine rather than re-implementing it).
 //! 2. Compute *raw-content* byte ranges (`@message`/`@define` bodies) and the
-//!    set of *directive line* start offsets.
-//! 3. Rewrite the source in a single left-to-right, line-oriented pass, applying
-//!    only rules that are provably output-preserving (R1, R2, R4 below).
-//! 4. Run a runtime safety gate (`assert_equivalent`) that re-compiles both the
-//!    original and formatted source and hard-errors (`MdsError::FormatterInvariant`)
-//!    on any divergence, rather than silently returning a wrong result.
+//!    start offsets of directive and comment lines.
+//! 3. Rewrite the source line by line. Apply only R1, R2 and R4 below.
+//! 4. Verify the ordered directive and comment lines, then compare compiled
+//!    output or token structure. Reject a divergent rewrite with
+//!    `MdsError::FormatterInvariant`.
 //!
 //! # Ruleset (v2 — interior-verbatim)
 //!
-//! - **R1 (CRLF/CR removal)** — applied everywhere *except* `@message`/`@define`
-//!   bodies (`raw_content_spans`). `clean_output` strips every `\r` from the
-//!   final compiled string; frontmatter lexing and directive matching also strip
-//!   `\r` before comparison. Only raw-content bodies bypass `clean_output` and
-//!   therefore must be left byte-exact.
-//! - **R2 (exactly one final newline)** — the whole body is trimmed to its last
-//!   non-whitespace byte, then a single `\n` is appended, matching
-//!   `clean_output`'s own trailing-edge normalisation.
-//! - **R4 (directive trailing-whitespace strip)** — safe because the parser
-//!   calls `dir.trim()` before matching, so trailing whitespace on a directive
-//!   line is discarded pre-parse and never reaches output. Applied even inside
-//!   `@message`/`@define` bodies since directive text is never part of compiled
-//!   output in either mode.
+//! - **R1 (CRLF/CR removal)** — remove every `\r` outside raw content.
+//!   Only `@message` and `@define` content bypasses `clean_output` and keeps
+//!   its carriage returns. R1 still applies to directive and comment lines.
+//! - **R2 (exactly one final newline)** — trim the body to its last
+//!   non-whitespace byte, then append one `\n`, as `clean_output` does.
+//! - **R4 (trailing whitespace on directive and comment lines)** — trim it
+//!   even inside raw spans. The parser trims directives and skips comments.
 //!
 //! R3 (blank-line run capping) was present in v1 but **removed** in v2 (#150,
 //! #151). `clean_output` now passes interior content through verbatim — it only
@@ -48,8 +41,8 @@
 //! the same treatment as ordinary body content (R1 only), because without R3
 //! there is nothing to gate on those boundaries.
 //!
-//! `@message`/`@define` bodies (see `raw_content_spans`) are a THIRD region
-//! that is copied completely verbatim — not even R1's `\r` removal is applied.
+//! `@message` and `@define` content (see `raw_content_spans`) keeps its exact
+//! bytes. Directive and comment lines in those bodies still get R1 and R4.
 //! This was discovered empirically: `@message` content is built by
 //! `evaluate_nodes(...).trim()` with NO `clean_output` pass (see
 //! `collect_single_message` in `evaluator.rs`), so a `\r` inside one reaches
@@ -87,10 +80,9 @@ use crate::lint::named_source_for_render;
 ///
 /// # Errors
 ///
-/// Returns `Err` if `source` has a syntax or frontmatter form error, or if
-/// the rewritten source fails the internal compile-equivalence safety gate
-/// (`MdsError::FormatterInvariant` — signals a formatter bug; callers must not
-/// write the file when this occurs).
+/// Returns `Err` for input syntax or frontmatter form errors. Returns
+/// `MdsError::FormatterInvariant` if the rewrite fails the mark or equivalence
+/// check. Callers must not write the file on error.
 ///
 /// # Examples
 ///
@@ -139,11 +131,18 @@ pub fn format_str_named(
 ) -> Result<String, MdsError> {
     let tokens = lexer::tokenize(source, file_name)?;
     let raw_content = raw_content_spans(&tokens, source);
-    let directives = directive_line_offsets(&tokens);
+    let marks = mark_line_offsets(&tokens);
     let body_start = body_start_offset(&tokens, source);
 
-    let formatted = rewrite(source, body_start, &raw_content, &directives);
-    assert_equivalent(source, &formatted, base_dir, &raw_content, file_name)?;
+    let formatted = rewrite(source, body_start, &raw_content, &marks);
+    verify_rewrite(
+        source,
+        &formatted,
+        tokens,
+        base_dir,
+        &raw_content,
+        file_name,
+    )?;
     Ok(formatted)
 }
 
@@ -166,17 +165,16 @@ fn token_offset(t: &Token) -> usize {
 
 // ── Region model ─────────────────────────────────────────────────────────────
 
-/// Compute the start byte offset of every directive line.
-///
-/// Directive tokens can occur inside opted-in fences and can include an indent.
-/// Their offsets still point to the start of the line, before any indent.
-fn directive_line_offsets(tokens: &[Token]) -> BTreeSet<usize> {
+/// Compute the start byte offset of each directive and comment line.
+/// A directive offset includes any indent, even inside an opted-in fence.
+fn mark_line_offsets(tokens: &[Token]) -> BTreeSet<usize> {
     tokens
         .iter()
         .filter_map(|t| match t {
             Token::Directive(_, o) => Some(*o),
             _ => None,
         })
+        .chain(lexer::comment_ranges(tokens).map(|range| range.start))
         .collect()
 }
 
@@ -289,14 +287,13 @@ fn strip_cr(s: &str) -> std::borrow::Cow<'_, str> {
 ///
 /// Single left-to-right pass over the original source (no per-line substring
 /// re-scans of already-visited bytes, so this stays linear). Idempotent by
-/// construction: trimming an already-trimmed directive line is a no-op,
-/// and every rule acts on a disjoint line classification (directive /
-/// raw-content / ordinary, checked in that priority order — see `rewrite_body`).
+/// construction: a second trim does not change a directive or comment line.
+/// Each rule acts on one line class (mark, raw content, ordinary, in that order).
 fn rewrite(
     source: &str,
     body_start: usize,
     raw_content: &[Range<usize>],
-    directives: &BTreeSet<usize>,
+    marks: &BTreeSet<usize>,
 ) -> String {
     if source.is_empty() {
         return String::new();
@@ -315,7 +312,7 @@ fn rewrite(
         push_stripped_cr(&mut out, &source[..body_start]);
     }
 
-    let body = rewrite_body(source, body_start, raw_content, directives);
+    let body = rewrite_body(source, body_start, raw_content, marks);
     let trimmed = body.trim_end();
 
     if trimmed.is_empty() {
@@ -340,9 +337,8 @@ fn rewrite(
 /// Rewrite the body portion of `source` (from `body_start` to the end).
 ///
 /// Each line is classified in priority order:
-/// 1. **Directive** — R4 (trailing-whitespace strip) + R1 (\r strip); directive
-///    text is never part of any compiled output in any mode, so trimming it is
-///    always safe, even inside a raw-content span.
+/// 1. **Directive or comment** — apply R4 and R1, even inside a raw span.
+///    These lines do not reach the compiled output.
 /// 2. **Raw content** (`@message`/`@define` bodies) — copied byte-for-byte,
 ///    including any nested code-fence content: this content bypasses
 ///    `clean_output` entirely (see `raw_content_spans`), so not even R1's \r
@@ -353,7 +349,7 @@ fn rewrite_body(
     source: &str,
     body_start: usize,
     raw_content: &[Range<usize>],
-    directives: &BTreeSet<usize>,
+    marks: &BTreeSet<usize>,
 ) -> String {
     debug_assert!(
         raw_content.windows(2).all(|w| w[0].end <= w[1].start),
@@ -390,8 +386,8 @@ fn rewrite_body(
 
         let raw_line = &source[line_start..line_end];
 
-        if directives.contains(&line_start) {
-            // Priority 1: directive lines — R4 + R1.
+        if marks.contains(&line_start) {
+            // Priority 1: directive and comment lines — R4 + R1.
             let no_cr = strip_cr(raw_line);
             out.push_str(no_cr.trim_end());
             if had_newline {
@@ -418,6 +414,71 @@ fn rewrite_body(
 }
 
 // ── Safety gate ──────────────────────────────────────────────────────────────
+
+fn verify_rewrite(
+    source: &str,
+    formatted: &str,
+    src_tokens: Vec<Token>,
+    base_dir: Option<&Path>,
+    raw_content: &[Range<usize>],
+    file_name: &str,
+) -> Result<(), MdsError> {
+    let fmt_tokens = lexer::tokenize(formatted, file_name)
+        .map_err(|_| MdsError::formatter_invariant("formatted source does not tokenize"))?;
+    if !same_marks(source, &src_tokens, formatted, &fmt_tokens) {
+        return Err(MdsError::formatter_invariant(
+            "formatted source changes the sequence of directive and comment lines",
+        ));
+    }
+    assert_equivalent(
+        source,
+        formatted,
+        base_dir,
+        raw_content,
+        file_name,
+        src_tokens,
+        fmt_tokens,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkKind {
+    Directive,
+    Comment,
+}
+
+impl MarkKind {
+    fn trim(self, line: &str) -> &str {
+        match self {
+            Self::Directive => line.trim(),
+            Self::Comment => line.trim_end(),
+        }
+    }
+}
+
+fn marks<'a>(source: &'a str, tokens: &'a [Token]) -> impl Iterator<Item = (MarkKind, &'a str)> {
+    tokens.iter().filter_map(move |token| match token {
+        Token::Directive(line, _) => Some((MarkKind::Directive, line.as_str())),
+        Token::Comment { start, end } => Some((MarkKind::Comment, &source[*start..*end])),
+        _ => None,
+    })
+}
+
+fn same_marks(source: &str, src_tokens: &[Token], formatted: &str, fmt_tokens: &[Token]) -> bool {
+    let mut after = marks(formatted, fmt_tokens);
+    for (kind, line) in marks(source, src_tokens) {
+        let Some((after_kind, after_line)) = after.next() else {
+            return false;
+        };
+        // Trim the comment's final LF with its trailing whitespace, after R1.
+        if kind != after_kind
+            || kind.trim(&strip_cr(line)) != after_kind.trim(&strip_cr(after_line))
+        {
+            return false;
+        }
+    }
+    after.next().is_none()
+}
 
 /// Verify that `formatted` compiles to the same output as `source`.
 ///
@@ -456,6 +517,8 @@ fn assert_equivalent(
     base_dir: Option<&Path>,
     raw_content: &[Range<usize>],
     file_name: &str,
+    src_tokens: Vec<Token>,
+    fmt_tokens: Vec<Token>,
 ) -> Result<(), MdsError> {
     let dir = crate::resolve_base_dir(base_dir)?;
     let vars = std::collections::HashMap::new();
@@ -495,7 +558,7 @@ fn assert_equivalent(
         // means the token stream is well-formed and only later analysis failed,
         // so the rule-aware structural comparison is a meaningful fallback.
         Ok(None) | Err(_) => {
-            if structural_equivalent(source, formatted, raw_content) {
+            if structural_equivalent(src_tokens, fmt_tokens, formatted, raw_content) {
                 Ok(())
             } else {
                 Err(MdsError::formatter_invariant(
@@ -536,14 +599,24 @@ fn in_raw_content(raw_content: &[Range<usize>], offset: usize) -> bool {
 /// deletion of a trailing blank-line `Text` token from producing a spurious token-count
 /// mismatch and a false `FormatterInvariant` error (RELEASE BLOCKER 3).
 fn strip_trailing_insignificant_text(tokens: &mut Vec<Token>, raw_content: &[Range<usize>]) {
-    loop {
+    for _ in 0..tokens.len() {
         let should_pop = match tokens.last() {
             Some(Token::Text(text, offset)) => {
                 // Condition 1: offset must be outside every raw-content span.
                 // Condition 2: clean_output of the text must be empty.
                 !in_raw_content(raw_content, *offset) && crate::clean_output(text).is_empty()
             }
-            _ => false, // Not a Text token — stop immediately.
+            Some(
+                Token::Comment { .. }
+                | Token::Directive(..)
+                | Token::Interpolation(..)
+                | Token::EscapedBrace(..)
+                | Token::FrontmatterFence(..)
+                | Token::FrontmatterContent(..)
+                | Token::CodeFence(..)
+                | Token::CodeContent(..),
+            )
+            | None => false,
         };
         if !should_pop {
             break;
@@ -554,8 +627,9 @@ fn strip_trailing_insignificant_text(tokens: &mut Vec<Token>, raw_content: &[Ran
 
 /// Rule-aware structural comparison used when neither `source` nor
 /// `formatted` can be compiled standalone (e.g. an undefined runtime
-/// variable). Re-tokenizes both and compares token-for-token: `Directive`
-/// content after `.trim()`, Frontmatter*/Code* content after `\r` removal
+/// variable). Compare the supplied streams token for token after the mark
+/// check. Compare `Directive` content after `.trim()`, Frontmatter*/Code*
+/// content after `\r` removal
 /// (both always safe, matching R4 and R1), and everything else exactly
 /// EXCEPT `Text` tokens outside a raw-content span, which are compared after
 /// `crate::clean_output` (the SAME function the real compiler applies to
@@ -578,13 +652,12 @@ fn strip_trailing_insignificant_text(tokens: &mut Vec<Token>, raw_content: &[Ran
 /// prevents R2's `trim_end()` from producing a spurious count mismatch when a
 /// trailing blank line is deleted from the formatted output but still exists as
 /// a `Text` token in the source stream (RELEASE BLOCKER 3).
-fn structural_equivalent(source: &str, formatted: &str, raw_content: &[Range<usize>]) -> bool {
-    let (Ok(mut src_tokens), Ok(mut fmt_tokens)) =
-        (lexer::tokenize(source, ""), lexer::tokenize(formatted, ""))
-    else {
-        return false;
-    };
-
+fn structural_equivalent(
+    mut src_tokens: Vec<Token>,
+    mut fmt_tokens: Vec<Token>,
+    formatted: &str,
+    raw_content: &[Range<usize>],
+) -> bool {
     // Recompute raw-content spans for the formatted stream: `raw_content` uses
     // SOURCE byte offsets, which are not valid when searching against the offsets
     // carried by tokens from the FORMATTED string.
@@ -614,6 +687,8 @@ fn structural_equivalent(source: &str, formatted: &str, raw_content: &[Range<usi
             (Token::Interpolation(ia, _), Token::Interpolation(ib, _)) => ia == ib,
             (Token::EscapedBrace(_), Token::EscapedBrace(_)) => true,
             (Token::Directive(da, _), Token::Directive(db, _)) => da.trim() == db.trim(),
+            // The mark check has already compared the comment contents in order.
+            (Token::Comment { .. }, Token::Comment { .. }) => true,
             (Token::FrontmatterFence(_), Token::FrontmatterFence(_)) => true,
             (Token::FrontmatterContent(ca, _), Token::FrontmatterContent(cb, _)) => {
                 ca.replace('\r', "") == cb.replace('\r', "")
@@ -636,18 +711,88 @@ fn structural_equivalent(source: &str, formatted: &str, raw_content: &[Range<usi
 mod tests {
     use super::*;
 
+    fn check_rewrite(source: &str, formatted: &str) -> Result<(), MdsError> {
+        let tokens = lexer::tokenize(source, "test.mds").unwrap();
+        let raw_content = raw_content_spans(&tokens, source);
+        verify_rewrite(source, formatted, tokens, None, &raw_content, "test.mds")
+    }
+
+    fn check_structure(source: &str, formatted: &str, raw_content: &[Range<usize>]) -> bool {
+        let source_tokens = lexer::tokenize(source, "").unwrap();
+        let formatted_tokens = lexer::tokenize(formatted, "").unwrap();
+        structural_equivalent(source_tokens, formatted_tokens, formatted, raw_content)
+    }
+
+    #[test]
+    fn gate_rejects_dropped_changed_or_reordered_marks() {
+        let source = "@if 1 == 1:\n@# note\nHi\n@end\n";
+        for candidate in [
+            "@if 1 == 1:\nHi\n@end\n",
+            "@if 1 == 1:\n@# changed\nHi\n@end\n",
+            "@# note\n@if 1 == 1:\nHi\n@end\n",
+            "@if 2 == 2:\n@# note\nHi\n@end\n",
+        ] {
+            assert_eq!(
+                crate::compile_str(source).unwrap().output,
+                crate::compile_str(candidate).unwrap().output
+            );
+            let err = check_rewrite(source, candidate).unwrap_err();
+            assert!(
+                matches!(err, MdsError::FormatterInvariant { message } if message == "formatted source changes the sequence of directive and comment lines")
+            );
+        }
+        check_rewrite(source, source).unwrap();
+    }
+
+    #[test]
+    fn gate_rejects_a_changed_comment_when_data_output_is_pending() {
+        let source = "---\ndata:\n  item: ./a.yml\n---\n@# note\n{{item}}\n";
+        let candidate = source.replace("@# note", "@# changed");
+        let dir = crate::resolve_base_dir(None).unwrap();
+        assert!(
+            crate::tooling_output_in_dir(source, &dir, &std::collections::HashMap::new())
+                .unwrap()
+                .is_none()
+        );
+        let err = check_rewrite(source, &candidate).unwrap_err();
+        assert!(
+            matches!(err, MdsError::FormatterInvariant { message } if message == "formatted source changes the sequence of directive and comment lines")
+        );
+        check_rewrite(source, source).unwrap();
+    }
+
+    #[test]
+    fn gate_rejects_a_candidate_that_does_not_tokenize() {
+        for source in ["Hi\n", "Hi {{missing}}\n"] {
+            let err = check_rewrite(source, "{{").unwrap_err();
+            assert!(
+                matches!(err, MdsError::FormatterInvariant { message } if message == "formatted source does not tokenize")
+            );
+            check_rewrite(source, source).unwrap();
+        }
+    }
+
+    #[test]
+    fn keeps_trailing_comment_but_removes_blank_lines_on_structural_path() {
+        let source = "Hello {{missing}}\r\n@# last \t\r\n\r\n\r\n";
+        let expected = "Hello {{missing}}\n@# last\n";
+        assert!(crate::compile_str(source).is_err());
+        assert_eq!(format_str(source).unwrap(), expected);
+        assert_eq!(format_str(expected).unwrap(), expected);
+    }
+
     #[test]
     fn pending_output_requires_structural_equivalence() {
         let a = "---\ndata:\n  item: ./a.yml\n---\n{{item}}\n";
         let b = a.replace("./a.yml", "./b.yml");
-        assert!(!structural_equivalent(a, &b, &[]));
-        let err = assert_equivalent(a, &b, None, &[], "test.mds").unwrap_err();
+        assert!(!check_structure(a, &b, &[]));
+        let err = check_rewrite(a, &b).unwrap_err();
         assert!(err.to_string().contains("diverges structurally"), "{err}");
 
         let a = "{{upper(\"yes\")}}\n";
         let b = "{{upper(\"YES\")}}\n";
-        assert!(!structural_equivalent(a, b, &[]));
-        assert_equivalent(a, b, None, &[], "test.mds").unwrap();
+        assert!(!check_structure(a, b, &[]));
+        check_rewrite(a, b).unwrap();
     }
 
     #[test]
@@ -674,7 +819,7 @@ mod tests {
     fn directive_line_offsets_finds_at_directives_only() {
         let src = "@if x:\nBody\n@end\n";
         let tokens = lexer::tokenize(src, "").unwrap();
-        let offsets = directive_line_offsets(&tokens);
+        let offsets = mark_line_offsets(&tokens);
         assert_eq!(offsets.len(), 2, "expected @if and @end, got: {offsets:?}");
         assert!(
             offsets.contains(&0),
@@ -918,7 +1063,7 @@ mod tests {
         let formatted = "@if undefined_var:\nx\n@end\n";
         let raw: Vec<Range<usize>> = vec![];
         assert!(
-            structural_equivalent(source, formatted, &raw),
+            check_structure(source, formatted, &raw),
             "trailing blank Text must not cause a false negative in structural_equivalent"
         );
     }
@@ -961,7 +1106,7 @@ mod tests {
         );
 
         assert!(
-            structural_equivalent(source, formatted, &raw),
+            check_structure(source, formatted, &raw),
             "shifted name_offsets must not make the formatter safety gate reject a \
              correct reformat — name_offsets is a span annotation, not semantic content"
         );
@@ -975,7 +1120,7 @@ mod tests {
         let formatted = "@if undefined_var:\nx\n@end\n"; // trailing text was dropped!
         let raw: Vec<Range<usize>> = vec![];
         assert!(
-            !structural_equivalent(source, formatted, &raw),
+            !check_structure(source, formatted, &raw),
             "dropped meaningful trailing text must still be detected as non-equivalent"
         );
     }
@@ -988,7 +1133,7 @@ mod tests {
         let formatted = "@if undefined_var:\nx\ny\n@end\n"; // interior \n removed!
         let raw: Vec<Range<usize>> = vec![];
         assert!(
-            !structural_equivalent(source, formatted, &raw),
+            !check_structure(source, formatted, &raw),
             "interior blank line removal must still be detected as non-equivalent"
         );
     }
@@ -1008,11 +1153,11 @@ mod tests {
         let raw = raw_content_spans(&tokens, src);
 
         assert!(
-            structural_equivalent(src, same, &raw),
+            check_structure(src, same, &raw),
             "identical source should be structural_equivalent"
         );
         assert!(
-            !structural_equivalent(src, collapsed, &raw),
+            !check_structure(src, collapsed, &raw),
             "collapsing blank lines inside a raw-content span must NOT be \
              considered structural_equivalent"
         );
@@ -1030,11 +1175,11 @@ mod tests {
         let raw: Vec<Range<usize>> = vec![];
 
         assert!(
-            structural_equivalent(src, same, &raw),
+            check_structure(src, same, &raw),
             "identical source must be structural_equivalent"
         );
         assert!(
-            !structural_equivalent(src, different, &raw),
+            !check_structure(src, different, &raw),
             "different blank-line counts must NOT be structural_equivalent \
              (clean_output is interior-verbatim; a 3-newline run != 2-newline run)"
         );
