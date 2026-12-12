@@ -593,6 +593,60 @@ mod tests {
     }
 
     #[test]
+    fn page_input_hash_uses_the_single_read_log_digest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PAGE: &[u8] = b"---\r\ntype: Rule\r\n---\r\nPage body\r\n";
+        const DIGEST: [u8; 32] = [0x5a; 32];
+        static PAGE_DIGESTS: AtomicUsize = AtomicUsize::new(0);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let entry = base.join("main.mds");
+        let page = base.join("rule.md");
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
+        std::fs::write(&entry, "@import \"./rule.md\" as p\n{{p.body}}\n").unwrap();
+        std::fs::write(&page, PAGE).unwrap();
+        let capture = CompileCapture {
+            log: Arc::new(mds::ReadLog::with_digest(|bytes| {
+                if bytes == PAGE {
+                    PAGE_DIGESTS.fetch_add(1, Ordering::Relaxed);
+                    DIGEST
+                } else {
+                    hash_bytes(bytes)
+                }
+            })),
+            ..CompileCapture::new()
+        };
+        let compiled = super::super::compile_native_to_content(
+            mds::NativeFs::new().with_read_log(Arc::clone(&capture.log)),
+            &entry,
+            None,
+            true,
+            mds::CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(compiled.pages.len(), 1);
+        let page_key = compiled.pages[0].read_key();
+        let records: Vec<_> = capture
+            .log
+            .digests()
+            .into_iter()
+            .filter(|(key, _)| key == page_key)
+            .collect();
+        assert_eq!(records, [(page_key.to_owned(), Some(DIGEST))]);
+        assert_ne!(hash_bytes(PAGE), DIGEST);
+
+        // Only the digest of the original bytes can supply the manifest input now.
+        std::fs::remove_file(page).unwrap();
+        let record = capture.finish(Some(&compiled), &base, None).unwrap();
+        assert_eq!(
+            record.artifact("main.mds", &compiled.content).inputs["rule.md"],
+            Sha256(DIGEST)
+        );
+        assert_eq!(PAGE_DIGESTS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn directory_record_accounts_for_pages_before_inserting_artifacts() {
         let tmp = tempfile::tempdir().unwrap();
         let mut run = run_record(&tmp.path().canonicalize().unwrap());

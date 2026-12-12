@@ -459,26 +459,44 @@ mod tests {
 
     #[test]
     fn preflight_and_compile_have_separate_read_counts() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::time::{Duration, Instant};
 
         static WALK_READS: AtomicUsize = AtomicUsize::new(0);
         static COMPILE_READS: AtomicUsize = AtomicUsize::new(0);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let entry = root.join("main.mds");
+        let source = format!(
+            "---\ndata:\n  d: ./data.json\n  r:\n    url: \"{origin}/answer\"\n---\n\
+             @import \"./rule.md\" as p\n{{{{p.id}}}} {{{{d.n}}}} {{{{r.n}}}}\n"
+        );
         for (name, text) in [
             (".mdsroot", ""),
-            (
-                "main.mds",
-                "---\ndata:\n  d: ./data.json\n---\n@import \"./rule.md\" as p\n{{p.id}} {{d.n}}\n",
-            ),
+            ("main.mds", &source),
             ("rule.md", "---\ntype: Rule\n---\nPage\n"),
             ("index.md", "---\ntitle: Bundle\n---\n"),
             ("data.json", "{\"n\":2}"),
         ] {
             std::fs::write(root.join(name), text).unwrap();
         }
+        let net = super::super::net::NetRun::from_flags(
+            &super::super::net::NetFlags {
+                allow: vec![origin],
+                ..Default::default()
+            },
+            None,
+            true,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         let walk_log = Arc::new(mds::ReadLog::with_digest(|_| {
             WALK_READS.fetch_add(1, Ordering::Relaxed);
             [0; 32]
@@ -505,19 +523,57 @@ mod tests {
         assert_eq!(keys(&walk_log), HashSet::from(walked.clone()));
         assert_eq!(WALK_READS.load(Ordering::Relaxed), walked.len());
         assert_eq!(COMPILE_READS.load(Ordering::Relaxed), 0);
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
-        let fs = NativeFs::new()
-            .with_read_log(Arc::clone(&compile_log))
-            .with_read_admission(Arc::new(reads));
-        let result =
-            mds::compile_native_fs(fs, entry, None, mds::CompileOptions::default()).unwrap();
-        assert!(
-            matches!(result.output, mds::CompiledOutput::Markdown(ref text) if text == "rule 2\n")
+        let serve = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                match server.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut head = [0; 4];
+                        stream.read_exact(&mut head).unwrap();
+                        assert_eq!(&head, b"GET ");
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"n\":3}").unwrap();
+                        return (server, 1);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("test server could not accept a request: {error}"),
+                }
+            }
+            (server, 0)
+        });
+        let reads = Arc::new(reads);
+        let result = super::super::compile_pinned_to_content(
+            || {
+                Ok(NativeFs::new()
+                    .with_read_log(Arc::clone(&compile_log))
+                    .with_read_admission(Arc::clone(&reads)))
+            },
+            &entry,
+            None,
+            true,
+            mds::CompileOptions::default(),
+            Some(&net),
+            None,
         );
+        let (server, request_count) = serve.join().unwrap();
+        assert_eq!(request_count, 1, "control: compile sends the request");
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(result.unwrap().content, "rule 2 3\n");
         let mut compiled = HashSet::from(walked);
         compiled.insert("data.json".into());
         assert_eq!(keys(&compile_log), compiled);
-        assert_eq!(COMPILE_READS.load(Ordering::Relaxed), compiled.len());
+        // The compile reads each input in the request round and again after the response.
+        assert_eq!(COMPILE_READS.load(Ordering::Relaxed), 2 * compiled.len());
         assert_eq!(WALK_READS.load(Ordering::Relaxed), 3);
     }
 

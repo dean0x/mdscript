@@ -10050,6 +10050,52 @@ mod tests {
         (ctx, state)
     }
 
+    #[test]
+    fn a_new_bundle_index_rebuilds_the_importer_without_rearming_probe_directories() {
+        let (_base_dir, base) = canonical_tempdir();
+        let (_out_dir, out) = canonical_tempdir();
+        let root = base.join("src");
+        let bundle = base.join("bundle");
+        let pages = bundle.join("pages");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
+        std::fs::write(pages.join("rule.md"), "---\ntype: Rule\n---\nBody\n").unwrap();
+        let source = root.join("a.mds");
+        std::fs::write(
+            &source,
+            "@import \"../bundle/pages/rule.md\" as p\n{{p.id}}\n",
+        )
+        .unwrap();
+        let ctx = dir_ctx(&root, &out);
+        let mut state = empty_dir_state();
+        let mut liveness = idle_liveness();
+        let mut watcher = RecordingWatcher::default();
+        let output = out.join("a.md");
+
+        rebuild_dir_batch(&ctx, &BTreeSet::from([source]), false, &mut state, None);
+        arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+        state.reconcile_page_inputs();
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "bundle/pages/rule\n"
+        );
+        let expected = [base, bundle.clone(), pages].map(WatchCall::Watch);
+        assert_eq!(watcher.calls, expected);
+
+        std::fs::write(bundle.join("index.md"), "---\ntitle: Bundle\n---\n").unwrap();
+        for _ in 0..3 {
+            liveness_probe_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        }
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "pages/rule\n");
+        let arms: Vec<_> = watcher
+            .calls
+            .iter()
+            .filter(|call| matches!(call, WatchCall::Watch(_)))
+            .collect();
+        assert_eq!(arms, expected.iter().collect::<Vec<_>>());
+    }
+
     /// #257: a directory watch's idle tick watches a directory only when the watcher does
     /// not hold it — not the root again on the first tick, which the startup armed, and not
     /// the `--vars` file's directory on every tick. A repeat watch of a held path is no

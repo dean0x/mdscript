@@ -18,8 +18,16 @@ enum Observation {
 }
 
 impl Observation {
-    fn look(path: &Path) -> Self {
-        match std::fs::symlink_metadata(path) {
+    fn look(path: &Path, check_read_access: bool) -> Self {
+        let metadata = std::fs::symlink_metadata(path).and_then(|meta| {
+            // A stat can succeed for a file the compiler cannot read. Check access only
+            // after a compiler I/O error or when checking if a known fault persists.
+            if check_read_access && meta.is_file() {
+                check_readable(path)?;
+            }
+            Ok(meta)
+        });
+        match metadata {
             Ok(meta) if meta.is_file() => Self::Present((meta.modified().ok(), Some(meta.len()))),
             Ok(_) => Self::OtherFileType,
             Err(e) => match e.kind() {
@@ -28,6 +36,25 @@ impl Observation {
             },
         }
     }
+}
+
+#[cfg(unix)]
+fn check_readable(path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+
+    accessat(CWD, path, Access::READ_OK, AtFlags::EACCESS).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn check_readable(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map(drop)
 }
 
 /// The dependencies and absent probes of one successful native compile, as watch keys.
@@ -153,7 +180,7 @@ impl PageWatch {
         // The read set retains the original route for the run admission.
         for key in reads.failed_attempts() {
             let path = watch_parent_key(Path::new(key));
-            let observed = Observation::look(&path);
+            let observed = Observation::look(&path, false);
             watch
                 .paths
                 .entry(path)
@@ -192,7 +219,7 @@ impl PageWatch {
     pub(super) fn reconcile(&mut self) -> bool {
         let mut changed = false;
         for (path, observed) in &mut self.paths {
-            let now = Observation::look(path);
+            let now = Observation::look(path, matches!(observed.seen, Observation::Fault(_)));
             if observed.seen != now {
                 if matches!(observed.seen, Observation::Fault(_)) {
                     self.reported_fault = None;
@@ -207,7 +234,8 @@ impl PageWatch {
     pub(super) fn has_reported_fault(&self) -> bool {
         self.reported_fault.is_some()
             && self.paths.iter().any(|(path, input)| {
-                matches!(input.seen, Observation::Fault(_)) && input.seen == Observation::look(path)
+                matches!(input.seen, Observation::Fault(_))
+                    && input.seen == Observation::look(path, true)
             })
     }
 
@@ -226,7 +254,7 @@ impl PageWatch {
         }
         let mut fault = false;
         for (path, observed) in &mut self.paths {
-            let now = Observation::look(path);
+            let now = Observation::look(path, true);
             if matches!(observed.seen, Observation::Fault(_)) && observed.seen != now {
                 self.reported_fault = None;
             }
