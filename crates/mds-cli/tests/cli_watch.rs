@@ -10426,39 +10426,12 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
     }
 }
 
-/// Wait until the platform event service has seen every file write made so far.
-///
-/// macOS FSEvents gives an event its id some time after the write, and the session's
-/// stream starts "since now": it gets every event with a later id. Under load, an event
-/// for a fixture write made before the spawn can reach the session after its first
-/// rebuild and start another one (#585). Ids follow write order, so once a new watch
-/// sees an event for a later write, every earlier write has an id older than any
-/// stream the session starts. Linux inotify sees no write made before its watch.
-#[cfg(all(unix, debug_assertions))]
-fn wait_for_prior_writes_to_reach_the_event_service() {
-    use notify::Watcher;
-
-    let fence = tempfile::tempdir().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        // The receiver is gone once the wait has ended; later events have no reader.
-        let _ = tx.send(event.is_ok());
-    })
-    .unwrap();
-    watcher
-        .watch(fence.path(), notify::RecursiveMode::NonRecursive)
-        .unwrap();
-    // A write can come before the stream starts and give no event, so write again until
-    // one event arrives: 200 writes 50 ms apart bound the wait at ten seconds.
-    for attempt in 0..200 {
-        std::fs::write(fence.path().join("fence"), attempt.to_string()).unwrap();
-        if rx.recv_timeout(Duration::from_millis(50)) == Ok(true) {
-            return;
-        }
-    }
-    panic!("no event for a fence write in ten seconds");
-}
-
+/// The first rebuild after an ancestor index fault appears reports the fault once.
+/// The ticks after it find the same fault and start no rebuild (#585). The notify event
+/// for the index can reach the session after the tick's rebuild, and it starts a rebuild
+/// of its own, which reports nothing. So the test counts only the rebuilds that ticks
+/// start (`MDS_TEST_TICK_REBUILD_LOG`). It reads the count while the first rebuild holds
+/// the session in its pause, when no tick can run.
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
@@ -10471,20 +10444,22 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
     for args in ENTRY_AND_DIRECTORY {
         let base = page_watch_fixture(PAGE_IMPORT);
         let root = base.path();
-        let go = root.join("go");
-        let paused = root.join("go.paused");
+        let control = tempfile::tempdir().unwrap();
+        let go = control.path().join("go");
+        let paused = control.path().join("go.paused");
+        let tick_log = control.path().join("ticks");
+        let tick_rebuilds = || std::fs::read_to_string(&tick_log).map_or(0, |t| t.lines().count());
         let index = root.join("bundle/index.md");
         let staged = root.join("unreadable");
         std::fs::write(&staged, "---\ntitle: Bundle\n---\n").unwrap();
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o000)).unwrap();
-        // A late event for a fixture write would start a second rebuild after the tick.
-        wait_for_prior_writes_to_reach_the_event_service();
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
                 .args(args)
                 .args(["--debounce", "100", "--poll-interval", "100"])
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+                .env("MDS_TEST_TICK_REBUILD_LOG", &tick_log)
                 .stdout(Stdio::null()),
         );
         assert!(text_of(&root.join("src/a.md"))
@@ -10503,11 +10478,13 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
             &tap,
             "first rebuild on the index fault",
         );
-        // A second rebuild writes a fresh marker, even if it does not report the fault.
-        std::fs::remove_file(&paused).unwrap();
+        // A tick that started this rebuild has written its line already.
+        let before = tick_rebuilds();
         std::fs::write(&go, "").unwrap();
         wait_for_tap(&tap, "cannot probe", TIMEOUT);
-        let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        // Let three or more ticks run with the fault unchanged.
+        std::thread::sleep(Duration::from_millis(350));
+        let after = tick_rebuilds();
         let stderr = tap.finish_text(&mut child);
         assert_eq!(
             count_occurrences(&stderr, "mds::io"),
@@ -10519,9 +10496,9 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
             1,
             "{args:?}: {stderr}"
         );
-        assert!(
-            !rebuilt_again && !paused.exists(),
-            "{args:?}: a second rebuild ran; {stderr}"
+        assert_eq!(
+            after, before,
+            "{args:?}: a tick rebuilt for the unchanged fault; {stderr}"
         );
         assert!(text_of(&root.join("src/a.md"))
             .unwrap()
