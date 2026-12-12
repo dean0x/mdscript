@@ -160,6 +160,7 @@ fn token_offset(t: &Token) -> usize {
         | Token::FrontmatterContent(_, o)
         | Token::CodeFence(_, o)
         | Token::CodeContent(_, o) => *o,
+        Token::Comment { start, .. } => *start,
     }
 }
 

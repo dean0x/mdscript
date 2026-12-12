@@ -14,6 +14,183 @@ fn parse_simple_text() {
 }
 
 #[test]
+fn comments_leave_no_body_nodes() {
+    let source = "@# first\r\n@# last";
+    let tokens = tokenize(source, "test.mds").unwrap();
+    assert_eq!(tokens.len(), 2);
+    let module = parse_with_ctx(&tokens, "test.mds", source).unwrap();
+    assert!(module.body.is_empty());
+    assert_eq!(
+        crate::compile_str(source).unwrap().into_markdown().unwrap(),
+        crate::compile_str("").unwrap().into_markdown().unwrap(),
+    );
+}
+
+#[test]
+fn comments_disappear_from_each_directive_body() {
+    let branches = "@if PICK == 1:\nfirst\n@# note\n@elseif PICK == 2:\nsecond\n@# note\n@else:\nthird\n@# note\n@end\n";
+    for (source, expected) in [
+        (branches.replace("PICK", "1"), "first\n"),
+        (branches.replace("PICK", "2"), "second\n"),
+        (branches.replace("PICK", "3"), "third\n"),
+        (
+            "---\nitems: [first, second]\n---\n@for item in items:\n{{item}}\n@# note\n@end\n"
+                .into(),
+            "---\nitems: [first, second]\n---\nfirst\nsecond\n",
+        ),
+        (
+            "@define greet():\nfirst\n@# note\n@end\n{{greet()}}\n".into(),
+            "first\n",
+        ),
+        ("@block intro:\nfirst\n@# note\n@end\n".into(), "first\n"),
+    ] {
+        assert_eq!(
+            crate::compile_str(&source)
+                .unwrap()
+                .into_markdown()
+                .unwrap(),
+            expected,
+            "{source:?}",
+        );
+    }
+}
+
+#[test]
+fn comments_leave_crlf_message_content_unchanged() {
+    let source = "@message system:\r\nfirst\r\n@# note\r\nsecond\r\n@end\r\n@# between\r\n@message user:\r\nthird\r\n@end\r\n";
+    let messages = crate::compile_str(source).unwrap().into_messages().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "first\r\nsecond");
+    assert_eq!(messages[1].content, "third");
+}
+
+#[test]
+fn comments_remove_only_their_own_line() {
+    let source = "\nfirst\n\n@# note\n\nsecond\n@# no final newline";
+    let output = crate::compile_str(source).unwrap().into_markdown().unwrap();
+    assert_eq!(output, "\nfirst\n\n\nsecond\n");
+}
+
+#[test]
+fn comment_lookalikes_remain_literal() {
+    for prefix in ["", "---\nindented-directives: true\n---\n"] {
+        let body = " \t@# indented\n> @# quoted\ntext\r@# after CR\n";
+        let source = format!("{prefix}@# note\n{body}");
+        let output = crate::compile_str(&source)
+            .unwrap()
+            .into_markdown()
+            .unwrap();
+        assert_eq!(output, body.replace('\r', ""));
+    }
+
+    for code in [0x0085, 0x2028, 0x2029] {
+        let separator = char::from_u32(code).unwrap();
+        let body = format!("first{separator}@# still text\n");
+        let source = format!("{body}@# note\n");
+        let output = crate::compile_str(&source)
+            .unwrap()
+            .into_markdown()
+            .unwrap();
+        assert_eq!(output, body);
+    }
+
+    for opener in ["```", "``` +mds"] {
+        let source = format!("{opener}\n@# code\n```\n@# note\n");
+        let output = crate::compile_str(&source)
+            .unwrap()
+            .into_markdown()
+            .unwrap();
+        assert_eq!(output, "```\n@# code\n```\n");
+    }
+
+    let source = "@define echo(value):\n{{value}}\n@end\n{{echo(\"@\")}}# literal\n{{echo(\"first\n@# quoted string\nlast\")}}\n@# note\n";
+    let output = crate::compile_str(source).unwrap().into_markdown().unwrap();
+    assert_eq!(output, "@# literal\nfirst\n@# quoted string\nlast\n");
+}
+
+#[test]
+fn frontmatter_comment_stays_and_body_comment_has_a_formatter_offset() {
+    let header = "---\n# YAML comment\nname: café\n---\n";
+    let source = format!("{header}@# body comment\n{{{{name}}}}\n");
+    assert_eq!(
+        crate::compile_str(&source)
+            .unwrap()
+            .into_markdown()
+            .unwrap(),
+        format!("{header}café\n"),
+    );
+    assert_eq!(crate::formatter::format_str(&source).unwrap(), source);
+}
+
+#[test]
+fn comments_disappear_from_imports_includes_and_extends_bases() {
+    let modules = [
+        (
+            "main.mds",
+            "@# entry\n@import \"./part.mds\" as part\n@include part\n{{part.greet()}}\n",
+        ),
+        (
+            "part.mds",
+            "@# import\n@define greet():\n@# define\nhello\n@end\n@# include\npart\n",
+        ),
+        (
+            "child.mds",
+            "@# child\n@extends \"./base.mds\"\n@block body:\n@# replacement\nchild\n@end\n",
+        ),
+        ("base.mds", "@# base\nbase\n@block body:\ndefault\n@end\n"),
+    ];
+    for (entry, expected) in [
+        ("main.mds", "part\nhello\n"),
+        ("child.mds", "base\nchild\n"),
+    ] {
+        let files = modules
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let output = crate::compile_virtual(files, entry, None)
+            .unwrap()
+            .into_markdown()
+            .unwrap();
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
+fn comments_before_frontmatter_are_refused_at_shared_entry_points() {
+    let header = "---\r\nname: café\r\n---\r\n{{name}}\r\n";
+    let source = format!("@# note\r\n{header}");
+    let expected = "comments cannot precede frontmatter";
+    let check = |error: MdsError| {
+        assert!(matches!(error, MdsError::Syntax { message, .. } if message == expected));
+    };
+    check(crate::compile_str(&source).unwrap_err());
+    check(crate::formatter::format_str(&source).unwrap_err());
+    check(crate::lint::lint_source(&source, "test.mds", &Default::default()).unwrap_err());
+    check(crate::scan_import_records(&source, crate::ResolveAs::Standalone).unwrap_err());
+    assert_eq!(
+        crate::compile_str(header).unwrap().into_markdown().unwrap(),
+        "---\nname: café\n---\ncafé\n",
+    );
+
+    for directive in ["@import", "@extends"] {
+        let entry = format!("{directive} \"./other.mds\"\n");
+        let compile = |other: &str| {
+            crate::compile_virtual(
+                [
+                    ("main.mds".into(), entry.clone()),
+                    ("other.mds".into(), other.into()),
+                ]
+                .into(),
+                "main.mds",
+                None,
+            )
+        };
+        check(compile(&source).unwrap_err());
+        assert!(compile(header).is_ok(), "{directive}");
+    }
+}
+
+#[test]
 fn parse_frontmatter() {
     let src = "---\nname: Alice\n---\nHello!";
     let tokens = tokenize(src, "test.mds").unwrap();
@@ -2371,6 +2548,24 @@ fn parse_extends_after_blank_line_ok() {
     let tokens = tokenize(src, "test.mds").unwrap();
     let module = parse_with_ctx(&tokens, "", "").unwrap();
     assert!(module.extends.is_some());
+}
+
+#[test]
+fn comments_can_precede_extends_and_separate_child_blocks() {
+    for prefix in ["@# child\n", " \t\n@# child\n\n"] {
+        let source = format!(
+            "{prefix}@extends \"./base.mds\"\n@block a:\nfirst\n@end\n@# between\n@block b:\nsecond\n@end\n"
+        );
+        let tokens = tokenize(&source, "child.mds").unwrap();
+        let module = parse_with_ctx(&tokens, "child.mds", &source).unwrap();
+        let extends = module.extends.unwrap();
+        assert_eq!(extends.path, "./base.mds");
+        assert_eq!(extends.offset, prefix.len());
+        assert!(
+            matches!(module.body.as_slice(), [Node::Block(a), Node::Block(b)]
+            if a.name == "a" && b.name == "b")
+        );
+    }
 }
 
 #[test]
