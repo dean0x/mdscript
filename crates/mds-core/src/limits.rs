@@ -79,14 +79,15 @@ pub(crate) const MAX_COMPILE_MEMORY: usize = 4 * MAX_OUTPUT_SIZE;
 /// The estimate of a module is `tokens * TREE_PER_TOKEN + expression bytes *
 /// TREE_PER_EXPR_BYTE + source bytes * TREE_PER_TEXT_BYTE`, in checked arithmetic: a
 /// count past the address space fails the charge. Expression bytes are the text of each
-/// directive line and interpolation. The compile memory budget charges the estimate after
-/// the lexer and before the parse of each module: a cached import, an `@extends` base,
-/// the file entry and the string entry. An import scan (`scan_imports`,
-/// `scan_import_records`) charges it in the same place against its own new budget. A
-/// refused tree is never built. A cached module keeps its estimate charged. A skeleton
+/// directive line and interpolation. A comment counts as one token with no expression
+/// bytes. The compile memory budget charges the estimate after the lexer and before
+/// the parser. This applies to cached imports, `@extends` bases, file entries and
+/// string entries. An import scan (`scan_imports`, `scan_import_records`) charges
+/// the estimate in the same place against its own new budget. The parser does not
+/// build a refused tree. A cached module keeps its estimate charged. A skeleton
 /// entry that is upgraded keeps one estimate.
 ///
-/// The three factors are measured on a 64-bit host: for each of the 65 shapes in
+/// The three factors are measured on a 64-bit host: for each of the 66 shapes in
 /// `tests/memory_bound.rs`, the estimate is at least the compile peak and the bytes
 /// that a cached module keeps. On wasm32 the estimate is high, so a compile refuses
 /// early. For a module compiled alone, the largest sources that pass are about: 484,330 B
