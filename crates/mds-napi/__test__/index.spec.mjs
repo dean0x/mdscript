@@ -2277,9 +2277,8 @@ describe('virtual map entry limit', () => {
 });
 
 test('native compiles return the same OKF collection as the WASM map fixture', (t) => {
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'mds-napi-pages-'));
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
-  const root = fs.realpathSync(project);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mds-napi-pages-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // Use the same source and pages as collection_modules_match_the_core_result in web.rs.
   const source = '---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n' +
     '@for rule in rules:\n{{rule.id}}: {{rule.meta.title}}\n@end\n';
@@ -2291,7 +2290,9 @@ test('native compiles return the same OKF collection as the WASM map fixture', (
 
   const disk = compileFile(path.join(root, 'main.mds'));
   const fromString = compile(source, { basePath: root });
-  const relative = (file) => path.relative(root, file).split(path.sep).join('/');
+  // Match Rust's canonical paths. On Windows, the temp path can use a short name.
+  const canonicalRoot = fs.realpathSync.native(root);
+  const relative = (file) => path.relative(canonicalRoot, file).split(path.sep).join('/');
   assert.equal(disk.output, 'sub/a: First\nz: Last\n');
   assert.equal(fromString.output, disk.output);
   assert.deepEqual(fromString.pages, disk.pages);
