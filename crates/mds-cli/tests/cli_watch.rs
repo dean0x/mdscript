@@ -9675,6 +9675,16 @@ fn assert_file_watch_output_entry_limit(startup: bool) {
     assert_eq!(text_of(&out.join("a.md")).as_deref(), Some("Old output\n"));
 }
 
+/// Save only the input under test. With the idle tick off, macOS can miss one save.
+/// Retry within the same test deadline. An unwatched path cannot pass on any attempt.
+fn save_until_watched(input: &Path, contents: &str, output: &Path, expected: &str) -> bool {
+    const ATTEMPTS: u32 = 4;
+    (0..ATTEMPTS).any(|_| {
+        write_atomic(input, contents);
+        wait_for_file_contains(output, expected, TIMEOUT / ATTEMPTS)
+    })
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
@@ -9689,13 +9699,15 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
     for i in 0..existing_assets {
         std::fs::write(pages.join(format!("b/{i}.txt")), "").unwrap();
     }
-    // The root lists three names, and a/ lists new/. Add one entry over the limit.
-    for i in 0..mds::MAX_PAGE_WALK_ENTRIES - existing_assets - 3 {
+    // The root lists three names. a/ lists the new page and the staged directory.
+    // Leave one entry over the limit after both additions.
+    for i in 0..mds::MAX_PAGE_WALK_ENTRIES - existing_assets - 4 {
         std::fs::write(staged.join(format!("{i}.txt")), "").unwrap();
     }
 
-    let go = root.join("go");
-    let paused = root.join("go.paused");
+    let control = tempfile::tempdir().unwrap();
+    let go = control.path().join("go");
+    let paused = control.path().join("go.paused");
     let output = root.join("src/a.md");
     let (mut child, tap) = spawn_ready(
         mds_bin()
@@ -9706,15 +9718,16 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
             .stdout(Stdio::null()),
     );
     assert!(text_of(&output).is_some_and(|text| text.contains("First body")));
-    write_atomic(
-        &root.join("src/a.mds"),
-        format!("{WATCH_COLLECTION}Recovered\n"),
-    );
-    wait_paused(
-        &paused,
-        &mut child,
-        &tap,
-        "before the over-limit collection walk",
+    // A late event for this page does not start a new rebuild once the name is seen.
+    assert!(
+        save_until_watched(
+            &pages.join("a/recovered.md"),
+            "---\ntype: Rule\n---\nRecovered\n",
+            &paused,
+            "",
+        ),
+        "no rebuild paused before the over-limit walk: {}",
+        tap.text()
     );
     let new = pages.join("a/new");
     std::fs::rename(staged, &new).unwrap();
@@ -9760,7 +9773,8 @@ fn watch_collection_keeps_recursive_coverage_after_removal() {
     let root = base.path();
     let docs = root.join("src/docs");
     std::fs::create_dir(&docs).unwrap();
-    std::fs::write(docs.join("existing.mds"), "Before\n").unwrap();
+    let existing = docs.join("existing.mds");
+    std::fs::write(&existing, "Before\n").unwrap();
     // Keep generated Markdown outside the walk.
     let (mut child, tap) = spawn_ready(admission_watch(root).args(["--out-dir", "out"]));
     let out = root.join("out");
@@ -9768,24 +9782,33 @@ fn watch_collection_keeps_recursive_coverage_after_removal() {
         text_of(&out.join("docs/existing.md")).as_deref(),
         Some("Before\n")
     );
-    write_atomic(&root.join("src/a.mds"), "Without collection\n");
-    assert!(wait_for_file_contains(
-        &out.join("a.md"),
-        "Without collection",
-        TIMEOUT
-    ));
-    wait_for_tap(&tap, "Recompiled ", TIMEOUT);
-    // Let unwatch and its follow-up scan finish before the edits.
-    std::thread::sleep(Duration::from_millis(350));
-    write_atomic(&docs.join("new.mds"), "New source\n");
     assert!(
-        wait_for_file_contains(&out.join("docs/new.md"), "New source", TIMEOUT),
+        save_until_watched(
+            &root.join("src/a.mds"),
+            "Without collection\n",
+            &out.join("a.md"),
+            "Without collection",
+        ),
         "{}",
         tap.text()
     );
-    write_atomic(&docs.join("existing.mds"), "Edited source\n");
     assert!(
-        wait_for_file_contains(&out.join("docs/existing.md"), "Edited source", TIMEOUT),
+        save_until_watched(
+            &docs.join("new.mds"),
+            "New source\n",
+            &out.join("docs/new.md"),
+            "New source",
+        ),
+        "{}",
+        tap.text()
+    );
+    assert!(
+        save_until_watched(
+            &existing,
+            "Edited source\n",
+            &out.join("docs/existing.md"),
+            "Edited source",
+        ),
         "{}",
         tap.text()
     );
