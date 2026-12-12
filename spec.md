@@ -1436,6 +1436,9 @@ and `compile_walk_refuses_case_collisions_before_candidate_reads` and `compile_w
 
 **Limits and reuse.** One walk can inspect up to 10,000 entries across the collection tree, with skipped entries included.
 The depth limit is 16 below the collection directory, at depth zero.
+One compile or `check --pages` permits 10,001 operations across all its collections.
+Each directory listing, listed read and listed verification uses one operation before access.
+A repeat walk uses the same allowance. A check of a page already in the registry also counts.
 Imports and collections share the [page file and byte caps](#okf-page-imports).
 A candidate that MDS reads but does not use as an item still counts. It is a dependency but has no page record.
 A page read only by a collection needs a first read in that walk. For a page already in the registry, the walk verifies its listed identity before reuse.
@@ -3404,7 +3407,8 @@ MDS checks each cap before it adds to the set or hold. A cap refusal gives `mds:
 
 The preflight and compile each read and parse the source graph. The extra proof checks each held module once more.
 Normal preflights can reuse a completed listing by canonical directory within the run. Each preflight still applies its own walk limits and root rules.
-Proofs with held module text and compiles do not use that memo. Each source that binds a collection walks it again during compile.
+Proofs with held module text and compiles do not use that memo.
+Each compile walks its collections again within the [shared operation limit](#okf-page-collections).
 Generators that the initial check finds use the old module texts, also in a chain. The run does not stage ordinary outputs.
 A later compile or write failure can leave earlier outputs in place. The live writer still checks that source's own inputs.
 If another process changes a target after the run-wide path check, only the live writer's checks apply at the write.

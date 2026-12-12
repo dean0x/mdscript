@@ -323,7 +323,7 @@ fn a_page_missing_from_preflight_is_an_internal_error_only_for_imports() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn registry_checks_listed_identity_on_a_memo_hit_without_reading_again() {
     use std::cell::Cell;
@@ -414,7 +414,7 @@ fn listing_backend_gets_the_remaining_budget_and_cannot_return_more() {
             .collect()
     });
     let mut mem = MemBudget::default();
-    let err = Scan::new(&fs, &mut mem, None, None)
+    let err = Scan::new(&fs, &mut mem, None, None, None)
         .enter("pages", "pages", 0)
         .unwrap_err();
     assert_eq!(code(err), "mds::resource_limit");
@@ -430,7 +430,7 @@ fn custom_listing_order_follows_the_target_contract() {
                 .map(|name| DirEntry::new(name, DirEntryKind::File))
                 .into()
         });
-        Scan::new(&fs, &mut MemBudget::default(), None, None).list("pages")
+        Scan::new(&fs, &mut MemBudget::default(), None, None, None).list("pages")
     };
     let sorted = list(["Z.md", "é.md"]).unwrap();
     let unsorted = list(["é.md", "Z.md"]);

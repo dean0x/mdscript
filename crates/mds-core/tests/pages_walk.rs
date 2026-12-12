@@ -130,6 +130,47 @@ fn collection_compile_distinguishes_files_from_missing_directories() {
 }
 
 #[test]
+fn collection_operations_share_one_compile_limit() {
+    // Ten walks cost 1,000 operations each: one listing and 999 reads or verifications.
+    use std::fmt::Write;
+
+    let pages = MAX_PAGE_WALK_ENTRIES / 10 - 1;
+    let mut modules = (0..pages)
+        .map(|i| (format!("pages/{i}.md"), RULE.into()))
+        .collect::<HashMap<_, String>>();
+    let mut source = String::from("---\ndata:\n");
+    for i in 0..10 {
+        writeln!(source, "  rules{i}: {{pages: ./pages, root: ./pages}}").unwrap();
+    }
+    source.push_str("  tail: {pages: ./tail, root: ./tail}\n---\nHello.\n");
+    modules.insert("main.mds".into(), source);
+    modules.insert("tail/asset.txt".into(), String::new());
+    let compile = |modules| {
+        mds::compile_virtual_fs(
+            VirtualFs::new(modules),
+            "main.mds",
+            None,
+            Default::default(),
+        )
+    };
+
+    // The final listing reaches the limit; an extra listed read exceeds it by one.
+    let result = compile(modules.clone()).unwrap();
+    assert_eq!(result.pages.len(), pages);
+    modules.insert("tail/extra.md".into(), RULE.into());
+    let Err(error) = compile(modules) else {
+        panic!("one operation over the compile limit must fail");
+    };
+    let error = error.serialize();
+    assert_eq!(error.code, "mds::resource_limit");
+    let limit = MAX_PAGE_WALK_ENTRIES + 1;
+    assert_eq!(
+        error.message,
+        format!("resource limit exceeded: page walk exceeds limit of {limit} collection operations per compile")
+    );
+}
+
+#[test]
 fn collection_directory_paths_keep_the_data_path_rules_without_an_extension() {
     let p = Project::new();
     assert!(p.fs.list_dir(&p.pages(), 0).unwrap().is_empty());

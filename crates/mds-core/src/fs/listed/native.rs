@@ -52,6 +52,10 @@ fn listing_label(path: &Path) -> &str {
         .unwrap_or(".")
 }
 
+// Per NativeFs, separate from the compile memory budget. Count encoded path
+// bytes and the stored (PathBuf, Pin) values, not hash table overhead.
+const MAX_LISTING_PIN_BYTES: usize = MAX_COMPILE_MEMORY;
+
 #[derive(Debug, Default)]
 pub(in crate::fs) struct ListingPins {
     paths: HashMap<PathBuf, Pin>,
@@ -79,7 +83,7 @@ impl ListingPins {
                 Entry::Occupied(_) => return Err(file_changed(display)),
                 Entry::Vacant(slot) => {
                     bytes = bytes.saturating_add(cost);
-                    if bytes > MAX_COMPILE_MEMORY {
+                    if bytes > MAX_LISTING_PIN_BYTES {
                         return Err(MdsError::resource_limit(
                             "directory listing pins exceed memory limit",
                         ));

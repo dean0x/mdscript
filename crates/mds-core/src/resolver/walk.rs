@@ -10,11 +10,31 @@ use super::read_set::PageReadSet;
 use super::read_set::{ReadClass, SetRef};
 use super::{MemBudget, Part};
 use crate::data::path::{normalize_bundle_root, normalize_directory};
+use crate::limits::MAX_PAGE_COLLECTION_OPERATIONS;
 use crate::{
     DirEntry, DirEntryKind, FileSystem, MdsError, Value, MAX_PAGE_DEPTH, MAX_PAGE_WALK_ENTRIES,
 };
 
 type Listing = Arc<Vec<DirEntry>>;
+
+pub(super) struct CollectionBudget(usize);
+
+impl Default for CollectionBudget {
+    fn default() -> Self {
+        Self(MAX_PAGE_COLLECTION_OPERATIONS)
+    }
+}
+
+impl CollectionBudget {
+    pub(super) fn charge(&mut self) -> Result<(), MdsError> {
+        self.0 = self.0.checked_sub(1).ok_or_else(|| {
+            MdsError::resource_limit(format!(
+                "page walk exceeds limit of {MAX_PAGE_COLLECTION_OPERATIONS} collection operations per compile"
+            ))
+        })?;
+        Ok(())
+    }
+}
 
 // Native watch and check --pages use these observations.
 const OBSERVE: bool = cfg!(not(target_arch = "wasm32"));
@@ -189,7 +209,7 @@ impl Walk {
         let explicit = root
             .map(|root| explicit_root(fs, base, &dir, root))
             .transpose()?;
-        let mut scan = Scan::new(fs, mem, None, None);
+        let mut scan = Scan::new(fs, mem, None, None, Some(&mut registry.collection_budget));
         scan.enter(&dir, &dir, 0)?;
         let mut walk = scan.walk;
         // All ids gain the same ancestor prefix, so it cannot change their order.
@@ -249,7 +269,7 @@ impl ListingPreflight<'_> {
         if let Some(root) = root {
             explicit_root(self.fs, base, &dir, root)?;
         }
-        let mut scan = Scan::new(self.fs, mem, Some(self.set), self.memo.as_deref_mut());
+        let mut scan = Scan::new(self.fs, mem, Some(self.set), self.memo.as_deref_mut(), None);
         scan.enter(&dir, &dir, 0)?;
         let entries = MAX_PAGE_WALK_ENTRIES - scan.remaining;
         if let Some(set) = &mut scan.set {
@@ -306,6 +326,7 @@ struct Scan<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     new_listings: BTreeMap<String, Listing>,
     remaining: usize,
+    budget: Option<&'a mut CollectionBudget>,
     folded: HashSet<String>,
     walk: Walk,
 }
@@ -316,6 +337,7 @@ impl<'a> Scan<'a> {
         mem: &'a mut MemBudget,
         set: Option<SetRef<'a>>,
         memo: Option<&'a mut PageWalkMemo>,
+        budget: Option<&'a mut CollectionBudget>,
     ) -> Self {
         #[cfg(target_arch = "wasm32")]
         let _ = memo;
@@ -328,6 +350,7 @@ impl<'a> Scan<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             new_listings: BTreeMap::new(),
             remaining: MAX_PAGE_WALK_ENTRIES,
+            budget,
             folded: HashSet::new(),
             walk: Walk::default(),
         }
@@ -348,6 +371,9 @@ impl<'a> Scan<'a> {
         let entries = if let Some(listing) = cached {
             listing
         } else {
+            if let Some(budget) = &mut self.budget {
+                budget.charge()?;
+            }
             let listing = self.fs.list_dir(dir, self.remaining)?;
             if listing.len() > self.remaining {
                 return Err(entry_limit());

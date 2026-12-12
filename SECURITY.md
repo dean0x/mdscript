@@ -524,6 +524,7 @@ See the [diff command rules](spec.md#713-mds-diff) for the Git version and limit
 | Max data files | 256 distinct data files per compile | `limits.rs` (`MAX_DATA_FILES`) |
 | Max page inputs | 1,024 distinct page inputs per compile, 32 MiB total, and 10 MiB per file. Includes read indexes and candidates read but skipped. | [Page limits](spec.md#okf-page-imports) |
 | Max collection walk | 10,000 entries per tree, including skipped entries, and 16 levels below the collection directory | [Collections](spec.md#okf-page-collections) |
+| Max collection operations | 10,001 across all collections in one compile or `check --pages`. Each directory listing, listed read and listed verification counts once. | [Collections](spec.md#okf-page-collections) |
 | Max admitted collection size | Listed entries plus distinct possible new outputs in entered directories, up to 10,000 per tree | [Walked-root rule](spec.md#walked-root-rule) |
 | Max directory read set | 100,000 paths and 32 MiB of path bytes per build or watch batch | [Directory read checks](spec.md#directory-build-and-watch-read-checks) |
 | Max held generator output | 64 MiB per build or watch batch, with any sidecars | [Directory read checks](spec.md#directory-build-and-watch-read-checks) |
@@ -594,6 +595,9 @@ The compile memory budget does not count these stages:
   bounds;
 - the YAML event buffer of one YAML data file parse, whose input the 10 MiB data file cap
   bounds;
+- native directory listing pins, with a separate 200 MiB allowance per `NativeFs`.
+  The estimate counts encoded path bytes and the size of each stored `(PathBuf, Pin)` pair.
+  It does not count spare path capacity or hash table overhead;
 - the conversion of a result into the host types of a binding (napi, WASM, Python);
 - the old buffer that a reallocation holds for one instant when it moves a buffer;
 - resolver warnings, the message and warning lists, and the call stack, which their

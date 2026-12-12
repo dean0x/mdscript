@@ -302,6 +302,7 @@ pub(super) struct PageRegistry {
     probes: IndexMap<String, Probe>,
     bytes: usize,
     charge: usize,
+    pub(super) collection_budget: super::walk::CollectionBudget,
 }
 
 impl PageRegistry {
@@ -402,6 +403,7 @@ impl PageRegistry {
         root: &str,
         mem: &mut MemBudget,
     ) -> Result<Result<Arc<Value>, &'static str>, MdsError> {
+        self.collection_budget.charge()?;
         match self.inputs.get(key) {
             Some(Input::Page(_) | Input::Skipped { .. }) => {
                 check_listed_key(&fs.verify_listed(dir, name)?, key)?;
