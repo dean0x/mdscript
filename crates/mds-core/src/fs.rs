@@ -1268,6 +1268,10 @@ pub struct NativeFs {
     entry_resolved_hook: Option<fn()>,
     #[cfg(debug_assertions)]
     import_resolved_hook: Option<fn()>,
+    #[cfg(all(test, unix))]
+    before_retry_resolve: Option<fn(&Path)>,
+    #[cfg(all(test, unix))]
+    before_retry_read: Option<fn(&Path)>,
 }
 
 #[derive(Debug)]
@@ -1444,6 +1448,10 @@ impl NativeFs {
             entry_resolved_hook: None,
             #[cfg(debug_assertions)]
             import_resolved_hook: None,
+            #[cfg(all(test, unix))]
+            before_retry_resolve: None,
+            #[cfg(all(test, unix))]
+            before_retry_read: None,
         }
     }
 
@@ -1874,6 +1882,10 @@ impl NativeFs {
             .filter(|read| &read.id == expected)
             .and_then(|read| read.route.clone())
             .ok_or_else(|| file_changed(display))?;
+        #[cfg(all(test, unix))]
+        if let Some(hook) = self.before_retry_resolve {
+            hook(Path::new(key));
+        }
         let (fresh_key, id, regular) = match route {
             ReadRoute::Entry(typed) => self.resolve_entry_file(&typed)?,
             ReadRoute::Import { dir, relative } => self
@@ -1890,6 +1902,10 @@ impl NativeFs {
         }
         if !regular {
             return Err(rule.io_error(display, not_a_regular_file()));
+        }
+        #[cfg(all(test, unix))]
+        if let Some(hook) = self.before_retry_read {
+            hook(Path::new(key));
         }
         let read = read_verified_capped(Path::new(key), display, &id, cap, rule)?
             .ok_or_else(|| file_changed(display))?;
@@ -2873,6 +2889,119 @@ mod tests {
 
         assert_eq!(fs.read(&key).unwrap(), "New module text\n");
         assert_eq!(log.stamp(&key), Some((saved.modified().ok(), saved.len())));
+    }
+
+    #[cfg(unix)]
+    fn native_retry_after_save(name: &str) -> (TempDir, NativeFs, String) {
+        let (dir, root, fs) = r3_read_display_project();
+        let fs = fs.with_source_read_retry();
+        let file = root.join(name);
+        let replacement = root.join("replacement");
+        std::fs::write(&file, "true\n").unwrap();
+        let key = fs.normalize_in_dir(root.to_str().unwrap(), name).unwrap();
+        std::fs::write(&replacement, "false\n").unwrap();
+        std::fs::rename(replacement, file).unwrap();
+        (dir, fs, key)
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_native_retry_error(result: Result<String, MdsError>, message: &str) {
+        let err = result.unwrap_err();
+        assert_eq!(code_of(&err).as_deref(), Some("mds::io"));
+        assert_eq!(err.to_string(), message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_retry_refuses_an_import_at_a_different_key() {
+        let (_dir, root, fs) = r3_read_display_project();
+        let fs = fs.with_source_read_retry();
+        let sub = root.join("sub");
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(sub.join("module.mds"), "Old\n").unwrap();
+        std::fs::write(other.join("module.mds"), "New\n").unwrap();
+        let key = fs
+            .normalize_in_dir(root.to_str().unwrap(), "./sub/module.mds")
+            .unwrap();
+        // Keep a regular file at the old path so the first open sees a new identity.
+        std::fs::rename(&sub, root.join("saved")).unwrap();
+        std::os::unix::fs::symlink(&other, &sub).unwrap();
+
+        assert_native_retry_error(
+            fs.read(&key),
+            "cannot read sub/module.mds: the file changed while it was opened",
+        );
+
+        std::fs::remove_file(&sub).unwrap();
+        std::fs::rename(&other, &sub).unwrap();
+        assert_eq!(fs.read(&key).unwrap(), "New\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_retry_refuses_a_non_regular_import() {
+        let (_dir, fs, key) = native_retry_after_save("module.mds");
+        let fs = NativeFs {
+            before_retry_resolve: Some(|path| {
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            }),
+            before_retry_read: Some(|_| panic!("a directory must be refused before a second read")),
+            ..fs
+        };
+
+        assert_native_retry_error(fs.read(&key), "cannot read module.mds: not a regular file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_retry_reports_a_vanished_import_as_changed() {
+        let (_dir, fs, key) = native_retry_after_save("module.mds");
+        let fs = NativeFs {
+            before_retry_resolve: Some(|path| std::fs::remove_file(path).unwrap()),
+            ..fs
+        };
+
+        assert_native_retry_error(
+            fs.read(&key),
+            "cannot read module.mds: the file changed while it was opened",
+        );
+        assert!(!Path::new(&key).try_exists().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_retry_refuses_an_import_replaced_again() {
+        let (_dir, fs, key) = native_retry_after_save("module.mds");
+        let fs = NativeFs {
+            before_retry_read: Some(|path| {
+                let replacement = path.with_extension("next");
+                std::fs::write(&replacement, "Newer\n").unwrap();
+                std::fs::rename(replacement, path).unwrap();
+            }),
+            ..fs
+        };
+
+        assert_native_retry_error(
+            fs.read(&key),
+            "cannot read module.mds: the file changed while it was opened",
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "Newer\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_retry_does_not_retry_data_reads() {
+        let (_dir, fs, key) = native_retry_after_save("data.json");
+
+        assert_native_retry_error(
+            fs.read_data(&key),
+            "cannot read data.json: the file changed while it was opened",
+        );
+        // The same resolve record permits a source retry.
+        assert_eq!(fs.read(&key).unwrap(), "false\n");
     }
 
     #[test]
