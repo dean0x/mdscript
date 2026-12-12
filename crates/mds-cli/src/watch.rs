@@ -2011,6 +2011,14 @@ impl From<miette::Report> for CompileFailure {
     }
 }
 
+/// Use the same entry pin and read retry for the preflight and the compile.
+fn watch_source_fs(canonical: &Path, reads: &Arc<mds::ReadLog>) -> mds::NativeFs {
+    mds::NativeFs::new()
+        .with_entry_pin(mds::EntryPin::parent_dir(mds::effective_parent(canonical)))
+        .with_entry_read_retry()
+        .with_read_log(Arc::clone(reads))
+}
+
 /// Compile the file at `path` with the default options: `mds watch` writes no source
 /// maps. Every file the compile reads is recorded in `reads` with its byte count
 /// ([`mds::ReadLog`]), for the late look ([`held_after_look`]). The one place a watch
@@ -2023,13 +2031,13 @@ fn compile_caught(
     reads: &Arc<mds::ReadLog>,
     admission: Option<&Arc<mds::PageReadSet>>,
 ) -> std::result::Result<CompileOutput, CompileFailure> {
-    let mut fs = mds::NativeFs::new()
-        .with_entry_pin(mds::EntryPin::parent_dir(mds::effective_parent(canonical)))
-        .with_read_log(Arc::clone(reads));
+    let mut fs = watch_source_fs(canonical, reads);
     if let Some(admission) = admission {
         fs = fs.with_read_admission(Arc::clone(admission));
     }
     pause_before_compile();
+    #[cfg(debug_assertions)]
+    let fs = fs.with_entry_resolved_hook(batch_pause_trigger::pause_after_entry_resolve);
     let compiled = crate::output::catch_compile(
         path,
         AssertUnwindSafe(|| {
@@ -6675,6 +6683,11 @@ mod batch_pause_trigger {
     /// Stop before entry resolution when the compile pause names a file ([`pause_on`]).
     pub(super) fn pause_before_compile() {
         pause_on(COMPILE_VARIABLE);
+    }
+
+    /// Stop after entry resolution when the test names a pause file ([`pause_on`]).
+    pub(super) fn pause_after_entry_resolve() {
+        pause_on("MDS_TEST_PAUSE_AFTER_WATCH_ENTRY_RESOLVE");
     }
 
     /// Stop here when `MDS_TEST_PAUSE_BEFORE_LATE_LOOK` names a file ([`pause_on`]).

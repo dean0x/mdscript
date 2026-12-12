@@ -621,18 +621,20 @@ impl<'a> VarsFile<'a> {
 
     pub(crate) fn read(self, cap: u64) -> Result<Capped, MdsError> {
         let display = NativeFs::new().display_of(&self.canonical);
-        read_verified_capped(&self.canonical, &display, &self.id, cap, self.rule)
+        read_verified_capped(&self.canonical, &display, &self.id, cap, self.rule)?
+            .ok_or_else(|| file_changed(&display))
     }
 }
 
 /// Compare the opened file with the resolve record before the first byte is read.
+/// Return `None` if a regular file opens with a different identity.
 fn read_verified_capped(
     path: &Path,
     display: &str,
     expected: &FileId,
     cap: u64,
     rule: ReadRule<'_>,
-) -> Result<Capped, MdsError> {
+) -> Result<Option<Capped>, MdsError> {
     if cfg!(not(any(unix, windows))) {
         return Err(not_resolved(display));
     }
@@ -641,44 +643,45 @@ fn read_verified_capped(
     rule.check_before(&before, display)?;
     let file = rule.open(path).map_err(io_error)?;
     let opened = file.metadata().map_err(io_error)?;
-    if !rule.skip_identity(&opened, display)? {
-        verify_opened_file(&file, &opened, expected, display)?;
+    if !rule.skip_identity(&opened, display)?
+        && !opened_file_matches(&file, &opened, expected, display)?
+    {
+        return Ok(None);
     }
-    read_opened_capped(file, &opened, cap).map_err(io_error)
+    read_opened_capped(file, &opened, cap)
+        .map(Some)
+        .map_err(io_error)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn verify_opened_file(
+fn opened_file_matches(
     _file: &std::fs::File,
     _opened: &std::fs::Metadata,
     _expected: &FileId,
     display: &str,
-) -> Result<(), MdsError> {
+) -> Result<bool, MdsError> {
     Err(not_resolved(display))
 }
 
 #[cfg(unix)]
-fn verify_opened_file(
+fn opened_file_matches(
     _file: &std::fs::File,
     opened: &std::fs::Metadata,
     expected: &FileId,
-    display: &str,
-) -> Result<(), MdsError> {
+    _display: &str,
+) -> Result<bool, MdsError> {
     use std::os::unix::fs::MetadataExt;
 
-    if (opened.dev(), opened.ino()) != *expected {
-        return Err(file_changed(display));
-    }
-    Ok(())
+    Ok((opened.dev(), opened.ino()) == *expected)
 }
 
 #[cfg(windows)]
-fn verify_opened_file(
+fn opened_file_matches(
     file: &std::fs::File,
     _opened: &std::fs::Metadata,
     expected: &FileId,
     display: &str,
-) -> Result<(), MdsError> {
+) -> Result<bool, MdsError> {
     use std::ffi::{OsStr, OsString};
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
@@ -698,18 +701,14 @@ fn verify_opened_file(
     .ok_or_else(|| file_changed(display))?;
     let opened_path = OsString::from_wide(&wide);
     if opened_path == expected.as_os_str() {
-        return Ok(());
+        return Ok(true);
     }
     // The API returns a verbatim path. Accept a conventional key only when the
     // existing lossless conversion preserves the complete name.
-    let matches_conventional = opened_path
+    Ok(opened_path
         .to_str()
         .and_then(crate::verbatim::simplify_verbatim)
-        .is_some_and(|path| OsStr::new(&path) == expected.as_os_str());
-    if !matches_conventional {
-        return Err(file_changed(display));
-    }
-    Ok(())
+        .is_some_and(|path| OsStr::new(&path) == expected.as_os_str()))
 }
 
 #[cfg(any(windows, test))]
@@ -1264,6 +1263,15 @@ pub struct NativeFs {
     entry_pin: Option<EntryPin>,
     read_log: Option<Arc<ReadLog>>,
     read_admission: Option<Arc<crate::PageReadSet>>,
+    entry_retry: Option<Mutex<Option<EntryRetry>>>,
+    #[cfg(debug_assertions)]
+    entry_resolved_hook: Option<fn()>,
+}
+
+#[derive(Debug)]
+struct EntryRetry {
+    key: String,
+    typed: String,
 }
 
 /// The byte count, open-handle stamp and optional digest of each file read, by key.
@@ -1423,6 +1431,20 @@ impl NativeFs {
             entry_pin: None,
             read_log: None,
             read_admission: None,
+            entry_retry: None,
+            #[cfg(debug_assertions)]
+            entry_resolved_hook: None,
+        }
+    }
+
+    /// Set a test hook that runs after entry resolution and before the read.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_entry_resolved_hook(self, hook: fn()) -> Self {
+        Self {
+            entry_resolved_hook: Some(hook),
+            ..self
         }
     }
 
@@ -1431,6 +1453,21 @@ impl NativeFs {
     pub fn with_entry_pin(self, pin: EntryPin) -> Self {
         Self {
             entry_pin: Some(pin),
+            ..self
+        }
+    }
+
+    /// On Unix, retry the entry read once if another regular file replaces it.
+    /// The retry must pass the same path, pin and open identity checks.
+    /// This does not retry imports, data files or other read errors.
+    #[must_use]
+    pub fn with_entry_read_retry(self) -> Self {
+        Self {
+            entry_retry: if cfg!(unix) {
+                Some(Mutex::new(None))
+            } else {
+                None
+            },
             ..self
         }
     }
@@ -1775,7 +1812,14 @@ impl NativeFs {
             .get(normalized)
             .cloned()
             .ok_or_else(|| not_resolved(&display))?;
-        match read_verified_capped(path, &display, &id, cap, rule)? {
+        let read = match read_verified_capped(path, &display, &id, cap, rule)? {
+            Some(read) => read,
+            None if matches!(rule, ReadRule::Module | ReadRule::Markdown) => {
+                self.retry_entry_read(normalized, &display, cap, rule)?
+            }
+            None => return Err(file_changed(&display)),
+        };
+        match read {
             Capped::Bytes(bytes, stamp) => {
                 if let Some(log) = &self.read_log {
                     log.record(normalized, &bytes, stamp);
@@ -1784,6 +1828,58 @@ impl NativeFs {
             }
             Capped::TooLarge(size) => Err(file_too_large(size, &display, cap)),
         }
+    }
+
+    /// Use the original path once more and accept only the same entry key.
+    fn retry_entry_read(
+        &self,
+        key: &str,
+        display: &str,
+        cap: u64,
+        rule: ReadRule<'_>,
+    ) -> Result<Capped, MdsError> {
+        let Some(retry) = &self.entry_retry else {
+            return Err(file_changed(display));
+        };
+        let entry = retry
+            .lock()
+            .map_err(|_| not_resolved(display))?
+            .take_if(|entry| entry.key == key)
+            .ok_or_else(|| file_changed(display))?;
+        let (fresh_key, id, regular) = self.resolve_entry_file(&entry.typed)?;
+        if fresh_key != key {
+            return Err(file_changed(display));
+        }
+        if !regular {
+            return Err(rule.io_error(display, not_a_regular_file()));
+        }
+        let read = read_verified_capped(Path::new(key), display, &id, cap, rule)?
+            .ok_or_else(|| file_changed(display))?;
+        self.ids
+            .lock()
+            .map_err(|_| not_resolved(display))?
+            .insert(fresh_key, id);
+        Ok(read)
+    }
+
+    fn resolve_entry_file(&self, path: &str) -> Result<(String, FileId, bool), MdsError> {
+        validate_entry_path(path)?;
+        check_segment_count(path)?;
+        let (canonical, metadata) = Self::check_symlink_named_metadata(Path::new(path), path)?;
+        let id = lookup_file_id(&metadata, &canonical);
+        // Before the root is anchored: a path refused here must not anchor it.
+        let key = key_of(&canonical, path)?;
+        if self
+            .entry_pin
+            .as_ref()
+            .is_some_and(|pin| !pin.accepts(&canonical, &id))
+        {
+            return Err(file_changed(&self.display_of(&canonical)));
+        }
+        // Anchor the security root on first entry-point resolution.
+        self.init_root(effective_parent(&canonical));
+        self.check_path_traversal(&canonical, path)?;
+        Ok((key, id, metadata.is_file()))
     }
 
     /// Initialize root_dir from a canonical entry-point directory.
@@ -1806,27 +1902,24 @@ impl Default for NativeFs {
 
 impl FileSystem for NativeFs {
     fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
-        validate_entry_path(path)?;
-        check_segment_count(path)?;
-        let (canonical, id) = Self::check_symlink_named_id(Path::new(path), path)?;
-        // Before the root is anchored: a path refused here must not anchor it.
-        let key = key_of(&canonical, path)?;
-        if self
-            .entry_pin
-            .as_ref()
-            .is_some_and(|pin| !pin.accepts(&canonical, &id))
-        {
-            return Err(file_changed(&self.display_of(&canonical)));
-        }
-        // Anchor the security root on first entry-point resolution.
-        // effective_parent is safe even if canonical is somehow relative — avoids PF-006.
-        let entry_dir = effective_parent(&canonical);
-        self.init_root(entry_dir);
-        self.check_path_traversal(&canonical, path)?;
+        let (key, id, regular) = self.resolve_entry_file(path)?;
         self.ids
             .lock()
-            .map_err(|_| not_resolved(&self.display_of(&canonical)))?
+            .map_err(|_| not_resolved(&self.display_of(Path::new(&key))))?
             .insert(key.clone(), id);
+        if let Some(retry) = &self.entry_retry {
+            *retry
+                .lock()
+                .map_err(|_| not_resolved(&self.display_of(Path::new(&key))))? =
+                regular.then(|| EntryRetry {
+                    key: key.clone(),
+                    typed: path.to_owned(),
+                });
+        }
+        #[cfg(debug_assertions)]
+        if let Some(hook) = self.entry_resolved_hook {
+            hook();
+        }
         Ok(key)
     }
 

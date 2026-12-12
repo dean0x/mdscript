@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use mds::{EntryPin, MdsError, NativeFs, PageReadSet, ReadLog};
+use mds::{MdsError, PageReadSet, ReadLog};
 
 use super::{
     held_after_look, pause_before_late_look, read_empty, BatchCtx, CompileFailure, DirWatchState,
@@ -101,9 +101,7 @@ pub(super) fn collect_dir_reads(
     for source in sources {
         let log = Arc::new(ReadLog::new());
         let walked = ctx.watch_root.dir_source_route(source).map(|path| {
-            let fs = NativeFs::new()
-                .with_entry_pin(EntryPin::parent_dir(mds::effective_parent(source)))
-                .with_read_log(Arc::clone(&log));
+            let fs = super::watch_source_fs(source, &log);
             readset::walk_read_set(fs, &path, ctx.vars.map.as_ref(), None)
         });
         if !startup {

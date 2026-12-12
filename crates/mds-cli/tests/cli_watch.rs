@@ -12646,6 +12646,54 @@ fn watch_refuses_a_parent_changed_after_its_path_check() {
     }
 }
 
+/// Save a new file after the rebuild resolves the entry and before it opens the file.
+#[cfg(all(debug_assertions, unix))]
+fn watch_saves_after_entry_resolution((mode, cwd, args, _): (&str, &str, &[&str], &str)) {
+    let base = notes_with(&[("chat.mds", "Original\n")]);
+    let notes = base.path().join("notes");
+    let (src, out) = (notes.join("chat.mds"), notes.join("chat.md"));
+    let (go, paused) = (base.path().join("go"), base.path().join("go.paused"));
+    std::fs::write(&go, "").unwrap();
+    let (mut child, tap) = spawn_ready(
+        mds_bin()
+            .current_dir(base.path().join(cwd))
+            .args(args)
+            .args(["--debounce", "0", "--poll-interval", "0"])
+            .env("MDS_TEST_PAUSE_AFTER_WATCH_ENTRY_RESOLVE", &go)
+            .stdout(Stdio::null()),
+    );
+    assert_eq!(text_of(&out).as_deref(), Some("Original\n"));
+    std::fs::remove_file(&paused).unwrap();
+    std::fs::remove_file(&go).unwrap();
+    write_atomic(&src, "Start a rebuild\n");
+    wait_paused(&paused, &mut child, &tap, "after entry resolution");
+    write_atomic(&src, "Saved during the rebuild\n");
+    std::fs::write(&go, "").unwrap();
+
+    assert!(
+        wait_for_file_contains(&out, "Saved during the rebuild", TIMEOUT),
+        "{mode}: the saved content must reach the output; stderr: {}",
+        tap.text()
+    );
+    let stderr = tap.finish_text(&mut child);
+    assert!(
+        !squash(&stderr).contains(&squash("the file changed while it was opened")),
+        "{mode}: an atomic save must not report a read error; stderr: {stderr}"
+    );
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn watch_file_keeps_a_save_after_entry_resolution() {
+    watch_saves_after_entry_resolution(CHAT_SESSIONS[0]);
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn watch_dir_keeps_a_save_after_entry_resolution() {
+    watch_saves_after_entry_resolution(CHAT_SESSIONS[1]);
+}
+
 // ── #425: an output never replaces an MDS module ─────────────────────────────
 
 /// An MDS module: a `.md` file whose frontmatter declares `type: mds`.
