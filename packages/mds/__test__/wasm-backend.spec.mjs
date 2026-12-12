@@ -1,16 +1,18 @@
 /**
- * WASM backend unit tests for @mdscript/mds universal package.
- * Tests: U-WB1 through U-WB27
- *
- * Imports dist/backend/wasm.js directly to exercise internal state
- * without going through the full node.ts entry point.
+ * WASM backend tests for @mdscript/mds.
+ * The collection tests also use the public Node file APIs.
  */
 import { test, describe, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
 import { initWasmNode, initWasmBrowser, createWasmBackend, _resetForTesting, validateWasmShape } from '../dist/backend/wasm.js';
 import { WASM_EXPORTS } from '../dist/backend/contract.js';
 import { buildModulesMap } from '../dist/util/module-scanner.js';
-import { IMPORT_CONSUMER_MDS } from './helpers.mjs';
+import { IMPORT_CONSUMER_MDS, rejectionOf } from './helpers.mjs';
 
 // Mirror of MAX_INIT_RETRIES from src/backend/wasm.ts.
 // If this value drifts from the source, U-WB2 will fail to trigger the
@@ -353,6 +355,118 @@ describe('wasm backend — basePath rejection (OD-1)', () => {
     assert.doesNotThrow(() => be.compile('Hello\n', { basePath: undefined }));
     assert.doesNotThrow(() => be.check('Hello\n', { basePath: undefined }));
     assert.doesNotThrow(() => be.lint('Hello\n', { basePath: undefined }));
+  });
+});
+
+const COLLECTION_DECL = '---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n';
+const COLLECTION_BODY = '@for rule in rules:\n{{rule.id}}: {{rule.meta.title}}\n@end\n';
+const COLLECTION_MODULES = {
+  'rules/z.md': '---\ntype: Rule\ntitle: Last\n---\n',
+  'rules/sub/a.md': '---\ntype: Rule\ntitle: First\nstatus: review\n---\n',
+};
+
+async function nodeBackend(kind) {
+  const previous = process.env.MDS_BACKEND;
+  process.env.MDS_BACKEND = kind;
+  try {
+    const api = await import(`../dist/node.js?collections=${kind}`);
+    await api.init();
+    assert.equal(api.getBackend(), kind);
+    return api;
+  } finally {
+    if (previous === undefined) delete process.env.MDS_BACKEND;
+    else process.env.MDS_BACKEND = previous;
+  }
+}
+
+async function collectionProject(t) {
+  const temp = await mkdtemp(join(tmpdir(), 'mds-wasm-collections-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = await realpath(temp);
+  await mkdir(join(root, 'rules', 'sub'), { recursive: true });
+  await writeFile(join(root, '.mdsroot'), '');
+  for (const [key, contents] of Object.entries(COLLECTION_MODULES)) {
+    await writeFile(join(root, key), contents);
+  }
+  return { root, entry: join(root, 'main.mds') };
+}
+
+function recordDependencyIo(t, { root, entry }) {
+  const calls = [];
+  for (const method of ['lstat', 'realpath', 'open', 'readdir']) {
+    const original = fs.promises[method];
+    t.mock.method(fs.promises, method, (path, ...args) => {
+      if (path !== root && path !== entry) calls.push([method, path]);
+      return original(path, ...args);
+    });
+  }
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return calls;
+}
+
+describe('wasm backend — page collections', () => {
+  let wasm;
+  before(async () => { wasm = await nodeBackend('wasm'); });
+
+  test('compileFile refuses before it locates or opens any dependency', async (t) => {
+    const project = await collectionProject(t);
+    const { root, entry } = project;
+    const part = join(root, 'part.mds');
+    const source = '@import { label } from "./part.mds"\n{{label()}}\n';
+    await writeFile(part, '@define label():\nmodule\n@end\n@export label\n');
+    await writeFile(entry, COLLECTION_DECL + source);
+    const calls = recordDependencyIo(t, project);
+
+    // The import precedes the collection record. Read-ahead must not start it.
+    const error = await rejectionOf(wasm.compileFile(entry), 'file compile with a collection');
+    assert.deepEqual(calls, []);
+    assert.equal(error.code, 'mds::io');
+    assert.equal(error.message, 'page collections need the native backend, or list the page files in options.modules');
+
+    // The same scan without the collection takes both filesystem paths.
+    await writeFile(entry, source);
+    assert.equal((await wasm.compileFile(entry)).output, 'module\n');
+    assert.ok(calls.some(([method, path]) => method === 'lstat' && path === part));
+    assert.ok(calls.some(([method, path]) => method === 'open' && path === part));
+  });
+
+  for (const method of ['checkFile', 'lintFile']) {
+    test(`${method} omits the collection without locating it`, async (t) => {
+      const project = await collectionProject(t);
+      await writeFile(project.entry, COLLECTION_DECL + COLLECTION_BODY);
+      const calls = recordDependencyIo(t, project);
+
+      const result = await wasm[method](project.entry);
+      assert.deepEqual(calls, []);
+      if (method === 'checkFile') {
+        assert.deepEqual(result.warnings, ['data pending; output was not evaluated: "main.mds", entry "rules"']);
+      } else {
+        assert.deepEqual(result.files, []);
+      }
+    });
+  }
+
+  test('the WASM binding with options.modules yields the same items as the native file compile', async (t) => {
+    const binding = await initWasmNode();
+    const native = await nodeBackend('native');
+    const { root, entry } = await collectionProject(t);
+    const source = COLLECTION_DECL + COLLECTION_BODY;
+    await writeFile(entry, source);
+
+    const disk = await native.compileFile(entry);
+    const virtual = binding.compile(source, { modules: COLLECTION_MODULES });
+    assert.equal(disk.output, 'sub/a: First\nz: Last\n');
+    assert.equal(virtual.output, disk.output);
+    const diskPages = disk.pages.map(({ path, ...page }) => ({
+      ...page,
+      path: relative(root, path).split(sep).join('/'),
+    }));
+    assert.deepEqual(virtual.pages, diskPages);
+    assert.deepEqual(virtual.dependencies, diskPages.map(({ path }) => path));
   });
 });
 

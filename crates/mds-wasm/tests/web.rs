@@ -1405,6 +1405,44 @@ fn page_results_match_rust_canonical_json() {
     }
 }
 
+#[wasm_bindgen_test]
+fn collection_modules_match_the_core_result() {
+    let source = concat!(
+        "---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n",
+        "@for rule in rules:\n{{rule.id}}: {{rule.meta.title}}\n@end\n",
+    );
+    let pages = [
+        ("rules/z.md", "---\ntype: Rule\ntitle: Last\n---\n"),
+        (
+            "rules/sub/a.md",
+            "---\ntype: Rule\ntitle: First\nstatus: review\n---\n",
+        ),
+    ];
+    let modules = serde_json::Value::Object(
+        pages
+            .into_iter()
+            .map(|(key, text)| (key.into(), text.into()))
+            .collect(),
+    );
+    let core = mds::compile_virtual(
+        pages
+            .into_iter()
+            .chain([("input.mds", source)])
+            .map(|(key, text)| (key.to_owned(), text.to_owned()))
+            .collect(),
+        "input.mds",
+        None,
+    )
+    .unwrap()
+    .to_canonical_json();
+    let result = mds_wasm::compile(source, modules_opts(&modules)).unwrap();
+    let actual: serde_json::Value = serde_wasm_bindgen::from_value(result).unwrap();
+    assert_eq!(core["output"], "sub/a: First\nz: Last\n");
+    for key in ["output", "pages", "dependencies"] {
+        assert_eq!(actual[key], core[key], "{key}");
+    }
+}
+
 // ── Local data (#405) ────────────────────────────────────────────────────────
 
 /// `preflightData` returns a data file's text and throws the native backend's error for

@@ -43,6 +43,36 @@ def test_page_provenance_agrees_on_native_and_virtual_paths(
         assert [record["path"] for record in result.pages] == result.dependencies
 
 
+def test_collection_items_agree_on_native_and_virtual_paths(tmp_path: pathlib.Path) -> None:
+    source = (
+        "---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n"
+        "@for rule in rules:\n{{rule.id}}: {{rule.meta.title}}\n@end\n"
+    )
+    files = {
+        "main.mds": source,
+        "rules/z.md": "---\ntype: Rule\ntitle: Last\n---\n",
+        "rules/sub/a.md": "---\ntype: Rule\ntitle: First\nstatus: review\n---\n",
+    }
+    (tmp_path / ".mdsroot").touch()
+    for key, text in files.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    native = m.compile_file(str(tmp_path / "main.mds"))
+    virtual = m.compile_virtual(files, "main.mds")
+
+    assert native.output == virtual.output == "sub/a: First\nz: Last\n"
+    root = tmp_path.resolve()
+    pages = [
+        dict(page, path=pathlib.Path(page["path"]).relative_to(root).as_posix())
+        for page in native.pages
+    ]
+    assert virtual.pages == pages
+    assert [page["path"] for page in native.pages] == native.dependencies
+    assert [page["path"] for page in virtual.pages] == virtual.dependencies
+
+
 def test_page_getter_returns_empty_list_without_a_wire_field() -> None:
     result = m.compile("No page\n")
     assert result.pages == []
