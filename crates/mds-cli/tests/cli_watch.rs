@@ -9085,7 +9085,11 @@ fn watch_admission_keeps_a_new_readers_page_on_generator_deletion() {
         std::fs::remove_file(reader).unwrap();
         assert!(wait_for_file_gone(&src.join("b.md"), TIMEOUT));
         write_atomic(&writer, "New output\n");
-        assert!(wait_for_file_contains(&page, "New output", TICK_TIMEOUT));
+        assert!(
+            wait_for_file_contains(&page, "New output", TICK_TIMEOUT),
+            "{}",
+            tap.text()
+        );
         let stderr = tap.finish_text(&mut child);
         assert_eq!(count_occurrences(&stderr, KEPT), 1, "{stderr}");
     }

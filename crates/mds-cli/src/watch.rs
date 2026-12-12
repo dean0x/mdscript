@@ -4662,6 +4662,12 @@ struct LivenessState {
     /// reported ([`arm_dir`]): each is reported once for as long as its watch keeps failing
     /// — until a watch of it succeeds, or no source imports from it any more (#257).
     failing_dirs: BTreeSet<PathBuf>,
+    /// Whether the session watched or unwatched a directory outside the root since its
+    /// last look for lost events. macOS restarts its event stream for each such call: the
+    /// events not yet given are dropped, and so are those that land meanwhile. The next
+    /// tick, or the loop's next reconcile turn with the tick off, then walks the root once
+    /// ([`reconcile_dir`]).
+    watch_changed: bool,
 }
 
 /// The variables a directory batch compiles its sources with, and the `--vars` file's
@@ -5047,6 +5053,7 @@ fn unwatch_unimported_dirs(
         .filter(|dir| !imported.contains(*dir) && ctx.vars_dir_extra.as_ref() != Some(*dir))
         .cloned()
         .collect();
+    liveness.watch_changed |= !unimported.is_empty();
     for dir in &unimported {
         let _ = watcher.unwatch(dir);
         liveness.armed_dirs.remove(dir);
@@ -5078,6 +5085,7 @@ fn arm_external_dirs_after_rebuild(
     if !unarmed.is_empty() && !state.page_watches.is_empty() {
         startup_race_probe();
     }
+    liveness.watch_changed |= !unarmed.is_empty();
     arm_external_dep_dirs(
         unarmed,
         &mut liveness.armed_dirs,
@@ -5156,6 +5164,7 @@ fn liveness_probe_dir(
                     // Already armed and healthy — skip the syscall.
                     true
                 } else {
+                    liveness.watch_changed = true;
                     let ok = watcher.watch(ext_dir, RecursiveMode::NonRecursive).is_ok();
                     if ok {
                         // A watch that succeeds ends a run of failed ones (`arm_dir`).
@@ -5180,10 +5189,11 @@ fn liveness_probe_dir(
     if let Some(vd) = ctx.vars_dir_extra.as_deref() {
         if !vd.exists() {
             liveness.armed_dirs.remove(vd);
-        } else if !liveness.armed_dirs.contains(vd)
-            && watcher.watch(vd, RecursiveMode::NonRecursive).is_ok()
-        {
-            liveness.armed_dirs.insert(vd.to_path_buf());
+        } else if !liveness.armed_dirs.contains(vd) {
+            liveness.watch_changed = true;
+            if watcher.watch(vd, RecursiveMode::NonRecursive).is_ok() {
+                liveness.armed_dirs.insert(vd.to_path_buf());
+            }
         }
     }
 
@@ -5201,8 +5211,9 @@ fn liveness_probe_dir(
     liveness.missing_external_dirs = now_missing_external;
 
     // 3. Content backstop (#321), and the full reconcile (appeared/removed) on a recovery
-    //    edge ([`scan_directory`]).
-    let found = scan_directory(ctx, state, recovery);
+    //    edge or after a change of the watched directories ([`scan_directory`]).
+    let walk = recovery || std::mem::take(&mut liveness.watch_changed);
+    let found = scan_directory(ctx, state, walk);
 
     state.reconcile_page_inputs();
     if !found.paths.is_empty() || found.vars_changed || !state.reconcile_pages.is_empty() {
@@ -5218,6 +5229,38 @@ fn liveness_probe_dir(
     // No baseline refresh here: `process_dir_batch` re-baselines `last_mtimes` over the
     // post-batch watched set, and an empty batch means nothing appeared, was removed, or
     // changed — so the existing baseline is by definition still accurate.
+}
+
+/// The watch loop's reconcile turn in directory mode: rebuild for the page inputs that
+/// changed state, and look once for what the events lost to a change of the watched
+/// directories would have said ([`LivenessState::watch_changed`]). That look walks the
+/// root ([`scan_directory`]). So it finds a source created meanwhile, which the idle
+/// tick's content check cannot find, and it runs with the tick off too. A turn that
+/// finds nothing to rebuild prints nothing.
+fn reconcile_dir(
+    ctx: &DirWatchCtx,
+    watcher: &mut dyn Watcher,
+    liveness: &mut LivenessState,
+    state: &mut DirWatchState,
+) {
+    let found = if std::mem::take(&mut liveness.watch_changed) {
+        scan_directory(ctx, state, true)
+    } else {
+        Batch {
+            paths: BTreeSet::new(),
+            vars_changed: false,
+        }
+    };
+    if found.paths.is_empty() && !found.vars_changed && state.reconcile_pages.is_empty() {
+        return;
+    }
+    if ctx.clear {
+        crate::output::ask_clear();
+    }
+    let due = state.hold.deadline();
+    rebuild_dir_batch(ctx, &found.paths, found.vars_changed, state, due);
+    arm_external_dirs_after_rebuild(ctx, watcher, liveness, state);
+    state.reconcile_page_inputs();
 }
 
 /// What a directory watch finds by looking for changes it was not told of (#321, #257): the
@@ -5636,10 +5679,10 @@ mod dir_startup {
     use super::{
         arm_external_dep_dirs, arm_external_dirs_after_rebuild, baseline_path,
         canonicalize_vars_path, extra_vars_dir, graph_key, handle_fs_event_dir, live,
-        liveness_probe_dir, pause_after_read, rebuild_dir_batch, resolve_output_base,
-        settle_startup_error, shown_watched_dir, snapshot_state, startup_race_probe,
-        DirEventOutcome, DirReadHistory, DirWatchCtx, DirWatchState, EmptyHold, FileStamp,
-        HeldBatch, LivenessState, Msg, OutDirAnchor, SessionArgs, StampMap, StartupInto,
+        liveness_probe_dir, pause_after_read, rebuild_dir_batch, reconcile_dir,
+        resolve_output_base, settle_startup_error, shown_watched_dir, snapshot_state,
+        startup_race_probe, DirEventOutcome, DirReadHistory, DirWatchCtx, DirWatchState, EmptyHold,
+        FileStamp, HeldBatch, LivenessState, Msg, OutDirAnchor, SessionArgs, StampMap, StartupInto,
         StopReason, WatchInputs, WatchedPath, WorkingDir, MAX_COLLECT_DEPTH,
     };
 
@@ -6209,6 +6252,8 @@ mod dir_startup {
             armed_dirs,
             // The dependencies' directories whose startup watch failed, warned about.
             failing_dirs,
+            // The startup baseline predates every startup watch, and the first tick walks.
+            watch_changed: false,
         };
 
         let ctx = DirWatchCtx {
@@ -6290,14 +6335,17 @@ mod dir_startup {
         }
 
         fn reconcile_pending(&self) -> bool {
-            !self.state.reconcile_pages.is_empty()
+            !self.state.reconcile_pages.is_empty() || self.liveness.watch_changed
         }
 
         fn on_reconcile(&mut self) -> ControlFlow<StopReason> {
-            if self.ctx.clear {
-                crate::output::ask_clear();
-            }
-            self.on_hold_due()
+            reconcile_dir(
+                &self.ctx,
+                &mut self.watcher,
+                &mut self.liveness,
+                &mut self.state,
+            );
+            ControlFlow::Continue(())
         }
 
         fn on_message(&mut self, msg: Msg, rx: &mpsc::Receiver<Msg>) -> ControlFlow<StopReason> {
@@ -10012,6 +10060,7 @@ mod tests {
             missing_external_dirs: BTreeSet::new(),
             armed_dirs: BTreeSet::new(),
             failing_dirs: BTreeSet::new(),
+            watch_changed: false,
         }
     }
 
@@ -10107,6 +10156,86 @@ mod tests {
             .filter(|call| matches!(call, WatchCall::Watch(_)))
             .collect();
         assert_eq!(arms, expected.iter().collect::<Vec<_>>());
+    }
+
+    /// A rebuild that watches or unwatches a directory outside the root makes the next
+    /// reconcile turn walk the root once, with the idle tick off. macOS restarts its event
+    /// stream for each such call and drops the events of that gap, so a source created then
+    /// is compiled with no event. A turn after no such call walks nothing.
+    #[test]
+    fn a_change_of_the_watched_directories_finds_a_source_created_meanwhile() {
+        let (_base_dir, base) = canonical_tempdir();
+        let (_out_dir, out) = canonical_tempdir();
+        let root = base.join("src");
+        let pages = base.join("bundle/pages");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
+        std::fs::write(pages.join("rule.md"), "---\ntype: Rule\n---\nBody\n").unwrap();
+        let reader = root.join("a.mds");
+        std::fs::write(
+            &reader,
+            "@import \"../bundle/pages/rule.md\" as p\n{{p.body}}\n",
+        )
+        .unwrap();
+        let ctx = dir_ctx(&root, &out);
+        let mut state = empty_dir_state();
+        let mut liveness = idle_liveness();
+        let mut watcher = RecordingWatcher::default();
+        let read = |name: &str| std::fs::read_to_string(out.join(name)).ok();
+
+        rebuild_dir_batch(
+            &ctx,
+            &BTreeSet::from([reader.clone()]),
+            false,
+            &mut state,
+            None,
+        );
+        arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+        state.reconcile_page_inputs();
+        assert!(
+            liveness.watch_changed && !watcher.calls.is_empty(),
+            "control: the rebuild watches the directories outside the root: {:?}",
+            watcher.calls
+        );
+
+        // No event names a source created in the gap.
+        std::fs::write(root.join("first.mds"), "First\n").unwrap();
+        reconcile_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        assert!(
+            read("first.md").is_some_and(|text| text.contains("First")),
+            "the source created in the gap of a watch is compiled; out/first.md: {:?}",
+            read("first.md")
+        );
+        assert!(!liveness.watch_changed, "the look is made once");
+
+        std::fs::write(root.join("later.mds"), "Later\n").unwrap();
+        reconcile_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        assert_eq!(
+            read("later.md"),
+            None,
+            "control: a turn after no change of the watched directories walks nothing"
+        );
+
+        // The reader stops reading the page, so its rebuild unwatches those directories.
+        std::fs::write(&reader, "Plain\n").unwrap();
+        rebuild_dir_batch(&ctx, &BTreeSet::from([reader]), false, &mut state, None);
+        let before = watcher.calls.len();
+        arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+        assert!(
+            liveness.watch_changed
+                && watcher.calls[before..]
+                    .iter()
+                    .any(|call| matches!(call, WatchCall::Unwatch(_))),
+            "control: the rebuild unwatches the directories: {:?}",
+            watcher.calls
+        );
+        reconcile_dir(&ctx, &mut watcher, &mut liveness, &mut state);
+        assert!(
+            read("later.md").is_some_and(|text| text.contains("Later")),
+            "the source created in the gap of an unwatch is compiled; out/later.md: {:?}",
+            read("later.md")
+        );
     }
 
     /// #257: a directory watch's idle tick watches a directory only when the watcher does
