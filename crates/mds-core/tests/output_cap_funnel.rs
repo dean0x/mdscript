@@ -73,6 +73,7 @@ const ARCH_INDEPENDENT: &[&str] = &[
     "resolver/process.rs",
     "resolver/read_set.rs",
     "resolver/virtual_modules.rs",
+    "resolver/walk.rs",
     BUDGET_SOURCE,
     "evaluator/held.rs",
 ];
@@ -219,9 +220,50 @@ fn message_hits(
     })
 }
 
+// Only the native read-admission memo has target gates. Identify each gate by
+// the line it guards, so the same attribute on a walker budget check fails.
+const WALK_MEMO_NATIVE: &[&str] = &[
+    "listings: BTreeMap<String, Listing>,",
+    "paths: usize,",
+    "bytes: usize,",
+    "limits: (usize, usize),",
+    "listings: BTreeMap::new(),",
+    "paths: 0,",
+    "bytes: 0,",
+    "limits: (max_paths, max_bytes),",
+    "fn insert_complete(&mut self, listings: BTreeMap<String, Listing>) -> Result<(), MdsError> {",
+    "if let Some(memo) = scan.memo {",
+    "memo: Option<&'a mut PageWalkMemo>,",
+    "new_listings: BTreeMap<String, Listing>,",
+    "memo,",
+    "new_listings: BTreeMap::new(),",
+    "let cached = self",
+    "if self.memo.is_some() {",
+];
+const WALK_MEMO_WASM: &[&str] = &[
+    "let _ = (max_paths, max_bytes);",
+    "let _ = memo;",
+    "let cached = None;",
+];
+
 fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
-    if let Some(key) = TARGET_KEYS.iter().find(|key| raw.contains(**key)) {
-        return Err(format!("{name}: do not use `{key}`"));
+    let mut lines = raw.lines().map(str::trim).peekable();
+    let mut memo_gates = std::collections::HashSet::new();
+    while let Some(line) = lines.next() {
+        if let Some(key) = TARGET_KEYS.iter().find(|key| line.contains(**key)) {
+            let allowed = match line {
+                "#[cfg(not(target_arch = \"wasm32\"))]" => WALK_MEMO_NATIVE,
+                "#[cfg(target_arch = \"wasm32\")]" => WALK_MEMO_WASM,
+                _ => &[],
+            };
+            if name != "resolver/walk.rs"
+                || !lines
+                    .peek()
+                    .is_some_and(|site| allowed.contains(site) && memo_gates.insert(*site))
+            {
+                return Err(format!("{name}: do not use `{key}`"));
+            }
+        }
     }
     if name == BUDGET_SOURCE {
         let code = mask(raw, true);
@@ -380,6 +422,20 @@ fn budget_gates_reject_planted_text() {
     assert_eq!(
         check_listed_sources(planted),
         Err("limits.rs: do not use `target_pointer_width`".into())
+    );
+    let memo_gate = "#[cfg(not(target_arch = \"wasm32\"))]\nif self.memo.is_some() {}";
+    let walker = "resolver/walk.rs";
+    assert_eq!(
+        check_budget_source(walker, memo_gate),
+        Err(format!("{walker}: do not use `target_arch`"))
+    );
+    let memo_gate = "#[cfg(not(target_arch = \"wasm32\"))]\nif self.memo.is_some() {\n}";
+    assert_eq!(check_budget_source(walker, memo_gate), Ok(()));
+    let extra_gate =
+        format!("{memo_gate}\n#[cfg(not(target_arch = \"wasm32\"))]\nfn count_entries() {{}}");
+    assert_eq!(
+        check_budget_source(walker, &extra_gate),
+        Err(format!("{walker}: do not use `target_arch`"))
     );
     for token in ["assert", "unreachable", "todo", "unimplemented"] {
         assert_eq!(
