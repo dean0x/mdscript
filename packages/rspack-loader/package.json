@@ -51,8 +51,8 @@
   },
   "devDependencies": {
     "@mdscript/mds": "file:../mds",
-    "@rspack/core": "2.2.9",
-    "@types/node": "^26.6.5",
+    "@rspack/core": "2.3.2",
+    "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
   }
 }

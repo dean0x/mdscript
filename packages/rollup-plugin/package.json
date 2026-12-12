@@ -45,7 +45,7 @@
   },
   "devDependencies": {
     "@mdscript/mds": "file:../mds",
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.6",
     "rollup": "^4.68.2",
     "typescript": "^7.0.2"
   }
