@@ -210,6 +210,7 @@ pub(crate) struct CompileOutput {
     remote_inputs: Vec<mds::RemoteInput>,
     pub(crate) pages: Vec<mds::PageRecord>,
     pub(crate) watch_paths: Vec<String>,
+    pub(crate) dependency_dirs: Vec<mds::DependencyDir>,
 }
 
 /// Serialize `CompiledOutput` to the CLI wire format.
@@ -360,6 +361,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
         remote_inputs: result.remote_inputs,
         pages: result.pages,
         watch_paths: result.watch_paths,
+        dependency_dirs: result.dependency_dirs,
     })
 }
 
@@ -655,7 +657,7 @@ fn run_build_directory(
             if local.is_none() {
                 return Err(MdsError::Internal.into());
             }
-            let reads = match run.preflight_directory(&sources) {
+            let reads = match run.preflight_directory(&sources, &mut readset::run_listing_memo()) {
                 Ok(reads) => reads,
                 Err(verdict) => return Ok(BuildPass::Finished(verdict)),
             };
@@ -666,13 +668,18 @@ fn run_build_directory(
                 };
                 let boundary =
                     DirectoryBoundary::from_reads(&reads.union, roots).map_err(|e| vec![e])?;
-                boundary.check_manifest(writer.manifest.as_ref().map(|record| record.target()))?;
+                let mut entries = readset::RunOutputEntries::default();
+                boundary.check_manifest(
+                    writer.manifest.as_ref().map(|record| record.target()),
+                    &mut entries,
+                )?;
                 DirectoryCompile::admit_directory_targets(
                     dir,
                     &sources,
                     &boundary,
                     writer.output_base,
                     writer.writes_sidecar(),
+                    &mut entries,
                 )
             })();
             let targets = match targets {
@@ -914,6 +921,7 @@ type RecordedFile =
     std::result::Result<(directory::RecordedOutput, String), directory::WriteOutcome>;
 
 struct DirectoryBoundary<'a> {
+    roots: crate::output::RootPaths<'a>,
     paths: readset::ProtectedPaths,
     modules: HashMap<&'a std::ffi::OsStr, &'a str>,
 }
@@ -921,10 +929,11 @@ struct DirectoryBoundary<'a> {
 impl<'a> DirectoryBoundary<'a> {
     fn from_reads(
         reads: &'a mds::PageReadSet,
-        roots: crate::output::RootPaths<'_>,
+        roots: crate::output::RootPaths<'a>,
     ) -> Result<Self, MdsError> {
         Ok(Self {
             paths: readset::ProtectedPaths::from_run_reads(reads, roots)?,
+            roots,
             modules: readset::module_keys(reads),
         })
     }
@@ -932,10 +941,11 @@ impl<'a> DirectoryBoundary<'a> {
     fn check_manifest(
         &self,
         manifest: Option<&manifest::ManifestTarget>,
+        entries: &mut readset::RunOutputEntries,
     ) -> Result<(), Vec<MdsError>> {
         if let Some(manifest) = manifest {
             self.paths
-                .check_run_target(&manifest.target)
+                .check_build_target(&manifest.target, entries, self.roots)
                 .map_err(|e| vec![e])?;
         }
         Ok(())
@@ -948,10 +958,19 @@ impl DirectoryCompile<'_> {
             .map(|pin| mds::NativeFs::new().with_entry_pin(pin))
     }
 
-    fn preflight_directory<'a>(&self, sources: &[&'a Path]) -> Result<DirectoryReads<'a>, i32> {
+    fn preflight_directory<'a>(
+        &self,
+        sources: &[&'a Path],
+        memo: &mut mds::PageWalkMemo,
+    ) -> Result<DirectoryReads<'a>, i32> {
         Self::preflight_directory_with(sources, |file| {
             let fs = self.pinned_directory_fs(file)?;
-            Ok(readset::walk_read_set(fs, file, self.vars.as_ref(), None))
+            Ok(readset::walk_build_read_set(
+                fs,
+                file,
+                self.vars.as_ref(),
+                memo,
+            ))
         })
     }
 
@@ -1001,6 +1020,7 @@ impl DirectoryCompile<'_> {
         boundary: &DirectoryBoundary<'_>,
         output_base: &crate::output::OutputBase,
         sidecars: bool,
+        entries: &mut readset::RunOutputEntries,
     ) -> Result<DirectoryTargets<'a>, Vec<MdsError>> {
         use crate::output::{output_path_for, RootPaths, WriteTarget};
         use std::collections::hash_map::Entry;
@@ -1011,15 +1031,18 @@ impl DirectoryCompile<'_> {
         let mut check = |target: &WriteTarget, source: Option<&'a Path>| {
             let resolved = match checked.entry(target.path.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(match boundary.paths.check_run_target(target) {
+                Entry::Vacant(entry) => entry.insert(
+                    match boundary
+                        .paths
+                        .check_build_target(target, entries, boundary.roots)
+                    {
                         Ok(path) => Some(path),
                         Err(error) => {
                             errors.push(error);
                             None
                         }
-                    })
-                }
+                    },
+                ),
             };
             if let (Some(source), Some(path)) = (source, resolved) {
                 if let Some(&key) = boundary.modules.get(path.as_os_str()) {

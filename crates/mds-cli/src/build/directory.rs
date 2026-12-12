@@ -225,6 +225,7 @@ fn admit_directory_variants<'a, 'config>(
     let sources = setup.sources();
     let mut union = mds::PageReadSet::new();
     let mut passes = Vec::with_capacity(selected.len());
+    let mut memo = readset::run_listing_memo();
     for &(name, variant) in selected {
         let pass = DirectoryCompile {
             dir: input,
@@ -233,7 +234,7 @@ fn admit_directory_variants<'a, 'config>(
             embed_sources: false,
         };
         let mut reads = pass
-            .preflight_directory(&sources)
+            .preflight_directory(&sources, &mut memo)
             .unwrap_or_else(|code| crate::output::exit(code));
         if let Err(error) = readset::merge_run_reads(&mut union, &std::mem::take(&mut reads.union))
         {
@@ -247,15 +248,22 @@ fn admit_directory_variants<'a, 'config>(
     };
     let boundary = DirectoryBoundary::from_reads(&union, roots)
         .unwrap_or_else(|error| crate::output::exit(refuse_directory_run([error])));
-    if let Err(errors) = boundary.check_manifest(manifest) {
+    let mut entries = readset::RunOutputEntries::default();
+    if let Err(errors) = boundary.check_manifest(manifest, &mut entries) {
         crate::output::exit(refuse_directory_run(errors));
     }
     let mut admissions = HashMap::with_capacity(passes.len());
     for (name, reads) in passes {
         let base = variant_output_base(dir, name);
-        let targets =
-            DirectoryCompile::admit_directory_targets(input, &sources, &boundary, &base, sidecars)
-                .unwrap_or_else(|errors| crate::output::exit(refuse_directory_run(errors)));
+        let targets = DirectoryCompile::admit_directory_targets(
+            input,
+            &sources,
+            &boundary,
+            &base,
+            sidecars,
+            &mut entries,
+        )
+        .unwrap_or_else(|errors| crate::output::exit(refuse_directory_run(errors)));
         // A generator proof for one variant does not prove the reads of another.
         if !targets.generators.is_empty() {
             let error = mds::MdsError::Io {

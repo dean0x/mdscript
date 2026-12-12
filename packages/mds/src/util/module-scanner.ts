@@ -762,13 +762,15 @@ export function restoreDataRefusal(err: unknown, refusals: ReadonlyMap<string, u
 
 /**
  * The three WASM engine calls the scanner makes, the WASM module's own exports (#414,
- * #405): listing a module's imports and data files, checking a module file's bytes and
- * type, and checking a data file's bytes. What those check is the Rust engine's own code.
+ * #405): listing a module's imports, data files and collection directories, checking a
+ * module file's bytes and type, and checking a data file's bytes. These checks run in Rust.
  * The scanner's other checks — of paths, symlinks, the project root and the limits, and
  * the context an import's error gains — are TypeScript mirrors of the native backend's,
  * held to it by the native-vs-WASM differentials.
  */
 export type ScannerEngine = Pick<WasmModule, 'scanImportRecords' | 'preflightModule' | 'preflightData'>;
+
+type FileImportRecord = ImportRecord & { readonly kind: Exclude<ImportRecord['kind'], 'pages'> };
 
 export interface ModuleScannerOptions {
   /**
@@ -1608,7 +1610,7 @@ export async function buildModulesMap(
    * allows, read it — ahead of the walk, which checks the outcome in the native order.
    * Never rejects: every failure is settled for the walk to report when it gets there.
    */
-  async function readAhead(importer: Located, record: ImportRecord): Promise<ReadAhead> {
+  async function readAhead(importer: Located, record: FileImportRecord): Promise<ReadAhead> {
     if (walkFinished) {
       return { located: WALK_FINISHED, read: undefined };
     }
@@ -1644,7 +1646,7 @@ export async function buildModulesMap(
    * Start the read-ahead of the import or data file `record` of `importer`, kept in
    * `pending` until it settles.
    */
-  function startReadAhead(importer: Located, record: ImportRecord): Promise<ReadAhead> {
+  function startReadAhead(importer: Located, record: FileImportRecord): Promise<ReadAhead> {
     const ahead = limit(() => readAhead(importer, record));
     pending.add(ahead);
     const forget = (): void => {
@@ -1843,8 +1845,13 @@ export async function buildModulesMap(
     modules[key] = read.content;
 
     const scanned = engine.scanImportRecords(read.content, asBase);
-    // A check or a lint reads no data file: its data records are not even located.
-    const records = readsData ? scanned : scanned.filter((record) => record.kind !== 'data');
+    // Refuse before the window can start a lookup, even for an earlier import.
+    if (readsData && scanned.some((record) => record.kind === 'pages')) {
+      throw pathError('mds::io', 'page collections need the native backend, or list the page files in options.modules');
+    }
+    // Check and lint do not locate data files or collection directories.
+    const records = scanned.filter((record): record is FileImportRecord =>
+      record.kind !== 'pages' && (readsData || record.kind !== 'data'));
     walking.add(key);
     // The next MAX_IMPORTS_READ_AHEAD imports and data files are read ahead of the walk;
     // each one walked starts the next.

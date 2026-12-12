@@ -11,6 +11,16 @@ pub(super) enum ReadClass {
     Index = 4,
     AbsentProbe = 8,
     FailedAttempt = 16,
+    WalkedDirectory = 32,
+    Candidate = 64,
+    CollectionRoot = 128,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Observation {
+    classes: u8,
+    entries: usize,
+    tree_entries: usize,
 }
 
 /// The paths observed by [`crate::page_read_set_native_fs`].
@@ -21,7 +31,7 @@ pub(super) enum ReadClass {
 #[non_exhaustive]
 #[derive(Debug, Default)]
 pub struct PageReadSet {
-    paths: IndexMap<String, u8>,
+    paths: IndexMap<String, Observation>,
     path_bytes: usize,
     pending: Option<String>,
     project_root: Option<String>,
@@ -41,6 +51,7 @@ impl PageReadSet {
         self.project_root.as_deref()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn record_project_root(&mut self, root: Option<String>) {
         self.project_root = root;
     }
@@ -63,6 +74,55 @@ impl PageReadSet {
     /// Absolute paths of index probes that found no file.
     pub fn absent_probes(&self) -> impl Iterator<Item = &str> {
         self.keys(ReadClass::AbsentProbe)
+    }
+
+    /// Canonical directory keys and the number of entries observed in each.
+    pub fn walked_directories(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.paths.iter().filter_map(|(key, obs)| {
+            (obs.classes & ReadClass::WalkedDirectory as u8 != 0)
+                .then_some((key.as_str(), obs.entries))
+        })
+    }
+
+    /// Canonical collection roots and their total entry counts, across all depths.
+    pub fn collection_roots(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.paths.iter().filter_map(|(key, obs)| {
+            (obs.classes & ReadClass::CollectionRoot as u8 != 0)
+                .then_some((key.as_str(), obs.tree_entries))
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn complete_collection_root(&mut self, entries: usize) -> Result<(), MdsError> {
+        let key = self.pending.take().ok_or_else(MdsError::internal)?;
+        let obs = self.record(key, ReadClass::CollectionRoot);
+        obs.tree_entries = obs.tree_entries.max(entries);
+        Ok(())
+    }
+
+    /// Canonical keys of listed page candidates. The walk did not read their bodies.
+    pub fn listed_candidates(&self) -> impl Iterator<Item = &str> {
+        self.keys(ReadClass::Candidate)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn complete_directory(&mut self, entries: usize) -> Result<(), MdsError> {
+        let key = self.pending.take().ok_or_else(MdsError::internal)?;
+        let obs = self.record(key, ReadClass::WalkedDirectory);
+        obs.entries = obs.entries.max(entries);
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn admits_listing(&self, key: &str, directory: bool) -> bool {
+        let class = if directory {
+            ReadClass::WalkedDirectory
+        } else {
+            ReadClass::Candidate
+        };
+        self.paths
+            .get(key)
+            .is_some_and(|obs| obs.classes & class as u8 != 0)
     }
 
     /// Paths of unsuccessful reads or lookups. A lookup failure can leave a
@@ -101,11 +161,13 @@ impl PageReadSet {
                     .ok_or_else(cap_error)?;
             }
         }
-        for (key, &classes) in &other.paths {
+        for (key, &observation) in &other.paths {
             if let Some(current) = self.paths.get_mut(key) {
-                *current |= classes;
+                current.classes |= observation.classes;
+                current.entries = current.entries.max(observation.entries);
+                current.tree_entries = current.tree_entries.max(observation.tree_entries);
             } else {
-                self.paths.insert(key.clone(), classes);
+                self.paths.insert(key.clone(), observation);
             }
         }
         self.path_bytes = bytes;
@@ -116,14 +178,27 @@ impl PageReadSet {
         let admitted = ReadClass::Module as u8 | ReadClass::Page as u8 | ReadClass::Index as u8;
         self.paths
             .get(key)
-            .is_some_and(|classes| classes & admitted != 0)
+            .is_some_and(|observation| observation.classes & admitted != 0)
     }
 
     fn keys(&self, class: ReadClass) -> impl Iterator<Item = &str> {
         let mask = class as u8;
-        self.paths
-            .iter()
-            .filter_map(move |(key, classes)| (classes & mask != 0).then_some(key.as_str()))
+        self.paths.iter().filter_map(move |(key, observation)| {
+            (observation.classes & mask != 0).then_some(key.as_str())
+        })
+    }
+
+    // A failed lookup must keep the route from its module, not from the CLI's cwd.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn start_in_dir(
+        &mut self,
+        dir: &str,
+        relative: &str,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        let written = std::path::Path::new(dir).join(relative);
+        let written: std::path::PathBuf = written.components().collect();
+        self.start(written.to_str().ok_or_else(MdsError::internal)?, mem)
     }
 
     pub(super) fn start(&mut self, key: &str, mem: &mut MemBudget) -> Result<(), MdsError> {
@@ -131,13 +206,15 @@ impl PageReadSet {
             // Charge the key and its possible slot before the lookup or read.
             mem.charge(
                 Part::Buffers,
-                key.len().checked_add(2 * size_of::<(String, u8)>()),
+                key.len()
+                    .checked_add(2 * size_of::<(String, Observation)>()),
             )?;
             self.pending = Some(key.to_owned());
         }
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn clear_attempt(&mut self) {
         self.pending = None;
     }
@@ -148,6 +225,7 @@ impl PageReadSet {
         Ok(())
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn finish_walk(&mut self, result: Result<(), MdsError>) -> Result<(), MdsError> {
         if let Some(key) = self.pending.take() {
             self.record(key, ReadClass::FailedAttempt);
@@ -158,16 +236,76 @@ impl PageReadSet {
         result
     }
 
-    fn record(&mut self, key: String, class: ReadClass) {
+    fn record(&mut self, key: String, class: ReadClass) -> &mut Observation {
         use indexmap::map::Entry;
 
-        match self.paths.entry(key) {
-            Entry::Occupied(mut entry) => *entry.get_mut() |= class as u8,
+        let obs = match self.paths.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 // Each stored key owns its bytes, so this sum fits in usize.
                 self.path_bytes += entry.key().len();
-                entry.insert(class as u8);
+                entry.insert(Observation::default())
             }
+        };
+        obs.classes |= class as u8;
+        obs
+    }
+}
+
+// A WASM walk cannot record native read observations.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type SetRef<'a> = &'a mut PageReadSet;
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code, reason = "the variant cannot be constructed")]
+pub(super) enum SetRef<'a> {
+    Never(
+        std::convert::Infallible,
+        std::marker::PhantomData<&'a mut PageReadSet>,
+    ),
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SetRef<'_> {
+    fn never(&self) -> ! {
+        match *self {
+            Self::Never(never, _) => match never {},
         }
     }
+
+    pub(super) fn start(&mut self, _: &str, _: &mut MemBudget) -> Result<(), MdsError> {
+        self.never()
+    }
+
+    pub(super) fn start_in_dir(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        self.never()
+    }
+
+    pub(super) fn clear_attempt(&mut self) {
+        self.never()
+    }
+
+    pub(super) fn complete_directory(&mut self, _: usize) -> Result<(), MdsError> {
+        self.never()
+    }
+
+    pub(super) fn complete(&mut self, _: ReadClass) -> Result<(), MdsError> {
+        self.never()
+    }
+}
+
+// Share bundle-root probes with the native walk without a read set on WASM.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn lend<'s>(slot: &'s mut Option<SetRef<'_>>) -> Option<&'s mut PageReadSet> {
+    slot.as_deref_mut()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn lend<'s>(_: &'s mut Option<SetRef<'_>>) -> Option<&'s mut PageReadSet> {
+    None
 }

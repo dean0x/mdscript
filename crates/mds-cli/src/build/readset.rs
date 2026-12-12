@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mds::{MdsError, NativeFs, PageReadSet, Value};
+use mds::{
+    DependencyDir, MdsError, NativeFs, PageReadSet, PageWalkMemo, Value, MAX_PAGE_WALK_ENTRIES,
+};
 
 use crate::output::{io_cause, safe_inline, safe_path, Panicked, RootPaths, WriteTarget};
 
@@ -23,6 +25,21 @@ pub(crate) fn walk_read_set(
 ) -> Result<ReadSetWalk, Panicked> {
     crate::output::catch_panic(std::panic::AssertUnwindSafe(|| {
         mds::page_read_set_native_fs(fs, path, vars, overlay)
+    }))
+}
+
+pub(crate) fn run_listing_memo() -> PageWalkMemo {
+    PageWalkMemo::new(MAX_RUN_READ_PATHS, MAX_RUN_READ_PATH_BYTES)
+}
+
+pub(crate) fn walk_build_read_set(
+    fs: NativeFs,
+    path: &Path,
+    vars: Option<&HashMap<String, Value>>,
+    memo: &mut PageWalkMemo,
+) -> Result<ReadSetWalk, Panicked> {
+    crate::output::catch_panic(std::panic::AssertUnwindSafe(|| {
+        mds::page_read_set_native_fs_with_memo(fs, path, vars, None, memo)
     }))
 }
 
@@ -163,9 +180,167 @@ pub(crate) fn module_keys(reads: &PageReadSet) -> HashMap<&std::ffi::OsStr, &str
         .collect()
 }
 
+/// Resolve outputs against the directory entries observed by the collection walk.
+#[derive(Default)]
+struct WalkedPaths {
+    roots: HashMap<PathBuf, usize>,
+    entered: HashSet<PathBuf>,
+}
+
+enum WalkedTarget {
+    Clear(PathLook),
+    Protected(&'static str),
+}
+
+impl WalkedPaths {
+    fn contains_ancestor(&self, path: &Path) -> bool {
+        path.ancestors().any(|dir| self.roots.contains_key(dir))
+    }
+
+    fn inspect_write(&self, target: &WriteTarget) -> Result<WalkedTarget, MdsError> {
+        let refused = || target_error(target, "cannot resolve a write against a walked collection");
+        let below = crate::write::Below::of(target).map_err(|_| refused())?;
+        let mut creates_directory = false;
+        let parent = super::admit::resolve_write_parent(&below, |created| {
+            creates_directory |= self.contains_ancestor(mds::effective_parent(created));
+        })
+        .map_err(|_| refused())?;
+        if creates_directory {
+            return Ok(WalkedTarget::Protected(
+                "would create a directory inside a walked collection",
+            ));
+        }
+        // A canonical parent has a verbatim Windows prefix. Resolve the original
+        // leaf first, or the new prefix can change the name the writer opens.
+        #[cfg(windows)]
+        let name = crate::write::opened_name(&target.path).ok_or_else(refused)?;
+        #[cfg(unix)]
+        let name = below.name;
+        let found = look_up_leaf(parent.join(name), |e| {
+            e.kind() == std::io::ErrorKind::NotFound
+        })
+        .map_err(|_| refused())?;
+        if found.path.file_name().is_some_and(page_candidate_name)
+            && self.contains_ancestor(mds::effective_parent(&found.path))
+        {
+            return Ok(WalkedTarget::Protected(
+                "would write a page candidate inside a walked collection",
+            ));
+        }
+        Ok(WalkedTarget::Clear(found))
+    }
+
+    fn check_write(&self, target: &WriteTarget) -> Result<PathLook, MdsError> {
+        match self.inspect_write(target)? {
+            WalkedTarget::Clear(found) => Ok(found),
+            WalkedTarget::Protected(reason) => Err(target_error(target, reason)),
+        }
+    }
+}
+
+fn page_candidate_name(name: &std::ffi::OsStr) -> bool {
+    crate::write::names_markdown(name)
+        && !name.as_encoded_bytes().starts_with(b".")
+        && !name.eq_ignore_ascii_case("index.md")
+        && !name.eq_ignore_ascii_case("log.md")
+}
+
+/// Use the compile's directory observations. Only writes can add entries.
+pub(crate) fn guard_collection_outputs<'a>(
+    dirs: &[DependencyDir],
+    probes: &[String],
+    targets: impl IntoIterator<Item = &'a WriteTarget>,
+    new_entries: Option<RootPaths<'_>>,
+) -> Result<(), MdsError> {
+    let mut targets = targets.into_iter().peekable();
+    if dirs.is_empty() || targets.peek().is_none() {
+        return Ok(());
+    }
+    let mut walked = WalkedPaths::default();
+    for dir in dirs {
+        let path = Path::new(dir.path());
+        let key = path
+            .canonicalize()
+            .map_err(|error| look_error(Path::new(path.file_name().unwrap_or_default()), &error))?;
+        if let Some(count) = dir.collection_entries() {
+            walked.roots.insert(key.clone(), count);
+        }
+        walked.entered.insert(key);
+    }
+    let mut probe_names = HashSet::new();
+    for probe in probes {
+        let path = Path::new(probe);
+        let key = look_up_path(path)
+            .map_err(|error| look_error(Path::new(path.file_name().unwrap_or_default()), &error))?;
+        probe_names.insert(OutputName::of(&key.path));
+    }
+    let mut entries = RunOutputEntries::default();
+    for target in targets {
+        let found = walked.check_write(target)?;
+        if probe_names.contains(&OutputName::of(&found.path)) {
+            return Err(target_error(
+                target,
+                "refusing to replace an index this compile probes",
+            ));
+        }
+        if let Some(roots) = new_entries {
+            entries.count(&found, &walked, roots)?;
+        }
+    }
+    Ok(())
+}
+
+/// Count new entries once across every possible target, including variants.
+#[derive(Default)]
+pub(crate) struct RunOutputEntries {
+    new_targets: HashSet<PathBuf>,
+    added: HashMap<PathBuf, usize>,
+}
+
+impl RunOutputEntries {
+    fn count(
+        &mut self,
+        found: &PathLook,
+        walked: &WalkedPaths,
+        roots: RootPaths<'_>,
+    ) -> Result<(), MdsError> {
+        let parent = mds::effective_parent(&found.path);
+        if found.exists
+            || !walked.entered.contains(parent)
+            || !self.new_targets.insert(found.path.clone())
+        {
+            return Ok(());
+        }
+        // The core bounds the total entries of each collection, including
+        // descendants. An output in a skipped subtree adds nothing to that tree.
+        for dir in parent
+            .ancestors()
+            .take_while(|dir| walked.entered.contains(*dir))
+        {
+            if let Some(&listed) = walked.roots.get(dir) {
+                let added = self.added.entry(dir.to_path_buf()).or_default();
+                if listed + *added >= MAX_PAGE_WALK_ENTRIES {
+                    let shown = roots
+                        .typed_below(dir)
+                        .unwrap_or_else(|| PathBuf::from(dir.file_name().unwrap_or_default()));
+                    return Err(MdsError::ResourceLimit {
+                        message: format!(
+                            "page walk of {} exceeds its entry limit when outputs of the run count",
+                            safe_path(&shown)
+                        ),
+                    });
+                }
+                *added += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Paths and, on Unix, file identities that a run may not replace or remove.
 /// Module-only keys do not belong to this set. The writer checks its own inputs again.
 pub(crate) struct ProtectedPaths {
+    walked: WalkedPaths,
     names: HashSet<OutputName>,
     #[cfg(unix)]
     identities: HashSet<(u64, u64)>,
@@ -187,6 +362,16 @@ impl ProtectedPaths {
         mut look: impl FnMut(&Path) -> std::io::Result<PathLook>,
     ) -> Result<Self, MdsError> {
         let mut protected = Self {
+            walked: WalkedPaths {
+                roots: reads
+                    .collection_roots()
+                    .map(|(key, count)| (PathBuf::from(key), count))
+                    .collect(),
+                entered: reads
+                    .walked_directories()
+                    .map(|(key, _)| PathBuf::from(key))
+                    .collect(),
+            },
             names: HashSet::new(),
             #[cfg(unix)]
             identities: HashSet::new(),
@@ -196,6 +381,8 @@ impl ProtectedPaths {
             .pages()
             .chain(reads.indexes())
             .chain(reads.absent_probes())
+            .chain(reads.listed_candidates())
+            .chain(reads.walked_directories().map(|(key, _)| key))
             .chain(reads.failed_attempts())
         {
             if !seen.insert(key) {
@@ -222,15 +409,36 @@ impl ProtectedPaths {
 
     /// Check the target before any output is written. Return the resolved key so the
     /// caller can also detect a generator without a second target lookup.
-    pub(crate) fn check_run_target(&self, target: &WriteTarget) -> Result<PathBuf, MdsError> {
+    #[cfg(test)]
+    fn check_run_target(&self, target: &WriteTarget) -> Result<PathBuf, MdsError> {
         self.check_target_with(target, look_up_path)
     }
 
+    #[cfg(test)]
     fn check_target_with(
         &self,
         target: &WriteTarget,
         look: impl FnOnce(&Path) -> std::io::Result<PathLook>,
     ) -> Result<PathBuf, MdsError> {
+        self.admitted_target(target, look).map(|found| found.path)
+    }
+
+    pub(super) fn check_build_target(
+        &self,
+        target: &WriteTarget,
+        entries: &mut RunOutputEntries,
+        roots: RootPaths<'_>,
+    ) -> Result<PathBuf, MdsError> {
+        let found = self.admitted_target(target, look_up_path)?;
+        entries.count(&found, &self.walked, roots)?;
+        Ok(found.path)
+    }
+
+    fn admitted_target(
+        &self,
+        target: &WriteTarget,
+        look: impl FnOnce(&Path) -> std::io::Result<PathLook>,
+    ) -> Result<PathLook, MdsError> {
         self.resolve_run_target(target, look)?
             .ok_or_else(|| target_error(target, "refusing to replace a file this run reads"))
     }
@@ -238,23 +446,50 @@ impl ProtectedPaths {
     pub(crate) fn resolve_watch_target(
         &self,
         target: &WriteTarget,
+        entries: &mut RunOutputEntries,
+        roots: RootPaths<'_>,
     ) -> Result<Option<PathBuf>, MdsError> {
-        self.resolve_run_target(target, look_up_path)
+        self.resolve_run_target(target, look_up_path)?
+            .map(|found| {
+                entries.count(&found, &self.walked, roots)?;
+                Ok(found.path)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn protects_retirement(&self, target: &WriteTarget) -> Result<bool, MdsError> {
+        if self.walked.roots.is_empty() {
+            return self
+                .resolve_run_target(target, look_up_path)
+                .map(|found| found.is_none());
+        }
+        Ok(match self.walked.inspect_write(target)? {
+            WalkedTarget::Clear(found) => self.protects(&found),
+            WalkedTarget::Protected(_) => true,
+        })
     }
 
     fn resolve_run_target(
         &self,
         target: &WriteTarget,
         look: impl FnOnce(&Path) -> std::io::Result<PathLook>,
-    ) -> Result<Option<PathBuf>, MdsError> {
-        let found = look(&target.path).map_err(|error| look_error(&target.shown, &error))?;
+    ) -> Result<Option<PathLook>, MdsError> {
+        let found = if self.walked.roots.is_empty() {
+            look(&target.path).map_err(|error| look_error(&target.shown, &error))?
+        } else {
+            self.walked.check_write(target)?
+        };
+        Ok((!self.protects(&found)).then_some(found))
+    }
+
+    fn protects(&self, found: &PathLook) -> bool {
         let name_matches = self.names.contains(&OutputName::of(&found.path));
         #[cfg(unix)]
         let name_matches = name_matches
             || found
                 .identity
                 .is_some_and(|id| self.identities.contains(&id));
-        Ok((!name_matches).then_some(found.path))
+        name_matches
     }
 }
 
@@ -275,8 +510,46 @@ impl OutputName {
 
 struct PathLook {
     path: PathBuf,
+    exists: bool,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
+}
+
+fn look_up_leaf(
+    path: PathBuf,
+    absent: impl Fn(&std::io::Error) -> bool,
+) -> std::io::Result<PathLook> {
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => Some(meta),
+        Err(error) if absent(&error) => None,
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        meta.as_ref()
+            .filter(|meta| meta.is_file())
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    // A link at the target is not followed by the writer.
+    let path = if meta
+        .as_ref()
+        .is_some_and(|meta| !meta.file_type().is_symlink())
+    {
+        match path.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) if absent(&error) => path,
+            Err(error) => return Err(error),
+        }
+    } else {
+        path
+    };
+    Ok(PathLook {
+        path,
+        exists: meta.is_some(),
+        #[cfg(unix)]
+        identity,
+    })
 }
 
 fn look_up_path(path: &Path) -> std::io::Result<PathLook> {
@@ -286,25 +559,7 @@ fn look_up_path(path: &Path) -> std::io::Result<PathLook> {
     let path = parent.join(path.file_name().ok_or_else(invalid)?);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let identity = match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => Some((meta.dev(), meta.ino())),
-            Ok(_) => None,
-            Err(error) if absent_path(&error) => None,
-            Err(error) => return Err(error),
-        };
-        // Keep one stat per file. Canonicalize an existing name to match the
-        // module key's on-disk spelling on case-insensitive volumes.
-        let path = if identity.is_some() {
-            match path.canonicalize() {
-                Ok(canonical) => canonical,
-                Err(error) if absent_path(&error) => path,
-                Err(error) => return Err(error),
-            }
-        } else {
-            path
-        };
-        Ok(PathLook { path, identity })
+        look_up_leaf(path, absent_path)
     }
     #[cfg(windows)]
     {
@@ -313,7 +568,10 @@ fn look_up_path(path: &Path) -> std::io::Result<PathLook> {
             Err(error) if absent_path(&error) => path,
             Err(error) => return Err(error),
         };
-        Ok(PathLook { path })
+        Ok(PathLook {
+            path,
+            exists: false,
+        })
     }
 }
 
@@ -341,9 +599,13 @@ fn look_error(shown: &Path, error: &std::io::Error) -> MdsError {
     }
 }
 
-pub(crate) fn target_error(target: &WriteTarget, cause: &'static str) -> MdsError {
+pub(crate) fn target_error(target: &WriteTarget, reason: &'static str) -> MdsError {
     MdsError::Io {
-        message: format!("cannot write {}: {cause}", safe_path(&target.shown)),
+        message: format!(
+            "cannot write {}: {}",
+            safe_path(&target.shown),
+            safe_inline(reason)
+        ),
     }
 }
 
@@ -434,6 +696,8 @@ struct ProofBoundary<'a> {
     indexes: HashSet<&'a str>,
     absent: HashSet<&'a str>,
     attempts: HashSet<&'a str>,
+    directories: HashSet<&'a str>,
+    candidates: HashSet<&'a str>,
 }
 
 impl<'a> ProofBoundary<'a> {
@@ -443,6 +707,8 @@ impl<'a> ProofBoundary<'a> {
             indexes: run.indexes().collect(),
             absent: run.absent_probes().collect(),
             attempts: run.failed_attempts().collect(),
+            directories: run.walked_directories().map(|(path, _)| path).collect(),
+            candidates: run.listed_candidates().collect(),
         }
     }
 
@@ -451,6 +717,12 @@ impl<'a> ProofBoundary<'a> {
             && seen.pages().all(|path| self.pages.contains(path))
             && seen.indexes().all(|path| self.indexes.contains(path))
             && seen.absent_probes().all(|path| self.absent.contains(path))
+            && seen
+                .walked_directories()
+                .all(|(path, _)| self.directories.contains(path))
+            && seen
+                .listed_candidates()
+                .all(|path| self.candidates.contains(path))
             && seen
                 .failed_attempts()
                 .all(|path| self.attempts.contains(path))

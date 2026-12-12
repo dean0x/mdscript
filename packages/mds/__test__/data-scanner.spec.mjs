@@ -186,7 +186,7 @@ const RESOLVED_STAGE = new Set(['escapes project directory']);
  * file path. The path rule of each still has the listed code (`dataPathRefusal`).
  */
 const DECLARATION_STAGE = {
-  'must start': 'entry "d": expected a dot-relative path, an HTTPS URL or a request map',
+  'must start': 'entry "d": expected a dot-relative path, an HTTPS URL, a request map or a collection map',
   references: 'entry "d", field "path": file paths cannot contain `{{`',
 };
 

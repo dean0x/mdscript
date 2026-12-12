@@ -120,6 +120,31 @@ MDS inserts the body as literal text. It does not run directives from the page.
 A page alias also gives `id`, `path`, `type`, `status`, `tags` and `meta`.
 Use `mds check` to check the import. Use `mds build` to produce the prompt.
 
+To use more than one page, declare a [collection](spec.md#okf-page-collections):
+
+```mds
+---
+data:
+  rules:
+    pages: ./knowledge
+    root: ./knowledge
+---
+@for rule in rules:
+- {{rule.id}}: {{rule.meta.title}}
+@end
+```
+
+Save this template beside `knowledge/`. The list sorts by ID. The `root` sets where each ID starts.
+If an index template collects its own directory, set `root` so the build can write `index.md`.
+Use `mds check --pages` to inspect collections. Plain `mds check` does not open collection directories.
+Use `mds watch` to update the prompt when collection pages change or appear.
+Keep page outputs outside the directories they collect. For example, use `mds build . --out-dir dist`.
+
+For `@mdscript/mds` file compiles, collections require the native backend.
+The raw WASM binding can use a virtual collection from `options.modules`.
+On wasm32, custom Rust filesystem backends must list names in byte order. Native walks sort the list.
+See the [filesystem contract](spec.md#okf-page-collections).
+
 ## Features
 
 - **Variables**: YAML frontmatter or runtime `--set KEY=VALUE` flags
@@ -145,7 +170,7 @@ mds build [FILE|DIR] [OPTIONS]  Compile an MDS template or directory to Markdown
 mds diff FILE --variant OLD --variant NEW  Compare two compiled variants
 mds diff FILE --rev OLD --rev NEW          Compare two compiled Git revisions
 mds watch [FILE|DIR] [OPTIONS]  Watch and auto-recompile on save
-mds check [FILE|DIR] [OPTIONS]  Validate without rendering
+mds check [FILE|DIR] [OPTIONS]  Validate without rendering (--pages inspects OKF collections)
 mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
 mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (14 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
@@ -468,6 +493,7 @@ shared partial rebuilds **all transitive importers** automatically.
   rebuilds its importers at once, under `--poll-interval 0` too, and it never gets an
   output of its own. If the module marker disappears, the importer must accept the file as an OKF page or report an error.
 - **OKF pages**: In both modes, a change to an imported page or a new bundle index rebuilds the importer.
+  A new page or subdirectory in a collection can also rebuild the importer.
   If a directory batch fails its read checks, watch keeps the outputs and retries on the next change.
   If a previously non-empty file reads empty in preflight, the whole batch waits.
 - **Removals**: In directory mode, watch keeps an old output that another source reads, with one notice.
@@ -652,6 +678,8 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/rspack-loader`](packages/rspack-loader/README.md) | Rspack | ^1 |
 
 All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
+
+Bundler plugins do not watch collection directories. Use `mds watch` to track new collection pages.
 
 TypeScript module declarations (`.mds` → `string | MdsMessage[]`) are provided by `@mdscript/bundler-utils/mds`. The kind is intrinsic to the template content: Markdown templates produce a `string`; templates with `@message` blocks produce an `MdsMessage[]`.
 

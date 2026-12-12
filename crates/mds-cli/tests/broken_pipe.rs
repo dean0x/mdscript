@@ -490,11 +490,11 @@ fn check_a_broken_file_with_stderr_closed_exits_1() {
 #[test]
 fn check_stdin_with_stderr_closed_exits_0() {
     assert_closing_keeps_the_verdict(&Row {
-        args: &["check", "-"],
-        stdin: "Hello\n",
+        args: &["check", "--pages", "-"],
+        stdin: "---\ndata:\n  pages: {pages: ./good, root: ./good}\n---\nHello\n",
         verdict: 0,
         closed: Stream::Stderr,
-        open_contains: "OK: <stdin>\n",
+        open_contains: "empty-collection:",
     });
 }
 

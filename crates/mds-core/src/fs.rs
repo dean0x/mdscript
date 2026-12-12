@@ -22,6 +22,9 @@ use crate::limits::{
 const MAX_PATH_SEGMENTS: usize = 256;
 pub(crate) const SYMLINK_IMPORT_PREFIX: &str = "symlinks are not allowed in imports: ";
 
+mod listed;
+pub use listed::{DirEntry, DirEntryKind};
+
 /// Filesystem abstraction for module resolution.
 ///
 /// Implementations provide entry and import path resolution, base-directory
@@ -170,6 +173,64 @@ pub trait FileSystem: Send + Sync {
     /// rules above.
     fn read_data(&self, _normalized: &str) -> Result<String, MdsError> {
         Err(MdsError::io("this file system does not read data files"))
+    }
+
+    /// Normalize and pin a collection root relative to the directory `dir`.
+    ///
+    /// Pass the returned key to [`Self::list_dir`]. A backend that supports
+    /// listing must pin mutable directory identities before it returns the key.
+    ///
+    /// # Errors
+    ///
+    /// A missing directory gives `mds::file_not_found`. A path to a file gives
+    /// `mds::data`. The default refuses with `mds::io`.
+    fn normalize_list_dir(&self, _dir: &str, _relative: &str) -> Result<String, MdsError> {
+        Err(listed::unsupported())
+    }
+
+    /// Resolve a canonical bundle root without listing it.
+    /// It need not be a walked directory. Apply the same path rules as
+    /// [`Self::normalize_list_dir`], but no listing admission or pin is needed.
+    ///
+    /// # Errors
+    /// Returns the directory resolution error if the key cannot be resolved.
+    fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_list_dir(dir, relative)
+    }
+
+    /// List immediate children of a normalized collection root or a listed child.
+    /// Keep names lossless. Count all children, including links and assets.
+    /// Inspect at most `max_entries + 1` children; do not return a partial list.
+    /// On wasm32, return names in byte order (`OsStr::as_encoded_bytes`).
+    /// The wasm32 walk refuses an unsorted list with `mds::io`. Native walks sort the list.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`. A directory over budget fails with
+    /// `mds::resource_limit`. A changed or inaccessible directory fails with `mds::io`.
+    fn list_dir(&self, _dir: &str, _max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        Err(listed::unsupported())
+    }
+
+    /// Open a listed regular file without following a link. Check its listed
+    /// identity before the first byte read. Return its key and UTF-8 text.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`, as does a missing or changed identity.
+    /// File content over 10 MiB fails with `mds::resource_limit`.
+    fn read_listed(&self, _dir: &str, _name: &str) -> Result<(String, String), MdsError> {
+        Err(listed::unsupported())
+    }
+
+    /// Return the verified key of a listed regular file, without a byte read.
+    /// If the backend already read the key, require that read's identity too.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses with `mds::io`, as does a missing or changed identity.
+    fn verify_listed(&self, _dir: &str, _name: &str) -> Result<String, MdsError> {
+        Err(listed::unsupported())
     }
 
     /// Return `true` if the key refers to a `.md` (Markdown) file rather than `.mds`.
@@ -389,6 +450,11 @@ pub(crate) fn validate_entry_path(path: &str) -> Result<(), MdsError> {
 /// backends' `resolve_entry` and by `NativeFs::normalize_in_dir`, so the cap and
 /// its message are the same wherever it applies.
 fn check_segment_count(path: &str) -> Result<(), MdsError> {
+    check_segment_count_named(path, path)
+}
+
+// For a resolved key, count the real segments but report only the caller's label.
+fn check_segment_count_named(path: &str, shown: &str) -> Result<(), MdsError> {
     let segments = path
         .split(std::path::is_separator)
         .filter(|s| !s.is_empty() && *s != ".")
@@ -396,7 +462,7 @@ fn check_segment_count(path: &str) -> Result<(), MdsError> {
     if segments > MAX_PATH_SEGMENTS {
         return Err(MdsError::resource_limit(format!(
             "import path exceeds maximum segment count ({MAX_PATH_SEGMENTS}): \"{}\"",
-            crate::lint::sanitize_control_chars_wire(path)
+            crate::lint::sanitize_control_chars_wire(shown)
         )));
     }
     Ok(())
@@ -459,7 +525,7 @@ pub(crate) fn file_too_large(size: u64, display: &str, cap: u64) -> MdsError {
     ))
 }
 
-fn read_error(display: &str, error: std::io::Error) -> MdsError {
+fn read_error(display: &str, error: impl std::fmt::Display) -> MdsError {
     MdsError::io(format!(
         "cannot read {}: {error}",
         crate::lint::escape_path_for_message(display)
@@ -621,8 +687,15 @@ impl<'a> VarsFile<'a> {
 
     pub(crate) fn read(self, cap: u64) -> Result<Capped, MdsError> {
         let display = NativeFs::new().display_of(&self.canonical);
-        read_verified_capped(&self.canonical, &display, &self.id, cap, self.rule)?
-            .ok_or_else(|| file_changed(&display))
+        read_verified_capped(
+            &self.canonical,
+            &display,
+            &self.id,
+            cap,
+            self.rule,
+            |_, _| Ok(()),
+        )?
+        .ok_or_else(|| file_changed(&display))
     }
 }
 
@@ -634,6 +707,7 @@ fn read_verified_capped(
     expected: &FileId,
     cap: u64,
     rule: ReadRule<'_>,
+    inspect: impl FnOnce(&std::fs::File, &std::fs::Metadata) -> Result<(), MdsError>,
 ) -> Result<Option<Capped>, MdsError> {
     if cfg!(not(any(unix, windows))) {
         return Err(not_resolved(display));
@@ -648,6 +722,7 @@ fn read_verified_capped(
     {
         return Ok(None);
     }
+    inspect(&file, &opened)?;
     read_opened_capped(file, &opened, cap)
         .map(Some)
         .map_err(io_error)
@@ -828,13 +903,14 @@ pub fn read_at_most(
 ///
 /// Returns the resolved key (joined by `/`) or an error for:
 /// - traversal above root (`..` when segments is empty)
-/// - empty resolved key
+/// - empty resolved key (unless a directory path can name the root)
 /// - exceeding [`MAX_PATH_SEGMENTS`]
 ///
 /// The path-resolution core of [`VirtualFs::normalize_in_dir`].
 fn resolve_relative_segments<'a>(
     mut dir_segments: Vec<&'a str>,
     relative: &'a str,
+    allow_root: bool,
 ) -> Result<String, MdsError> {
     for part in relative.split('/') {
         match part {
@@ -860,7 +936,7 @@ fn resolve_relative_segments<'a>(
         }
     }
 
-    if dir_segments.is_empty() {
+    if dir_segments.is_empty() && !allow_root {
         return Err(MdsError::import_error(format!(
             "import path resolves to empty key: \"{relative}\""
         )));
@@ -1109,7 +1185,7 @@ impl FileSystem for VirtualFs {
         // `join("/")` inside `resolve_relative_segments` allocates.
         let dir_segments: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
 
-        let key = resolve_relative_segments(dir_segments, relative)?;
+        let key = resolve_relative_segments(dir_segments, relative, false)?;
         // An alias resolves to the key of the module it names (`with_aliases`).
         Ok(match self.aliases.get(&key) {
             Some(target) => target.clone(),
@@ -1149,6 +1225,24 @@ impl FileSystem for VirtualFs {
             return Err(file_too_large(size, normalized, MAX_DATA_FILE_BYTES));
         }
         Ok(content.to_owned())
+    }
+
+    fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_virtual_list_dir(dir, relative)
+    }
+
+    fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        self.list_virtual_dir(dir, max_entries)
+    }
+
+    fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        let key = self.verify_virtual_listed(dir, name)?;
+        let text = self.read(&key)?;
+        Ok((key, text))
+    }
+
+    fn verify_listed(&self, dir: &str, name: &str) -> Result<String, MdsError> {
+        self.verify_virtual_listed(dir, name)
     }
 
     fn is_markdown(&self, normalized: &str) -> bool {
@@ -1260,6 +1354,8 @@ impl EntryPin {
 pub struct NativeFs {
     root_dir: OnceLock<PathBuf>,
     resolved: Mutex<HashMap<String, ResolvedRead>>,
+    #[cfg(any(unix, windows))]
+    listing_pins: Mutex<listed::ListingPins>,
     entry_pin: Option<EntryPin>,
     read_log: Option<Arc<ReadLog>>,
     read_admission: Option<Arc<crate::PageReadSet>>,
@@ -1278,6 +1374,8 @@ pub struct NativeFs {
 struct ResolvedRead {
     id: FileId,
     route: Option<ReadRoute>,
+    #[cfg(any(unix, windows))]
+    observed: Option<Result<listed::Identity, ()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1290,8 +1388,8 @@ enum ReadRoute {
 /// Use the log after a compile to see what it read without another read or `stat`.
 ///
 /// Give the same log to [`NativeFs::with_read_log`] and keep a clone of the `Arc`. Every
-/// read that gets the file's bytes records their count, a compile that fails included; a
-/// read that fails records nothing. A file read more than once keeps the smallest count,
+/// file read that gets bytes records their count, also when the compile fails. A file
+/// read that fails records no count. A file read more than once keeps the smallest count,
 /// so a file read empty once is recorded as read empty.
 ///
 /// `mds watch` uses it to tell whether a compile read a file empty: a later `stat` can
@@ -1300,6 +1398,10 @@ enum ReadRoute {
 pub struct ReadLog {
     observations: Mutex<HashMap<String, ReadObservation>>,
     digests: Option<ReadDigests>,
+    #[cfg(not(target_arch = "wasm32"))]
+    listing_fault: Mutex<Option<(PathBuf, String)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    listed_directories: Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -1359,6 +1461,27 @@ impl ReadLog {
                 })
                 .or_insert(digest);
         }
+    }
+
+    /// The canonical directory and fault as seen by the page directory observer.
+    /// A failed native collection walk records at most one listing fault.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn listing_fault(&self) -> Option<(PathBuf, String)> {
+        self.listing_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The canonical directory paths that the compile listed, even if it failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn listed_directories(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.listed_directories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Each file read and its digest, in no set order. Each key is the canonical
@@ -1432,6 +1555,10 @@ fn not_a_directory(shown: &str) -> MdsError {
 }
 
 impl NativeFs {
+    pub(crate) fn has_read_admission(&self) -> bool {
+        self.read_admission.is_some()
+    }
+
     /// Create a new `NativeFs` with no root directory set.
     ///
     /// The root is established on the first call to [`FileSystem::resolve_entry`]
@@ -1440,6 +1567,8 @@ impl NativeFs {
         Self {
             root_dir: OnceLock::new(),
             resolved: Mutex::new(HashMap::new()),
+            #[cfg(any(unix, windows))]
+            listing_pins: Mutex::default(),
             entry_pin: None,
             read_log: None,
             read_admission: None,
@@ -1818,10 +1947,59 @@ impl NativeFs {
         id: FileId,
         route: Option<ReadRoute>,
     ) -> Result<(), MdsError> {
-        self.resolved
+        use std::collections::hash_map::Entry;
+
+        match self
+            .resolved
             .lock()
             .map_err(|_| not_resolved(&self.display_of(Path::new(key))))?
-            .insert(key.to_owned(), ResolvedRead { id, route });
+            .entry(key.to_owned())
+        {
+            Entry::Occupied(mut entry) => {
+                let record = entry.get_mut();
+                record.id = id;
+                record.route = route;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(ResolvedRead {
+                    id,
+                    route,
+                    #[cfg(any(unix, windows))]
+                    observed: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn record_observed_identity(
+        &self,
+        key: &str,
+        id: Result<listed::Identity, ()>,
+    ) -> Result<(), MdsError> {
+        let unresolved = || not_resolved(&self.display_of(Path::new(key)));
+        let mut resolved = self.resolved.lock().map_err(|_| unresolved())?;
+        let record = resolved.get_mut(key).ok_or_else(unresolved)?;
+        // The page registry keeps the first read, even if the key resolves again.
+        record.observed.get_or_insert(id);
+        Ok(())
+    }
+
+    fn inspect_read(
+        &self,
+        _key: &str,
+        _file: &std::fs::File,
+        _metadata: &std::fs::Metadata,
+        _rule: ReadRule<'_>,
+    ) -> Result<(), MdsError> {
+        #[cfg(any(unix, windows))]
+        if matches!(_rule, ReadRule::Markdown) {
+            self.record_observed_identity(
+                _key,
+                listed::file_identity(_file, _metadata).map_err(|_| ()),
+            )?;
+        }
         Ok(())
     }
 
@@ -1845,7 +2023,9 @@ impl NativeFs {
             .map(|read| &read.id)
             .cloned()
             .ok_or_else(|| not_resolved(&display))?;
-        let read = match read_verified_capped(path, &display, &id, cap, rule)? {
+        let read = match read_verified_capped(path, &display, &id, cap, rule, |file, metadata| {
+            self.inspect_read(normalized, file, metadata, rule)
+        })? {
             Some(read) => read,
             None if self.retry_source_reads
                 && matches!(rule, ReadRule::Module | ReadRule::Markdown) =>
@@ -1907,7 +2087,10 @@ impl NativeFs {
         if let Some(hook) = self.before_retry_read {
             hook(Path::new(key));
         }
-        let read = read_verified_capped(Path::new(key), display, &id, cap, rule)?
+        let read =
+            read_verified_capped(Path::new(key), display, &id, cap, rule, |file, metadata| {
+                self.inspect_read(key, file, metadata, rule)
+            })?
             .ok_or_else(|| file_changed(display))?;
         if let Some(record) = self
             .resolved
@@ -2011,6 +2194,31 @@ impl FileSystem for NativeFs {
 
     fn read_data(&self, normalized: &str) -> Result<String, MdsError> {
         self.read_text(normalized, MAX_DATA_FILE_BYTES, ReadRule::Data)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_native_list_dir(dir, relative)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.normalize_native_bundle_root(dir, relative)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        self.list_native_dir(dir, max_entries)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        self.read_native_listed(dir, name)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_listed(&self, dir: &str, name: &str) -> Result<String, MdsError> {
+        self.verify_native_listed(dir, name)
     }
 
     fn is_markdown(&self, normalized: &str) -> bool {
@@ -2468,7 +2676,10 @@ mod tests {
         ];
         for key in keys {
             let resolves_to_itself = first_forbidden_char(key).is_none()
-                && resolve_relative_segments(Vec::new(), key).ok().as_deref() == Some(key);
+                && resolve_relative_segments(Vec::new(), key, false)
+                    .ok()
+                    .as_deref()
+                    == Some(key);
             assert_eq!(
                 module_key_violation(key).is_none(),
                 resolves_to_itself,

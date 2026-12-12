@@ -73,6 +73,13 @@ The compiler enforces several defense-in-depth controls:
   A hard link to a file outside the bundle is read if it otherwise qualifies as a page.
   Page strings and keys follow the data character class, which also refuses U+200E and U+200F.
   See the [page rules](spec.md#okf-page-imports) for index lookup and page errors.
+- **OKF page collections**: Native collection walks check the identity of each listed directory and each candidate before access.
+  A changed directory or file identity gives `mds::io`. A registry hit still requires the listed identity check.
+  The walk skips links and special files. These checks do not exclude a hard link that is itself a listed regular file.
+  A custom wasm32 backend must return names in byte order. The wasm32 walk refuses an unsorted list with `mds::io`.
+  Native walks sort the list.
+  See the [collection filesystem contract](spec.md#okf-page-collections) and its named tests.
+  Plain check does not walk collections. `mds check --pages` inspects them without local data file reads or HTTP requests.
 - **Local data files**: a `data:` file path must start with `./` or `../` and end in exactly
   `.json`, `.yaml` or `.yml`. It must stay inside the project root, and its final component
   must not be a symbolic link. No segment of it may start with `.` (other than `.` and `..`)
@@ -401,8 +408,10 @@ The compiler enforces several defense-in-depth controls:
   A generator can replace a module that another source of the same directory run imports.
   See [directory read checks](spec.md#directory-build-and-watch-read-checks) for the generator order.
   In directory mode, a failed static import check leaves every output in place.
-  All possible output paths get a check against the run's page and index paths before the first write.
-  Directory watch also keeps an old output when another source reads it as a page or index.
+  Run admission checks possible outputs against listed candidates and entered directories, as well as page and index paths.
+  It refuses outputs that would add a page candidate or create a directory below a walked collection root.
+  An unproved candidate cannot be read just because the preflight entered its parent directory.
+  Directory watch also keeps a protected old output. See the [walked-root rule](spec.md#walked-root-rule) for the scope and tests.
   On Windows a
   name holding a `:` — NTFS stream syntax, `lib.mds::$DATA` being `lib.mds` itself —
   is refused before anything is written (`invalid filename`), so no write reaches a
@@ -513,7 +522,10 @@ See the [diff command rules](spec.md#713-mds-diff) for the Git version and limit
 | Max data file size | 10 MiB (10,485,760 bytes) per local data file | `limits.rs` (`MAX_DATA_FILE_BYTES`) |
 | Max data file nodes | 200,000 per data file (YAML alias expansion counted) | `limits.rs` (`MAX_DATA_NODES_PER_FILE`) |
 | Max data files | 256 distinct data files per compile | `limits.rs` (`MAX_DATA_FILES`) |
-| Max page inputs | 1,024 distinct pages and read indexes per compile, 32 MiB total, and 10 MiB per file | [Page limits](spec.md#okf-page-imports) |
+| Max page inputs | 1,024 distinct page inputs per compile, 32 MiB total, and 10 MiB per file. Includes read indexes and candidates read but skipped. | [Page limits](spec.md#okf-page-imports) |
+| Max collection walk | 10,000 entries per tree, including skipped entries, and 16 levels below the collection directory | [Collections](spec.md#okf-page-collections) |
+| Max collection operations | 10,001 across all collections in one compile or `check --pages`. Each directory listing, listed read and listed verification counts once. | [Collections](spec.md#okf-page-collections) |
+| Max admitted collection size | Listed entries plus distinct possible new outputs in entered directories, up to 10,000 per tree | [Walked-root rule](spec.md#walked-root-rule) |
 | Max directory read set | 100,000 paths and 32 MiB of path bytes per build or watch batch | [Directory read checks](spec.md#directory-build-and-watch-read-checks) |
 | Max held generator output | 64 MiB per build or watch batch, with any sidecars | [Directory read checks](spec.md#directory-build-and-watch-read-checks) |
 | Max data entries | 64 per module, 256 per compile | `limits.rs` (`MAX_DATA_ENTRIES_PER_MODULE`, `MAX_DATA_ENTRIES_PER_COMPILE`) |
@@ -583,6 +595,9 @@ The compile memory budget does not count these stages:
   bounds;
 - the YAML event buffer of one YAML data file parse, whose input the 10 MiB data file cap
   bounds;
+- native directory listing pins, with a separate 200 MiB allowance per `NativeFs`.
+  The estimate counts encoded path bytes and the size of each stored `(PathBuf, Pin)` pair.
+  It does not count spare path capacity or hash table overhead;
 - the conversion of a result into the host types of a binding (napi, WASM, Python);
 - the old buffer that a reallocation holds for one instant when it moves a buffer;
 - resolver warnings, the message and warning lists, and the call stack, which their

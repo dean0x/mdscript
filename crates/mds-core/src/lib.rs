@@ -43,6 +43,7 @@ pub(crate) mod arity;
 pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod data;
+mod directory_observations;
 pub(crate) mod error;
 pub(crate) mod escape_class;
 pub(crate) mod evaluator;
@@ -77,10 +78,11 @@ pub use data::request::{
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
+pub use directory_observations::DependencyDir;
 pub use formatter::{format_str, format_str_named, format_str_with};
 pub use fs::{
-    check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, EntryPin,
-    FileSystem, ModuleAliasError, NativeFs, ReadLog, VirtualFs,
+    check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, DirEntry,
+    DirEntryKind, EntryPin, FileSystem, ModuleAliasError, NativeFs, ReadLog, VirtualFs,
 };
 pub use lint::{
     escape_path_for_message, find_unknown_rule_names, fix, format_unknown_rule_names_warning,
@@ -96,6 +98,7 @@ pub use options::{
 pub use resolver::virtual_modules;
 pub use resolver::{
     check_marker_agreement, check_module_type, ModuleCache, ModuleKey, ModuleRef, PageReadSet,
+    PageWalkMemo,
 };
 pub use source_path::relativize_source;
 pub use sourcemap::{CompileOptions, InvalidOptionsError, SourceMap, STRING_SOURCE_MAP_LABEL};
@@ -252,11 +255,14 @@ pub struct CompileResult {
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
     pub watch_paths: Vec<String>,
+    /// Each directory entered by a page collection. Empty on wasm32. Not serialized.
+    #[serde(skip)]
+    pub dependency_dirs: Vec<DependencyDir>,
 }
 
 impl CompileResult {
     fn from_cache(
-        cache: &ModuleCache,
+        cache: &mut ModuleCache,
         output: CompiledOutput,
         warnings: Vec<String>,
         source_map: Option<SourceMap>,
@@ -286,6 +292,7 @@ impl CompileResult {
                 })
                 .collect(),
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
+            dependency_dirs: cache.take_walked_directories(path_form),
         }
     }
 
@@ -474,6 +481,8 @@ pub(crate) fn make_symlink(target: &Path, link: &Path) -> bool {
     } else {
         std::os::windows::fs::symlink_file(target, link)
     };
+    #[cfg(not(any(unix, windows)))]
+    let result = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
 
     match result {
         Ok(()) => true,
@@ -548,6 +557,12 @@ pub const MAX_PAGE_FILES: usize = limits::MAX_PAGE_FILES;
 /// Maximum total source bytes of distinct pages and bundle index files one compile
 /// admits: 32 MiB.
 pub const MAX_PAGE_BYTES_PER_COMPILE: usize = limits::MAX_PAGE_BYTES_PER_COMPILE;
+
+/// Maximum entries visited in one collection walk, including skipped entries: 10,000.
+pub const MAX_PAGE_WALK_ENTRIES: usize = limits::MAX_PAGE_WALK_ENTRIES;
+
+/// Maximum directory depth below a collection root: 16. The root is at depth zero.
+pub const MAX_PAGE_DEPTH: usize = limits::MAX_PAGE_DEPTH;
 
 /// Maximum number of references (`{{…}}`) in the URL, headers and body of one data
 /// entry: 256.
@@ -966,7 +981,7 @@ pub fn compile_collecting_warnings(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| path_str.to_owned());
     Ok(CompileResult::from_cache(
-        &cache,
+        &mut cache,
         output,
         warnings,
         None,
@@ -1002,7 +1017,7 @@ fn compile_source_in_dir(
     // resolve_source_intrinsic does not insert the inline source into the modules cache,
     // so cache.dependencies() contains only imported files — no entry-key filtering needed.
     Ok(CompileResult::from_cache(
-        &cache,
+        &mut cache,
         output,
         warnings,
         None,
@@ -1060,6 +1075,43 @@ pub fn check_collecting_warnings(
     check_native_fs(NativeFs::new(), path, runtime_vars).map(|warnings| ((), warnings))
 }
 
+/// Options for the warning-collecting check APIs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOptions {
+    /// Inspect collections for page errors and warnings. Do not bind their values.
+    pub pages: bool,
+}
+
+impl CheckOptions {
+    /// Create options for the default check, which does not open collections.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable or disable inspection of page collections.
+    #[must_use]
+    pub fn with_pages(mut self, pages: bool) -> Self {
+        self.pages = pages;
+        self
+    }
+}
+
+/// Like [`check_collecting_warnings`], with optional inspection of page collections.
+///
+/// # Errors
+/// Returns check errors, and with `pages` enabled, collection walk and page errors.
+#[must_use = "warnings should be used"]
+pub fn check_collecting_warnings_opts(
+    path: impl AsRef<Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    options: CheckOptions,
+) -> Result<((), Vec<String>), MdsError> {
+    check_native_fs_opts(NativeFs::new(), path, runtime_vars, options)
+        .map(|warnings| ((), warnings))
+}
+
 /// Check a native entry with a caller-built filesystem and return its warnings.
 /// Use [`NativeFs::with_entry_pin`] to require a known entry key or parent directory.
 ///
@@ -1071,15 +1123,28 @@ pub fn check_native_fs(
     entry: impl AsRef<Path>,
     runtime_vars: Option<HashMap<String, Value>>,
 ) -> Result<Vec<String>, MdsError> {
-    let path = entry.as_ref();
-    let path_str = path_to_str(path)?;
+    check_native_fs_opts(fs, entry, runtime_vars, CheckOptions::default())
+}
+
+/// Like [`check_native_fs`], with optional inspection of page collections.
+///
+/// # Errors
+/// Returns check errors, and with `pages` enabled, collection walk and page errors.
+#[must_use = "warnings should be used"]
+pub fn check_native_fs_opts(
+    fs: NativeFs,
+    entry: impl AsRef<Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    options: CheckOptions,
+) -> Result<Vec<String>, MdsError> {
+    let path_str = path_to_str(entry.as_ref())?;
     let vars = runtime_vars.unwrap_or_default();
-    let mut cache = ModuleCache::tooling(Box::new(fs));
+    let mut cache = ModuleCache::checking(Box::new(fs), options);
     let mut warnings = vec![];
     // Dispatch on output shape so a messages template's mixed-content check runs
     // during validation; the CompiledOutput itself is discarded.
     cache.resolve_path_intrinsic(path_str, &vars, &mut warnings)?;
-    Ok(warnings)
+    Ok(cache.take_check_warnings(warnings))
 }
 
 /// Check (validate) MDS source from a string and return any collected warnings without rendering output.
@@ -1104,12 +1169,26 @@ pub fn check_str_collecting_warnings(
     base_dir: Option<&Path>,
     runtime_vars: Option<HashMap<String, Value>>,
 ) -> Result<((), Vec<String>), MdsError> {
+    check_str_collecting_warnings_opts(source, base_dir, runtime_vars, CheckOptions::default())
+}
+
+/// Like [`check_str_collecting_warnings`], with optional inspection of page collections.
+///
+/// # Errors
+/// Returns check errors, and with `pages` enabled, collection walk and page errors.
+#[must_use = "warnings should be used"]
+pub fn check_str_collecting_warnings_opts(
+    source: &str,
+    base_dir: Option<&Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    options: CheckOptions,
+) -> Result<((), Vec<String>), MdsError> {
     let vars = runtime_vars.unwrap_or_default();
     let dir = resolve_base_dir(base_dir)?;
-    let mut cache = ModuleCache::tooling(Box::new(NativeFs::new()));
+    let mut cache = ModuleCache::checking(Box::new(NativeFs::new()), options);
     let mut warnings = vec![];
     cache.resolve_source_intrinsic(source, &dir, &vars, &mut warnings)?;
-    Ok(((), warnings))
+    Ok(((), cache.take_check_warnings(warnings)))
 }
 
 #[derive(Clone, Copy)]
@@ -1621,7 +1700,7 @@ pub fn compile_virtual_collecting_warnings(
     let mut warnings = vec![];
     let output = cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
     Ok(CompileResult::from_cache(
-        &cache,
+        &mut cache,
         output,
         warnings,
         None,
@@ -1762,8 +1841,9 @@ pub fn compile_native_fs(
 
 /// Record the paths of a native entry's static import graph without a compile.
 ///
-/// The walk reads the entry, modules, pages and bundle indexes. It does not
-/// evaluate the template, read data files or make network requests. Use a fresh
+/// The walk reads the entry, modules, imported pages and bundle indexes. It
+/// lists winning page collections without reading their candidate bodies. It
+/// does not evaluate the template, read data files or make network requests. Use a fresh
 /// filesystem with the same entry pin that the compile will use.
 ///
 /// An optional `overlay` maps canonical keys of existing files to held module
@@ -1773,7 +1853,7 @@ pub fn compile_native_fs(
 ///
 /// The second return value reports any lookup, read, graph or limit error.
 /// On error the set can be incomplete. Use only a successful walk to approve
-/// later reads.
+/// later reads. On wasm32 this function returns `mds::io` and does not walk.
 ///
 /// # Panics
 /// A panic from a caller's read-log digest function propagates to the caller.
@@ -1785,14 +1865,62 @@ pub fn page_read_set_native_fs(
     runtime_vars: Option<&HashMap<String, Value>>,
     overlay: Option<&HashMap<String, String>>,
 ) -> (PageReadSet, Result<(), MdsError>) {
+    page_read_set_with_memo(fs, path.as_ref(), runtime_vars, overlay, None)
+}
+
+/// Run [`page_read_set_native_fs`] with a caller-owned memo for this run.
+///
+/// Use the same memo for sources in one run. Discard the memo after a refused
+/// preflight and before another run. A walk with an overlay or read admission
+/// does not use the memo. On wasm32 this function returns `mds::io` and does not walk.
+///
+/// # Panics
+/// A panic from the read log's digest function propagates to the caller.
+#[must_use = "check the walk result before using the read set"]
+pub fn page_read_set_native_fs_with_memo(
+    fs: NativeFs,
+    path: impl AsRef<Path>,
+    runtime_vars: Option<&HashMap<String, Value>>,
+    overlay: Option<&HashMap<String, String>>,
+    memo: &mut PageWalkMemo,
+) -> (PageReadSet, Result<(), MdsError>) {
+    let memo = (overlay.is_none() && !fs.has_read_admission()).then_some(memo);
+    page_read_set_with_memo(fs, path.as_ref(), runtime_vars, overlay, memo)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn page_read_set_with_memo(
+    _fs: NativeFs,
+    _path: &Path,
+    _runtime_vars: Option<&HashMap<String, Value>>,
+    _overlay: Option<&HashMap<String, String>>,
+    _memo: Option<&mut PageWalkMemo>,
+) -> (PageReadSet, Result<(), MdsError>) {
+    (
+        PageReadSet::new(),
+        Err(MdsError::io(
+            "native read-set preflight is not supported on wasm32",
+        )),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn page_read_set_with_memo(
+    fs: NativeFs,
+    path: &Path,
+    runtime_vars: Option<&HashMap<String, Value>>,
+    overlay: Option<&HashMap<String, String>>,
+    memo: Option<&mut PageWalkMemo>,
+) -> (PageReadSet, Result<(), MdsError>) {
     let mut set = PageReadSet::new();
-    let result = path_to_str(path.as_ref()).and_then(|path| {
+    let result = path_to_str(path).and_then(|path| {
         let mut cache = ModuleCache::tooling(Box::new(fs));
         cache.walk_page_read_set(
             path,
             runtime_vars.unwrap_or(&HashMap::new()),
             overlay,
             &mut set,
+            memo,
         )
     });
     let result = set.finish_walk(result);
@@ -2464,8 +2592,9 @@ pub fn compile_file(path: &str) -> Result<CompileResult, MdsError> {
 /// - `@export name from "path"` → path
 /// - `@export * from "path"` → path
 /// - `@export name` (named, no path) → skipped
-/// - Frontmatter `data:` entries → skipped: data files are not modules
-///   ([`scan_import_records`] lists them as [`ImportKind::Data`] records)
+/// - Frontmatter `data:` entries → skipped: data files and collection directories are
+///   not modules ([`scan_import_records`] lists them as [`ImportKind::Data`] and
+///   [`ImportKind::Pages`] records)
 ///
 /// The `@extends` path comes first, then the frontmatter paths, then the body's: the
 /// order [`scan_import_records`] gives a module [`ResolveAs::Standalone`].
@@ -2492,7 +2621,7 @@ pub fn compile_file(path: &str) -> Result<CompileResult, MdsError> {
 pub fn scan_imports(source: &str) -> Result<Vec<String>, MdsError> {
     let paths: indexmap::IndexSet<String> = scan_import_records(source, ResolveAs::Standalone)?
         .into_iter()
-        .filter(|record| record.kind != ImportKind::Data)
+        .filter(|record| !matches!(record.kind, ImportKind::Data | ImportKind::Pages))
         .map(|record| record.path)
         .collect();
     Ok(paths.into_iter().collect())
@@ -2514,10 +2643,12 @@ pub enum ImportKind {
     ExportFrom,
     /// The local file of a frontmatter `data:` entry: a data file, never a module.
     Data,
+    /// The directory of a frontmatter `pages` entry: never a module.
+    Pages,
 }
 
 impl ImportKind {
-    /// The kind's name: `extends`, `frontmatter`, `import`, `export-from` or `data`.
+    /// The kind's name: `extends`, `frontmatter`, `import`, `export-from`, `data` or `pages`.
     ///
     /// # Examples
     ///
@@ -2533,6 +2664,7 @@ impl ImportKind {
             ImportKind::Import => "import",
             ImportKind::ExportFrom => "export-from",
             ImportKind::Data => "data",
+            ImportKind::Pages => "pages",
         }
     }
 }
@@ -2599,14 +2731,15 @@ pub enum ResolveAs {
 /// raises some of their errors before its engine runs; it reports them with this
 /// context, so they match the native backend's (#414).
 ///
-/// The [`ImportKind::Data`] records come last, in both orders: the local file path
-/// of each frontmatter `data:` entry, as written, once per path, in declaration
-/// order. A data file is not a module. A data record has no span and no frontmatter
-/// index, and a module record of the same path stays a separate record. URL entries
-/// are not listed. The scan does not know the file type, so it also lists the
-/// entries of a plain `.md` file, which a compile keeps as a variable. A declaration
-/// error, more entries than one module can declare included, leaves out every data
-/// record of the module and fails nothing: the compile reports it before any read.
+/// After the module records, the scan lists [`ImportKind::Data`] records for local
+/// data files, then [`ImportKind::Pages`] records for collection directories. Each
+/// kind lists the paths as written, once per path, in declaration order. Neither
+/// kind has a span or frontmatter index. A module record of the same path stays
+/// separate. The scan lists neither URL entries nor the contents of collections.
+/// The scan does not know the file type, so it also lists declarations of a plain
+/// `.md` file, which a compile keeps as variables. A declaration error, more
+/// entries than one module can declare included, omits both kinds: the compile
+/// reports the error before any read.
 ///
 /// # Errors
 ///
@@ -2679,6 +2812,7 @@ pub fn scan_import_records(
         _ => Ok(()),
     };
     let mut data = indexmap::IndexSet::new();
+    let mut pages = indexmap::IndexSet::new();
     if let Some(fm) = module.frontmatter.as_ref() {
         let yaml = match resolver::parse_frontmatter_yaml(&fm.raw) {
             Ok(yaml) => Some(yaml),
@@ -2712,10 +2846,17 @@ pub fn scan_import_records(
             .and_then(|map| map.get("data"))
             .map(|field| data::decl::parse_declarations(field, "", &mut mem))
         {
-            data.extend(entries.into_iter().filter_map(|entry| match entry.source {
-                data::decl::Source::File(path) => Some(path),
-                data::decl::Source::Url(_) => None,
-            }));
+            for entry in entries {
+                match entry.source {
+                    data::decl::Source::File(path) => {
+                        data.insert(path);
+                    }
+                    data::decl::Source::Collection { pages: path, .. } => {
+                        pages.insert(path);
+                    }
+                    data::decl::Source::Url(_) => {}
+                }
+            }
         }
     }
 
@@ -2746,15 +2887,19 @@ pub fn scan_import_records(
     // imports, so the cursor starts over at most once — around the @extends base,
     // wherever it is listed — and walks the source about twice at most.
     let mut positions = error::LineColumns::new(source);
-    // A data file is a leaf read after every module, so its records come last.
+    // Data and collection records follow all module records.
     let data = data
         .into_iter()
         .map(|path| (path, (ImportKind::Data, Placement::Data)));
+    let pages = pages
+        .into_iter()
+        .map(|path| (path, (ImportKind::Pages, Placement::Data)));
     Ok(first
         .into_iter()
         .chain(found)
         .chain(last)
         .chain(data)
+        .chain(pages)
         .map(|(path, (kind, placement))| {
             let (frontmatter_index, span) = match placement {
                 Placement::Data => (None, None),

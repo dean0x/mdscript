@@ -690,6 +690,8 @@ fn reference_origins(
                 Some(other) => match &other.entry.source {
                     Source::Url(other) => literal_origin(&other.url, mem)? != literal,
                     Source::File(_) => false,
+                    // The graph must already have refused this reference.
+                    Source::Collection { .. } => true,
                 },
                 None => false,
             };

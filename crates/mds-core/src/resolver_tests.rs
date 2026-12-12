@@ -3986,6 +3986,7 @@ fn definitions_and_blocks_share_one_module_source() {
 // a string split on `/` would silently return the wrong directory. The Windows
 // assertion is gated to `#[cfg(windows)]`; a POSIX assertion runs on every CI
 // leg to keep the code path compiled and tested on all platforms.
+#[cfg(any(unix, windows))]
 #[test]
 fn pf003_parent_dir_strips_on_windows_verbatim_path() {
     use crate::fs::NativeFs;

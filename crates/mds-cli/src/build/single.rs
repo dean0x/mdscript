@@ -336,18 +336,6 @@ fn build_single(
             .with_files(run.net.tls_roots.clone());
     }
 
-    let written_path = output.as_ref().map(|t| t.path.as_path());
-    if let Some(entry) = entry {
-        admit_output(
-            written_path,
-            EntryPaths::as_typed(entry),
-            &run.output,
-            compiled.kind,
-            run.quiet,
-        )?;
-    } else {
-        warn_output_extension_mismatch(&run.output, compiled.kind, run.quiet);
-    }
     let source_map = compiled.source_map;
     let sidecar = if flags.use_source_map && !run.inline {
         if output.is_some() {
@@ -364,6 +352,35 @@ fn build_single(
     } else {
         None
     };
+    if disk.is_none() {
+        let sidecar_target = output
+            .as_ref()
+            .filter(|_| sidecar.is_some())
+            .map(|target| target.sibling(super::source_map::map_path_for));
+        super::readset::guard_collection_outputs(
+            &compiled.dependency_dirs,
+            &compiled.watch_paths,
+            output
+                .iter()
+                .chain(sidecar_target.iter())
+                .chain(manifest.map(|manifest| &manifest.target)),
+            Some(crate::output::RootPaths::as_typed(mds::effective_parent(
+                input,
+            ))),
+        )?;
+    }
+    let written_path = output.as_ref().map(|t| t.path.as_path());
+    if let Some(entry) = entry {
+        admit_output(
+            written_path,
+            EntryPaths::as_typed(entry),
+            &run.output,
+            compiled.kind,
+            run.quiet,
+        )?;
+    } else {
+        warn_output_extension_mismatch(&run.output, compiled.kind, run.quiet);
+    }
     let artifact = Artifacts {
         output,
         content: compiled.content,

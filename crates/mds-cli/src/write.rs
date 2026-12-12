@@ -1311,10 +1311,10 @@ impl From<rustix::io::Errno> for Failure {
 /// A target split at its anchor: the directory the write resolves by path, the directories
 /// below it in order, and the file's name.
 #[derive(Debug, PartialEq, Eq)]
-struct Below<'a> {
-    anchor: PathBuf,
-    dirs: Vec<&'a OsStr>,
-    name: &'a OsStr,
+pub(crate) struct Below<'a> {
+    pub(crate) anchor: PathBuf,
+    pub(crate) dirs: Vec<&'a OsStr>,
+    pub(crate) name: &'a OsStr,
 }
 
 impl<'a> Below<'a> {
@@ -1329,7 +1329,7 @@ impl<'a> Below<'a> {
     /// it is not a name, or when the path has fewer components than the target says lie
     /// below its anchor; and on Windows "invalid filename" when the name is in stream
     /// syntax ([`names_a_stream`]).
-    fn of(target: &'a WriteTarget) -> std::io::Result<Self> {
+    pub(crate) fn of(target: &'a WriteTarget) -> std::io::Result<Self> {
         if ends_as_a_directory(&target.path) {
             return Err(std::io::ErrorKind::IsADirectory.into());
         }
@@ -1390,7 +1390,7 @@ fn ends_as_a_directory(path: &Path) -> bool {
 /// Whether `name` can be a `.md` file's: an MDS module when its frontmatter declares
 /// `type: mds` (#425). The extension is taken in any case, since on a case-insensitive
 /// volume `LIB.MD` is the file `lib.md`, which mds-core judges by its name on disk.
-fn names_markdown(name: &OsStr) -> bool {
+pub(crate) fn names_markdown(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
@@ -1528,6 +1528,8 @@ pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
 use unix as imp;
 #[cfg(windows)]
 use windows as imp;
+#[cfg(windows)]
+pub(crate) use windows::opened_name;
 
 #[cfg(unix)]
 mod unix {
@@ -3061,7 +3063,7 @@ mod windows {
     /// The name of the file `target` opens: its last component less the dots and spaces
     /// it ends in, which Windows drops ([`super::as_windows_opens`]) — so `-o "lib.md."`
     /// and `-o "lib.md "`, which write `lib.md`, are judged as `lib.md` (#425).
-    fn opened_name(target: &Path) -> Option<OsString> {
+    pub(crate) fn opened_name(target: &Path) -> Option<OsString> {
         let name: Vec<u16> = target.file_name()?.encode_wide().collect();
         Some(OsString::from_wide(super::as_windows_opens(&name)))
     }

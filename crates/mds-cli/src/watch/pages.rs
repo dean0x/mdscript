@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use super::{graph_key, graph_keys, watch_parent_key, FileStamp, StampMap};
 use crate::build::CompileOutput;
 
+mod collections;
+use collections::Collections;
+
+pub(super) type ListingFailure = (PathBuf, String);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Observation {
     Absent,
@@ -66,7 +71,10 @@ pub(super) struct WatchInputs {
 
 impl WatchInputs {
     pub(super) fn from_compile(compiled: &CompileOutput, reads: &mds::ReadLog) -> Self {
-        if compiled.pages.is_empty() && compiled.watch_paths.is_empty() {
+        if compiled.pages.is_empty()
+            && compiled.watch_paths.is_empty()
+            && compiled.dependency_dirs.is_empty()
+        {
             return Self {
                 deps: graph_keys(&compiled.dependencies),
                 pages: PageWatch::default(),
@@ -84,7 +92,7 @@ impl WatchInputs {
         for dep in &compiled.dependencies {
             let path = Path::new(dep);
             if pages.contains(dep.as_str())
-                || (!pages.is_empty()
+                || ((!pages.is_empty() || !compiled.dependency_dirs.is_empty())
                     && path
                         .file_name()
                         .is_some_and(|name| name.eq_ignore_ascii_case("index.md")))
@@ -110,6 +118,23 @@ impl WatchInputs {
                 .entry(key.clone())
                 .or_insert_with(|| TrackedInput::new(Observation::Absent));
             result.deps.push(key);
+        }
+        for dir in &compiled.dependency_dirs {
+            let path = PathBuf::from(page_read_key(dir.path()).as_ref());
+            // Candidates that did not become page values still have read stamps.
+            for name in dir.names() {
+                let key = path.join(name);
+                if let Some((mtime, size)) = key.to_str().and_then(|key| reads.stamp(key)) {
+                    if !result.pages.contains(&key) {
+                        result.pages.paths.insert(
+                            key.clone(),
+                            TrackedInput::new(Observation::Present((mtime, Some(size)))),
+                        );
+                        result.deps.push(key);
+                    }
+                }
+            }
+            result.pages.collections.remember_listing(path, dir.names());
         }
         result
     }
@@ -154,15 +179,24 @@ impl TrackedInput {
 pub(super) struct PageWatch {
     paths: BTreeMap<PathBuf, TrackedInput>,
     reported_fault: Option<String>,
+    collections: Collections,
 }
 
 impl PageWatch {
     pub(super) fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.paths.is_empty() && self.collections.no_directories()
     }
 
-    pub(super) fn from_dir_walk(reads: &mds::PageReadSet, log: &mds::ReadLog) -> Self {
-        let mut watch = Self::default();
+    pub(super) fn from_dir_walk(
+        reads: &mds::PageReadSet,
+        log: &mds::ReadLog,
+        complete: bool,
+        failed_listing: Option<&Path>,
+    ) -> Self {
+        let mut watch = Self {
+            collections: Collections::from_preflight(reads, complete),
+            ..Self::default()
+        };
         for key in reads.pages().chain(reads.indexes()) {
             if let Some((mtime, size)) = log.stamp(key) {
                 watch.paths.insert(
@@ -176,10 +210,18 @@ impl PageWatch {
                 .paths
                 .insert(PathBuf::from(key), TrackedInput::new(Observation::Absent));
         }
+        // A failed directory open can precede the first listing. Watch that
+        // directory as a collection, not as a file that bypasses listing checks.
+        if let Some(path) = failed_listing {
+            watch.collections.track_directory(path.to_path_buf());
+        }
         // Watch the real parent of a failed import without following its final link.
         // The read set retains the original route for the run admission.
         for key in reads.failed_attempts() {
             let path = watch_parent_key(Path::new(key));
+            if failed_listing == Some(path.as_path()) {
+                continue;
+            }
             let observed = Observation::look(&path, false);
             watch
                 .paths
@@ -190,6 +232,7 @@ impl PageWatch {
     }
 
     pub(super) fn join_dir_observations(&mut self, other: Self) {
+        self.collections.extend_new(other.collections);
         for (path, input) in other.paths {
             self.paths.entry(path).or_insert(input);
         }
@@ -201,6 +244,28 @@ impl PageWatch {
 
     pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.paths.keys()
+    }
+
+    pub(super) fn collection_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.collections.paths()
+    }
+
+    pub(super) fn track_failed_walk(&mut self, reads: &mds::ReadLog) {
+        for path in reads.listed_directories() {
+            self.collections.track_directory(path);
+        }
+    }
+
+    pub(super) fn collection_event<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+        rescan: bool,
+    ) -> bool {
+        if rescan || paths.into_iter().any(|path| self.collections.touches(path)) {
+            self.collections.reconcile()
+        } else {
+            false
+        }
     }
 
     pub(super) fn seed(&self, baseline: &mut StampMap) {
@@ -217,7 +282,7 @@ impl PageWatch {
     /// Compare like states after arming. Consume each change once, including a fault.
     /// A failed compile will retain these states rather than schedule itself again.
     pub(super) fn reconcile(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.collections.reconcile();
         for (path, observed) in &mut self.paths {
             let now = Observation::look(path, matches!(observed.seen, Observation::Fault(_)));
             if observed.seen != now {
@@ -231,12 +296,17 @@ impl PageWatch {
         changed
     }
 
+    pub(super) fn has_reported_listing_fault(&self) -> bool {
+        self.collections.has_reported_fault()
+    }
+
     pub(super) fn has_reported_fault(&self) -> bool {
-        self.reported_fault.is_some()
-            && self.paths.iter().any(|(path, input)| {
-                matches!(input.seen, Observation::Fault(_))
-                    && input.seen == Observation::look(path, true)
-            })
+        self.has_reported_listing_fault()
+            || (self.reported_fault.is_some()
+                && self.paths.iter().any(|(path, input)| {
+                    matches!(input.seen, Observation::Fault(_))
+                        && input.seen == Observation::look(path, true)
+                }))
     }
 
     /// Keep the compiler's diagnostic and its path formatting. If a known input has a
@@ -244,13 +314,20 @@ impl PageWatch {
     pub(super) fn report_failure(
         &mut self,
         failure: Option<miette::Report>,
+        listing_failure: Option<ListingFailure>,
     ) -> Option<miette::Report> {
         let failure = failure?;
         if !matches!(
             failure.downcast_ref::<mds::MdsError>(),
-            Some(mds::MdsError::Io { .. })
+            Some(mds::MdsError::Io { .. } | mds::MdsError::ResourceLimit { .. })
         ) {
             return Some(failure);
+        }
+        if let Some((path, fault)) = listing_failure {
+            return self
+                .collections
+                .report_fault(&path, fault)
+                .then_some(failure);
         }
         let mut fault = false;
         for (path, observed) in &mut self.paths {

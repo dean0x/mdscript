@@ -42,7 +42,114 @@ fn expect_success(out: &Output) {
 fn expect_exit(out: &Output, code: i32, message: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(code), "{stderr}");
-    assert!(stderr.contains(message), "expected {message:?}: {stderr}");
+    assert!(
+        common::diagnostic_contains(&stderr, message),
+        "expected {message:?}: {stderr}"
+    );
+}
+
+const COLLECTION_HEADER: &str = "---\ndata:\n  rules: {pages: ./rules, root: ./rules}\n---\n";
+
+#[test]
+fn build_sorts_collection_ids_by_bytes() {
+    let source = format!("{COLLECTION_HEADER}@for rule in rules:\n{{{{rule.id}}}}\n@end\n");
+    let p = project(&[
+        ("main.mds", &source),
+        ("rules/a/b.md", PAGE),
+        ("rules/a-b.md", PAGE),
+        ("rules/a.md", PAGE),
+        ("rules/B.md", PAGE),
+    ]);
+    let out = run(p.path(), &["build", "main.mds", "-o", "-"]);
+    expect_success(&out);
+    assert_eq!(out.stdout, b"B\na\na-b\na/b\n");
+}
+
+#[test]
+fn build_selects_collection_by_cli_stage() {
+    let source = format!("{COLLECTION_HEADER}@for rule in rules:\n@if contains(rule.tags, stage):\n{{{{rule.id}}}}\n@end\n@end\n");
+    let p = project(&[
+        ("main.mds", &source),
+        (
+            "rules/a.md",
+            "---\ntype: Rule\ntags: [release, docs]\n---\n",
+        ),
+        ("rules/b.md", "---\ntype: Rule\ntags: draft\n---\n"),
+        ("rules/c.md", "---\ntype: Rule\ntags: release\n---\n"),
+    ]);
+    let out = run(
+        p.path(),
+        &["build", "main.mds", "-o", "-", "--set", "stage=release"],
+    );
+    expect_success(&out);
+    assert_eq!(out.stdout, b"a\nc\n");
+}
+
+#[test]
+fn check_pages_exits_three_one_directory_over_the_depth_cap() {
+    let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/a.md", PAGE)]);
+    let mut path = p.path().join("rules");
+    for _ in 0..mds::MAX_PAGE_DEPTH {
+        path.push("d");
+    }
+    fs::create_dir_all(&path).unwrap();
+    expect_success(&run(p.path(), &["check", "--pages", "main.mds"]));
+    fs::create_dir(path.join("d")).unwrap();
+    expect_exit(
+        &run(p.path(), &["check", "--pages", "main.mds"]),
+        3,
+        "mds::resource_limit",
+    );
+}
+
+#[test]
+fn check_pages_reports_a_link_without_reading_its_target() {
+    let bad = "---\ntype: [bad\n---\n";
+    let regular = "---\ntype: Rule\nstatus: deprecated\n---\n";
+    let p = project(&[
+        ("main.mds", COLLECTION_HEADER),
+        ("rules/regular.md", regular),
+        ("bad.md", bad),
+    ]);
+    let link = p.path().join("rules/link.md");
+    if !common::make_symlink(&p.path().join("bad.md"), &link) {
+        return;
+    }
+    let out = run(p.path(), &["check", "--pages", "main.mds"]);
+    expect_success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|line| line.contains("page-skipped")
+            && line.contains("link.md")
+            && line.contains("symbolic link")),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("page-deprecated") && line.contains("regular.md")),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_pages_reports_a_fifo_instead_of_reading_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/regular.md", PAGE)]);
+    let fifo =
+        std::ffi::CString::new(p.path().join("rules/pipe.md").as_os_str().as_bytes()).unwrap();
+    // SAFETY: The CString is valid for the call and names a new file in the fixture.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let out = run(p.path(), &["check", "--pages", "main.mds"]);
+    expect_success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|line| line.contains("page-skipped")
+            && line.contains("pipe.md")
+            && line.contains("special file")),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -273,4 +380,155 @@ fn build_exits_three_at_one_page_over_the_file_cap() {
     expect_exit(&out, 3, "mds::resource_limit");
     assert!(String::from_utf8_lossy(&out.stderr).contains("too many OKF page inputs"));
     assert!(!output.exists());
+}
+
+const PAGE_CANDIDATE: &str = "would write a page candidate inside a walked collection";
+const CREATE_DIRECTORY: &str = "would create a directory inside a walked collection";
+
+#[test]
+fn build_refuses_collection_candidate_outputs() {
+    let p = project(&[
+        ("main.mds", &format!("{COLLECTION_HEADER}Outside\n")),
+        ("rules/deep/rule.md", PAGE),
+    ]);
+    let root = p.path();
+    for (target, reason) in [
+        ("rules/new.md", PAGE_CANDIDATE),
+        ("rules/deep/new.MD", PAGE_CANDIDATE),
+        ("rules/deep/../new.md", PAGE_CANDIDATE),
+        ("rules/missing/new.md", CREATE_DIRECTORY),
+        ("rules/missing/out.json", CREATE_DIRECTORY),
+        (
+            "rules/deep/rule.md/new.md",
+            "cannot resolve a write against a walked collection",
+        ),
+    ] {
+        let out = run(root, &["build", "main.mds", "-o", target]);
+        expect_exit(&out, 2, "mds::io");
+        expect_exit(&out, 2, reason);
+        assert!(!root.join("rules/new.md").exists());
+        assert!(!root.join("rules/deep/new.MD").exists());
+        assert!(!root.join("rules/missing").exists());
+    }
+    expect_success(&run(root, &["build", "main.mds", "-o", "out/result.md"]));
+    assert_eq!(fs::read(root.join("out/result.md")).unwrap(), b"Outside\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn collection_guard_checks_the_name_windows_opens() {
+    let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/rule.md", PAGE)]);
+    for target in ["rules/new.md.", "rules/new.MD "] {
+        let out = run(p.path(), &["build", "main.mds", "-o", target]);
+        expect_exit(
+            &out,
+            2,
+            "would write a page candidate inside a walked collection",
+        );
+        assert!(!p.path().join("rules/new.md").exists());
+    }
+    expect_success(&run(p.path(), &["build", "main.mds", "-o", "rules/log.md"]));
+    assert!(p.path().join("rules/log.md").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn build_checks_the_collection_at_the_resolved_output_parent() {
+    let p = project(&[
+        ("main.mds", &format!("{COLLECTION_HEADER}Outside\n")),
+        ("rules/deep/rule.md", PAGE),
+    ]);
+    let root = p.path();
+    std::os::unix::fs::symlink("rules/deep", root.join("alias")).unwrap();
+    for (target, reason) in [
+        ("alias/new.md", PAGE_CANDIDATE),
+        ("rules/missing/../../outside.json", CREATE_DIRECTORY),
+    ] {
+        let out = run(root, &["build", "main.mds", "-o", target]);
+        expect_exit(&out, 2, reason);
+    }
+    assert!(!root.join("rules/deep/new.md").exists());
+    assert!(!root.join("rules/missing").exists());
+    assert!(!root.join("outside.json").exists());
+}
+
+#[test]
+fn single_build_counts_sidecar_and_manifest_before_any_write() {
+    let source = format!("{COLLECTION_HEADER}Built\n");
+    let p = project(&[("main.mds", &source), ("rules/sub/log.md", "Old\n")]);
+    let root = p.path();
+    for i in 2..mds::MAX_PAGE_WALK_ENTRIES {
+        fs::write(root.join(format!("rules/sub/{i}.txt")), "").unwrap();
+    }
+    let args = ["build", "main.mds", "-o", "rules/sub/log.md"];
+    let run_with = |extra: &[&str]| run(root, &[args.as_slice(), extra].concat());
+    let main = root.join("rules/sub/log.md");
+    let map = root.join("rules/sub/log.md.map");
+    let manifest = root.join("rules/sub/run.json");
+    for extra in [
+        &["--source-map"][..],
+        &["--manifest", "rules/sub/run.json"][..],
+    ] {
+        let out = run_with(extra);
+        expect_exit(
+            &out,
+            3,
+            "exceeds its entry limit when outputs of the run count",
+        );
+        assert_eq!(fs::read(&main).unwrap(), b"Old\n");
+        assert!(!map.exists());
+        assert!(!manifest.exists());
+    }
+    expect_success(&run_with(&[]));
+    assert_eq!(fs::read(&main).unwrap(), b"Built\n");
+}
+
+#[test]
+fn build_refuses_an_index_this_compile_probes() {
+    let implicit = "---\ndata:\n  rules: {pages: ./kb/rules}\n---\n# Index\n";
+    let p = project(&[("main.mds", implicit), ("kb/rules/a.md", PAGE)]);
+    let root = p.path();
+    let index = root.join("kb/index.md");
+    let args = ["build", "main.mds", "-o", "kb/index.md"];
+
+    let out = run(root, &args);
+    expect_exit(&out, 2, "refusing to replace an index this compile probes");
+    assert!(!index.exists());
+
+    let explicit = implicit.replace("./kb/rules}", "./kb/rules, root: ./kb/rules}");
+    fs::write(root.join("main.mds"), explicit).unwrap();
+    expect_success(&run(root, &args));
+    assert_eq!(fs::read(index).unwrap(), b"# Index\n");
+}
+
+#[test]
+fn collection_index_output_requires_an_explicit_root() {
+    const INDEX: &str = "---\ntitle: Prior index\n---\n";
+    for mode in ["kb/index.mds", "kb"] {
+        let p = project(&[("kb/index.md", INDEX), ("kb/rule.md", PAGE)]);
+        let root = p.path();
+        let entry = root.join("kb/index.mds");
+        if mode == "kb" {
+            fs::write(root.join("kb/log.mds"), "Other\n").unwrap();
+        }
+        for (declaration, allowed) in [("{pages: ./}", false), ("{pages: ./, root: ./}", true)] {
+            fs::write(
+                &entry,
+                format!("---\ndata:\n  rules: {declaration}\n---\n# Index\n"),
+            )
+            .unwrap();
+            let out = run(root, &["build", mode]);
+            if allowed {
+                expect_success(&out);
+                assert_eq!(fs::read(root.join("kb/index.md")).unwrap(), b"# Index\n");
+            } else {
+                expect_exit(&out, 2, "mds::io");
+                assert!(!root.join("kb/log.md").exists());
+                assert_eq!(
+                    fs::read(root.join("kb/index.md")).unwrap(),
+                    INDEX.as_bytes()
+                );
+            }
+        }
+    }
 }

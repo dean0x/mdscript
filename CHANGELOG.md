@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Import individual [OKF pages](spec.md#okf-page-imports) with `@import "./rule.md" as rule` (#567, part 1).
   Use their metadata and literal body in a prompt. Watch rebuilds importers after a page or bundle index changes.
   Compile results and build manifests list the pages that the compile reads. Lock checks compare page records.
+- Bind sorted [OKF page collections](spec.md#okf-page-collections) with `pages:` and optional `root:` in `data:` (#567, part 2).
+  Use `mds check --pages` to inspect collections. CLI watch tracks new pages and subdirectories.
+  Build and watch refuse page output paths inside collections they read.
+  The `@mdscript/mds` file API needs the native backend. The raw WASM binding accepts page files in `options.modules`.
 
 ### Changed
 

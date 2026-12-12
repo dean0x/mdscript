@@ -96,13 +96,14 @@ pub(super) fn collect_dir_reads(
     }
 
     let mut pending = BTreeMap::new();
+    let mut listing_memo = readset::run_listing_memo();
     let mut observations = Vec::new();
     let mut emptied = BTreeSet::new();
     for source in sources {
         let log = Arc::new(ReadLog::new());
         let walked = ctx.watch_root.dir_source_route(source).map(|path| {
             let fs = super::watch_source_fs(source, &log);
-            readset::walk_read_set(fs, &path, ctx.vars.map.as_ref(), None)
+            readset::walk_build_read_set(fs, &path, ctx.vars.map.as_ref(), &mut listing_memo)
         });
         if !startup {
             pause_before_late_look();
@@ -134,10 +135,17 @@ pub(super) fn collect_dir_reads(
             return WalkOutcome::Refused(reports);
         }
         refused |= !complete;
+        let listing_failure = log.listing_fault();
         observations.push((
             source.clone(),
-            super::pages::PageWatch::from_dir_walk(&paths, &log),
+            super::pages::PageWatch::from_dir_walk(
+                &paths,
+                &log,
+                complete,
+                listing_failure.as_ref().map(|(path, _)| path.as_path()),
+            ),
             report,
+            listing_failure,
         ));
         pending.insert(
             source.clone(),
@@ -150,7 +158,7 @@ pub(super) fn collect_dir_reads(
     if let Some(emptied) = held_after_look(&mut state.hold, emptied) {
         return WalkOutcome::Held(emptied);
     }
-    for (source, watch, error) in observations {
+    for (source, watch, error, listing_failure) in observations {
         let Some(record) = pending.get(&source) else {
             continue;
         };
@@ -169,7 +177,7 @@ pub(super) fn collect_dir_reads(
         edges.clear();
         edges.extend(seen);
         state.note_dir_walk_observations(&source, watch);
-        if let Some(error) = state.watch_walk_report(&source, error) {
+        if let Some(error) = state.watch_walk_report(&source, error, listing_failure) {
             reports.push((source, error));
         }
     }
@@ -255,9 +263,11 @@ impl DirAdmission {
             .map_err(miette::Report::new)?;
         let modules = readset::module_keys(&reads);
         let mut checked = HashMap::new();
+        let mut entries = readset::RunOutputEntries::default();
         let mut candidates = BTreeMap::new();
         let mut unproved_modules = readset::UnprovedModuleTargets::default();
         let mut unchanged = BTreeMap::new();
+        let mut read_targets = Vec::new();
         for source in sources.iter().filter(|source| !is_partial(source)) {
             for kind in [OutputKind::Markdown, OutputKind::Messages] {
                 let target = output_path_for(
@@ -270,27 +280,18 @@ impl DirAdmission {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let resolved = boundary
-                            .resolve_watch_target(&target)
+                            .resolve_watch_target(
+                                &target,
+                                &mut entries,
+                                ctx.watch_root.root_paths(),
+                            )
                             .map_err(miette::Report::new)?;
                         entry.insert(resolved)
                     }
                 };
                 let Some(resolved) = resolved else {
-                    if hold_unchanged_output(source, ctx, state, &mut unchanged) {
-                        continue;
-                    }
-                    if state
-                        .outputs
-                        .get(source)
-                        .is_some_and(|old| old.path == target.path)
-                    {
-                        state.keep_read_output(&target, ctx.quiet);
-                    }
-                    return Err(miette::Report::new(readset::target_error(
-                        &target,
-                        "refusing to replace a file this run reads",
-                    ))
-                    .into());
+                    read_targets.push((source, target));
+                    continue;
                 };
                 if kind == OutputKind::Markdown {
                     if let Some(&key) = modules.get(resolved.as_os_str()) {
@@ -304,6 +305,23 @@ impl DirAdmission {
                     }
                 }
             }
+        }
+        for (source, target) in read_targets {
+            if hold_unchanged_output(source, ctx, state, &mut unchanged) {
+                continue;
+            }
+            if state
+                .outputs
+                .get(source)
+                .is_some_and(|old| old.path == target.path)
+            {
+                state.keep_read_output(&target, ctx.quiet);
+            }
+            return Err(miette::Report::new(readset::target_error(
+                &target,
+                "refusing to replace a file this run reads",
+            ))
+            .into());
         }
         crate::output::pause_after_admission();
         let mut text = HeldModules::default();

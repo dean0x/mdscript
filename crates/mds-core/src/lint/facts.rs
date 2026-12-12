@@ -1189,6 +1189,18 @@ mod tests {
     }
 
     #[test]
+    fn a_collection_is_a_data_entry_fact_but_not_a_request_fact() {
+        let src = "---\ndata:\n  rules:\n    pages: ./knowledge/rules\n    root: ./knowledge\n---\nHello!\n";
+        let ctx = facts(src);
+        assert_eq!(ctx.frontmatter_vars.len(), 1);
+        let entry = &ctx.frontmatter_vars[0];
+        assert_eq!(entry.name, "rules");
+        assert_eq!(entry.kind, FmVarKind::DataEntry);
+        assert_eq!(entry.approx_offset, src.find("rules:"));
+        assert!(ctx.data_requests.is_empty());
+    }
+
+    #[test]
     fn a_define_param_named_like_a_data_entry_is_a_shadow_pair() {
         let pair = |param: &str| {
             let src = format!("---\ndata: {{user: ./a.yml}}\n---\n@define greet({param}):\n{{{{{param}}}}}\n@end\n");

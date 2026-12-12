@@ -322,6 +322,17 @@ pub(crate) const MAX_PAGE_FILES: usize = 1_024;
 /// Maximum total source bytes admitted for distinct pages and bundle index files.
 pub(crate) const MAX_PAGE_BYTES_PER_COMPILE: usize = 32 * 1024 * 1024;
 
+/// Maximum directory entries visited by one collection walk, including skips.
+pub(crate) const MAX_PAGE_WALK_ENTRIES: usize = 10_000;
+
+/// Total directory listings, listed reads and listed verifications per compile.
+/// Each child can need one operation. The extra slot allows the root listing
+/// without reducing the capacity of a single tree at the entry limit.
+pub(crate) const MAX_PAGE_COLLECTION_OPERATIONS: usize = MAX_PAGE_WALK_ENTRIES + 1;
+
+/// Maximum number of directories below a collection root that a walk can enter.
+pub(crate) const MAX_PAGE_DEPTH: usize = 16;
+
 // ── Network limits ────────────────────────────────────────────────────────────
 
 /// Maximum distinct requests of one compile, redirect hops included: 64.

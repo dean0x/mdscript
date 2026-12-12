@@ -39,6 +39,7 @@ const HEADER_GRAMMAR: &str = "expected a string or a secret name with a literal 
 pub(crate) enum Source {
     File(String),
     Url(Box<RequestTemplate>),
+    Collection { pages: String, root: Option<String> },
 }
 
 /// A network request as declared: literal text and `{{…}}` templates, never values.
@@ -282,7 +283,7 @@ impl DataLabel<'_> {
             self.module,
             Some(self.entry),
             None,
-            "expected a dot-relative path, an HTTPS URL or a request map",
+            "expected a dot-relative path, an HTTPS URL, a request map or a collection map",
             Some(RENAME_HELP.into()),
         )
     }
@@ -326,11 +327,45 @@ impl DataLabel<'_> {
                     refs,
                 }
             }
-            Value::Mapping(fields) => self.parse_request(fields, mem)?,
+            Value::Mapping(fields) => {
+                if let Some(pages) = fields.get("pages") {
+                    return self.parse_collection(fields, pages, mem);
+                }
+                self.parse_request(fields, mem)?
+            }
             _ => return Err(self.unknown_form()),
         };
         mem.charge(Part::Temp, Some(size_of::<RequestTemplate>()))?;
         Ok(Source::Url(Box::new(template)))
+    }
+
+    fn parse_collection(
+        self,
+        fields: &Mapping,
+        pages: &Value,
+        mem: &mut MemBudget,
+    ) -> Result<Source, MdsError> {
+        for key in fields.keys() {
+            let Some(field) = key.as_str() else {
+                return Err(self.error(None, "collection field name must be a string"));
+            };
+            if !matches!(field, "pages" | "root") {
+                return Err(self.error(Some(field), "unknown collection field"));
+            }
+        }
+        let mut path = |field, value: &Value| {
+            self.check_quote(value, Some(field))?;
+            let text = value
+                .as_str()
+                .ok_or_else(|| self.error(Some(field), "expected a directory path string"))?;
+            owned(text, mem)
+        };
+        let pages = path("pages", pages)?;
+        let root = fields
+            .get("root")
+            .map(|root| path("root", root))
+            .transpose()?;
+        Ok(Source::Collection { pages, root })
     }
 
     fn parse_request(

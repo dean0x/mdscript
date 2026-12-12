@@ -30,13 +30,13 @@ import type { LookupFunction, SendDeps, SenderKind } from '../net/transport.js';
 /**
  * An import path of a module as the engine's `scanImportRecords` reports it: the path
  * as written, the directive it is written in, and the context the resolver adds to an
- * error that resolving it raises (#414). A `data` record is the local file path of a
- * frontmatter `data:` entry (#405): it comes after every module record, and has no
- * frontmatter index and no span.
+ * error that resolving it raises (#414). A `data` record names a local data file.
+ * A `pages` record names a collection directory. Both come after module records
+ * and have no frontmatter index or span.
  */
 export interface ImportRecord {
   readonly path: string;
-  readonly kind: 'extends' | 'frontmatter' | 'import' | 'export-from' | 'data';
+  readonly kind: 'extends' | 'frontmatter' | 'import' | 'export-from' | 'data' | 'pages';
   /** A frontmatter import's position in the `imports:` list: `(in frontmatter imports[<i>])`. */
   readonly frontmatterIndex: number | null;
   /**
@@ -89,8 +89,8 @@ export interface WasmModule {
    * and the context the resolver adds to an error that resolving it raises
    * (`mds::scan_import_records`), in the order the resolver resolves them — with the
    * `@extends` base after the imports for a module reached as the base of another
-   * (`asBase`), before them otherwise — then the local data file paths of its `data:`
-   * entries, in declaration order.
+   * (`asBase`), before them otherwise — then local data files, then collection
+   * directories. Each of the last two groups keeps declaration order.
    */
   scanImportRecords(source: string, asBase: boolean): ImportRecord[];
   /**

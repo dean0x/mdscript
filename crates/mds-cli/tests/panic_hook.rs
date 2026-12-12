@@ -2268,8 +2268,8 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
         (
             replaced(
                 "main.rs",
-                "mds::check_native_fs(fs, file, runtime_vars.clone()))",
-                "mds::check_native_fs(fs, file, runtime_vars.clone()).map(|c| c))",
+                "mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options))",
+                "mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options).map(|c| c))",
             ),
             "more than its one call",
             "a call chained onto the compile",
@@ -2277,8 +2277,8 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
         (
             replaced(
                 "main.rs",
-                "AssertUnwindSafe(|| mds::check_native_fs(fs, file, runtime_vars.clone()))",
-                "|| mds::check_native_fs(fs, file, runtime_vars.clone())",
+                "AssertUnwindSafe(|| mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options))",
+                "|| mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options)",
             ),
             "AssertUnwindSafe",
             "a closure not wrapped in `AssertUnwindSafe`",
@@ -2904,7 +2904,7 @@ const COMPILE_CALLS: &[(&str, Option<&str>)] = &[
     // The compile of one file of an `mds build` directory run: each network round compiles
     // the file again through the walk's pin, and the sends of a round run inside it.
     ("compile_pinned_to_content", Some("build.rs")),
-    ("mds::check_native_fs", None),
+    ("mds::check_native_fs_opts", None),
     ("format_source_named", Some("fmt.rs")),
     ("mds::lint_native_fs", None),
     ("run_fix_pipeline", Some("lint.rs")),
@@ -2974,16 +2974,26 @@ const STATE_CHANGES: &[&str] = &[
 const PANIC_CATCHES: &[(&str, &str)] = &[
     ("main.rs", "main"),
     ("output.rs", "catch_compile"),
-    READ_SET_CATCH,
+    READ_SET_CATCHES[0].0,
+    READ_SET_CATCHES[1].0,
 ];
-const READ_SET_CATCH: (&str, &str) = ("build/readset.rs", "walk_read_set");
+const READ_SET_CATCHES: [((&str, &str), &str); 2] = [
+    (
+        ("build/readset.rs", "walk_read_set"),
+        "mds::page_read_set_native_fs",
+    ),
+    (
+        ("build/readset.rs", "walk_build_read_set"),
+        "mds::page_read_set_native_fs_with_memo",
+    ),
+];
 
 /// What is wrong with the per-file catches in `sources` (see
 /// [`each_catch_wraps_one_compile_call_and_nothing_else`]); empty when nothing is.
 fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
     let mut placed: Vec<(String, String)> = Vec::new();
-    let mut read_set_catches = 0;
+    let mut read_set_catches = [0; READ_SET_CATCHES.len()];
     for (name, src) in sources {
         let code = blank(src, true);
         let tests = mod_body(&code, "tests");
@@ -3011,10 +3021,12 @@ fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
             placed.push((name.clone(), inside));
         }
         for (at, inside) in calls("catch_panic") {
-            if (name.as_str(), inside.as_str()) == READ_SET_CATCH {
-                read_set_catches += 1;
-                if let Err(reason) = catch_closure(&code, at, Some("mds::page_read_set_native_fs"))
-                {
+            if let Some(index) = READ_SET_CATCHES
+                .iter()
+                .position(|&(site, _)| site == (name.as_str(), inside.as_str()))
+            {
+                read_set_catches[index] += 1;
+                if let Err(reason) = catch_closure(&code, at, Some(READ_SET_CATCHES[index].1)) {
                     found.push(format!(
                         "{name}:{} (`{inside}`): {reason}",
                         line_of(&code, at)
@@ -3029,10 +3041,12 @@ fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
             }
         }
     }
-    if read_set_catches != 1 {
-        found.push(format!(
-            "the read-set walk must hold one catch; it holds {read_set_catches}"
-        ));
+    for (((file, site), _), count) in READ_SET_CATCHES.into_iter().zip(read_set_catches) {
+        if count != 1 {
+            found.push(format!(
+                "{file}: `{site}` must hold one catch; it holds {count}"
+            ));
+        }
     }
     for (file, in_fn) in COMPILE_CATCHES {
         let count = placed

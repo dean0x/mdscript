@@ -17,7 +17,7 @@
 mod common;
 #[allow(dead_code)] // This target uses a subset of the shared listener harness.
 mod net_listener;
-use common::{make_symlink, mds_bin};
+use common::{diagnostic_contains, make_symlink, mds_bin};
 
 use std::fs;
 use std::path::Path;
@@ -326,10 +326,15 @@ fn dir_build_refuses_misplaced_comments_before_it_writes_outputs() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("mds::syntax") && stderr.contains("comments cannot precede frontmatter")
+        stderr.contains("mds::syntax")
+            && diagnostic_contains(&stderr, "comments cannot precede frontmatter"),
+        "{stderr}"
     );
-    assert!(stderr.contains("mds::import") && stderr.contains("not an OKF page"));
-    assert!(stderr.contains(INCOMPLETE_READS));
+    assert!(
+        stderr.contains("mds::import") && diagnostic_contains(&stderr, "not an OKF page"),
+        "{stderr}"
+    );
+    assert!(diagnostic_contains(&stderr, INCOMPLETE_READS), "{stderr}");
     for name in ["misplaced.md", "bad.md", "good.md"] {
         assert!(
             !out.path().join(name).exists(),
@@ -2833,16 +2838,6 @@ fn build_in(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     )
 }
 
-/// Match a diagnostic across the line breaks in its display frame.
-fn diagnostic_contains(stderr: &str, text: &str) -> bool {
-    let squash = |text: &str| -> String {
-        text.chars()
-            .filter(|c| !c.is_whitespace() && *c != '\u{2502}')
-            .collect()
-    };
-    squash(stderr).contains(&squash(text))
-}
-
 /// Whether stderr refuses a write of `shown` with `cause` as `mds::io`.
 fn refuses(stderr: &str, shown: &Path, cause: &str) -> bool {
     stderr.contains("mds::io")
@@ -3895,4 +3890,228 @@ fn dir_build_never_writes_over_a_file_it_reads() {
             "{args:?}: the build goes on with the other source; stderr: {stderr}"
         );
     }
+}
+
+const WALK_RULES: &str = "---\ndata:\n  rules: {pages: ./rules, root: ./rules}\n---\n@for rule in rules:\n{{rule.id}}\n@end\n";
+
+#[test]
+fn dir_build_collection_only_page_is_admitted() {
+    let p = net_listener::project(&[("mds.json", "{}")]);
+    put(p.path(), "src/reader.mds", WALK_RULES);
+    put(p.path(), "src/rules/rule.md", OKF_PAGE);
+    let (code, stderr) = build_in(p.path(), &["src"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(read(p.path(), "src/reader.md").as_deref(), Some("rule\n"));
+}
+
+#[test]
+fn dir_build_collection_refuses_candidate_in_each_source_order() {
+    for (reader, writer) in [("a", "z"), ("z", "a")] {
+        let p = net_listener::project(&[("mds.json", "{}")]);
+        let root = p.path();
+        put(root, "src/rules/rule.md", OKF_PAGE);
+        put(root, &format!("src/{reader}.mds"), WALK_RULES);
+        put(root, &format!("src/rules/{writer}/index.mds"), MARKDOWN);
+        put(root, &format!("src/rules/{writer}/next.mds"), MARKDOWN);
+        let (code, stderr) = build_in(root, &["src"]);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(
+            stderr.contains("mds::io") && diagnostic_contains(&stderr, "walked collection"),
+            "{stderr}"
+        );
+        assert!(!root.join(format!("src/{reader}.md")).exists());
+        assert!(!root.join(format!("src/rules/{writer}/index.md")).exists());
+        assert!(!root.join(format!("src/rules/{writer}/next.md")).exists());
+    }
+}
+
+#[test]
+fn dir_build_collection_refuses_new_directory_in_each_source_order() {
+    for writer in ["a", "z"] {
+        let p = net_listener::project(&[("mds.json", "{}")]);
+        let root = p.path();
+        put(root, "src/rules/rule.md", OKF_PAGE);
+        put(root, "src/index.mds", WALK_RULES);
+        put(root, &format!("src/{writer}/index.mds"), MARKDOWN);
+        let (code, stderr) = build_in(root, &["src", "--out-dir", "src/rules"]);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(
+            stderr.contains("mds::io")
+                && diagnostic_contains(
+                    &stderr,
+                    "would create a directory inside a walked collection"
+                ),
+            "{stderr}"
+        );
+        assert!(!root.join("src/rules/index.md").exists());
+        assert!(!root.join(format!("src/rules/{writer}")).exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dir_build_collection_refuses_a_candidate_added_after_admission() {
+    let p = net_listener::project(&[("mds.json", "{}")]);
+    put(p.path(), "src/reader.mds", WALK_RULES);
+    put(p.path(), "src/rules/rule.md", OKF_PAGE);
+    let root = p.path();
+    let out =
+        common::run_after_admission(mds_bin().current_dir(root).args(["build", "src"]), || {
+            put(root, "src/rules/new.md", "---\ntype: [\n---\n");
+        });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("mds::io")
+            && diagnostic_contains(&stderr, "the read set changed during the run"),
+        "{stderr}"
+    );
+    assert!(diagnostic_contains(&stderr, "new.md"), "{stderr}");
+    assert!(!root.join("src/reader.md").exists());
+}
+
+#[test]
+fn dir_build_collection_counts_possible_outputs_at_the_walk_cap() {
+    const MAP_FLAGS: &[&str] = &["--source-map"];
+    for (reader, writer) in [("a", "z"), ("z", "a")] {
+        let p = net_listener::project(&[("mds.json", "{}")]);
+        let root = p.path();
+        let reader_source = format!("src/{reader}/main.mds");
+        let reader_output = format!("src/{reader}/main.md");
+        let writer_source = format!("src/{writer}/index.mds");
+        let writer_dir = format!("src/{writer}");
+        put(
+            root,
+            &reader_source,
+            &WALK_RULES.replace("./rules", &format!("../{writer}")),
+        );
+        put(root, &writer_source, "{{unavailable}}\n");
+        for i in 0..mds::MAX_PAGE_WALK_ENTRIES - 5 {
+            put(root, &format!("{writer_dir}/{i}.txt"), "");
+        }
+        for ext in ["md", "json", "md.map", "json.map"] {
+            put(root, &format!("{writer_dir}/index.{ext}"), "Prior\n");
+        }
+        for (ext, flags) in [
+            ("md", &[][..]),
+            ("json", &[][..]),
+            ("md.map", MAP_FLAGS),
+            ("json.map", MAP_FLAGS),
+        ] {
+            let target = format!("{writer_dir}/index.{ext}");
+            fs::rename(
+                root.join(&target),
+                root.join(format!("{writer_dir}/spare.txt")),
+            )
+            .unwrap();
+            let args = [&["src"][..], flags].concat();
+            let (code, stderr) = build_in(root, &args);
+            assert_eq!(code, Some(3), "{ext}: {stderr}");
+            assert!(
+                stderr.contains("mds::resource_limit")
+                    && diagnostic_contains(&stderr, "outputs of the run"),
+                "{stderr}"
+            );
+            assert!(!root.join(&reader_output).exists());
+            assert!(!root.join(&target).exists());
+            fs::rename(
+                root.join(format!("{writer_dir}/spare.txt")),
+                root.join(&target),
+            )
+            .unwrap();
+        }
+        put(root, &writer_source, MARKDOWN);
+        let (code, stderr) = build_in(root, &["src"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(
+            read(root, &format!("{writer_dir}/index.md")).as_deref(),
+            Some(MARKDOWN)
+        );
+        assert!(root.join(&reader_output).exists());
+        put(root, &writer_source, MESSAGES);
+        put(root, &format!("{writer_dir}/index.md"), MARKDOWN);
+        fs::rename(
+            root.join(format!("{writer_dir}/index.md")),
+            root.join(format!("{writer_dir}/spare.txt")),
+        )
+        .unwrap();
+        fs::remove_file(root.join(&reader_output)).unwrap();
+        let (code, stderr) = build_in(root, &["src"]);
+        assert_eq!(code, Some(3), "{stderr}");
+        assert!(diagnostic_contains(
+            &stderr,
+            "exceeds its entry limit when outputs of the run count"
+        ));
+        assert!(!root.join(&reader_output).exists());
+        assert!(!root.join(format!("{writer_dir}/index.md")).exists());
+    }
+}
+
+#[test]
+fn dir_build_collection_protects_outputs_of_all_variants() {
+    let p = net_listener::project(&[(
+        "mds.json",
+        r#"{"variants":{"first":{"vars":{}},"second":{"vars":{"rules":[]}}}}"#,
+    )]);
+    let root = p.path();
+    put(root, "src/reader.mds", WALK_RULES);
+    put(root, "src/rules/rule.md", OKF_PAGE);
+    for out in ["safe", "src/rules"] {
+        let (code, stderr) = build_in(root, &["src", "--all-variants", "--out-dir", out]);
+        if out == "safe" {
+            assert_eq!(code, Some(0), "{stderr}");
+            assert_eq!(
+                read(root, "safe/first/reader.md").as_deref(),
+                Some("rule\n")
+            );
+            assert!(root.join("safe/second/reader.md").is_file());
+        } else {
+            assert_eq!(code, Some(2), "{stderr}");
+            assert!(
+                stderr.contains("mds::io")
+                    && diagnostic_contains(
+                        &stderr,
+                        "would create a directory inside a walked collection"
+                    ),
+                "{stderr}"
+            );
+            assert!(!root.join("src/rules/first").exists());
+            assert!(!root.join("src/rules/second").exists());
+        }
+    }
+}
+
+#[test]
+fn variant_diff_admits_collection_pages_without_writes() {
+    let p = net_listener::project(&[(
+        "mds.json",
+        r#"{"variants":{"first":{"vars":{"name":"one"}},"second":{"vars":{"name":"two"}}}}"#,
+    )]);
+    let root = p.path();
+    put(
+        root,
+        "src/reader.mds",
+        &WALK_RULES.replace("{{rule.id}}", "{{rule.id}} {{name}}"),
+    );
+    put(root, "src/rules/rule.md", OKF_PAGE);
+    let out = mds_bin()
+        .current_dir(root)
+        .args([
+            "diff",
+            "src/reader.mds",
+            "--variant",
+            "first",
+            "--variant",
+            "second",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("-rule one\n+rule two\n"));
+    assert!(!root.join("src/reader.md").exists());
 }

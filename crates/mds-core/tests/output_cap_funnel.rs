@@ -15,8 +15,8 @@
 //!   number of times with no raw append (`push_str`, `push`, `+=`, …) left in its body.
 //! * The compile-memory message and the frontmatter allowance message each appear
 //!   only in their constructors.
-//! * The listed files do not contain the four cfg key names `target_arch`,
-//!   `target_family`, `target_os` and `target_pointer_width`. Other cfg forms stay
+//! * The listed files allow `target_arch` only at the exact sites in the census.
+//!   They do not contain `target_family`, `target_os` or `target_pointer_width`. Other cfg forms stay
 //!   allowed: `cfg(unix)`, `cfg(windows)`, `cfg(not(windows))` and the other target
 //!   keys, such as `target_env`. `cfg(not(windows))` is true on wasm32, so this check
 //!   does not prove that the listed code is the same on each target.
@@ -73,6 +73,7 @@ const ARCH_INDEPENDENT: &[&str] = &[
     "resolver/process.rs",
     "resolver/read_set.rs",
     "resolver/virtual_modules.rs",
+    "resolver/walk.rs",
     BUDGET_SOURCE,
     "evaluator/held.rs",
 ];
@@ -219,9 +220,116 @@ fn message_hits(
     })
 }
 
+// Permit target gates at exact sites. The compile budgets and walk limits stay shared.
+const NATIVE: &str = "#[cfg(not(target_arch = \"wasm32\"))]";
+const WASM: &str = "#[cfg(target_arch = \"wasm32\")]";
+
+const WALK_NATIVE: &[&str] = &[
+    "listings: BTreeMap<String, Listing>,",
+    "paths: usize,",
+    "bytes: usize,",
+    "limits: (usize, usize),",
+    "listings: BTreeMap::new(),",
+    "paths: 0,",
+    "bytes: 0,",
+    "limits: (max_paths, max_bytes),",
+    "fn insert_complete(&mut self, listings: BTreeMap<String, Listing>) -> Result<(), MdsError> {",
+    "use super::read_set::PageReadSet;",
+    "pub(super) struct ListingPreflight<'a> {",
+    "impl ListingPreflight<'_> {",
+    "memo: Option<&'a mut PageWalkMemo>,",
+    "new_listings: BTreeMap<String, Listing>,",
+    "memo,",
+    "new_listings: BTreeMap::new(),",
+    "let cached = self",
+    "if self.memo.is_some() {",
+    "pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option<usize> {",
+    "fn escaped_name(entry: &DirEntry) -> String {",
+    "let listing = {",
+];
+const WALK_WASM: &[&str] = &[
+    "let _ = (max_paths, max_bytes);",
+    "let _ = memo;",
+    "let cached = None;",
+    "fn escaped_name(entry: &DirEntry) -> String {",
+    "require_sorted_listing(&listing)?;",
+];
+
 fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
-    if let Some(key) = TARGET_KEYS.iter().find(|key| raw.contains(**key)) {
-        return Err(format!("{name}: do not use `{key}`"));
+    let mut lines = raw.lines().map(str::trim).peekable();
+    let mut gates = std::collections::HashMap::new();
+    while let Some(line) = lines.next() {
+        if let Some(key) = TARGET_KEYS.iter().find(|key| line.contains(**key)) {
+            const OBSERVE: &str = "const OBSERVE: bool = cfg!(not(target_arch = \"wasm32\"));";
+            let (gate, site) =
+                if let Some(site) = line.strip_prefix(NATIVE).and_then(|s| s.strip_prefix(' ')) {
+                    (NATIVE, site)
+                } else if line == OBSERVE {
+                    (line, "")
+                } else {
+                    (line, lines.peek().copied().unwrap_or_default())
+                };
+            let allowed: &[&str] = match (name, gate) {
+                ("resolver/walk.rs", OBSERVE) => &[""],
+                ("resolver/walk.rs", NATIVE) => WALK_NATIVE,
+                ("resolver/walk.rs", WASM) => WALK_WASM,
+                ("resolver/walk.rs", "#[cfg(any(test, target_arch = \"wasm32\"))]") => &[
+                    "fn require_sorted_listing(entries: &[DirEntry]) -> Result<(), MdsError> {",
+                ],
+                ("resolver.rs", NATIVE) => &[
+                    "walked_directories: IndexMap<String, Vec<String>>,",
+                    "walked_directories: IndexMap::new(),",
+                    "pub(crate) fn take_walked_directories(",
+                ],
+                ("resolver/module_scope.rs", NATIVE) => &[
+                    "let walked_directories = &mut self.walked_directories;",
+                    "for (dir, names) in _walk.directories {",
+                ],
+                ("resolver/process.rs", NATIVE) => &[
+                    "listing_memo: Option<&'a mut super::PageWalkMemo>,",
+                    "let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);",
+                    "lend(&mut self.read_set).map(|set| super::walk::ListingPreflight {",
+                    "mut listing: Option<super::walk::ListingPreflight<'_>>,",
+                    "if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =",
+                    "let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);",
+                    "lend(&mut self.read_set).map(|set| super::walk::ListingPreflight {",
+                    "listing_memo,",
+                    "read_set,",
+                    "pub(crate) fn walk_page_read_set(",
+                ],
+                ("resolver/process.rs", WASM) => &["let _ = (read_set, listing_memo);", "read_set: None,"],
+                ("resolver/read_set.rs", NATIVE) => &[
+                    "pub(super) fn record_project_root(&mut self, root: Option<String>) {",
+                    "pub(super) fn complete_collection_root(&mut self, entries: usize) -> Result<(), MdsError> {",
+                    "pub(super) fn complete_directory(&mut self, entries: usize) -> Result<(), MdsError> {",
+                    "pub(super) fn clear_attempt(&mut self) {",
+                    "pub(super) fn start_in_dir(",
+                    "pub(super) type SetRef<'a> = &'a mut PageReadSet;",
+                    "pub(super) fn lend<'s>(slot: &'s mut Option<SetRef<'_>>) -> Option<&'s mut PageReadSet> {",
+                ],
+                ("resolver/read_set.rs", WASM) => &[
+                    "#[allow(dead_code, reason = \"the variant cannot be constructed\")]",
+                    "impl SetRef<'_> {",
+                    "pub(super) fn lend<'s>(_: &'s mut Option<SetRef<'_>>) -> Option<&'s mut PageReadSet> {",
+                ],
+                ("resolver/read_set.rs", "#[cfg(any(test, not(target_arch = \"wasm32\")))]") => &[
+                    "pub(crate) fn finish_walk(&mut self, result: Result<(), MdsError>) -> Result<(), MdsError> {",
+                ],
+                ("lib.rs", NATIVE) => &["dependency_dirs: cache", "fn page_read_set_with_memo("],
+                ("lib.rs", WASM) => &["dependency_dirs: Vec::new(),", "fn page_read_set_with_memo("],
+                _ => &[],
+            };
+            let uses = gates.entry((gate, site)).or_insert(0);
+            *uses += 1;
+            if *uses
+                > allowed
+                    .iter()
+                    .filter(|&&allowed_site| allowed_site == site)
+                    .count()
+            {
+                return Err(format!("{name}: do not use `{key}`"));
+            }
+        }
     }
     if name == BUDGET_SOURCE {
         let code = mask(raw, true);
@@ -380,6 +488,20 @@ fn budget_gates_reject_planted_text() {
     assert_eq!(
         check_listed_sources(planted),
         Err("limits.rs: do not use `target_pointer_width`".into())
+    );
+    let memo_gate = "#[cfg(not(target_arch = \"wasm32\"))]\nif self.memo.is_some() {}";
+    let walker = "resolver/walk.rs";
+    assert_eq!(
+        check_budget_source(walker, memo_gate),
+        Err(format!("{walker}: do not use `target_arch`"))
+    );
+    let memo_gate = "#[cfg(not(target_arch = \"wasm32\"))]\nif self.memo.is_some() {\n}";
+    assert_eq!(check_budget_source(walker, memo_gate), Ok(()));
+    let extra_gate =
+        format!("{memo_gate}\n#[cfg(not(target_arch = \"wasm32\"))]\nfn count_entries() {{}}");
+    assert_eq!(
+        check_budget_source(walker, &extra_gate),
+        Err(format!("{walker}: do not use `target_arch`"))
     );
     for token in ["assert", "unreachable", "todo", "unimplemented"] {
         assert_eq!(

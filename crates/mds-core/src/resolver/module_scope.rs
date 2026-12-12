@@ -8,6 +8,7 @@ use super::{
     INDENTED_DIRECTIVES, MAX_BLOCKS_PER_MODULE, MAX_DEFINES_PER_MODULE,
 };
 use crate::data::{decl::Source, resolve, step, DataLabel};
+use crate::evaluator::budget::value_bytes;
 
 /// Return `true` when the AST body contains at least one `@message` block
 /// (possibly nested inside `@if` or `@for` — a shallow scan is enough for the
@@ -311,7 +312,11 @@ impl ModuleCache {
             return Err(refusal.clone());
         }
         let before = self.budget.mem.buffers;
+        let page_bytes_before = self.pages.retained_bytes();
         let fs = &*self.fs;
+        let pages_registry = &mut self.pages;
+        let walked_directories = &mut self.walked_directories;
+        let check_pages = &mut self.check_pages;
         let data = &mut self.data;
         let analyze_data = self.analyze_data;
         // The module that the compile starts from: only its entries can send a secret or
@@ -364,6 +369,9 @@ impl ModuleCache {
                         if !data.pending {
                             return Err(MdsError::internal());
                         }
+                        if let Some(check) = check_pages {
+                            (check.visit)(fs, &node, pages_registry, mem, &mut check.warnings)?;
+                        }
                         let name = &node.entry.name;
                         mem.charge(
                             Part::Buffers,
@@ -380,6 +388,32 @@ impl ModuleCache {
                 for node in graph.in_level_order() {
                     let written = match &node.entry.source {
                         Source::File(written) => written,
+                        Source::Collection { pages, root } => {
+                            let mark = mem.mark();
+                            let (items, walk) = super::walk::Walk::read_collection(
+                                fs,
+                                node.dir,
+                                pages,
+                                root.as_deref(),
+                                pages_registry,
+                                mem,
+                            )?;
+                            let has_pages = !items.is_empty();
+                            walked_directories.merge(walk.directories, mem)?;
+                            // Count the array's Arc and each owned item before cloning.
+                            let bytes = items.iter().try_fold(
+                                size_of::<Value>() + 2 * size_of::<usize>(),
+                                |bytes, item| bytes.checked_add(value_bytes(item)?),
+                            );
+                            mem.charge(Part::Buffers, bytes)?;
+                            let value = Value::Array(
+                                items.into_iter().map(|item| (*item).clone()).collect(),
+                            );
+                            mem.release_to(mark);
+                            bind_entry(&node.entry.name, Arc::new(value), vars, mem)?;
+                            data.bound_external |= has_pages;
+                            continue;
+                        }
                         Source::Url(template) => {
                             let ctx = data.net.as_mut().ok_or_else(MdsError::internal)?;
                             let scope = step::EntryScope {
@@ -435,7 +469,11 @@ impl ModuleCache {
                 Ok((names, pending))
             },
         );
-        self.commit_retained(self.budget.mem.buffers - before);
+        // The page registry owns its charge. Do not move it into the module cache.
+        let kept = (self.budget.mem.buffers - before)
+            .checked_sub(self.pages.retained_bytes() - page_bytes_before)
+            .ok_or_else(MdsError::internal)?;
+        self.commit_retained(kept);
         result.map(Option::unwrap_or_default)
     }
 }

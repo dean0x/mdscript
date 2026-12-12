@@ -1,4 +1,4 @@
-//! Path checks for local data files.
+//! Path checks for local data files and collection directories.
 
 use std::path::Path;
 
@@ -10,6 +10,46 @@ pub(crate) fn normalize(
     dir: &str,
     relative: &str,
 ) -> Result<String, MdsError> {
+    check_relative(relative)?;
+    check_extension(relative, relative)?;
+    check_segments(relative, relative, true)?;
+
+    let key = fs.normalize_in_dir(dir, relative)?;
+    check_key(&key, fs.source_root().as_deref().map(Path::new), relative)?;
+    Ok(key)
+}
+
+/// Resolve a collection directory with the data path rules, without a file extension.
+pub(crate) fn normalize_directory(
+    fs: &dyn FileSystem,
+    dir: &str,
+    relative: &str,
+) -> Result<String, MdsError> {
+    directory_key(fs, dir, relative, FileSystem::normalize_list_dir)
+}
+
+pub(crate) fn normalize_bundle_root(
+    fs: &dyn FileSystem,
+    dir: &str,
+    relative: &str,
+) -> Result<String, MdsError> {
+    directory_key(fs, dir, relative, FileSystem::normalize_bundle_root)
+}
+
+pub(crate) fn directory_key<F: FileSystem + ?Sized>(
+    fs: &F,
+    dir: &str,
+    relative: &str,
+    normalize: impl FnOnce(&F, &str, &str) -> Result<String, MdsError>,
+) -> Result<String, MdsError> {
+    check_relative(relative)?;
+    check_segments(relative, relative, true)?;
+    let key = normalize(fs, dir, relative)?;
+    check_key(&key, fs.source_root().as_deref().map(Path::new), relative)?;
+    Ok(key)
+}
+
+fn check_relative(relative: &str) -> Result<(), MdsError> {
     validate_relative_import(relative)?;
     if !relative.starts_with("./") && !relative.starts_with("../") {
         return Err(refused(relative, "must start with './' or '../'"));
@@ -17,12 +57,7 @@ pub(crate) fn normalize(
     if relative.contains("{{") {
         return Err(refused(relative, "references are not allowed"));
     }
-    check_extension(relative, relative)?;
-    check_segments(relative, relative, true)?;
-
-    let key = fs.normalize_in_dir(dir, relative)?;
-    check_key(&key, fs.source_root().as_deref().map(Path::new), relative)?;
-    Ok(key)
+    Ok(())
 }
 
 /// Inspect the key of a data read: the key rules of [`check_key`], then the data
