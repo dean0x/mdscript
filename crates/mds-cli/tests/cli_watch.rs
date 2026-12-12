@@ -10426,6 +10426,39 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
     }
 }
 
+/// Wait until the platform event service has seen every file write made so far.
+///
+/// macOS FSEvents gives an event its id some time after the write, and the session's
+/// stream starts "since now": it gets every event with a later id. Under load, an event
+/// for a fixture write made before the spawn can reach the session after its first
+/// rebuild and start another one (#585). Ids follow write order, so once a new watch
+/// sees an event for a later write, every earlier write has an id older than any
+/// stream the session starts. Linux inotify sees no write made before its watch.
+#[cfg(all(unix, debug_assertions))]
+fn wait_for_prior_writes_to_reach_the_event_service() {
+    use notify::Watcher;
+
+    let fence = tempfile::tempdir().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // The receiver is gone once the wait has ended; later events have no reader.
+        let _ = tx.send(event.is_ok());
+    })
+    .unwrap();
+    watcher
+        .watch(fence.path(), notify::RecursiveMode::NonRecursive)
+        .unwrap();
+    // A write can come before the stream starts and give no event, so write again until
+    // one event arrives: 200 writes 50 ms apart bound the wait at ten seconds.
+    for attempt in 0..200 {
+        std::fs::write(fence.path().join("fence"), attempt.to_string()).unwrap();
+        if rx.recv_timeout(Duration::from_millis(50)) == Ok(true) {
+            return;
+        }
+    }
+    panic!("no event for a fence write in ten seconds");
+}
+
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
@@ -10444,6 +10477,8 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
         let staged = root.join("unreadable");
         std::fs::write(&staged, "---\ntitle: Bundle\n---\n").unwrap();
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A late event for a fixture write would start a second rebuild after the tick.
+        wait_for_prior_writes_to_reach_the_event_service();
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
