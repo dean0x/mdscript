@@ -165,7 +165,7 @@ fn comments_before_frontmatter_are_refused_at_shared_entry_points() {
     };
     check(crate::compile_str(&source).unwrap_err());
     check(crate::formatter::format_str(&source).unwrap_err());
-    check(crate::lint::lint_source(&source, "test.mds", &Default::default()).unwrap_err());
+    check(crate::lint::lint_source(&source, "test.mds", &Default::default(), None).unwrap_err());
     check(crate::scan_import_records(&source, crate::ResolveAs::Standalone).unwrap_err());
     assert_eq!(
         crate::compile_str(header).unwrap().into_markdown().unwrap(),

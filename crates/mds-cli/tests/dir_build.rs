@@ -303,7 +303,7 @@ fn dir_build_continue_on_error_summary_nonzero() {
 }
 
 #[test]
-fn dir_build_refuses_misplaced_comments_without_stopping_a_valid_import() {
+fn dir_build_refuses_misplaced_comments_before_it_writes_outputs() {
     let src = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
     let module = "---\ntype: mds\n---\nModule body\n";
@@ -321,22 +321,31 @@ fn dir_build_refuses_misplaced_comments_without_stopping_a_valid_import() {
         fs::write(src.path().join(name), text).unwrap();
     }
 
-    let result = build_dir(src.path(), &["--out-dir", out.path().to_str().unwrap()]);
+    let build = || build_dir(src.path(), &["--out-dir", out.path().to_str().unwrap()]);
+    let result = build();
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("mds::syntax") && stderr.contains("comments cannot precede frontmatter")
     );
-    assert!(stderr.contains("mds::not_mds") && stderr.contains("not an MDS file"));
-    for name in ["misplaced.md", "bad.md"] {
+    assert!(stderr.contains("mds::import") && stderr.contains("not an OKF page"));
+    assert!(stderr.contains(INCOMPLETE_READS));
+    for name in ["misplaced.md", "bad.md", "good.md"] {
         assert!(
             !out.path().join(name).exists(),
-            "a refused source must not write {name}"
+            "an incomplete read set must prevent the write of {name}"
         );
     }
-    assert!(
-        fs::read(out.path().join("good.md")).unwrap() == b"Module body\n",
-        "the sibling must render the recognized Markdown module without its header"
+
+    fs::write(src.path().join("commented.md"), module).unwrap();
+    fs::write(src.path().join("misplaced.mds"), "@# Note\nBody\n").unwrap();
+    assert!(build().status.success());
+    for name in ["good.md", "bad.md"] {
+        assert_eq!(fs::read(out.path().join(name)).unwrap(), b"Module body\n");
+    }
+    assert_eq!(
+        fs::read(out.path().join("misplaced.md")).unwrap(),
+        b"Body\n"
     );
 }
 

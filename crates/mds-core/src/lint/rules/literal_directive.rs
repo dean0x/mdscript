@@ -167,7 +167,7 @@ pub(crate) fn check(
         return;
     }
 
-    let mut report = |kind, offset, length| {
+    check_literals(tokens, source, |kind, offset, length| {
         let (message, help) = match kind {
             Finding::Conditional => (
                 "This conditional line is literal text.",
@@ -187,8 +187,14 @@ pub(crate) fn check(
                 })
                 .with_file(filename),
         )
-    };
+    });
+}
 
+fn check_literals(
+    tokens: &[Token],
+    source: &str,
+    mut report: impl FnMut(Finding, usize, usize) -> bool,
+) {
     let mut cursor = CommentCursor::default();
     let mut fence = None;
     for (index, token) in tokens.iter().enumerate() {
@@ -492,7 +498,7 @@ mod tests {
         }
         let (off, _) =
             LintConfig::from_rules_checked([(RULE_NAME.to_owned(), Severity::Off)].into());
-        assert!(lint_source(&source, "test.mds", &off)
+        assert!(lint_source(&source, "test.mds", &off, None)
             .unwrap()
             .diagnostics
             .is_empty());

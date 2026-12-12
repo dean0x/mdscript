@@ -1282,6 +1282,21 @@ mod tests {
     }
 
     #[test]
+    fn gate_refuses_new_or_reordered_comments_on_both_paths() {
+        for (source, candidate) in [
+            ("Body\n", "@# added\nBody\n"),
+            ("@# first\n@# second\nBody\n", "@# second\n@# first\nBody\n"),
+        ] {
+            assert_eq!(
+                crate::compile_str(source).unwrap().output,
+                crate::compile_str(candidate).unwrap().output
+            );
+            let edit = ByteEdit::replacement(0, source.len(), "empty-block", candidate);
+            assert_gate_refuses_on_both_paths(source, edit);
+        }
+    }
+
+    #[test]
     fn gate_catches_a_removed_newline_before_a_comment_even_after_planning() {
         use crate::lint::diagnostic::TextEdit;
 

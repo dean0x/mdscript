@@ -336,6 +336,7 @@ An `@include` inside a comment does not expand, even for an alias in scope.
 So do `>` quote markers and list markers such as `- `.
 A bare CR, U+0085, U+2028 or U+2029 inside a text line does not start a comment line.
 The marker stays literal in plain and `+mds` fences. It stays string content in a quoted multiline interpolation argument.
+An [OKF page](#okf-page-imports) supplies data, not MDS source. A line that starts with `@#` in its body stays literal.
 HTML comments are not MDS comments. There is no inline or block comment form.
 A future block form can use a keyword directive with `@end`. There is no comment-specific hint for forms such as `@//`.
 
@@ -4565,7 +4566,9 @@ The bundler plugins use a separate regex on the first 512 bytes to decide whethe
 That early check can select different files. It does not replace the compiler's marker check.
 
 The opening `---` must start at byte 0. Put [MDS comments](#comments) below the final `---`.
-A `.md` file with a comment above the header is plain Markdown. MDS refuses it as a module (`mds::not_mds`).
+A `.md` file with a comment above the header is plain Markdown.
+As an entry, it gives `mds::not_mds` (exit 2). As an import, it gives `mds::import` (exit 1).
+An alias import cannot read it as an [OKF page](#okf-page-imports) either. A page also needs `---` at byte 0.
 The file does not get the MDS module protection against output replacement (§7.2).
 
 ### 10.3 MDS-Specific Highlighting (Roadmap)
@@ -4609,7 +4612,8 @@ These are intentionally deferred to keep the language simple and the compiler fo
 ## 12. Grammar Summary
 
 ```
-file            := frontmatter? comment_line* extends? body
+file            := frontmatter? ((blank_line | comment_line)* extends)? body
+blank_line      := <zero or more whitespace characters other than LF> LF
 body            := (directive | text | comment_line)*
 comment_line    := "@#" <bytes up to but not including LF> (LF | EOF)
                    (* at column 0, at a body-token boundary, outside fences; see Comments *)

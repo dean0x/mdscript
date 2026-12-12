@@ -38,7 +38,16 @@ fn build_refuses_a_markdown_module_with_a_comment_before_its_type_header() {
         "@import \"./part.md\" as part\n@include part\n",
     )
     .unwrap();
-    for input in ["part.md", "main.mds"] {
+    std::fs::write(
+        root.join("merge.mds"),
+        "@import \"./part.md\"\nModule body\n",
+    )
+    .unwrap();
+    for (input, exit, diagnostic, reason) in [
+        ("part.md", 2, "mds::not_mds", "not an MDS file"),
+        ("main.mds", 1, "mds::import", "not an OKF page"),
+        ("merge.mds", 1, "mds::import", "expected a module"),
+    ] {
         let out = root.join("out.md");
         let build = || module_overwrite::build_in(root, &[input, "-o", "out.md"]);
         std::fs::write(&module_path, module).unwrap();
@@ -55,8 +64,11 @@ fn build_refuses_a_markdown_module_with_a_comment_before_its_type_header() {
         std::fs::write(&module_path, format!("@# Before the header\n{module}")).unwrap();
 
         let (code, stderr) = build();
-        assert_eq!(code, Some(2));
-        assert!(stderr.contains("mds::not_mds") && stderr.contains("not an MDS file"));
+        assert_eq!(code, Some(exit), "{input}: {stderr}");
+        assert!(
+            stderr.contains(diagnostic) && stderr.contains(reason),
+            "{stderr}"
+        );
         assert!(!out.exists(), "a refused module must not leave output");
     }
 }

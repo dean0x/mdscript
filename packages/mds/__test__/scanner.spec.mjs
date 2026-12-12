@@ -448,18 +448,36 @@ describe('buildModulesMap', () => {
     assert.notEqual(wasmEngine, null, 'Build the WASM engine first');
     const header = '---\r\ntype: mds\r\n---\r\nPart\r\n';
     await withNestedProject(async (proj) => {
-      for (const [name, code, message] of [
-        ['part.mds', 'mds::syntax', 'syntax error: comments cannot precede frontmatter'],
-        ['part.md', 'mds::not_mds', 'not an MDS file: ./part.md'],
-      ]) {
-        const entry = await writeFixture(proj, 'main.mds', importLine(`./${name}`));
-        await writeFixture(proj, name, header);
-        const { modules } = await buildModulesMapWith(entry, wasmEngine);
-        assert.equal(modules[name], header);
+      const entry = await writeFixture(proj, 'main.mds', importLine('./part.mds'));
+      await writeFixture(proj, 'part.mds', header);
+      const { modules } = await buildModulesMapWith(entry, wasmEngine);
+      assert.equal(modules['part.mds'], header);
 
-        await writeFixture(proj, name, `@# Note\r\n${header}`);
-        await assert.rejects(buildModulesMapWith(entry, wasmEngine), { code, message });
-      }
+      await writeFixture(proj, 'part.mds', `@# Note\r\n${header}`);
+      await assert.rejects(buildModulesMapWith(entry, wasmEngine), {
+        code: 'mds::syntax', message: 'syntax error: comments cannot precede frontmatter',
+      });
+    });
+  });
+
+  test('a comment above a Markdown header leaves a page candidate, not a module', async () => {
+    assert.notEqual(wasmEngine, null, 'Build the WASM engine first');
+    await withNestedProject(async (proj) => {
+      const entry = await writeFixture(proj, 'main.mds', importLine('./part.md') + '@include z\n');
+      const header = '---\r\ntype: mds\r\n---\r\nPart\r\n';
+      const part = await writeFixture(proj, 'part.md', header);
+      const entries = [entry, part];
+      assert.deepEqual(await compileFileOutcomes('wasm', entries), [
+        { output: 'Part\n' }, { output: 'Part\n' },
+      ]);
+
+      // The scanner keeps a page as a leaf. The resolver checks the page header.
+      const source = `@# Note\r\n${header}`;
+      await writeFixture(proj, 'part.md', source);
+      const { modules } = await buildModulesMapWith(entry, wasmEngine);
+      assert.equal(modules['part.md'], source);
+      const outcomes = await compileFileOutcomes('wasm', entries);
+      assert.deepEqual(outcomes.map(({ code }) => code), ['mds::import', 'mds::not_mds']);
     });
   });
 

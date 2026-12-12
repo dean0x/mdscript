@@ -72,9 +72,29 @@ fn a_comment_above_markdown_frontmatter_does_not_enable_imports() {
     let error = compile("@# Before the header\n").unwrap_err();
     assert_eq!(error.source_name(), Some("main.mds"));
     let diagnostic = error.serialize();
-    assert_eq!(diagnostic.code, "mds::not_mds");
+    assert_eq!(diagnostic.code, "mds::import");
+    assert!(diagnostic
+        .message
+        .contains("missing opening frontmatter fence"));
     let span = diagnostic.span.expect("the import must have a location");
     assert_eq!(span.line, Some(1));
+}
+
+#[test]
+fn a_marker_in_an_okf_page_body_is_literal_data() {
+    let source = "@# MDS comment\n@import \"./part.md\" as part\n{{part.body}}\n";
+    let page = "---\ntype: Rule\n---\n@# literal page text\n";
+    let result = compile_virtual(
+        [
+            ("main.mds".into(), source.into()),
+            ("part.md".into(), page.into()),
+        ]
+        .into(),
+        "main.mds",
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "@# literal page text\n");
 }
 
 #[test]
