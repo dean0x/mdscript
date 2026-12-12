@@ -17,7 +17,13 @@ struct Directory {
     seen: Option<BTreeMap<OsString, DirEntryKind>>,
     candidate_stamps: BTreeMap<OsString, Observation>,
     absent: bool,
-    fault: Option<String>,
+    fault: Option<ListingFault>,
+}
+
+#[derive(Debug)]
+struct ListingFault {
+    observation: String,
+    reported: bool,
 }
 
 impl Collections {
@@ -62,6 +68,10 @@ impl Collections {
             }
         }
         Self(dirs)
+    }
+
+    pub(super) fn track_directory(&mut self, path: PathBuf) {
+        self.0.entry(path).or_default();
     }
 
     pub(super) fn extend_new(&mut self, other: Self) {
@@ -115,12 +125,36 @@ impl Collections {
         changed
     }
 
-    pub(super) fn has_fault(&self) -> bool {
-        self.0.values().any(|dir| dir.fault.is_some())
+    /// Consume the fault that already stopped a rebuild. Leave all successful
+    /// listing and candidate observations at their prior baseline.
+    pub(super) fn report_fault(&mut self, path: &Path, observation: String) -> bool {
+        self.0
+            .get_mut(path)
+            .is_none_or(|dir| dir.note_fault(observation, true))
+    }
+
+    pub(super) fn has_reported_fault(&self) -> bool {
+        self.0
+            .values()
+            .any(|dir| dir.fault.as_ref().is_some_and(|fault| fault.reported))
     }
 }
 
 impl Directory {
+    fn note_fault(&mut self, observation: String, report: bool) -> bool {
+        if let Some(fault) = &mut self.fault {
+            if fault.observation == observation {
+                return report && !std::mem::replace(&mut fault.reported, true);
+            }
+        }
+        self.fault = Some(ListingFault {
+            observation,
+            reported: report,
+        });
+        self.absent = false;
+        true
+    }
+
     fn compare_listing(&mut self, path: &Path, budget: usize) -> (bool, Option<usize>) {
         match NativeFs::observe_page_directory(path, budget) {
             Ok(Some(entries)) => {
@@ -134,13 +168,7 @@ impl Directory {
                 self.fault = None;
                 (changed, Some(budget))
             }
-            Err(error) => {
-                let fault = error.to_string();
-                let changed = self.fault.as_ref() != Some(&fault);
-                self.fault = Some(fault);
-                self.absent = false;
-                (changed, None)
-            }
+            Err(error) => (self.note_fault(error.to_string(), false), None),
         }
     }
 

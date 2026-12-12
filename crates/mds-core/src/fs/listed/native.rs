@@ -32,6 +32,26 @@ struct Pin {
 
 type Listing = Vec<(DirEntry, Option<Pin>)>;
 
+enum ListingError {
+    Io(io::Error),
+    Budget(usize),
+}
+
+impl ListingError {
+    fn diagnostic(&self, display: &str) -> MdsError {
+        match self {
+            Self::Io(error) => read_error(display, error),
+            Self::Budget(budget) => too_many_entries(display, *budget),
+        }
+    }
+}
+
+fn listing_label(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(".")
+}
+
 #[derive(Debug, Default)]
 pub(in crate::fs) struct ListingPins {
     paths: HashMap<PathBuf, Pin>,
@@ -92,6 +112,28 @@ fn is_component(path: &Path) -> bool {
 }
 
 impl NativeFs {
+    fn listing_failure(&self, path: &Path, display: &str, error: ListingError) -> MdsError {
+        if let Some(log) = &self.read_log {
+            let mut fault = log
+                .listing_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *fault = Some((
+                path.to_owned(),
+                error.diagnostic(listing_label(path)).to_string(),
+            ));
+        }
+        error.diagnostic(display)
+    }
+
+    fn listing_open_failure(&self, path: &Path, display: &str, error: io::Error) -> MdsError {
+        if error.kind() == io::ErrorKind::NotFound {
+            // The directory observer treats a missing directory as absent.
+            return read_error(display, error);
+        }
+        self.listing_failure(path, display, ListingError::Io(error))
+    }
+
     /// Observe names and kinds in a previously walked canonical directory.
     /// This opens no candidate file and follows no links along the directory path.
     ///
@@ -101,10 +143,7 @@ impl NativeFs {
         path: &Path,
         budget: usize,
     ) -> Result<Option<Vec<DirEntry>>, MdsError> {
-        let display = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(".");
+        let display = listing_label(path);
         let key = path.to_str().ok_or_else(|| not_resolved(display))?;
         crate::fs::reject_forbidden_in_path(path, display)?;
         crate::fs::check_segment_count_named(key, display)?;
@@ -115,8 +154,9 @@ impl NativeFs {
             }
             Err(error) => return Err(read_error(display, error)),
         };
-        platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES), display)
+        platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES))
             .map(|entries| Some(entries.into_iter().map(|(entry, _)| entry).collect()))
+            .map_err(|error| error.diagnostic(display))
     }
 
     pub(in crate::fs) fn normalize_native_list_dir(
@@ -128,9 +168,10 @@ impl NativeFs {
         // Open the original spelling without following the final component, then
         // prove that its canonical key still names the same opened directory.
         crate::fs::check_segment_count_named(&key, relative)?;
-        let (_, id) = platform::open_directory(&path).map_err(|e| read_error(relative, e))?;
+        let open_error = |error| self.listing_open_failure(&canonical, relative, error);
+        let (_, id) = platform::open_directory(&path).map_err(open_error)?;
         let (_, canonical_id) =
-            platform::open_canonical_directory(&canonical).map_err(|e| read_error(relative, e))?;
+            platform::open_canonical_directory(&canonical).map_err(open_error)?;
         if id != canonical_id {
             return Err(file_changed(relative));
         }
@@ -229,8 +270,8 @@ impl NativeFs {
             .lock()
             .map_err(|_| not_resolved(display))?
             .get(path, DirEntryKind::Directory, display)?;
-        let (file, opened) =
-            platform::open_canonical_directory(path).map_err(|e| read_error(display, e))?;
+        let (file, opened) = platform::open_canonical_directory(path)
+            .map_err(|error| self.listing_open_failure(path, display, error))?;
         if opened != expected {
             return Err(file_changed(display));
         }
@@ -258,7 +299,8 @@ impl NativeFs {
         crate::fs::check_segment_count_named(dir, &display)?;
         let (file, id) = self.open_pinned_directory(path, &display)?;
         after_open();
-        let entries = platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES), &display)?;
+        let entries = platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES))
+            .map_err(|error| self.listing_failure(path, &display, error))?;
         let children = entries.iter().filter_map(|(entry, pin)| {
             pin.map(|pin| {
                 let name = Path::new(&entry.name);

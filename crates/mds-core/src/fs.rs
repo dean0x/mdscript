@@ -523,7 +523,7 @@ pub(crate) fn file_too_large(size: u64, display: &str, cap: u64) -> MdsError {
     ))
 }
 
-fn read_error(display: &str, error: std::io::Error) -> MdsError {
+fn read_error(display: &str, error: impl std::fmt::Display) -> MdsError {
     MdsError::io(format!(
         "cannot read {}: {error}",
         crate::lint::escape_path_for_message(display)
@@ -1386,8 +1386,8 @@ enum ReadRoute {
 /// Use the log after a compile to see what it read without another read or `stat`.
 ///
 /// Give the same log to [`NativeFs::with_read_log`] and keep a clone of the `Arc`. Every
-/// read that gets the file's bytes records their count, a compile that fails included; a
-/// read that fails records nothing. A file read more than once keeps the smallest count,
+/// file read that gets bytes records their count, also when the compile fails. A file
+/// read that fails records no count. A file read more than once keeps the smallest count,
 /// so a file read empty once is recorded as read empty.
 ///
 /// `mds watch` uses it to tell whether a compile read a file empty: a later `stat` can
@@ -1396,6 +1396,8 @@ enum ReadRoute {
 pub struct ReadLog {
     observations: Mutex<HashMap<String, ReadObservation>>,
     digests: Option<ReadDigests>,
+    #[cfg(not(target_arch = "wasm32"))]
+    listing_fault: Mutex<Option<(PathBuf, String)>>,
 }
 
 #[derive(Debug)]
@@ -1455,6 +1457,17 @@ impl ReadLog {
                 })
                 .or_insert(digest);
         }
+    }
+
+    /// The canonical directory and fault as seen by the page directory observer.
+    /// A failed native collection walk records at most one listing fault.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn listing_fault(&self) -> Option<(PathBuf, String)> {
+        self.listing_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Each file read and its digest, in no set order. Each key is the canonical

@@ -135,10 +135,17 @@ pub(super) fn collect_dir_reads(
             return WalkOutcome::Refused(reports);
         }
         refused |= !complete;
+        let listing_failure = log.listing_fault();
         observations.push((
             source.clone(),
-            super::pages::PageWatch::from_dir_walk(&paths, &log, complete),
+            super::pages::PageWatch::from_dir_walk(
+                &paths,
+                &log,
+                complete,
+                listing_failure.as_ref().map(|(path, _)| path.as_path()),
+            ),
             report,
+            listing_failure,
         ));
         pending.insert(
             source.clone(),
@@ -151,7 +158,7 @@ pub(super) fn collect_dir_reads(
     if let Some(emptied) = held_after_look(&mut state.hold, emptied) {
         return WalkOutcome::Held(emptied);
     }
-    for (source, watch, error) in observations {
+    for (source, watch, error, listing_failure) in observations {
         let Some(record) = pending.get(&source) else {
             continue;
         };
@@ -170,7 +177,7 @@ pub(super) fn collect_dir_reads(
         edges.clear();
         edges.extend(seen);
         state.note_dir_walk_observations(&source, watch);
-        if let Some(error) = state.watch_walk_report(&source, error) {
+        if let Some(error) = state.watch_walk_report(&source, error, listing_failure) {
             reports.push((source, error));
         }
     }

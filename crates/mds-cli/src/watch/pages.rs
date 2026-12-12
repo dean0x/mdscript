@@ -12,6 +12,8 @@ use crate::build::CompileOutput;
 mod collections;
 use collections::Collections;
 
+pub(super) type ListingFailure = (PathBuf, String);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Observation {
     Absent,
@@ -189,6 +191,7 @@ impl PageWatch {
         reads: &mds::PageReadSet,
         log: &mds::ReadLog,
         complete: bool,
+        failed_listing: Option<&Path>,
     ) -> Self {
         let mut watch = Self {
             collections: Collections::from_preflight(reads, complete),
@@ -207,10 +210,18 @@ impl PageWatch {
                 .paths
                 .insert(PathBuf::from(key), TrackedInput::new(Observation::Absent));
         }
+        // A failed directory open can precede the first listing. Watch that
+        // directory as a collection, not as a file that bypasses listing checks.
+        if let Some(path) = failed_listing {
+            watch.collections.track_directory(path.to_path_buf());
+        }
         // Watch the real parent of a failed import without following its final link.
         // The read set retains the original route for the run admission.
         for key in reads.failed_attempts() {
             let path = watch_parent_key(Path::new(key));
+            if failed_listing == Some(path.as_path()) {
+                continue;
+            }
             let observed = Observation::look(&path, false);
             watch
                 .paths
@@ -245,19 +256,10 @@ impl PageWatch {
         rescan: bool,
     ) -> bool {
         if rescan || paths.into_iter().any(|path| self.collections.touches(path)) {
-            self.reconcile_collections()
+            self.collections.reconcile()
         } else {
             false
         }
-    }
-
-    fn reconcile_collections(&mut self) -> bool {
-        let was_faulted = self.collections.has_fault();
-        let changed = self.collections.reconcile();
-        if was_faulted && !self.collections.has_fault() {
-            self.reported_fault = None;
-        }
-        changed
     }
 
     pub(super) fn seed(&self, baseline: &mut StampMap) {
@@ -274,7 +276,7 @@ impl PageWatch {
     /// Compare like states after arming. Consume each change once, including a fault.
     /// A failed compile will retain these states rather than schedule itself again.
     pub(super) fn reconcile(&mut self) -> bool {
-        let mut changed = self.reconcile_collections();
+        let mut changed = self.collections.reconcile();
         for (path, observed) in &mut self.paths {
             let now = Observation::look(path, matches!(observed.seen, Observation::Fault(_)));
             if observed.seen != now {
@@ -289,13 +291,13 @@ impl PageWatch {
     }
 
     pub(super) fn has_reported_listing_fault(&self) -> bool {
-        self.reported_fault.is_some() && self.collections.has_fault()
+        self.collections.has_reported_fault()
     }
 
     pub(super) fn has_reported_fault(&self) -> bool {
-        self.reported_fault.is_some()
-            && (self.collections.has_fault()
-                || self.paths.iter().any(|(path, input)| {
+        self.has_reported_listing_fault()
+            || (self.reported_fault.is_some()
+                && self.paths.iter().any(|(path, input)| {
                     matches!(input.seen, Observation::Fault(_))
                         && input.seen == Observation::look(path, true)
                 }))
@@ -306,6 +308,7 @@ impl PageWatch {
     pub(super) fn report_failure(
         &mut self,
         failure: Option<miette::Report>,
+        listing_failure: Option<ListingFailure>,
     ) -> Option<miette::Report> {
         let failure = failure?;
         if !matches!(
@@ -314,7 +317,13 @@ impl PageWatch {
         ) {
             return Some(failure);
         }
-        let mut fault = self.collections.has_fault();
+        if let Some((path, fault)) = listing_failure {
+            return self
+                .collections
+                .report_fault(&path, fault)
+                .then_some(failure);
+        }
+        let mut fault = false;
         for (path, observed) in &mut self.paths {
             let now = Observation::look(path, true);
             if matches!(observed.seen, Observation::Fault(_)) && observed.seen != now {

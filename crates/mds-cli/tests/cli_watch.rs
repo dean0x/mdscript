@@ -9678,6 +9678,63 @@ fn watch_collection_reports_a_persistent_listing_fault_once() {
     }
 }
 
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid reads the effective user id and takes no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(WATCH_COLLECTION);
+        let root = base.path();
+        let pages = root.join("bundle/pages");
+        let perms = std::fs::metadata(&pages).unwrap().permissions();
+        let go = root.join("go");
+        let paused = root.join("go.paused");
+        let (mut child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "100", "--poll-interval", "100"])
+                .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+                .stdout(Stdio::null()),
+        );
+        // Let a source edit start the rebuild before the directory loses read access.
+        write_atomic(
+            &root.join("src/a.mds"),
+            format!("{WATCH_COLLECTION}\nEdited\n"),
+        );
+        wait_paused(
+            &paused,
+            &mut child,
+            &tap,
+            "rebuild before the listing fault",
+        );
+        std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o100)).unwrap();
+        std::fs::remove_file(&paused).unwrap();
+        std::fs::write(&go, "").unwrap();
+        let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| text.contains("mds::io"));
+        let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        std::fs::set_permissions(&pages, perms).unwrap();
+        assert!(wait_for_file_contains(
+            &root.join("src/a.md"),
+            "Edited",
+            TICK_TIMEOUT
+        ));
+        let stderr = tap.finish_text(&mut child);
+        assert!(reported.is_ok(), "{args:?}: {stderr}");
+        assert_eq!(
+            count_occurrences(&stderr, "mds::io"),
+            1,
+            "{args:?}: {stderr}"
+        );
+        assert!(!rebuilt_again, "{args:?}: a second rebuild ran; {stderr}");
+    }
+}
+
 #[test]
 fn watch_collection_keeps_a_retired_candidate() {
     let base = page_watch_fixture("Reader before the walk\n");

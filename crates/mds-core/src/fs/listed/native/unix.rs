@@ -1,7 +1,4 @@
-use super::{
-    invalid_listing, read_error, too_many_entries, DirEntry, DirEntryKind, Identity, Listing, Pin,
-};
-use crate::MdsError;
+use super::{invalid_listing, DirEntry, DirEntryKind, Identity, Listing, ListingError, Pin};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, CWD};
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
@@ -46,13 +43,8 @@ fn directory_identity(fd: rustix::fd::OwnedFd) -> io::Result<(File, Identity)> {
     Ok((file, id))
 }
 
-pub(super) fn enumerate(
-    file: File,
-    _id: Identity,
-    budget: usize,
-    display: &str,
-) -> Result<Listing, MdsError> {
-    let io_error = |e: rustix::io::Errno| read_error(display, e.into());
+pub(super) fn enumerate(file: File, _id: Identity, budget: usize) -> Result<Listing, ListingError> {
+    let io_error = |e: rustix::io::Errno| ListingError::Io(e.into());
     let mut iter = Dir::new(file).map_err(io_error)?;
     let mut result = Vec::new();
     // The only entries not counted are the two operating system dot entries.
@@ -65,7 +57,7 @@ pub(super) fn enumerate(
             continue;
         }
         if result.len() == budget {
-            return Err(too_many_entries(display, budget));
+            return Err(ListingError::Budget(budget));
         }
         let stat = fs::statat(
             iter.fd().map_err(io_error)?,
@@ -75,7 +67,7 @@ pub(super) fn enumerate(
         .map_err(io_error)?;
         let id = stat_identity(&stat);
         if id.1 != entry.ino() {
-            return Err(read_error(display, invalid_listing()));
+            return Err(ListingError::Io(invalid_listing()));
         }
         let kind = match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile => DirEntryKind::File,
@@ -87,7 +79,7 @@ pub(super) fn enumerate(
             .then_some(Pin { id, kind });
         result.push((DirEntry::new(OsStr::from_bytes(name), kind), pin));
     }
-    Err(read_error(display, invalid_listing()))
+    Err(ListingError::Io(invalid_listing()))
 }
 
 #[allow(clippy::unnecessary_cast)] // stat fields vary by Unix target.

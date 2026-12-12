@@ -1,7 +1,4 @@
-use super::{
-    invalid_listing, read_error, too_many_entries, DirEntry, DirEntryKind, Identity, Listing, Pin,
-};
-use crate::MdsError;
+use super::{invalid_listing, DirEntry, DirEntryKind, Identity, Listing, ListingError, Pin};
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
@@ -69,12 +66,7 @@ pub(super) fn open_canonical_directory(path: &Path) -> io::Result<(File, Identit
     Ok((file, id))
 }
 
-pub(super) fn enumerate(
-    file: File,
-    id: Identity,
-    budget: usize,
-    display: &str,
-) -> Result<Listing, MdsError> {
+pub(super) fn enumerate(file: File, id: Identity, budget: usize) -> Result<Listing, ListingError> {
     // The API requires a buffer aligned for its 64-bit fields. Zero it before
     // each batch because this API does not report the number of bytes written.
     let mut storage = [0_u64; 1024];
@@ -98,7 +90,7 @@ pub(super) fn enumerate(
                 if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
                     return Ok(result);
                 }
-                return Err(read_error(display, error));
+                return Err(ListingError::Io(error));
             }
             // SAFETY: each byte in storage is initialized, and tail borrows it
             // until the batch ends. The slice covers only this allocation.
@@ -107,17 +99,17 @@ pub(super) fn enumerate(
             };
         }
         let (name, kind, file_id, rest) =
-            decode_entry(tail).ok_or_else(|| read_error(display, invalid_listing()))?;
+            decode_entry(tail).ok_or_else(|| ListingError::Io(invalid_listing()))?;
         tail = rest;
         if name == "." || name == ".." {
             continue;
         }
         if result.len() == budget {
-            return Err(too_many_entries(display, budget));
+            return Err(ListingError::Budget(budget));
         }
         let pin = if matches!(kind, DirEntryKind::File | DirEntryKind::Directory) {
             if file_id == 0 {
-                return Err(read_error(display, invalid_listing()));
+                return Err(ListingError::Io(invalid_listing()));
             }
             Some(Pin {
                 id: (id.0, file_id),
@@ -128,7 +120,7 @@ pub(super) fn enumerate(
         };
         result.push((DirEntry::new(name, kind), pin));
     }
-    Err(read_error(display, invalid_listing()))
+    Err(ListingError::Io(invalid_listing()))
 }
 
 fn decode_entry(bytes: &[u8]) -> Option<(OsString, DirEntryKind, u64, &[u8])> {

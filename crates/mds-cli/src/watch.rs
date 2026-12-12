@@ -131,7 +131,7 @@ mod admission;
 mod pages;
 
 use admission::{DirAdmission, DirReadHistory, WalkOutcome};
-use pages::{PageWatch, WatchInputs};
+use pages::{ListingFailure, PageWatch, WatchInputs};
 
 // ── Internal message types ────────────────────────────────────────────────────
 
@@ -3032,7 +3032,9 @@ fn run_file_rebuild(
     } = match loaded {
         Ok(done) => done,
         Err((failure, how)) => {
-            let failure = state.page_watch.report_failure(failure);
+            let failure = state
+                .page_watch
+                .report_failure(failure, reads.listing_fault());
             settle(SettleInto::File(state), failure, how);
             return ControlFlow::Continue(());
         }
@@ -4346,9 +4348,10 @@ impl DirWatchState {
         &mut self,
         source: &Path,
         report: Option<miette::Report>,
+        listing_failure: Option<ListingFailure>,
     ) -> Option<miette::Report> {
         match self.page_watches.get_mut(source) {
-            Some(watch) => watch.report_failure(report),
+            Some(watch) => watch.report_failure(report, listing_failure),
             None => report,
         }
     }
@@ -4390,8 +4393,9 @@ impl DirWatchState {
         &mut self,
         source: &Path,
         failure: CompileFailure,
+        reads: &mds::ReadLog,
     ) -> Option<miette::Report> {
-        self.watch_walk_report(source, failure.into_report())
+        self.watch_walk_report(source, failure.into_report(), reads.listing_fault())
     }
 
     /// `content` was written to `out`, the output of `src`: what a later write for `src`
@@ -4863,7 +4867,7 @@ fn compile_one_source(
                 state.hold_back(src, kept_before, read_empty, root);
                 return;
             }
-            let report = state.report_compile_failure(src, failure);
+            let report = state.report_compile_failure(src, failure, &reads);
             settle(SettleInto::Dir(state), report, Settle::MarkErrored(src));
             return;
         }
@@ -6733,7 +6737,7 @@ fn refresh_dependency(
             state.errored.remove(src);
         }
         Err(failure) => {
-            let report = state.report_compile_failure(src, failure);
+            let report = state.report_compile_failure(src, failure, &log);
             settle(SettleInto::Dir(state), report, Settle::MarkErrored(src));
         }
     }
