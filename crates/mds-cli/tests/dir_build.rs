@@ -302,6 +302,44 @@ fn dir_build_continue_on_error_summary_nonzero() {
     );
 }
 
+#[test]
+fn dir_build_refuses_misplaced_comments_without_stopping_a_valid_import() {
+    let src = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let module = "---\ntype: mds\n---\nModule body\n";
+    let commented = format!("@# Before the header\n{module}");
+    for (name, text) in [
+        ("part.md", module),
+        ("commented.md", &commented),
+        ("misplaced.mds", &commented),
+        ("good.mds", "@import \"./part.md\" as part\n@include part\n"),
+        (
+            "bad.mds",
+            "@import \"./commented.md\" as part\n@include part\n",
+        ),
+    ] {
+        fs::write(src.path().join(name), text).unwrap();
+    }
+
+    let result = build_dir(src.path(), &["--out-dir", out.path().to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(
+        stderr.contains("mds::syntax") && stderr.contains("comments cannot precede frontmatter")
+    );
+    assert!(stderr.contains("mds::not_mds") && stderr.contains("not an MDS file"));
+    for name in ["misplaced.md", "bad.md"] {
+        assert!(
+            !out.path().join(name).exists(),
+            "a refused source must not write {name}"
+        );
+    }
+    assert!(
+        fs::read(out.path().join("good.md")).unwrap() == b"Module body\n",
+        "the sibling must render the recognized Markdown module without its header"
+    );
+}
+
 // ── T-CLI-15 (FUNC-19): bare build writes next-to-source ─────────────────────
 
 #[test]

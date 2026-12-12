@@ -28,6 +28,90 @@ fn build_to_file() {
 }
 
 #[test]
+fn build_refuses_a_markdown_module_with_a_comment_before_its_type_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let module_path = root.join("part.md");
+    let module = "---\ntype: mds\n---\nModule body\n";
+    std::fs::write(
+        root.join("main.mds"),
+        "@import \"./part.md\" as part\n@include part\n",
+    )
+    .unwrap();
+    for input in ["part.md", "main.mds"] {
+        let out = root.join("out.md");
+        let build = || module_overwrite::build_in(root, &[input, "-o", "out.md"]);
+        std::fs::write(&module_path, module).unwrap();
+        assert_eq!(
+            build().0,
+            Some(0),
+            "a header at byte zero must enable the module"
+        );
+        assert!(
+            std::fs::read(&out).unwrap() == b"Module body\n",
+            "the successful build must emit module text without its type header"
+        );
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&module_path, format!("@# Before the header\n{module}")).unwrap();
+
+        let (code, stderr) = build();
+        assert_eq!(code, Some(2));
+        assert!(stderr.contains("mds::not_mds") && stderr.contains("not an MDS file"));
+        assert!(!out.exists(), "a refused module must not leave output");
+    }
+}
+
+#[test]
+fn build_refuses_an_invisible_prefix_before_a_comment_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("page.mds");
+    let out = root.join("page.md");
+    let build = || module_overwrite::build_in(root, &["page.mds"]);
+    let visible = "Before\n \t@# Fixture note\nAfter\n";
+    std::fs::write(&path, visible).unwrap();
+    assert_eq!(build().0, Some(0), "visible indentation must compile");
+    assert!(std::fs::read(&out).unwrap() == visible.as_bytes());
+    std::fs::remove_file(&out).unwrap();
+    let hidden = char::from_u32(0x200B).unwrap();
+    std::fs::write(&path, visible.replace("@#", &format!("{hidden}@#"))).unwrap();
+
+    let (code, stderr) = build();
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("mds::syntax"), "expected a syntax error");
+    assert!(
+        stderr.contains("invalid invisible prefix before a comment marker"),
+        "expected the fixed prefix error"
+    );
+    assert!(!out.exists(), "a refused source must not leave output");
+}
+
+#[test]
+fn build_applies_the_source_size_limit_before_lexing_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("page.mds");
+    let out = root.join("page.md");
+    let build = || module_overwrite::build_in(root, &["page.mds"]);
+    let hidden = char::from_u32(0x200B).unwrap();
+    let padding = "x".repeat(mds::MAX_FILE_SIZE as usize);
+    std::fs::write(&path, format!("{hidden}@# Invalid prefix\n@# {padding}\n")).unwrap();
+
+    let (code, stderr) = build();
+    assert_eq!(code, Some(3));
+    assert!(stderr.contains("mds::resource_limit") && stderr.contains("file too large"));
+    assert!(!out.exists(), "an oversized source must not leave output");
+
+    std::fs::write(&path, "@# Short note\nBody\n").unwrap();
+    assert_eq!(
+        build().0,
+        Some(0),
+        "a small commented template must compile"
+    );
+    assert!(std::fs::read(&out).unwrap() == b"Body\n");
+}
+
+#[test]
 fn build_from_stdin() {
     let mut child = mds_bin()
         .args(["build", "-"])

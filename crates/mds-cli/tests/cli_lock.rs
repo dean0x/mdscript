@@ -397,6 +397,53 @@ fn lock_lists_one_difference_for_each_local_record_change() {
 }
 
 #[test]
+fn a_comment_only_edit_causes_input_drift_but_keeps_the_output_hash() {
+    const SOURCE: &str = "Hello\n";
+    const NOTE: &str = "Lock fixture note";
+    let dir = project(&[("main.mds", SOURCE)]);
+    let path = dir.path();
+    build(path, "main.mds", &[]);
+    assert_code(&run(path, "main.mds", &["--locked"]), 0);
+    let output_hash = sri(SOURCE.as_bytes());
+    let hash_field = "/variants/default/outputs/main.md/sha256";
+    assert!(
+        read_manifest(path)
+            .pointer(hash_field)
+            .and_then(Value::as_str)
+            == Some(&output_hash)
+    );
+    let output = path.join("main.md");
+    let manifest = path.join(REPORT);
+    set_old_time(&output);
+    set_old_time(&manifest);
+    let before_output = snapshot(&output);
+    let before_manifest = snapshot(&manifest);
+    let edited = format!("@# {NOTE}\n{SOURCE}");
+    fs::write(path.join("main.mds"), &edited).unwrap();
+
+    let locked = run(path, "main.mds", &["--locked"]);
+    assert_not_echoed(&locked, NOTE);
+    assert_one_difference(
+        &locked,
+        &format!(
+            "input main.md / main.mds: recorded {output_hash}, current {}",
+            sri(edited.as_bytes())
+        ),
+    );
+    assert!(snapshot(&output) == before_output);
+    assert!(snapshot(&manifest) == before_manifest);
+
+    build(path, "main.mds", &[]);
+    assert!(
+        read_manifest(path)
+            .pointer(hash_field)
+            .and_then(Value::as_str)
+            == Some(&output_hash)
+    );
+    assert!(fs::read(output).unwrap() == SOURCE.as_bytes());
+}
+
+#[test]
 fn variable_drift_names_the_variable_without_either_value() {
     const RECORDED: &str = "recorded-fixture-value";
     const CURRENT: &str = "current-fixture-value";
