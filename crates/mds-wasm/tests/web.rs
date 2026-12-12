@@ -1467,6 +1467,83 @@ fn collection_modules_match_the_core_result() {
 }
 
 #[wasm_bindgen_test]
+fn collection_refuses_a_listing_out_of_byte_order() {
+    use mds::{DirEntry, FileSystem, MdsError, VirtualFs};
+
+    struct ListingFs {
+        fs: VirtualFs,
+        reverse: bool,
+    }
+
+    impl FileSystem for ListingFs {
+        fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
+            self.fs.resolve_entry(path)
+        }
+
+        fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+            self.fs.normalize_in_dir(dir, relative)
+        }
+
+        fn parent_dir(&self, key: &str) -> String {
+            self.fs.parent_dir(key)
+        }
+
+        fn read(&self, key: &str) -> Result<String, MdsError> {
+            self.fs.read(key)
+        }
+
+        fn is_markdown(&self, key: &str) -> bool {
+            self.fs.is_markdown(key)
+        }
+
+        fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+            self.fs.normalize_list_dir(dir, relative)
+        }
+
+        fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+            self.fs.normalize_bundle_root(dir, relative)
+        }
+
+        fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+            let mut entries = self.fs.list_dir(dir, max_entries)?;
+            if self.reverse {
+                entries.reverse();
+            }
+            Ok(entries)
+        }
+
+        fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+            self.fs.read_listed(dir, name)
+        }
+
+        fn verify_listed(&self, dir: &str, name: &str) -> Result<String, MdsError> {
+            self.fs.verify_listed(dir, name)
+        }
+    }
+
+    let compile = |reverse| {
+        let modules = [
+            (
+                "input.mds",
+                "---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n",
+            ),
+            ("rules/Z.md", "---\ntype: Rule\n---\n"),
+            ("rules/é.md", "---\ntype: Rule\n---\n"),
+        ];
+        let fs = ListingFs {
+            fs: VirtualFs::new(modules.map(|(key, text)| (key.into(), text.into())).into()),
+            reverse,
+        };
+        mds::compile_virtual_fs(fs, "input.mds", None, Default::default())
+    };
+    let sorted = compile(false).unwrap();
+    assert_eq!(sorted.dependencies, ["rules/Z.md", "rules/é.md"]);
+    let error = compile(true).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::io");
+    assert_eq!(error.message, "directory listing is not in byte order");
+}
+
+#[wasm_bindgen_test]
 fn native_read_set_preflight_is_unsupported_on_wasm() {
     let path = "main.mds";
     let (_, result) = mds::page_read_set_native_fs(mds::NativeFs::new(), path, None, None);
