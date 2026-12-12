@@ -1,0 +1,173 @@
+//! The static walk's input record. It survives a refusal of the walk.
+
+use indexmap::IndexMap;
+
+use super::{MdsError, MemBudget, Part};
+
+#[repr(u8)]
+pub(super) enum ReadClass {
+    Module = 1,
+    Page = 2,
+    Index = 4,
+    AbsentProbe = 8,
+    FailedAttempt = 16,
+}
+
+/// The paths observed by [`crate::page_read_set_native_fs`].
+///
+/// A path can have more than one class. For example, a bundle index can also
+/// be imported as a module. A failed walk may return a partial record. Use its
+/// result to decide whether the record can serve as a read admission.
+#[non_exhaustive]
+#[derive(Debug, Default)]
+pub struct PageReadSet {
+    paths: IndexMap<String, u8>,
+    path_bytes: usize,
+    pending: Option<String>,
+    project_root: Option<String>,
+}
+
+impl PageReadSet {
+    /// An empty read set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The canonical project root of this walk, if available.
+    /// Merges do not change this root.
+    #[must_use]
+    pub fn project_root(&self) -> Option<&str> {
+        self.project_root.as_deref()
+    }
+
+    pub(super) fn record_project_root(&mut self, root: Option<String>) {
+        self.project_root = root;
+    }
+
+    /// Canonical keys of the entry and the modules read by the walk.
+    pub fn modules(&self) -> impl Iterator<Item = &str> {
+        self.keys(ReadClass::Module)
+    }
+
+    /// Canonical keys of the pages read by the walk.
+    pub fn pages(&self) -> impl Iterator<Item = &str> {
+        self.keys(ReadClass::Page)
+    }
+
+    /// Canonical keys of the bundle-root indexes read by the walk.
+    pub fn indexes(&self) -> impl Iterator<Item = &str> {
+        self.keys(ReadClass::Index)
+    }
+
+    /// Absolute paths of index probes that found no file.
+    pub fn absent_probes(&self) -> impl Iterator<Item = &str> {
+        self.keys(ReadClass::AbsentProbe)
+    }
+
+    /// Paths of unsuccessful reads or lookups. A lookup failure can leave a
+    /// path that has not been canonicalized.
+    pub fn failed_attempts(&self) -> impl Iterator<Item = &str> {
+        self.keys(ReadClass::FailedAttempt)
+    }
+
+    /// Add the paths and classes from `other`. Each distinct path counts once,
+    /// and its size is the number of UTF-8 bytes in its key.
+    ///
+    /// # Errors
+    /// Returns `mds::resource_limit` if the result would exceed either cap.
+    /// A refusal leaves this set unchanged.
+    pub fn merge_capped(
+        &mut self,
+        other: &Self,
+        max_paths: usize,
+        max_path_bytes: usize,
+    ) -> Result<(), MdsError> {
+        let cap_error = || MdsError::resource_limit("run read set exceeds its path or byte limit");
+        let mut paths = self.paths.len();
+        let mut bytes = self.path_bytes;
+        if paths > max_paths || bytes > max_path_bytes {
+            return Err(cap_error());
+        }
+        for key in other.paths.keys() {
+            if !self.paths.contains_key(key) {
+                paths = paths
+                    .checked_add(1)
+                    .filter(|&n| n <= max_paths)
+                    .ok_or_else(cap_error)?;
+                bytes = bytes
+                    .checked_add(key.len())
+                    .filter(|&n| n <= max_path_bytes)
+                    .ok_or_else(cap_error)?;
+            }
+        }
+        for (key, &classes) in &other.paths {
+            if let Some(current) = self.paths.get_mut(key) {
+                *current |= classes;
+            } else {
+                self.paths.insert(key.clone(), classes);
+            }
+        }
+        self.path_bytes = bytes;
+        Ok(())
+    }
+
+    pub(crate) fn admits(&self, key: &str) -> bool {
+        let admitted = ReadClass::Module as u8 | ReadClass::Page as u8 | ReadClass::Index as u8;
+        self.paths
+            .get(key)
+            .is_some_and(|classes| classes & admitted != 0)
+    }
+
+    fn keys(&self, class: ReadClass) -> impl Iterator<Item = &str> {
+        let mask = class as u8;
+        self.paths
+            .iter()
+            .filter_map(move |(key, classes)| (classes & mask != 0).then_some(key.as_str()))
+    }
+
+    pub(super) fn start(&mut self, key: &str, mem: &mut MemBudget) -> Result<(), MdsError> {
+        if self.pending.as_deref() != Some(key) {
+            // Charge the key and its possible slot before the lookup or read.
+            mem.charge(
+                Part::Buffers,
+                key.len().checked_add(2 * size_of::<(String, u8)>()),
+            )?;
+            self.pending = Some(key.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_attempt(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn complete(&mut self, class: ReadClass) -> Result<(), MdsError> {
+        let key = self.pending.take().ok_or_else(MdsError::internal)?;
+        self.record(key, class);
+        Ok(())
+    }
+
+    pub(crate) fn finish_walk(&mut self, result: Result<(), MdsError>) -> Result<(), MdsError> {
+        if let Some(key) = self.pending.take() {
+            self.record(key, ReadClass::FailedAttempt);
+            // A successful walk cannot leave a read or lookup incomplete.
+            result?;
+            return Err(MdsError::internal());
+        }
+        result
+    }
+
+    fn record(&mut self, key: String, class: ReadClass) {
+        use indexmap::map::Entry;
+
+        match self.paths.entry(key) {
+            Entry::Occupied(mut entry) => *entry.get_mut() |= class as u8,
+            Entry::Vacant(entry) => {
+                // Each stored key owns its bytes, so this sum fits in usize.
+                self.path_bytes += entry.key().len();
+                entry.insert(class as u8);
+            }
+        }
+    }
+}

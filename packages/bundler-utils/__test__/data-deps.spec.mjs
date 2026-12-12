@@ -39,6 +39,8 @@ function runLeg(backend, entry, changed) {
     const entry = process.env.MDS_TEST_ENTRY;
     const watched = {};
     const reloads = {};
+    const metadata = {};
+    const readMetadata = (code) => JSON.parse(/^export const metadata = (.*);$/m.exec(code)[1]);
     for (const name of ['vite', 'rollup']) {
       const plugin = (await import(urls[name])).default();
       const files = [];
@@ -51,6 +53,7 @@ function runLeg(backend, entry, changed) {
       const result = await plugin.transform.call(ctx, '', entry);
       if (result === null) throw new Error(name + ' did not transform the entry');
       watched[name] = files;
+      metadata[name] = readMetadata(result.code);
       if (name === 'vite') {
         for (const file of JSON.parse(process.env.MDS_TEST_CHANGED)) {
           const sent = [];
@@ -72,8 +75,9 @@ function runLeg(backend, entry, changed) {
       });
       if (outcome === null || outcome.err !== null) throw new Error(name + ' failed: ' + JSON.stringify(outcome));
       watched[name] = files;
+      metadata[name] = readMetadata(outcome.code);
     }
-    console.log(JSON.stringify({ backend: mds.getBackend(), watched, reloads }));
+    console.log(JSON.stringify({ backend: mds.getBackend(), watched, reloads, metadata }));
   `;
   const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: REPO_ROOT,
@@ -127,6 +131,30 @@ describe('bundler adapters watch local data files (#405)', () => {
       // template does not name starts no reload.
       assert.deepEqual(native.reloads, { [data]: ['full-reload'], [other]: [] });
       assert.deepEqual(wasm.reloads, native.reloads);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('page and index files are watch dependencies and use relative metadata paths', () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'mds-page-deps-')));
+    try {
+      mkdirSync(join(dir, 'k'));
+      const [entry, page, index] = ['main.mds', 'k/rule.md', 'k/index.md'].map((key) => join(dir, key));
+      writeFileSync(join(dir, '.mdsroot'), '');
+      writeFileSync(entry, '@import "./k/rule.md" as rule\n{{rule.id}}\n');
+      writeFileSync(page, '---\ntype: Rule\n---\n@import "./absent.mds" as absent\n');
+      writeFileSync(index, '---\n');
+      const [native, wasm] = ['native', 'wasm'].map((backend) => runLeg(backend, entry, [page, index]));
+      assert.equal(native.backend, 'native');
+      assert.equal(wasm.backend, 'wasm');
+      for (const name of ['vite', 'rollup', 'webpack', 'rspack']) {
+        assert.deepEqual(native.watched[name], [page, index], name);
+        assert.deepEqual(native.metadata[name], { warnings: [], dependencies: ['k/rule.md', 'k/index.md'] }, name);
+      }
+      assert.deepEqual(wasm.watched, native.watched);
+      assert.deepEqual(wasm.metadata, native.metadata);
+      assert.deepEqual(wasm.reloads, { [page]: ['full-reload'], [index]: ['full-reload'] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

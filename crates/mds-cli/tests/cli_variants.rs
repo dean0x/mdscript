@@ -38,6 +38,58 @@ fn assert_output(dir: &Path, name: &str, expected: &str) {
 }
 
 #[test]
+fn a_later_variant_page_target_stops_every_directory_write() {
+    let page = "---\ntype: Rule\n---\nKeep this page.\n";
+    let dir = project(&[
+        (
+            "mds.json",
+            r#"{"variants":{"first":{"vars":{}},"second":{"vars":{}}}}"#,
+        ),
+        (
+            "a.mds",
+            "@import \"./dist/second/a.md\" as rule\n{{rule.body}}\n",
+        ),
+    ]);
+    fs::create_dir_all(dir.path().join("dist/second")).unwrap();
+    fs::write(dir.path().join("dist/second/a.md"), page).unwrap();
+    let out = run(
+        dir.path(),
+        &["build", ".", "--all-variants", "--out-dir", "dist"],
+    );
+    assert_code(&out, 2);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dist/second/a.md")).unwrap(),
+        page
+    );
+    assert!(!dir.path().join("dist/first").exists());
+}
+
+#[test]
+fn multiple_directory_variants_keep_a_module_read_by_the_run() {
+    let module = "---\ntype: mds\n---\nOld module.\n";
+    let dir = project(&[
+        ("mds.json", CONFIG),
+        ("a.mds", "---\ntype: mds\n---\nNew module.\n"),
+        ("b.mds", "@import \"./dist/second/a.md\" as a\n@include a\n"),
+    ]);
+    fs::create_dir_all(dir.path().join("dist/second")).unwrap();
+    fs::write(dir.path().join("dist/second/a.md"), module).unwrap();
+    let args = ["build", ".", "--all-variants", "--out-dir", "dist"];
+    let out = run(dir.path(), &args);
+    assert_code(&out, 2);
+    let stderr = stderr_of(&out);
+    assert!(
+        squash(&stderr).contains(&squash(
+            "multiple directory variants cannot replace a module read by the run"
+        )),
+        "{stderr}"
+    );
+    assert_output(dir.path(), "dist/second/a.md", module);
+    assert!(!dir.path().join("dist/first").exists());
+    assert!(!dir.path().join("dist/second/b.md").exists());
+}
+
+#[test]
 fn all_variants_build_below_the_configured_output_dir() {
     let config = CONFIG.replacen('{', r#"{"build":{"output_dir":"dist"},"#, 1);
     let dir = project(&[("mds.json", &config), ("main.mds", TEMPLATE)]);
@@ -403,6 +455,53 @@ fn named_variants_refuse_manifest_and_lock_modes_before_any_compile() {
 
 fn manifest_bytes(dir: &Path) -> Vec<u8> {
     fs::read(dir.join("lock.json")).unwrap()
+}
+
+#[test]
+fn variant_manifests_record_pages_and_the_lock_compares_them() {
+    for input in [".", "main.mds"] {
+        let dir = project(&[
+            ("mds.json", CONFIG),
+            (
+                "main.mds",
+                "@import \"./rule.md\" as rule\n{{rule.id}} {{name}}\n",
+            ),
+            ("rule.md", "---\ntype: Rule\nstatus: stable\n---\n"),
+        ]);
+        let path = dir.path();
+        let args = [
+            "build",
+            input,
+            "--all-variants",
+            "--out-dir",
+            "dist",
+            "--manifest",
+            "lock.json",
+        ];
+        assert_code(&run(path, &args), 0);
+        let mut doc: serde_json::Value = serde_json::from_slice(&manifest_bytes(path)).unwrap();
+        for name in ["first", "second"] {
+            let output = &doc["variants"][name]["outputs"][format!("dist/{name}/main.md")];
+            assert_eq!(
+                output["pages"]["rule.md"],
+                serde_json::json!({"id":"rule", "type":"Rule", "status":"stable"})
+            );
+        }
+        let locked = [&args[..], &["--locked"]].concat();
+        assert_code(&run(path, &locked), 0);
+        doc["variants"]["second"]["outputs"]["dist/second/main.md"]["pages"]["rule.md"]["status"] =
+            serde_json::json!("draft");
+        let recorded = serde_json::to_vec(&doc).unwrap();
+        fs::write(path.join("lock.json"), &recorded).unwrap();
+        let out = run(path, &locked);
+        assert_code(&out, 4);
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains("pages") && stderr.contains("rule.md") && stderr.contains("status"),
+            "{stderr}"
+        );
+        assert_eq!(manifest_bytes(path), recorded);
+    }
 }
 
 #[test]

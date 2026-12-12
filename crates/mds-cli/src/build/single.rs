@@ -290,10 +290,11 @@ fn build_single(
         (|| {
             let record = match (capture, run_record.as_ref()) {
                 (Some(capture), Some(run_record)) => {
-                    let bound = compiled
-                        .as_ref()
-                        .map_or(&[][..], |result| result.remote_inputs.as_slice());
-                    let record = capture.finish(bound, &run_record.target.base, vars_file)?;
+                    let record = capture.finish(
+                        compiled.as_ref().ok(),
+                        &run_record.target.base,
+                        vars_file,
+                    )?;
                     run_record.check_compile(&record)?;
                     Some(record)
                 }

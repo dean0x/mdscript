@@ -1,5 +1,6 @@
 //! Check directory arguments, collect source files, and write each compiled output.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use miette::Result;
@@ -12,19 +13,21 @@ use super::lock::{LockCheck, VariantDisk};
 use super::manifest::{
     check_vars_config, manifest_config_path, size_error, ManifestTarget, DEFAULT_VARIANT,
 };
-use super::net::NetRun;
 use super::out_paths::{variant_output_base, OutputKind, VariantOutputDir};
 use super::record::{ArtifactError, CompileRecord, DirectoryRecord, RunRecord};
 use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
 use super::tokens::{CheckedOutput, TokenCheck};
 use super::vars::{RuntimeVarArgs, RuntimeVars};
-use super::{run_build_directory, run_variants, BuildPass, CompileOutput};
+use super::{
+    readset, refuse_directory_run, run_build_directory, run_variants, BuildPass, CompileOutput,
+    DirectoryAdmission, DirectoryBoundary, DirectoryCompile, DirectoryNet, SelectedVariants,
+};
 use crate::output::{
     collect_mds_files_detailed, output_path_for, probe_and_remove_stale, resolve_output_base,
     stale_output, OutputBase, RootPaths, WalkResult, WriteTarget,
 };
-use crate::write::{write_compiled, write_compiled_and_look, Beside};
+use crate::write::{write_compiled, write_compiled_and_look, Beside, Inputs};
 
 pub(super) fn build_directory_mode(
     input: PathBuf,
@@ -97,52 +100,89 @@ pub(super) fn build_directory_mode(
         setup.reads.push(record.target.target.path.clone());
     }
 
+    let mut admissions = match &variants {
+        Some((selected, dir)) if !run.locked && selected.len() > 1 => admit_directory_variants(
+            &input,
+            &setup,
+            (selected, dir),
+            &vars,
+            record.as_ref().map(|record| &record.target),
+            flags.use_source_map && !run.inline,
+        )?,
+        _ => HashMap::new(),
+    };
     let allow = config
         .as_ref()
         .and_then(|c| c.config.build.manifest.as_ref())
         .map_or(&[][..], |m| m.record_values.as_slice());
-    let mut build = |name: &str, base: &OutputBase, vars: RuntimeVars, net: Option<&NetRun>| {
-        let disk = lock.as_mut().map(|lock| lock.for_variant(name));
-        let manifest = record
-            .as_mut()
-            .map(|record| {
-                check_manifest_paths(&record.target, &input, &setup, base)?;
-                DirectoryRecord::new(record, &vars, allow)
-            })
-            .transpose()?;
-        let writer = DirectoryWriter {
-            output_base: base,
-            quiet: run.quiet,
-            source_map: flags.use_source_map,
-            inline: run.inline,
-            tokens: TokenCheck::for_build(run.tokens, config.as_ref()),
-            empty_count: 0,
-            manifest,
-            lock: disk,
+    let mut build =
+        |name: &str, base: &OutputBase, vars: RuntimeVars, network: DirectoryNet<'_>, admitted| {
+            let disk = lock.as_mut().map(|lock| lock.for_variant(name));
+            let manifest = record
+                .as_mut()
+                .map(|record| {
+                    check_manifest_paths(&record.target, &input, &setup, base)?;
+                    DirectoryRecord::new(record, &vars, allow)
+                })
+                .transpose()?;
+            let writer = DirectoryWriter {
+                output_base: base,
+                quiet: run.quiet,
+                source_map: flags.use_source_map,
+                inline: run.inline,
+                tokens: TokenCheck::for_build(run.tokens, config.as_ref()),
+                empty_count: 0,
+                manifest,
+                lock: disk,
+            };
+            run_build_directory(
+                DirectoryCompile {
+                    dir: &input,
+                    setup: &setup,
+                    vars: vars.vars,
+                    embed_sources: flags.use_embed_sources,
+                },
+                writer,
+                network,
+                admitted,
+                name,
+            )
         };
-        run_build_directory(
-            &input,
-            &setup,
-            vars.vars,
-            writer,
-            flags.use_embed_sources,
-            net,
-            name,
-        )
-    };
-    let verdict = if let Some((selected, dir)) = variants {
-        run_variants(selected, vars, &run, config.as_ref(), |name, vars, net| {
-            let base = variant_output_base(&dir, name);
-            build(name, &base, vars, net)
-        })?
-    } else {
-        // One grant covers every source. The shared driver sends an unchanged effect once.
-        let net = NetRun::from_flags(&run.net, config.as_ref(), true, run.locked)?;
-        let pass = build(DEFAULT_VARIANT, &output_base, vars, net.as_ref());
-        NetRun::print_cache_notes(net.as_ref(), run.quiet);
-        match pass? {
-            BuildPass::Finished(verdict) => verdict,
-            BuildPass::Stop(error) => return Err(error.into()),
+    let verdict = match variants {
+        Some((selected, dir)) if run.locked || selected.len() > 1 => {
+            run_variants(selected, vars, &run, config.as_ref(), |name, vars, net| {
+                let base = variant_output_base(&dir, name);
+                build(
+                    name,
+                    &base,
+                    vars,
+                    DirectoryNet::Shared(net),
+                    admissions.remove(name),
+                )
+            })?
+        }
+        selection => {
+            let (name, base, vars) = match selection {
+                Some((selected, dir)) => {
+                    let (name, variant) = selected.first().ok_or(mds::MdsError::Internal)?;
+                    (
+                        *name,
+                        variant_output_base(&dir, name),
+                        vars.with_variant(&variant.vars)?,
+                    )
+                }
+                None => (DEFAULT_VARIANT, output_base, vars),
+            };
+            match build(
+                name,
+                &base,
+                vars,
+                DirectoryNet::Local(&run.net, config.as_ref()),
+                None,
+            )? {
+                BuildPass::Finished(verdict) => verdict,
+                BuildPass::Stop(error) => return Err(error.into()),
+            }
         }
     };
     let verdict = if let Some(record) = record {
@@ -160,6 +200,70 @@ pub(super) struct DirectoryWalk {
     pub(super) walk: WalkResult,
     pub(super) canonical_dir: PathBuf,
     reads: Vec<PathBuf>,
+}
+
+impl DirectoryWalk {
+    pub(super) fn sources(&self) -> Vec<&Path> {
+        self.walk
+            .files
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|file| !crate::output::is_partial(file))
+            .collect()
+    }
+}
+
+/// Check every variant against the same union before the shared cache or any output can be written.
+fn admit_directory_variants<'a, 'config>(
+    input: &Path,
+    setup: &'a DirectoryWalk,
+    (selected, dir): (&SelectedVariants<'config>, &VariantOutputDir<'_>),
+    vars: &RuntimeVars,
+    manifest: Option<&ManifestTarget>,
+    sidecars: bool,
+) -> Result<HashMap<&'config str, DirectoryAdmission<'a>>> {
+    let sources = setup.sources();
+    let mut union = mds::PageReadSet::new();
+    let mut passes = Vec::with_capacity(selected.len());
+    for &(name, variant) in selected {
+        let pass = DirectoryCompile {
+            dir: input,
+            setup,
+            vars: vars.with_variant(&variant.vars)?.vars,
+            embed_sources: false,
+        };
+        let mut reads = pass
+            .preflight_directory(&sources)
+            .unwrap_or_else(|code| crate::output::exit(code));
+        if let Err(error) = readset::merge_run_reads(&mut union, &std::mem::take(&mut reads.union))
+        {
+            crate::output::exit(refuse_directory_run([error]));
+        }
+        passes.push((name, reads));
+    }
+    let boundary = DirectoryBoundary::from_reads(&union)
+        .unwrap_or_else(|error| crate::output::exit(refuse_directory_run([error])));
+    if let Err(errors) = boundary.check_manifest(manifest) {
+        crate::output::exit(refuse_directory_run(errors));
+    }
+    let mut admissions = HashMap::with_capacity(passes.len());
+    for (name, reads) in passes {
+        let base = variant_output_base(dir, name);
+        let targets =
+            DirectoryCompile::admit_directory_targets(input, &sources, &boundary, &base, sidecars)
+                .unwrap_or_else(|errors| crate::output::exit(refuse_directory_run(errors)));
+        // A generator proof for one variant does not prove the reads of another.
+        if !targets.generators.is_empty() {
+            let error = mds::MdsError::Io {
+                message: "multiple directory variants cannot replace a module read by the run"
+                    .into(),
+            };
+            crate::output::exit(refuse_directory_run([error]));
+        }
+        admissions.insert(name, (reads, targets));
+    }
+    crate::output::pause_after_admission();
+    Ok(admissions)
 }
 
 /// Set up the directory walk and check that it has work.
@@ -287,6 +391,10 @@ pub(super) struct DirectoryWriter<'a> {
 }
 
 impl DirectoryWriter<'_> {
+    pub(super) fn writes_sidecar(&self) -> bool {
+        self.source_map && !self.inline
+    }
+
     pub(super) fn prepare_file(
         &self,
         compiled: CompileOutput,
@@ -318,7 +426,22 @@ pub(super) enum WriteOutcome {
     Stop(mds::MdsError),
 }
 
-/// Write a successful directory compile and report its outcome.
+/// An output whose record and token budget check are complete.
+pub(super) struct RecordedOutput {
+    pub(super) target: WriteTarget,
+    kind: OutputKind,
+    sidecar: Option<String>,
+    stale: Option<WriteTarget>,
+    inputs: Inputs,
+}
+
+impl RecordedOutput {
+    pub(super) fn sidecar_bytes(&self) -> usize {
+        self.sidecar.as_ref().map_or(0, String::len)
+    }
+}
+
+/// Record a successful directory compile. A lock check also reads the existing outputs.
 ///
 /// **I/O failures (#157):** an output directory that cannot be created, an output or
 /// `.map` sidecar that cannot be written, and a stale sibling that cannot be read or
@@ -360,7 +483,7 @@ pub(super) enum WriteOutcome {
 /// the user wrote or an output from a different source. For example, `a.b.mds` and `a.mds` both
 /// name their output `a.md` or `a.json` there. Skip cleanup when the write found nothing to remove.
 /// If removal fails, count the file as built but record the I/O error for the exit code (#157).
-pub(super) fn write_file(
+pub(super) fn record_output(
     checked: CheckedOutput,
     file: &Path,
     target: WriteTarget,
@@ -368,12 +491,9 @@ pub(super) fn write_file(
     writer: &mut DirectoryWriter<'_>,
     cache_reads: Vec<PathBuf>,
     record: Option<&CompileRecord>,
-) -> WriteOutcome {
+) -> Result<(RecordedOutput, String), WriteOutcome> {
     let DirectoryWriter {
-        quiet,
-        source_map,
-        inline,
-        ..
+        source_map, inline, ..
     } = *writer;
     let output_base = writer.output_base;
     let CheckedOutput { compiled, budget } = checked;
@@ -388,7 +508,7 @@ pub(super) fn write_file(
         matches!(output_base, OutputBase::Dir { .. }).then(|| stale_output(&target, compiled.kind));
     let recording = writer.manifest.as_mut().zip(record);
     if writer.lock.is_some() && recording.is_none() {
-        return WriteOutcome::Stop(mds::MdsError::Internal);
+        return Err(WriteOutcome::Stop(mds::MdsError::Internal));
     }
     if let Some((manifest, record)) = recording {
         let recorded = (|| {
@@ -416,19 +536,43 @@ pub(super) fn write_file(
             }
             Err(ArtifactError::File(error)) => {
                 crate::output::eprint_file_failure(error.into());
-                return WriteOutcome::Failed;
+                return Err(WriteOutcome::Failed);
             }
-            Err(ArtifactError::SizeLimit) => return WriteOutcome::Stop(size_error()),
+            Err(ArtifactError::SizeLimit) => return Err(WriteOutcome::Stop(size_error())),
         }
         inputs = inputs.with_files(record.files().cloned().collect());
     }
     if let Err(breach) = budget {
-        return WriteOutcome::BudgetBreach(breach);
+        return Err(WriteOutcome::BudgetBreach(breach));
     }
+    Ok((
+        RecordedOutput {
+            target,
+            kind: compiled.kind,
+            sidecar,
+            stale,
+            inputs: inputs.with_files(cache_reads),
+        },
+        final_content,
+    ))
+}
+
+pub(super) fn publish_output(
+    recorded: RecordedOutput,
+    final_content: String,
+    writer: &mut DirectoryWriter<'_>,
+) -> WriteOutcome {
     if writer.lock.is_some() {
-        return WriteOutcome::Built;
+        return WriteOutcome::Stop(mds::MdsError::Internal);
     }
-    let inputs = inputs.with_files(cache_reads);
+    let RecordedOutput {
+        target,
+        kind,
+        sidecar,
+        stale,
+        inputs,
+    } = recorded;
+    let quiet = writer.quiet;
     let written = match &stale {
         Some(stale) => write_compiled_and_look(&target, &final_content, &inputs, stale).map(Some),
         None => write_compiled(&target, &final_content, &inputs).map(|()| None),
@@ -450,7 +594,7 @@ pub(super) fn write_file(
             }
 
             if beside == Some(Beside::Something) {
-                if let Err(e) = probe_and_remove_stale(&target, compiled.kind, quiet) {
+                if let Err(e) = probe_and_remove_stale(&target, kind, quiet) {
                     crate::output::eprint_io_failure(e);
                     return WriteOutcome::BuiltWithStaleError;
                 }

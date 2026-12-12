@@ -8,12 +8,14 @@ use mds::{MdsError, Request, Response};
 
 use super::lock::LockCheck;
 use super::manifest::{
-    check_distinct, check_output_count, check_output_size, check_value_depth, hash_bytes, limits,
-    output_size_floor, relativize, DigestRecord, ManifestTarget, OutputRecord, RelativePath,
-    RemoteRecord, Sha256, Unrecorded, VariableRecord, Variant,
+    check_distinct, check_key_bytes, check_output_count, check_output_size, check_relative_key,
+    check_value_depth, hash_bytes, limits, output_size_floor, relativize, DigestRecord,
+    ManifestTarget, OutputRecord, PageRecord, RelativePath, RemoteRecord, Sha256, Unrecorded,
+    VariableRecord, Variant,
 };
 use super::source_map::map_path_for;
 use super::vars::{RuntimeVars, VarSource};
+use super::CompileOutput;
 use crate::output::WriteTarget;
 use crate::write::Inputs;
 
@@ -43,7 +45,7 @@ impl CompileCapture {
     /// Use the retained path from the read log, not a new filesystem lookup, for input keys.
     pub(super) fn finish(
         self,
-        bound: &[mds::RemoteInput],
+        compiled: Option<&CompileOutput>,
         base: &Path,
         vars_file: Option<&Path>,
     ) -> Result<CompileRecord, MdsError> {
@@ -76,8 +78,11 @@ impl CompileCapture {
             }
             files.insert(path, Sha256(digest));
         }
-        let envelope_ids: BTreeSet<_> = bound
-            .iter()
+        let page_reads = compiled.map_or(&[][..], |result| result.pages.as_slice());
+        let pages = record_pages(page_reads, base, &files, &inputs)?;
+        let envelope_ids: BTreeSet<_> = compiled
+            .into_iter()
+            .flat_map(|result| &result.remote_inputs)
             .filter_map(|input| input.envelope_request_id)
             .collect();
         let mut remote: Vec<_> = self
@@ -119,9 +124,50 @@ impl CompileCapture {
             files,
             inputs,
             outside,
+            pages,
             remote,
         })
     }
+}
+
+fn record_pages(
+    reads: &[mds::PageRecord],
+    base: &Path,
+    files: &BTreeMap<PathBuf, Sha256>,
+    inputs: &BTreeMap<String, Sha256>,
+) -> Result<BTreeMap<String, PageRecord>, MdsError> {
+    fn label(value: &str) -> String {
+        if value.len() <= limits::MAX_PAGE_LABEL_BYTES {
+            value.into()
+        } else {
+            Unrecorded::TEXT.into()
+        }
+    }
+
+    let mut pages = BTreeMap::new();
+    for page in reads {
+        let path = Path::new(mds::PageRecord::read_key(page));
+        if !files.contains_key(path) {
+            return Err(MdsError::Internal);
+        }
+        if let RelativePath::Key(key) = relativize(path, base) {
+            check_relative_key(&key)?;
+            check_key_bytes(&page.id)?;
+            // A map with keys from `inputs` cannot have more entries than `inputs`.
+            if !inputs.contains_key(&key) {
+                return Err(MdsError::Internal);
+            }
+            pages.insert(
+                key,
+                PageRecord {
+                    id: page.id.clone(),
+                    status: label(&page.status),
+                    page_type: label(&page.page_type),
+                },
+            );
+        }
+    }
+    Ok(pages)
 }
 
 pub(super) fn observer(
@@ -196,6 +242,7 @@ pub(super) struct CompileRecord {
     files: BTreeMap<PathBuf, Sha256>,
     inputs: BTreeMap<String, Sha256>,
     outside: usize,
+    pages: BTreeMap<String, PageRecord>,
     remote: Vec<RemoteRecord>,
 }
 
@@ -210,6 +257,7 @@ impl CompileRecord {
             entry: entry.to_owned(),
             inputs: self.inputs.clone(),
             inputs_outside_base: self.outside,
+            pages: self.pages.clone(),
             remote: self.remote.clone(),
             sha256: Sha256(hash_bytes(content.as_bytes())),
         }
@@ -331,9 +379,9 @@ impl<'a> DirectoryRecord<'a> {
     pub(super) fn finish_compile(
         &self,
         capture: CompileCapture,
-        bound: &[mds::RemoteInput],
+        compiled: Option<&CompileOutput>,
     ) -> Result<CompileRecord, MdsError> {
-        let record = capture.finish(bound, &self.target().base, self.vars_file.as_deref())?;
+        let record = capture.finish(compiled, &self.target().base, self.vars_file.as_deref())?;
         self.run.check_compile(&record)?;
         Ok(record)
     }
@@ -375,7 +423,7 @@ impl<'a> DirectoryRecord<'a> {
             .transpose()?;
         let copies = 1 + usize::from(map.is_some());
         check_output_count(self.run.output_count + self.variant.outputs.len() + copies)?;
-        let per_output = output_size_floor(&entry, &record.inputs, &record.remote)?;
+        let per_output = output_size_floor(&entry, &record.inputs, &record.pages, &record.remote)?;
         let added =
             per_output * copies + key.len() + map.as_ref().map_or(0, |(_, key, _)| key.len());
         self.run.encoded_size_floor = next_size_floor(self.run.encoded_size_floor, added)?;
@@ -487,6 +535,7 @@ mod tests {
             files: BTreeMap::new(),
             inputs: BTreeMap::new(),
             outside: 0,
+            pages: BTreeMap::new(),
             remote: Vec::new(),
         }
     }
@@ -511,6 +560,119 @@ mod tests {
         assert_eq!(err.code().unwrap().to_string(), "mds::resource_limit");
         assert!(err.to_string().contains(label));
         assert_eq!(crate::build::exit_code(&err), 3);
+    }
+
+    #[test]
+    fn page_records_need_a_digest_of_the_canonical_read() {
+        let base = Path::new("base");
+        let page = mds::PageRecord::new(
+            "display.md".into(),
+            "rule".into(),
+            "Rule".into(),
+            "stable".into(),
+            "base/rule.md".into(),
+        );
+        let inputs = BTreeMap::from([("rule.md".into(), Sha256([0; 32]))]);
+        let mut files = BTreeMap::from([(PathBuf::from("display.md"), Sha256([0; 32]))]);
+        let pages = [page];
+
+        assert!(matches!(
+            record_pages(&pages, base, &files, &inputs),
+            Err(MdsError::Internal)
+        ));
+        files.insert(PathBuf::from("base/rule.md"), Sha256([0; 32]));
+        assert_eq!(
+            record_pages(&pages, base, &files, &inputs).unwrap()["rule.md"].id,
+            "rule"
+        );
+        assert!(
+            record_pages(&pages, Path::new("outside"), &files, &BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn page_input_hash_uses_the_single_read_log_digest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PAGE: &[u8] = b"---\r\ntype: Rule\r\n---\r\nPage body\r\n";
+        const DIGEST: [u8; 32] = [0x5a; 32];
+        static PAGE_DIGESTS: AtomicUsize = AtomicUsize::new(0);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let entry = base.join("main.mds");
+        let page = base.join("rule.md");
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
+        std::fs::write(&entry, "@import \"./rule.md\" as p\n{{p.body}}\n").unwrap();
+        std::fs::write(&page, PAGE).unwrap();
+        let capture = CompileCapture {
+            log: Arc::new(mds::ReadLog::with_digest(|bytes| {
+                if bytes == PAGE {
+                    PAGE_DIGESTS.fetch_add(1, Ordering::Relaxed);
+                    DIGEST
+                } else {
+                    hash_bytes(bytes)
+                }
+            })),
+            ..CompileCapture::new()
+        };
+        let compiled = super::super::compile_native_to_content(
+            mds::NativeFs::new().with_read_log(Arc::clone(&capture.log)),
+            &entry,
+            None,
+            true,
+            mds::CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(compiled.pages.len(), 1);
+        let page_key = compiled.pages[0].read_key();
+        let records: Vec<_> = capture
+            .log
+            .digests()
+            .into_iter()
+            .filter(|(key, _)| key == page_key)
+            .collect();
+        assert_eq!(records, [(page_key.to_owned(), Some(DIGEST))]);
+        assert_ne!(hash_bytes(PAGE), DIGEST);
+
+        // Only the digest of the original bytes can supply the manifest input now.
+        std::fs::remove_file(page).unwrap();
+        let record = capture.finish(Some(&compiled), &base, None).unwrap();
+        assert_eq!(
+            record.artifact("main.mds", &compiled.content).inputs["rule.md"],
+            Sha256(DIGEST)
+        );
+        assert_eq!(PAGE_DIGESTS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn directory_record_accounts_for_pages_before_inserting_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut run = run_record(&tmp.path().canonicalize().unwrap());
+        let mut dir = directory_record(&mut run);
+        let mut record = compile_record();
+        record.inputs.insert("rule.md".into(), Sha256([0; 32]));
+        let base =
+            output_size_floor("new.mds", &record.inputs, &record.pages, &record.remote).unwrap();
+        dir.run.encoded_size_floor = limits::MAX_FILE_SIZE as usize - base - "new.md".len();
+        record.pages.insert(
+            "rule.md".into(),
+            PageRecord {
+                id: "rule".into(),
+                status: "stable".into(),
+                page_type: "Rule".into(),
+            },
+        );
+
+        assert_limit_error(
+            record_artifacts(&mut dir, &record, None),
+            "manifest exceeds maximum size",
+        );
+        assert!(dir.variant.outputs.is_empty());
+        record.pages.clear();
+        record_artifacts(&mut dir, &record, None).unwrap();
+        assert_eq!(dir.run.encoded_size_floor, limits::MAX_FILE_SIZE as usize);
     }
 
     #[test]

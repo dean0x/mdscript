@@ -3,15 +3,16 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use mds::{FileSystem, MdsError};
+use mds::{FileSystem, MdsError, NativeFs};
 use miette::Result;
 
 use crate::build::{
-    build_runtime_vars_for_variants, check_relative_key, compile_to_content,
+    build_runtime_vars_for_variants, check_relative_key, compile_pinned_to_content,
     compile_virtual_to_content, emit_duplicate_var_warnings, ensure_existing_mds_file, exit_code,
-    load_config, named_variant, parse_config, CompileOutput, NetFlags, NetRun, RuntimeVarArgs,
-    RuntimeVars,
+    load_config, named_variant, parse_config, readset, CompileOutput, NetFlags, NetRun,
+    RuntimeVarArgs, RuntimeVars,
 };
 use crate::git::{validate_revision, GitRunner, RevisionFiles, GIT_PHASE_BOUND};
 use crate::output::{
@@ -246,10 +247,18 @@ fn compile_variant(
     quiet: bool,
     net: Option<&NetRun>,
 ) -> Result<String, i32> {
+    let reads = match readset::walk_read_set(NativeFs::new(), entry, vars.vars.as_ref(), None) {
+        Ok((reads, Ok(()))) => Arc::new(reads),
+        Ok((_, Err(error))) => return finish_compile(net, Ok(Err(error.into()))),
+        Err(panicked) => return finish_compile(net, Err(panicked)),
+    };
+    crate::output::pause_after_admission();
+    let fs = || Ok(NativeFs::new().with_read_admission(Arc::clone(&reads)));
     let compiled = catch_compile(
         entry,
         AssertUnwindSafe(|| {
-            compile_to_content(
+            compile_pinned_to_content(
+                fs,
                 entry,
                 vars.vars,
                 quiet,

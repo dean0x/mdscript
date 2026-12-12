@@ -1653,12 +1653,19 @@ mod walk_pause_trigger {
     use super::*;
     use crate::write::{atomic_write_file, Durability, Parents};
 
-    const VARIABLE: &str = "MDS_TEST_PAUSE_AFTER_WALK";
     const POLL: std::time::Duration = std::time::Duration::from_millis(5);
     const MAX_POLLS: u32 = 2_000;
 
     pub(crate) fn pause_after_walk() {
-        let Some(go) = std::env::var_os(VARIABLE).map(PathBuf::from) else {
+        pause_for_marker("MDS_TEST_PAUSE_AFTER_WALK");
+    }
+
+    pub(crate) fn pause_after_admission() {
+        pause_for_marker("MDS_TEST_PAUSE_AFTER_ADMISSION");
+    }
+
+    fn pause_for_marker(variable: &str) {
+        let Some(go) = std::env::var_os(variable).map(PathBuf::from) else {
             return;
         };
         let mut paused = go.clone().into_os_string();
@@ -1684,10 +1691,13 @@ mod walk_pause_trigger {
 }
 
 #[cfg(debug_assertions)]
-use walk_pause_trigger::pause_after_walk;
+pub(crate) use walk_pause_trigger::{pause_after_admission, pause_after_walk};
 
 #[cfg(not(debug_assertions))]
 pub(crate) fn pause_after_walk() {}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn pause_after_admission() {}
 
 /// Recursively collect all `.mds` files under `root`, bounded by `max_depth`.
 ///

@@ -24,6 +24,32 @@ FENCE_INPUT = FENCE_FIXTURES / "fence_optin.mds"
 FENCE_SOURCE = FENCE_INPUT.read_bytes().decode("utf-8")
 FENCE_EXPECTED = (FENCE_FIXTURES / "fence_optin.expected.md").read_text(encoding="utf-8")
 
+@pytest.mark.parametrize("body", ["{{note.type}}\n", "@message user:\n{{note.type}}\n@end\n"])
+def test_page_provenance_agrees_on_native_and_virtual_paths(
+    tmp_path: pathlib.Path, body: str
+) -> None:
+    source = '@import "./note.md" as note\n' + body
+    page = "---\ntype: Rule\nstatus: review\n---\nBody\n"
+    (tmp_path / ".mdsroot").touch()
+    entry = tmp_path / "main.mds"
+    entry.write_bytes(source.encode())
+    (tmp_path / "note.md").write_bytes(page.encode())
+    virtual = m.compile_virtual({"main.mds": source, "note.md": page}, "main.mds")
+    native = m.compile_file(str(entry))
+    assert virtual.pages == [dict(path="note.md", id="note", type="Rule", status="review")]
+    assert native.pages == [dict(virtual.pages[0], path=native.dependencies[0])]
+    for result in (virtual, native):
+        assert result.pages == json.loads(result.to_json())["pages"] == result.to_dict()["pages"]
+        assert [record["path"] for record in result.pages] == result.dependencies
+
+
+def test_page_getter_returns_empty_list_without_a_wire_field() -> None:
+    result = m.compile("No page\n")
+    assert result.pages == []
+    assert "pages" not in json.loads(result.to_json())
+    assert "pages" not in result.to_dict()
+
+
 # (id, source, vars, expected canonical dict) — import-free so `dependencies == []`.
 GOLDENS: list[tuple[str, str, dict[str, object], dict[str, object]]] = [
     (

@@ -1,6 +1,8 @@
 //! Module processing, output evaluation, and source-map finalization.
 
 use super::charges::count_data_entries;
+use super::page::{is_page_target, ImportForm, PageRegistry};
+use super::read_set::{PageReadSet, ReadClass};
 use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
@@ -9,9 +11,30 @@ use super::{
     Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
-use crate::ast::{ExportDirective, ImportDirective};
+use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
 use crate::data::resolve::{Chain, DeclarationSite, Declarations, FrontmatterNames};
 use crate::MarkdownFrontmatter;
+use std::collections::HashMap;
+
+fn read_walk_text(
+    fs: &dyn super::FileSystem,
+    overlay: Option<&HashMap<String, String>>,
+    key: &str,
+) -> Result<String, MdsError> {
+    if let Some(text) = overlay.and_then(|texts| texts.get(key)) {
+        let size = text.len() as u64;
+        if size > crate::MAX_FILE_SIZE {
+            let display = crate::source_path::display_path_for(fs, key);
+            return Err(crate::fs::file_too_large(
+                size,
+                &display,
+                crate::MAX_FILE_SIZE,
+            ));
+        }
+        return Ok(text.clone());
+    }
+    fs.read(key)
+}
 
 /// Module bytes and import keys that the graph check used. The compile pass
 /// takes modules from here, so both passes see the same bytes and edges.
@@ -28,7 +51,7 @@ impl SourceSnapshot {
         self.sources.get(key)
     }
 
-    /// The module key that `path`, written in module `from`, resolved to.
+    /// The module or page key that `path`, written in module `from`, resolved to.
     pub(super) fn edge(&self, from: &str, path: &str) -> Option<&str> {
         self.edges.get(from)?.get(path).map(String::as_str)
     }
@@ -75,6 +98,27 @@ struct DataGraphWalk<'a> {
     /// Bytes that stay charged to buffers after the walk (snapshot and labels).
     kept: usize,
     entries: usize,
+    pages: &'a mut PageRegistry,
+    read_set: Option<&'a mut PageReadSet>,
+    overlay: Option<&'a HashMap<String, String>>,
+}
+
+#[derive(Clone, Copy)]
+enum WalkUse<'a> {
+    Entry(&'a ModuleCtx<'a>),
+    Base,
+    Module,
+    Alias,
+}
+
+impl WalkUse<'_> {
+    fn form(self) -> ImportForm {
+        match self {
+            Self::Entry(_) => ImportForm::Entry,
+            Self::Base | Self::Module => ImportForm::Module,
+            Self::Alias => ImportForm::BodyAlias,
+        }
+    }
 }
 
 struct SeenDataScope {
@@ -82,24 +126,30 @@ struct SeenDataScope {
     /// `None` until a full use of the module checks its scope.
     labels: Option<Vec<Unreplayed>>,
     merged: bool,
+    /// A base checks this directive only if an import uses it as a full module.
+    deferred_page_include: Option<IncludeDirective>,
 }
 
 impl DataGraphWalk<'_> {
     fn visit(
         &mut self,
         module_ref: super::ModuleRef<'_>,
-        is_base: bool,
+        usage: WalkUse<'_>,
         depth: usize,
-        supplied: Option<&ModuleCtx<'_>>,
         import_site: Option<super::ImportSite<'_>>,
         mem: &mut MemBudget,
     ) -> Result<Chain, MdsError> {
         let key = module_ref.key;
+        let is_base = matches!(usage, WalkUse::Base);
         if let Some(stored) = self.seen.get_mut(key) {
+            if let Some(set) = &mut self.read_set {
+                set.clear_attempt();
+            }
             let Some(SeenDataScope {
                 chain,
                 labels,
                 merged,
+                deferred_page_include,
             }) = stored
             else {
                 // An already active import edge is not another data scope.
@@ -120,6 +170,11 @@ impl DataGraphWalk<'_> {
                     &mut self.kept,
                     mem,
                 )?);
+                if let Some(inc) = deferred_page_include {
+                    let source = self.snapshot.source(key).ok_or_else(MdsError::internal)?;
+                    let file = crate::source_path::display_path_for(self.fs, key);
+                    return Err(validator::page_include_error(inc, &file, source));
+                }
             }
             return Ok(chain.clone());
         }
@@ -129,24 +184,40 @@ impl DataGraphWalk<'_> {
                 super::MAX_IMPORT_DEPTH
             )));
         }
-        if self.seen.len() > super::MAX_MODULE_COUNT {
-            return Err(crate::error::module_count_exceeded());
-        }
+        let supplied = match usage {
+            WalkUse::Entry(ctx) => Some(ctx),
+            _ => None,
+        };
+        let read;
+        let source = if let Some(ctx) = supplied {
+            self.check_module_slot()?;
+            if let Some(set) = &mut self.read_set {
+                set.start(key, mem)?;
+                set.complete(ReadClass::Module)?;
+            }
+            ctx.source
+        } else {
+            let Some(text) =
+                self.read_target(module_ref, usage.form(), import_site.as_ref(), mem)?
+            else {
+                return Ok(None);
+            };
+            read = text;
+            read.as_str()
+        };
         mem.charge(
             Part::Buffers,
             key.len()
                 .checked_add(2 * size_of::<(String, Option<SeenDataScope>)>()),
         )?;
         self.seen.insert(key.to_owned(), None);
+        let dir = supplied.map(|ctx| ctx.base_dir);
         let mark = mem.mark();
-        let result = self.check_module(module_ref, is_base, depth, supplied, import_site, mem);
+        let result = self.check_module(key, is_base, depth, source, dir, mem);
         mem.release_to(mark);
-        let (chain, merged, labels) = result?;
-        *self.seen.get_mut(key).ok_or_else(MdsError::internal)? = Some(SeenDataScope {
-            chain: chain.clone(),
-            labels,
-            merged,
-        });
+        let stored = result?;
+        let chain = stored.chain.clone();
+        *self.seen.get_mut(key).ok_or_else(MdsError::internal)? = Some(stored);
         Ok(chain)
     }
 
@@ -189,38 +260,81 @@ impl DataGraphWalk<'_> {
         .map(Option::unwrap_or_default)
     }
 
+    fn check_module_slot(&self) -> Result<(), MdsError> {
+        if self.seen.len() > super::MAX_MODULE_COUNT {
+            return Err(crate::error::module_count_exceeded());
+        }
+        Ok(())
+    }
+
+    /// Classify before retaining module text. The registry owns all page inputs.
+    fn read_target(
+        &mut self,
+        target: super::ModuleRef<'_>,
+        form: ImportForm,
+        site: Option<&super::ImportSite<'_>>,
+        mem: &mut MemBudget,
+    ) -> Result<Option<Arc<String>>, MdsError> {
+        let key = target.key;
+        let attach = |err| super::attach_target_error(site, err);
+        if self.pages.contains_page(key) {
+            form.allows_page(target).map_err(attach)?;
+            if let Some(set) = &mut self.read_set {
+                set.start(key, mem)?;
+                set.complete(ReadClass::Page)?;
+            }
+            return Ok(None);
+        }
+        let maybe_page = super::module::key_extension(key) == Some("md");
+        if !maybe_page {
+            self.check_module_slot()?;
+        }
+        if let Some(set) = &mut self.read_set {
+            set.start(key, mem)?;
+        }
+        let fs = self.fs;
+        let overlay = self.overlay;
+        let read_text = |key: &str| read_walk_text(fs, overlay, key);
+        let text = read_text(key)?;
+        if is_page_target(target, &text, form).map_err(attach)? {
+            if let Some(set) = &mut self.read_set {
+                set.complete(ReadClass::Page)?;
+            }
+            self.pages
+                .remember_page(self.fs, target, text, mem)
+                .map_err(attach)?;
+            self.pages
+                .bundle_root_recorded(fs, key, mem, self.read_set.as_deref_mut(), &read_text)
+                .map_err(attach)?;
+            return Ok(None);
+        }
+        if let Some(set) = &mut self.read_set {
+            set.complete(ReadClass::Module)?;
+        }
+        if maybe_page {
+            self.check_module_slot()?;
+        }
+        let bytes = text
+            .capacity()
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(2 * size_of::<(String, Arc<String>)>()));
+        self.kept += mem.charge(Part::Buffers, bytes)?;
+        let text = Arc::new(text);
+        self.snapshot
+            .sources
+            .insert(key.to_owned(), Arc::clone(&text));
+        Ok(Some(text))
+    }
+
     fn check_module(
         &mut self,
-        module_ref: super::ModuleRef<'_>,
+        key: &str,
         is_base: bool,
         depth: usize,
-        supplied: Option<&ModuleCtx<'_>>,
-        import_site: Option<super::ImportSite<'_>>,
+        source: &str,
+        supplied_dir: Option<&str>,
         mem: &mut MemBudget,
-    ) -> Result<(Chain, bool, Option<Vec<Unreplayed>>), MdsError> {
-        let key = module_ref.key;
-        // A string-source root comes from the caller. Every other module is
-        // read once here and kept, so the compile pass sees the same bytes.
-        let read;
-        let source = if let Some(ctx) = supplied {
-            ctx.source
-        } else {
-            let text = self.fs.read(key)?;
-            let bytes = text
-                .capacity()
-                .checked_add(key.len())
-                .and_then(|n| n.checked_add(2 * size_of::<(String, Arc<String>)>()));
-            self.kept += mem.charge(Part::Buffers, bytes)?;
-            read = Arc::new(text);
-            self.snapshot
-                .sources
-                .insert(key.to_owned(), Arc::clone(&read));
-            check_module_type(module_ref, &read).map_err(|err| match import_site {
-                Some(site) => site.attach_type_error(err),
-                None => err,
-            })?;
-            read.as_str()
-        };
+    ) -> Result<SeenDataScope, MdsError> {
         let display = crate::source_path::display_path_for(self.fs, key);
         let tokens = super::tokenize(source, &display)?;
         mem.charge(Part::Temp, super::tree_estimate(&tokens, source.len()))?;
@@ -234,13 +348,13 @@ impl DataGraphWalk<'_> {
             .transpose()?
             .unwrap_or_default();
         let owned_dir;
-        let dir = if let Some(ctx) = supplied {
-            ctx.base_dir
+        let dir = if let Some(dir) = supplied_dir {
+            dir
         } else {
             owned_dir = self.fs.parent_dir(key);
             &owned_dir
         };
-        let mut follow = |path: &str, base, offset: Option<usize>| {
+        let mut follow = |path: &str, usage: WalkUse<'_>, offset: Option<usize>| {
             let from = key;
             let site = offset.map(|offset| super::ImportSite {
                 file_str: &display,
@@ -253,6 +367,11 @@ impl DataGraphWalk<'_> {
                     if let Some(target) = self.snapshot.edge(from, path) {
                         target.to_owned()
                     } else {
+                        if let Some(set) = &mut self.read_set {
+                            let written = std::path::Path::new(dir).join(path);
+                            let written: std::path::PathBuf = written.components().collect();
+                            set.start(written.to_str().ok_or_else(MdsError::internal)?, mem)?;
+                        }
                         let target = self.fs.normalize_in_dir(dir, path)?;
                         let bytes =
                             path.len()
@@ -272,9 +391,8 @@ impl DataGraphWalk<'_> {
                     };
                 self.visit(
                     super::ModuleRef::keyed(&target).typed(path),
-                    base,
+                    usage,
                     depth + 1,
-                    None,
                     site,
                     mem,
                 )
@@ -290,34 +408,36 @@ impl DataGraphWalk<'_> {
             module
                 .extends
                 .as_ref()
-                .map(|ext| follow(&ext.path, true, Some(ext.offset)))
+                .map(|ext| follow(&ext.path, WalkUse::Base, Some(ext.offset)))
                 .transpose()?
                 .flatten()
         } else {
             None
         };
         for (index, import) in imports.iter().enumerate() {
-            follow(import.path(), false, None)
+            follow(import.path(), WalkUse::Module, None)
                 .map_err(|err| super::attach_frontmatter_index(err, index))?;
         }
         for node in &module.body {
             match node {
+                Node::Import(ImportDirective::Alias { path, offset, .. }) => {
+                    follow(path, WalkUse::Alias, Some(*offset))?;
+                }
                 Node::Import(
-                    ImportDirective::Alias { path, offset, .. }
-                    | ImportDirective::Merge { path, offset }
+                    ImportDirective::Merge { path, offset }
                     | ImportDirective::Selective { path, offset, .. },
                 )
                 | Node::Export(
                     ExportDirective::ReExport { path, offset, .. }
                     | ExportDirective::Wildcard { path, offset },
                 ) => {
-                    follow(path, false, Some(*offset))?;
+                    follow(path, WalkUse::Module, Some(*offset))?;
                 }
                 _ => {}
             }
         }
         let base = if let Some(ext) = module.extends.as_ref().filter(|_| is_base) {
-            follow(&ext.path, true, Some(ext.offset))?
+            follow(&ext.path, WalkUse::Base, Some(ext.offset))?
         } else {
             base
         };
@@ -349,7 +469,51 @@ impl DataGraphWalk<'_> {
                 mem,
             )?)
         };
-        Ok((chain, merged, labels))
+        // An extends-only base does not pass body aliases to the leaf scope.
+        let mut deferred_page_include = None;
+        if !merged && self.pages.has_page_inputs() {
+            if let Some(inc) = self.find_page_include(key, &module.body, mem)? {
+                if !is_base {
+                    return Err(validator::page_include_error(inc, &display, source));
+                }
+                // This copy stays in the walk only, not the snapshot.
+                mem.charge(Part::Buffers, Some(inc.alias.len()))?;
+                deferred_page_include = Some(inc.clone());
+            }
+        }
+        Ok(SeenDataScope {
+            chain,
+            labels,
+            merged,
+            deferred_page_include,
+        })
+    }
+
+    fn find_page_include<'a>(
+        &self,
+        key: &str,
+        nodes: &'a [Node],
+        mem: &mut MemBudget,
+    ) -> Result<Option<&'a IncludeDirective>, MdsError> {
+        let mark = mem.mark();
+        let mut page_aliases = super::HashSet::new();
+        for node in nodes {
+            if let Node::Import(ImportDirective::Alias { path, alias, .. }) = node {
+                if self
+                    .snapshot
+                    .edge(key, path)
+                    .is_some_and(|target| self.pages.contains_page(target))
+                {
+                    mem.charge(Part::Temp, Some(2 * size_of::<&str>()))?;
+                    page_aliases.insert(alias.as_str());
+                }
+            }
+        }
+        let include = (!page_aliases.is_empty())
+            .then(|| validator::find_page_include(nodes, &|alias| page_aliases.contains(alias)))
+            .flatten();
+        mem.release_to(mark);
+        Ok(include)
     }
 
     /// Sort by the declaring module (not the merged scope) and deduplicate.
@@ -390,15 +554,58 @@ type StandalonePrompt<'ctx> = (
 );
 
 impl ModuleCache {
+    /// Walk one native entry without evaluating it or binding data.
+    pub(crate) fn walk_page_read_set(
+        &mut self,
+        path: &str,
+        vars: &super::HashMap<String, crate::Value>,
+        overlay: Option<&HashMap<String, String>>,
+        set: &mut PageReadSet,
+    ) -> Result<(), MdsError> {
+        crate::fs::validate_entry_path(path)?;
+        set.start(path, &mut self.budget.mem)?;
+        let key = self.fs.resolve_entry(path)?;
+        set.record_project_root(self.fs.source_root());
+        set.start(&key, &mut self.budget.mem)?;
+        let source = read_walk_text(&*self.fs, overlay, &key)?;
+        let entry = super::ModuleRef::keyed(&key).typed(path);
+        is_page_target(entry, &source, ImportForm::Entry)?;
+
+        let runtime = super::runtime_layer(vars);
+        let (_mark, ready) = self.begin_module(&key, &runtime, source.capacity());
+        ready?;
+        // begin_module resets the budget at the root. Charge the entry record
+        // again when visit completes it under the walk's budget.
+        set.clear_attempt();
+        let root = ModuleCtx {
+            key: &key,
+            file_str: &crate::source_path::display_path_for(&*self.fs, &key),
+            source: &source,
+            base_dir: &self.fs.parent_dir(&key),
+            runtime_vars: &runtime,
+            origin: std::cell::OnceCell::new(),
+        };
+        self.collect_data_preflight(&root, Some(set), overlay)
+            .map(drop)
+    }
+
     /// Check the static data graph of the whole compile before any module
-    /// evaluates. The walk reads module sources only, never a data file.
+    /// evaluates. The walk reads modules, pages and indexes, but no data files.
     /// `root` supplies the entry bytes and its anchored directory.
-    fn collect_data_preflight(&mut self, root: &ModuleCtx<'_>) -> Result<DataPreflight, MdsError> {
+    pub(super) fn collect_data_preflight(
+        &mut self,
+        root: &ModuleCtx<'_>,
+        read_set: Option<&mut PageReadSet>,
+        overlay: Option<&HashMap<String, String>>,
+    ) -> Result<DataPreflight, MdsError> {
         if self.resolving.first().map(String::as_str) != Some(root.key) {
             return Err(MdsError::internal());
         }
         let mem = &mut self.budget.mem;
-        let before = mem.buffers;
+        let before = mem
+            .buffers
+            .checked_sub(self.pages.retained_bytes())
+            .ok_or_else(MdsError::internal)?;
         let mut walk = DataGraphWalk {
             fs: &*self.fs,
             runtime: root.runtime_vars,
@@ -406,24 +613,32 @@ impl ModuleCache {
             snapshot: SourceSnapshot::default(),
             kept: 0,
             entries: 0,
+            pages: &mut self.pages,
+            read_set,
+            overlay,
         };
         let result = walk.visit(
             super::ModuleRef::keyed(root.key).typed(root.file_str),
-            false,
+            WalkUse::Entry(root),
             0,
-            Some(root),
             None,
             mem,
         );
         let kept = walk.kept;
         let result = result.and_then(|_| walk.finish());
-        // The walk bookkeeping goes. The snapshot and the labels stay charged.
-        let spent = mem.buffers - before;
-        let kept = if result.is_ok() { kept } else { 0 };
-        let Some(release) = spent.checked_sub(kept) else {
-            mem.release_buffers(spent);
-            return Err(MdsError::internal());
+        let kept = if result.is_ok() {
+            kept
+        } else {
+            self.pages.clear(mem);
+            0
         };
+        // The walk bookkeeping goes. Live pages have their own charge.
+        let release = mem
+            .buffers
+            .checked_sub(before)
+            .and_then(|n| n.checked_sub(self.pages.retained_bytes()))
+            .and_then(|n| n.checked_sub(kept))
+            .ok_or_else(MdsError::internal)?;
         mem.release_buffers(release);
         result.map(|mut preflight| {
             preflight.snapshot.charge = kept;
@@ -442,7 +657,7 @@ impl ModuleCache {
         // The walk reads every module before any evaluates, so a fault that it finds
         // can sit after a fault that the compile meets first. Keep the refusal: the
         // compile runs on, reports its own first fault, and binds no data.
-        let preflight = match self.collect_data_preflight(root) {
+        let preflight = match self.collect_data_preflight(root, None, None) {
             Ok(preflight) => preflight,
             Err(refusal) => {
                 self.graph_refusal = Some(refusal);
@@ -455,6 +670,7 @@ impl ModuleCache {
             let frontier: Vec<_> = preflight.frontier().collect();
             if !frontier.is_empty() && self.data.net.is_none() {
                 self.budget.mem.release_buffers(preflight.snapshot.charge);
+                self.pages.clear(&mut self.budget.mem);
                 return Err(MdsError::network_denied(&frontier));
             }
         } else if preflight.has_pending() {
@@ -467,6 +683,7 @@ impl ModuleCache {
                 .join("; ");
             warnings.push(format!("data pending; output was not evaluated: {entries}"));
         }
+        self.data.bound_external |= self.pages.has_page_inputs();
         self.source_snapshot = Some(preflight.snapshot);
         Ok(())
     }
@@ -616,10 +833,17 @@ impl ModuleCache {
                 .as_deref()
                 .map(MarkdownFrontmatter::Merged),
             builder.map(|b| (b, 0)),
-            ctx.base_dir,
+            ctx,
             opts,
             warnings,
         )
+    }
+
+    // Move the alias names after validation. Evaluation uses their bound values.
+    fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
+        if let Some(aliases) = &mut self.lint_page_aliases {
+            *aliases = scope.take_page_aliases();
+        }
     }
 
     // ── Standalone path ───────────────────────────────────────────────────
@@ -650,6 +874,7 @@ impl ModuleCache {
         validate_exports(&explicit_exports, &functions)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        self.keep_lint_page_aliases(&mut scope);
 
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
@@ -733,7 +958,7 @@ impl ModuleCache {
             body_raw,
             raw_frontmatter.map(MarkdownFrontmatter::Standalone),
             builder,
-            ctx.base_dir,
+            ctx,
             opts,
             warnings,
         )
@@ -748,10 +973,12 @@ impl ModuleCache {
         body_raw: String,
         frontmatter: Option<MarkdownFrontmatter<'_>>,
         builder: Option<(MapBuilder, usize)>,
-        base_dir: &str,
+        ctx: &ModuleCtx<'_>,
         opts: &CompileOptions,
         warnings: &mut Vec<String>,
     ) -> Result<(crate::CompiledOutput, Option<crate::SourceMap>), MdsError> {
+        // Imported module fragments do not use this finalizer.
+        let check_output = self.data.bound_external && self.resolving.len() == 1;
         let mem = &mut self.budget.mem;
         let mark = mem.mark();
         let prefix = if let Some(frontmatter) = frontmatter {
@@ -815,9 +1042,26 @@ impl ModuleCache {
             mem.release_buffers(charged_capacity - body.capacity());
         }
 
+        const MARKDOWN_KEY: &str = "module.md";
+        if check_output
+            && check_module_type(
+                super::ModuleRef::keyed(MARKDOWN_KEY).typed(MARKDOWN_KEY),
+                &body,
+            )
+            .is_ok()
+        {
+            return Err(MdsError::data(
+                ctx.file_str,
+                None,
+                None,
+                "a data value can no longer turn an output into a module",
+                None,
+            ));
+        }
+
         let source_map = pending_map.map(|map| map.finish(&body, fm_prefix_len, None));
         mem.release_to(mark);
-        self.anchor_root_for_source_map(base_dir);
+        self.anchor_root_for_source_map(ctx.base_dir);
         // Relativize every source label before the caller receives the map.
         let source_map = source_map.map(|mut sm| {
             let root_str = self.fs.source_root();

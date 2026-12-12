@@ -5,7 +5,7 @@ description: "Use when changing release.yml or ci.yml jobs, required contexts, t
 category: architecture
 directories: [.github/workflows, .github/actions, scripts, scripts/__test__]
 created: 2026-09-07
-updated: 2026-11-29
+updated: 2026-12-12
 ---
 
 # Release Pipeline Gates
@@ -479,18 +479,29 @@ Two steps set `WASM_SIZE_LIMIT` and fail when a raw `mds_wasm_bg.wasm` is larger
 `publish-npm` (it checks `packages/mds-wasm/dist/node` and `dist/web` before any npm
 upload). `scripts/__test__/wasm-build-parity.spec.mjs` requires one `WASM_SIZE_LIMIT=`
 line in each file, the same value in both, and a `-gt "$WASM_SIZE_LIMIT"` comparison.
-The value is 1,104,000 B on 2026-11-29 (raised for PR #542, the WASM step API); read
-the current value in `ci.yml`.
+The value is 1,121,000 B on 2026-12-12 (raised in PR #582, OKF knowledge pages, #567:
+its CI size of 1,110,909 B plus 10,000 B); read the current value in `ci.yml`.
+The headroom with PR #582 is 10,091 B, below the design margin of 18,851 B.
+
+Every WASM release build compiles `mds-core` with `opt-level=2`
+(`--config profile.release.package.mds-core.opt-level=2`, next to `codegen-units=1`).
+The sites are the `ci.yml` WASM and JS jobs, the `build` script of
+`packages/mds-wasm/package.json` (which `publish-npm` runs) and `scripts/build-wasm.sh`.
+`scripts/__test__/wasm-build-parity.spec.mjs` requires the option at each site.
+Native builds (CLI, napi, Python) do not use it.
 
 The "WHY THIS LIMIT EXISTS" comment in the `ci.yml` step is the rule for a change:
 
 - The limit catches growth that no change asked for: a lost codegen setting, toolchain
   or wasm-bindgen drift with no source change, or a new dependency path. It is not a
   feature budget.
-- A new limit is the CI size of the PR plus 30,000 B, rounded up to the next 1,000 B.
+- A new limit is the CI size of the PR plus a margin, rounded up to the next 1,000 B.
+  The margin was 30,000 B up to PR #542. The PR #582 raise used 10,000 B, by founder
+  decision. The comment above `WASM_SIZE_LIMIT` in `ci.yml` states the current basis.
   If a PR leaves less than the design margin in that comment, state its size cost in
   the PR body.
 - Raise the limit only in a separate PR, with an entry in the size ledger of that step.
+  The founder can approve a raise inside the feature PR; PR #582 is the one case.
 - Use only CI-measured sizes. The local wasm-opt, Binaryen and rustc are not the CI
   versions, so a local size is not the number that CI enforces.
 

@@ -18,6 +18,7 @@ import type {
   CheckFileOptions,
   CheckOptions,
   CompileOptions,
+  CompileResult,
   LintDiagnostic,
   LintFileOptions,
   LintFileReport,
@@ -26,12 +27,16 @@ import type {
   LintRuleName,
   LintSpan,
   MarkdownResult,
+  PageRecord,
   RuleSeverity,
   SourceMapV3,
 } from '../../dist/node.js';
 import type { CompileFileOptions } from '../../dist/node.js';
 // @ts-expect-error — the Node.js entry must not export FileOptions.
 import type { FileOptions } from '../../dist/node.js';
+
+declare const resultWithOptionalPages: CompileResult;
+const _pages: PageRecord[] | undefined = resultWithOptionalPages.pages;
 
 // ── Positive cases: basePath accepted on string-surface types ─────────────────
 

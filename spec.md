@@ -115,7 +115,7 @@ The rule applies to entry modules, imported modules, and `@extends` bases, in Ma
 | `MAX_OUTPUT_SIZE` | 50 MiB per evaluation output buffer. The compiler reports the output limit at the first byte that crosses it. |
 | `MAX_COMPILE_MEMORY` | 209,715,200 bytes (four times `MAX_OUTPUT_SIZE`) per compile. One budget counts output buffers by capacity, values that evaluation makes, an estimate of the syntax tree of each module, the compiler's copy of the runtime variables, retained module text and frontmatter trees (the merged trees of `@extends` bases included), kept source-map segments, warnings, messages and the finalize output. Exactly the budget passes. Above it the compile fails with `resource limit exceeded: compile memory exceeds maximum of 209715200 bytes`. §5 "Compile memory budget" names what the budget does not count. |
 | Frontmatter byte allowance | 50 MiB (52,428,800 bytes) per frontmatter parse, or the rest of the compile budget when that is smaller. Each YAML node spends 192 bytes plus its string or key bytes before it is built, so an alias of a long scalar spends the scalar again at each use. The one exception is the bytes of a `!tag`: the parser spends them after it copies the tag. Past 50 MiB the parse fails with `resource limit exceeded: frontmatter YAML expands beyond maximum of 52428800 bytes`; past a smaller rest of the budget, with the compile memory message. Lint and the import scans parse with the 50 MiB allowance. |
-| `MAX_MODULE_COUNT` | 256; counts every distinct module besides the entry, even before its resolution completes. Binding virtual module maps accept at most 257 entries and use their own message above that bound. |
+| `MAX_MODULE_COUNT` | 256; counts every distinct module besides the entry, even before its resolution completes. Binding virtual maps accept at most 257 module entries, with separate caps for data and pages. |
 
 Exceeding one of these returns `mds::resource_limit` (exit 3). YAML the parser
 itself refuses — syntax errors, duplicate keys, nesting deeper than 128 levels,
@@ -602,7 +602,7 @@ User-defined functions shadow built-ins with the same name.
 
 MDS supports three import styles:
 
-**Alias import** - namespaces all exports under an alias:
+**Alias import** - puts module exports under an alias:
 
 ```mds
 @import "./utils.mds" as utils
@@ -630,12 +630,75 @@ MDS supports three import styles:
 **Rules:**
 
 - Relative paths only (no bare module names)
-- `as alias` namespaces all exports: access via `{{alias.name}}`
+- For a module, `as alias` namespaces all exports: access via `{{alias.name}}`.
 - Without alias (merge): exports enter current scope (name collision → compilation error)
 - Selective: only listed names are brought into scope
+- A body alias import can also bind an [OKF page](#okf-page-imports).
+- Merge, selective, re-export, frontmatter imports and `@extends` require a module.
 - Circular imports → compilation error
 - Resolved import paths stay inside the project root (see §5 Project Root and "Filesystem constraints" below); a path that escapes it is a compilation error
-- Import resolution is recursive (imports can import)
+- Module imports can import other files. Page imports do not have imports of their own.
+
+#### OKF page imports
+
+MDS accepts individual pages from [Open Knowledge Format (OKF) v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81a/SPEC.md).
+Use a body alias import for a page. The `.md` extension and the names `index.md` and `log.md` are case-sensitive.
+
+```mds
+@import "./knowledge/rules/approval.md" as rule
+
+# {{rule.meta.title}}
+
+{{trim(rule.body)}}
+```
+
+A page starts on its first line with exactly `---`, with no byte order mark.
+The next exact `---` line closes the header. Both fence lines accept CRLF.
+The header must be a YAML mapping with a non-empty string `type`.
+`index.md` and `log.md` are not pages. The OKF §6.3 `references/` directory is a convention, not a requirement or a special import location.
+
+| Member | Value |
+|---|---|
+| `id` | The path relative to the bundle root, with `/` separators and no `.md` suffix. |
+| `path` | The native path relative to the project root, or the resolved key in a virtual module map. This member is not the provenance `path`. |
+| `type` | The page type from `meta.type`. |
+| `status` | `stable` if the field is absent, null or an empty string. Other strings stay as given. A number or Boolean uses the YAML parser's text form, not the original spelling. A mapping or list fails with `mds::data`. |
+| `tags` | An empty list if the field is absent, null or an empty string. A list keeps its elements. Any other value becomes one list element. `"a, b"` is one tag. |
+| `meta` | The full header as a mapping, with the [data conversion rules](#conversion). This includes the original fields, without the `status` and `tags` defaults. |
+| `body` | The text after the line break of the closing fence, with CRLF and the last line break intact. A closing fence at end of file has an empty body. |
+
+MDS does not interpret any directive or interpolation in the body. It does not follow links in the page.
+For Markdown output, the normal output rules remove CR and trim the end (§5).
+Use `{{trim(rule.body)}}` to remove white space at both edges before insertion.
+Source maps do not map inserted values to lines in the page.
+The alias must not use a reserved name or the name of a variable, function, data entry or alias in its scope.
+A runtime variable with the same name also gives `mds::name_collision`.
+
+MDS starts at the page's directory and uses the nearest ancestor whose `index.md` first line is exactly `---`.
+It accepts LF, CRLF or end of file after that line. It tests only the first line, not the index YAML.
+If the file system ignores case, the probe can find a page such as `Index.md`. The file can serve both roles.
+It checks up to and includes the [project root](#project-root). If no index qualifies, it uses the project root.
+For a native file with no `.git` or `.mdsroot` marker, that is the entry file's directory.
+Each directory's index probe runs at most once per compile.
+
+A missing native page gives `mds::file_not_found`. A missing virtual key gives `mds::module_not_found`.
+Only a missing path or a non-directory parent counts as absence at a native or Node WASM import or index lookup.
+Other lookup faults give `mds::io` (exit 2). An index that is a directory, link, special file or not UTF-8 also gives `mds::io`.
+A final symbolic link on an import still gives `mds::import`. On Unix, a native or Node WASM `.md` read of a path that becomes a pipe gives `mds::io` without a wait.
+
+A bad page shape gives `mds::import` with the reason. A page YAML parse error gives `mds::yaml`.
+Page text follows the data character class (§4.12). It applies to the body and to all header keys and strings at every depth.
+TAB, LF and CRLF are allowed; a CR by itself is not. A character refusal gives `mds::data`.
+Page parse and conversion errors identify the escaped page path. A conversion error identifies the field when applicable, but shows no value.
+These errors point to the import directive, not to a line in the page.
+An import form that requires a module refuses a page with `mds::import` and the help `a page is data; use @import "<path>" as <name>`.
+A page cannot be the entry (`mds::not_mds`). See [module marker agreement](#102-frontmatter-detection) for `.md` files.
+
+Each distinct page or read index counts once against the compile caps: 1,024 files and 32 MiB in total, with 10 MiB per file.
+These caps also apply in the static graph check. Absent indexes do not count. Pages do not use the module count.
+Within one compile, MDS reuses each page read from its graph check. Retained page content and values count against the compile memory budget.
+A cap refusal gives `mds::resource_limit` (exit 3).
+See [virtual module maps](#virtual-module-maps) for the binding limits and [compile results](#dependencies-and-import-records) for provenance.
 
 #### Filesystem constraints
 
@@ -781,6 +844,7 @@ Hello {{name}}!
 - Renders an imported module's compiled prompt body inline
 - Every module with text content has an implicit `prompt` export
 - `@include alias` renders that module's prompt body at the include site
+- For a page alias, use `{{alias.body}}`. `@include` accepts only module aliases.
 - Module must be imported first via `@import`
 - A module with only function definitions and no body text → `@include` produces empty string (warning)
 
@@ -2270,7 +2334,7 @@ does not implement `read_data` refuses every data read with `mds::io`:
 
 #### The `@message` role
 
-A `@message` role must not depend on a data entry. A role that does fails with `mds::data`:
+A `@message` role must not depend on a data entry or a page value. A role that does fails with `mds::data`:
 
 ```text
 data error in "main.mds": @message role must not depend on a data entry
@@ -2278,10 +2342,10 @@ data error in "main.mds": @message role must not depend on a data entry
 
 The help is `write a literal role, or select a literal role with @if`. The message names the file
 that contains the role, which is the base file for a role in an `@extends` base. The rule is
-conservative. It applies in a scope that declares data entries, or that binds a function, a
-namespace or a prompt that can return data. In such a scope, these roles count as data:
+conservative. It applies in a scope with data entries, a page alias, or a function, namespace or prompt that can return data.
+In such a scope, these roles count as data:
 
-- a variable or field of a data entry, also when a runtime value replays the entry;
+- a page member or a variable or field of a data entry, also when a runtime value replays the entry;
 - a loop variable over a data value, as an item, a key or a value;
 - a built-in call with an argument that counts as data;
 - any call of a `@define` function or an imported function, and any qualified call such as
@@ -2297,15 +2361,23 @@ A literal role passes. Tests in
 
 #### Dependencies and import records
 
-`CompileResult.dependencies` lists the imported modules first, in the order they first resolve.
-Then it lists the data files that the compile read, in first-read order. The entry binds its own
-entries before it resolves its imports. Each file occurs once. A replayed entry and a URL entry
-add nothing. A virtual compile lists keys, and a native compile lists absolute paths. For example:
-`["a.mds", "b.mds", "shared.json", "own.yml", "parts/a.json"]`
-(`dependencies_list_modules_then_data_files_in_first_read_order` in `data_resolve.rs`,
-`native_dependencies_list_data_files_after_modules` in `crates/mds-core/tests/api_surface.rs`,
-`test_d8_dependencies_list_modules_then_data_files_in_first_read_order` in
-`crates/mds-python/tests/test_data.py`).
+`CompileResult.dependencies` lists imported modules first, in depth-first resolution order.
+Then it lists local data files in first-read order, followed by pages and read `index.md` files in first-read order.
+Each file occurs once, in the first group that contains it. The entry, runtime replays, URL entries and absent probes add nothing.
+A virtual compile lists resolved keys. A native compile lists absolute paths.
+See `dependencies_list_modules_then_data_then_page_reads_once` in `crates/mds-core/tests/pages.rs`.
+
+`CompileResult.pages` lists each page once, in first-read order. The `id` comes from the first use.
+Rust records have `path`, `id`, `page_type` and `status`. The JSON field for `page_type` is `type`.
+Record `path` uses the `dependencies` form, not the page member's project-relative path.
+See §7.5 for the JSON field rules.
+An index probe has no page record. Canonical JSON omits `pages` if it is empty.
+Python's `CompileResult.pages` getter returns an empty list if the compile reads no page.
+Its `to_dict()` and `to_json()` results both omit the empty field.
+Rust also gives `watch_paths` for absent `index.md` probes. These paths and the canonical read keys stay out of the JSON.
+
+The `@mdscript/mds` WASM file scanner passes each unmarked Markdown import and its read ancestor indexes to the resolver.
+It does not scan the page body for imports. The scanner applies its own 1,024-file and 32 MiB caps to these inputs.
 
 `scan_import_records` lists data files as records of the kind `ImportKind::Data`
 (`name()` is `"data"`). The data records come last, in both `ResolveAs` orders. Each record is the
@@ -2317,9 +2389,11 @@ leaves out every data record of the module and fails nothing; the compile report
 `scan_import_records_leave_data_declaration_errors_to_the_compile` in `crates/mds-core/src/lib.rs`).
 `scan_imports` lists modules only (`test_d9_scan_imports_lists_modules_only` in `test_data.py`).
 
-#### Check, lint and format read no data
+#### Check, lint and format read no data file entries
 
-`check`, `lint`, `lint --fix` and `fmt` read no data file, on the CLI and in the Rust API.
+`check`, `lint`, `lint --fix` and `fmt` read no `data:` file entry, on the CLI and in the Rust API.
+Check and lint resolve page imports, including their index probes. A missing or invalid page can fail the check or lint.
+The format check can read imported pages to compare output. If it has no output to compare, it can use the structural check instead (§7.4).
 The same applies to `check_virtual`, `lint_virtual` and the other check and lint calls of the
 Python binding. It also applies to `check`, `checkFile`, `lint`, `lintFile` and `lintVirtual` of
 the napi binding, and to `check`, `lint` and `lintVirtual` of the WASM binding. An entry that no
@@ -2348,25 +2422,29 @@ For `@mdscript/mds`, `checkFile` on the WASM backend gives the same result as th
 #### Virtual module maps
 
 `compile_virtual`, `check_virtual` and `lint_virtual` in Python, the WASM `options.modules` map, and
-the napi `lintVirtual` map hold module text and data text. A key is a data file when
-`mds::is_data_path` accepts it: the key ends in exactly `.json`, `.yaml` or `.yml`
-(`data_paths_are_named_by_their_exact_extension` in `api_surface.rs`). Every other key is a module.
-The bindings check the map in this order, with `mds::resource_limit`:
+the napi `lintVirtual` map hold module, data and page text. A key is a data file when
+`mds::is_data_path` accepts it: the key ends in exactly `.json`, `.yaml` or `.yml`.
+A `.md` key without a line marker (§10.2) counts as a page file, even if it is unused or is a bundle index.
+Other keys count as modules. The bindings check the map in this order:
 
-1. More than 257 module keys, the entry included:
+1. More than 1,537 entries in total:
+   `<field> exceeds maximum entry count of 1537 (<n> provided)`.
+2. More than 257 module keys, the entry included:
    `<field> exceeds maximum module count of 257 (<n> provided)`.
-2. More than 256 data keys (`mds::MAX_DATA_FILES`), counted before any value check:
+3. More than 256 data keys (`mds::MAX_DATA_FILES`):
    `<field> exceeds maximum data file count of 256 (<n> provided)`.
-3. Each value, one at a time: at most 10 MiB
-   (`<field>["<key>"] exceeds maximum size of 10485760 bytes (<n> bytes provided)`).
-   MDS then adds the value to the total of its kind. The module text is at most 10 MiB in total
-   (`<field> aggregate size exceeds maximum of 10485760 bytes`). The data text is at most 32 MiB in
-   total (`mds::MAX_DATA_BYTES`, `<field> data aggregate size exceeds maximum of 33554432 bytes`).
+4. More than 1,024 page keys (`mds::MAX_PAGE_FILES`):
+   `<field> exceeds maximum page file count of 1024 (<n> provided)`.
+5. Each value: at most 10 MiB (`<field>["<key>"] exceeds maximum size of 10485760 bytes
+   (<n> bytes provided)`). MDS counts UTF-8 bytes. The module total is at most 10 MiB
+   (`<field> aggregate size exceeds maximum of 10485760 bytes`). Data and pages each have a 32 MiB
+   total (`<field> data aggregate size exceeds maximum of 33554432 bytes` and
+   `<field> page aggregate size exceeds maximum of 33554432 bytes`).
 
-`<field>` is `options.modules` for the WASM compile and check calls, and `modules` for the napi
-`lintVirtual`, the WASM `lintVirtual` and the Python calls. A Python `dict` with more than 513 keys
-gets the count error before MDS converts any value
-(`test_d17_a_large_dict_is_refused_before_any_value_is_converted`).
+A cap refusal gives `mds::resource_limit`. `<field>` is `options.modules` for WASM calls that take
+modules in options. It is `modules` for napi `lintVirtual`, WASM `lintVirtual` and the Python calls.
+For a Python `dict` with more than 513 keys, MDS checks counts before it converts the mapping.
+The count check examines `.md` text only to classify it.
 Tests: `virtual_map_counts_modules_and_data_files_apart` and
 `virtual_map_bounds_module_and_data_bytes_apart` in `crates/mds-wasm/tests/web.rs`;
 'lintVirtual counts modules and data files apart (#405)' and
@@ -2670,6 +2748,14 @@ See `reserved_strip_preserves_kept_line_bytes` and `frontmatter_without_reserved
 - For `@extends`, MDS emits the [deep-merged mapping](#411-template-inheritance-extends--block) instead. See `f4_extends_emits_deep_merged_frontmatter`.
 - A `data` header never reaches the output: not in a standalone module, not in a `.md` file with `type: mds`, and not in a merged `@extends` mapping. A column-0 comment in its block stays, as for the other reserved keys. See `plain_data_headers_do_not_reach_output`, `markdown_with_mds_type_strips_data` and `extends_merges_info_but_omits_both_data_headers` in `crates/mds-core/tests/data_output.rs`.
 
+To produce an OKF page, use a non-empty string `type`, such as `Rule`, in the `.mds` header.
+For example, a header with `type: Rule`, `title: X` and a `data:` entry emits the fences, `type` and `title`, but not `data:`.
+For a subdirectory `index.md`, use only reserved keys in the template header. A header with only `data:` emits no frontmatter.
+See `a_generated_page_has_a_fence_and_a_valid_page_header` and `a_generated_subdirectory_index_has_no_frontmatter` in `crates/mds-cli/tests/cli_pages.rs`.
+See the [manual OKF output check](RELEASING.md#check-okf-output) for the release procedure.
+
+A data value can no longer turn an output into a module.
+
 ### Error Format
 
 ```
@@ -2712,10 +2798,10 @@ and I/O failures are described below the table.
 | `mds::type_error` | `@for` over a value that is not an array; or a data value in a request URL or header, or in a body leaf with other text, that is not a string, a boolean or an exact integer up to 2^53 (null, an array, an object or another number); or a value that is exactly one body leaf and is an array, an object or a number that is not finite (§4.12 "Requests", "Request bodies"). The data message names the project-relative module, the entry and the field, escaped, with no source span | evaluator, resolver | 1 / 2 | all |
 | `mds::type_mismatch` | Cross-type `==` / `!=` comparison | evaluator | 1 / 2 | all |
 | `mds::circular_import` | Import graph contains a cycle | resolver | 1 / 2 | all |
-| `mds::file_not_found` | Entry file, import target or local data file (§4.12) does not exist, or a directory above it does not, or the path cannot otherwise be resolved — a symlink loop, a name too long, a directory that cannot be searched (native filesystem) | `NativeFs`, CLI input check; `@mdscript/mds`'s WASM-backend file pre-scanner, with the native message | 2 / 2 | CLI, Rust, napi, Python, `@mdscript/mds` |
+| `mds::file_not_found` | Entry file, import target or local data file (§4.12) does not exist, or a path component above it does not exist or is not a directory. `NativeFs` reports other lookup failures as `mds::io`. | `NativeFs`, CLI input check; `@mdscript/mds`'s WASM-backend file pre-scanner | 2 / 2 | CLI, Rust, napi, Python, `@mdscript/mds` |
 | `mds::import` | An `@import` the resolver refuses: not `./`/`../`-relative, empty, NUL byte, a forbidden path character, symlinked final component, escapes the project root, or another import-directive violation (§4.6 "Filesystem constraints"). Also a local data file path that breaks the data path rules (`data path "<path>": <reason>`, §4.6 row "Data file path"). The `@mdscript/mds` WASM backend also reports this code if one virtual name would refer to two different files. | resolver, `NativeFs`, `VirtualFs`, `@mdscript/mds` WASM-backend pre-scanner | 1 / 2 | all |
 | `mds::name_collision` | A merge import or definition redefines a name already in scope; a data entry has the name of a frontmatter variable or an import alias in scope, also under replay (§4.12) | resolver | 1 / 2 | all |
-| `mds::not_mds` | An entry file, or the target of an `@import`, `@export … from`, frontmatter import or `@extends`, is not an MDS file (neither a `.mds` file nor a `.md` file whose frontmatter declares `type: mds`). The message names the path as the caller typed it — the entry path as passed, or the string as written in the template — escaped, never the resolved absolute path (#417). A directive import's span points at the importer's directive line; an entry and a frontmatter `imports:` entry have no span (#423) | resolver; `mds fmt`/`mds lint` file-argument check; `@mdscript/mds`'s WASM-backend pre-scanner, through the resolver's own check (`preflightModule`) | 2 / 2 | all |
+| `mds::not_mds` | An entry is neither a `.mds` file nor a `.md` module, or a module edge names a file with another extension. For a `.md` target, see §4.6. The message shows the escaped path as typed, not the resolved key. A body directive has a span on its line. An entry or a frontmatter import has no span. | resolver; `mds fmt`/`mds lint` file-argument check; `@mdscript/mds` WASM-backend pre-scanner | 2 / 2 | all |
 | `mds::io` | Filesystem or I/O failure; a path or base directory that is not valid UTF-8; an entry path or virtual entry key that is empty or contains a NUL byte; an entry path, entry key, base directory, resolved canonical path or `lint_str_named` file name carrying a forbidden path character (§4.6); a `VirtualFs::with_aliases` alias refused — the alias, or the module key it names, not a normalized module key, the alias a module key itself, or the module key naming no module (`module alias "<alias>": <reason>`, #414); a `FileSystem` backend with no data support asked for a data file (`this file system does not read data files`, §4.12); on the CLI also a `--vars` file that is a symlink, a directory argument that is a symlink or the filesystem root (#413), an output path that is the entry file itself, or an output that would replace an MDS module or a file the run reads — the entry, an imported module, a data file that the compile read (§4.12), the `--vars` file or the `mds.json` in force, and in directory mode the `mds.json` nearest the source (#425), a `-o`/`--out-dir`/`build.output_dir`/`mds init` path carrying a forbidden path character (for `-o`/`--out-dir`/`build.output_dir`, as written or as resolved), a `-o`/`--out-dir` value that is not valid UTF-8, a working directory that cannot be determined when a relative `-o`/`--out-dir`, a source map's base or `mds lint -`'s base needs it (`cannot determine current directory: <reason>`, the words mds-core uses when a string compile given no base directory cannot determine it, #390), a working directory that auto-detection cannot list (`cannot read directory .: <reason>`, #390), a `build.output_dir` that is absolute or contains `..`, a `lint --fix` rewrite refused by the compile-equivalence check, an `mds fmt` or `mds lint --fix` rewrite of a file that changed after it was read (`"<path>" changed since it was read; not written`, §7.4, #160), the stream and I/O failures listed below the table (#157), and an `mds watch` file-mode rebuild refused because the entry's path as typed now leads to a different file than the one being watched (a symlinked directory on it retargeted: `watched entry now resolves to a different file: "<path>"; restart mds watch to follow it`, #417), or a directory-mode rebuild refused because the directory argument, or a source below it, as typed now leads to a different directory or file than the one being watched (`watched directory now resolves to a different directory: "<dir>"; restart mds watch to follow it`, `watched file now resolves to a different file: "<dir>/<path below it>"; restart mds watch to follow it`; §7.2, #413), or a write below its out-dir refused because the out-dir as typed now leads to a different directory than the one the session started with (`cannot write <path>: the output directory now resolves to a different directory; restart mds watch to follow it`; §7.2, #160) | `mds-core` API boundary, resolver, `NativeFs`, `VirtualFs`, CLI, `@mdscript/mds` WASM-backend pre-scanner | 2 / 2 | all |
 | `mds::resource_limit` | A documented limit exceeded (§4.1 resource-limits table, `SECURITY.md`), CLI stdin over 10 MiB included; bindings also raise it before compilation for oversized sources, module and alias maps, and their counts (as `VirtualFs::with_aliases` does for an alias map), with separate counts and totals for the data files of a module map (§4.12 "Virtual module maps"); `@mdscript/mds`'s WASM-backend pre-scanner raises the native error for a path over the segment cap, a file over the size cap and a module over the module count, and one of its own for modules that together pass 10 MiB. The WASM file APIs also report this code if the resolved path of an alias target has more than 256 segments below the project root. This applies even to a short import path. | evaluator, resolver, `VirtualFs`, bindings, `@mdscript/mds` WASM-backend pre-scanner | 3 / 3 | all |
 | `mds::yaml` | Frontmatter YAML the parser refuses (syntax, duplicate keys, nesting beyond the parser's limits — §4.1), or a [reserved output key form error](#reserved-output-keys). Also, a syntax error in a YAML or JSON data file. For a data file, the message names the project-relative file and the entry, escaped, without source text. | resolver | 1 / 2 | all |
@@ -2971,8 +3057,8 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 - Output extension per file is intrinsic (`.md` or `.json`).
 - With `--out-dir <out>`, mirrors the source subtree under `<out>/`; without it, writes next to source. A source that is not under the build root (not reachable for a walked tree; defence in depth) is written flat as `<out>/<stem>.<ext>` with a warning naming both paths; the warning is not suppressed by `--quiet`.
 - `-o` is rejected for a directory input.
-- Continue-on-error: `mds` tries all compilable files. It reports each failed file and counts it in the summary (`N built, N failed`). If all files succeed, `--quiet` suppresses the summary. A template error gives exit 1. An I/O or file-system error gives exit 2, from a source read or an output write, for example. A resource limit gives exit 3. A token budget breach gives exit 5. The highest rank wins (§7.9). See `directory_budget_breach_leaves_other_outputs_but_no_manifest` and `directory_template_error_outranks_a_budget_breach` in `crates/mds-cli/tests/cli_tokens.rs`. Directory runs of `mds check` and `mds fmt` use the same failure classes, except for the token budget. For `mds lint`, see §7.5.
-- A file whose path below the directory argument carries a forbidden path character (§4.6) — in its own name or in a subdirectory of the walk — is still collected, and fails on its own (`mds::io`, the name shown escaped) while its siblings are processed; `mds check`, `mds fmt`, `mds lint` and `mds watch` in directory mode do the same. `mds build`, `mds check`, `mds fmt` and `mds lint` then exit 2, and `mds watch` keeps running.
+- After the [directory read checks](#directory-build-and-watch-read-checks), a compile or write error can fail one file without a stop to the run. The summary counts built and failed files. If all files succeed, `--quiet` suppresses it. A template error gives exit 1. An I/O error gives exit 2. A resource limit gives exit 3. A token budget breach gives exit 5. The highest rank wins (§7.9). See `directory_budget_breach_leaves_other_outputs_but_no_manifest` and `directory_template_error_outranks_a_budget_breach` in `crates/mds-cli/tests/cli_tokens.rs`. Directory runs of `mds check` and `mds fmt` use the same failure classes, except for the token budget. For `mds lint`, see §7.5.
+- A source path with a forbidden character (§4.6) gives `mds::io` and shows the escaped name. If the static graph check refuses that source, the build or watch batch writes and removes nothing. `mds watch` stays live. Directory `mds check`, `mds fmt` and `mds lint` still process the other files and exit 2.
 - When the directory contains no `.mds` files at all, exits 1 with `no .mds files found in <dir>; nothing was built` on stderr — emitted even under `--quiet`, like the all-excluded diagnostic — so an empty tree cannot pass a CI gate silently. (Changed in v0.4.3; previously exited 0.) `mds watch <dir>` is unaffected: it starts on an empty tree and compiles files created later.
 - When the directory contains `.mds` files but every one of them is a `_`-prefixed partial, exits 1 with `<n> .mds file(s) found in <dir> but all are _-prefixed partials; nothing was built` on stderr — emitted even under `--quiet`, the same bypass as the two diagnostics above. (Changed in v0.4.3; previously `0 built, 0 failed`, exit 0.) `mds fmt <dir>` and `mds lint <dir>` are unaffected: they format and lint partials, so a partials-only tree is real work for them. `mds watch <dir>` is unaffected: it still starts.
 - **Stale-flip cleanup**: when a file's kind changes (e.g., markdown → messages), `mds build` looks at the old kind's output of the name it just wrote — `out/a.b.md`'s is `out/a.b.json`, never one named from the source, so `a.b.mds` never touches `a.mds`'s `out/a.json` or `out/a.md` — in every output of an out-dir (`--out-dir` or `build.output_dir`), and beside the source at none (#160): there that name can be a hand-written file or another source's output — `a.b.mds` and `a.mds` both name theirs `a.md` or `a.json` beside them — so a build beside its sources never removes, or warns about, an output it wrote. A stale `.json` is removed only while it holds exactly what mds writes for a messages output: read no further than 10 MiB, parsed as an array of messages each with exactly `role` and `content`, and written back the way a messages output is written to the same bytes; then it is removed below its anchor and only as a regular file (see **Removals** below). A stale `.md` is never removed — nothing in Markdown shows that mds wrote it. Anything else at that name — a `.json` holding other bytes, a symlink, live or dangling, a directory, a FIFO — and every stale `.md` is kept, with one warning naming it as its output is named (`warning: kept stale output <path>: not proven to be written by mds`, `warning: kept stale output <path>: mds never removes a Markdown file`; none under `--quiet`), and the exit is unchanged; a partial, which has no output, looks at nothing. A stale `.json` that cannot be read, and one shown to be mds's whose removal fails or is refused, is an error, not a warning: it is reported as `mds::io` and the run exits 2, though the file itself was built and is not counted as failed (#157). The proof is the content: a file holding exactly a messages output, copied there by hand, is removed as mds's own. `mds watch` removes the old-kind output only by the rule in **What `mds watch` removes** below, in file and directory mode alike, and reports one it cannot remove as a warning.
@@ -3085,9 +3171,51 @@ A route that fails to resolve — route 5 with a `build.output_dir` that is abso
 
 Whichever route resolves it, an output that is the entry file itself is refused before anything is written or any directory created — `mds::io`, exit 2, `output would overwrite the entry file: "<entry>"; write it elsewhere with -o <file> or --out-dir <dir>`, the entry named as typed (#425) — and without the `-o` extension-mismatch warning, which announces a write. The two paths are compared as the files they name, canonical with canonical, so another spelling of the entry — through `..`, a case variant on a case-insensitive volume, or a symlinked directory leading back to it — is the entry too. An output whose directory does not exist yet is resolved as the write will create it: a created directory is a plain one, so `-o newdir/../page.md` is `page.md`, and a symlink after the `..` is followed; a symlink at the output path itself is refused by the write (below), and a hard link to the entry is another name for it, not the entry's path: one to a `.md` entry that declares `type: mds` names an MDS module, and either is a file the run reads, which the write refuses (below) — on Windows, which compares paths, one to a `.mds` entry is replaced by the rename, so it is written and the entry keeps its content. Route 6 reaches the entry for a `.md` entry that declares `type: mds` and compiles to Markdown, as do routes 4 and 5 naming the entry's directory; route 2 can name any entry. `mds watch` in file mode refuses the same output at startup (exit 2) and, on a rebuild, reports the refusal and keeps watching. Directory mode compiles only `.mds` files, whose outputs are `.md` or `.json`, so no output there is its own entry.
 
-**An output never replaces an MDS module or a file the run reads (#425).** `mds build` and `mds watch` never write a compiled output, or a `.map` sidecar, over an MDS module — a `.mds` file, or a `.md` file whose frontmatter declares `type: mds` (§10.2), either of which a template can import — nor over a file the run reads: the entry, the modules its compile imported, the data files its compile read (§4.12), the `--vars` file and the `mds.json` in force — and, in directory mode, also the `mds.json` nearest each source, the one `mds build <source>` would hold in force, which a directory run never reads but never writes over either (so `mds build .` refuses `sub/mds.mds`'s messages output `sub/mds.json` as `mds build sub/mds.mds` does). In directory mode, this input rule applies per source: its own compile's entry, imported modules and data files. The `--vars` file and the `mds.json` files named above count too. So `mds build chat.mds --vars chat.json`, whose messages output is `chat.json`, a messages template `chat.mds` whose data entry reads `./chat.json`, and `mds.mds` beside `mds.json` are refused (for data files: `build_never_writes_over_a_data_file_it_reads` in `crates/mds-cli/tests/cli_data.rs`, with the default output and with `-o`; `directory_build_never_writes_over_a_data_file_its_source_reads` in the same file, for a directory build; `watch_never_writes_over_a_data_file_its_entry_reads` in `crates/mds-cli/tests/cli_watch.rs`), as is `-o` naming a module the template imports and `-o` naming any `.mds` file, imported or not (only `-o` can name one: no other route ends in `.mds`). An output whose own frontmatter declares `type: mds` — a template that generates a module — is a module itself and may replace one: it rewrites its own output in `mds build` and `mds watch` alike, and replaces a module written by hand at its output path the same way. It is judged by its text, as the file at the output path is, and is still never written over a file the run reads. A generator may replace a module that another source of the same directory run imports. A source compiled before the generator reads the module as it was. Just before the rename (below), the file at the output path is looked at in the directory the write is in, without following a symlink. A regular `.mds` file there is a module by its name alone — mds-core imports any `.mds` file — and is never read. A regular `.md` file there (each extension taken in any case: on a case-insensitive volume `-o LIB.MD` names the file `lib.md`, and `-o LIB.MDS` the file `lib.mds`) is read as opened in that directory — on Unix from the descriptor the write walked to, never by path; on Windows by path — past its first line only when that line is a frontmatter fence, and then no further than the end of its frontmatter (the first `---` after it that begins a line — all the module check looks at), nor than 10 MiB: a fence that does not close by then is no module; one that cannot be read is refused (`cannot write <path>: cannot tell whether it is an MDS module: <cause>`, the read's cause last), since nothing tells it is no module. Any regular file there is compared with each file the run reads, looked up by its path at that moment, so a file an editor has replaced since it was read is the one compared: on Unix by device and inode, so a hard link to one of them is that file; on Windows, whose standard library gives no file index, by canonical path, so a hard link to one is another file there and is written over by the rename (the other name keeps its content); a target whose canonical path cannot be had, but that is not gone, is refused there with the cause, as a look that fails is on Unix. On Windows the file at the output path is judged by the name of the file it opens: Windows drops the dots and spaces a path's last component ends in, so `-o "lib.md."` and `-o "lib.md "` write `lib.md` and are judged as `lib.md`; an output whose file name holds a `:` — NTFS stream syntax, so `-o "lib.mds::$DATA"` names the file `lib.mds` itself and `-o "lib.md:x"` a stream of `lib.md` — is refused there before anything is written (`cannot write <path>: invalid filename`), as is any write, rewrite or removal of such a name (on Unix a `:` is an ordinary character). A module is refused `cannot write <path>: refusing to replace an MDS module (an output that declares type: mds is a generated module, and is rebuilt from its source)` — the way out, which an `mds::io` error has no help line of its own to carry, ends the cause — a file the run reads `cannot write <path>: refusing to replace a file this run reads` — `mds::io`, the path as its `Compiled to` line would name it — and the file is left as it is, with no temporary file left behind. The refusal comes at the write, after the directories the write needs have been made, and removes none: `-o nd/../lib.md`, with `nd` not there yet and `lib.md` a module or a file the run reads, is refused and leaves an empty `nd`, except on Windows, which resolves `..` in a path by its text, so that `nd` is never made (the entry's refusal, above, comes before any directory is made). `mds build` given a file exits 2; given a directory it goes on with the other sources and exits 2; `mds watch` reports the refusal at startup or on the rebuild, in file and directory mode, and keeps watching — a refused write is retried by the next rebuild of that source, and does not change how the session ends (§5 "Streams and I/O failures"). The refusal comes at the write, after the `-o` extension-mismatch warning, which is printed as before. A `.md` file that declares no `type: mds` — no frontmatter, another `type`, a `type: mds` below another key — is written over as before, as is any other file the run does not read. The check errs toward keeping a file: a `.md` file whose frontmatter declares `type: mds` is refused even when no import could load it — its frontmatter is not valid YAML, its closing line is `----`, it is larger than the 10 MiB a module may be, or it is not valid UTF-8 (judged with each invalid byte replaced) — since it declares itself a module, and replacing it would lose it. A module or a file the run reads put at the output path in the instant between that look and the rename is replaced.
+**Checks at the write (#425).** `mds build` and `mds watch` refuse to write a compiled output or `.map` sidecar over an MDS module — a `.mds` file, or a `.md` file whose frontmatter declares `type: mds` (§10.2), either of which a template can import — nor over a file the run reads: the entry, the modules its compile imported, the data files its compile read (§4.12), the `--vars` file and the `mds.json` in force — and, in directory mode, also the `mds.json` nearest each source, the one `mds build <source>` would hold in force, which a directory run never reads but never writes over either (so `mds build .` refuses `sub/mds.mds`'s messages output `sub/mds.json` as `mds build sub/mds.mds` does). The inputs for this check also include pages and indexes the compile reads. In directory mode, this check uses the source's own inputs, the `--vars` file and the `mds.json` files named above. So `mds build chat.mds --vars chat.json`, whose messages output is `chat.json`, a messages template `chat.mds` whose data entry reads `./chat.json`, and `mds.mds` beside `mds.json` are refused (for data files: `build_never_writes_over_a_data_file_it_reads` in `crates/mds-cli/tests/cli_data.rs`, with the default output and with `-o`; `directory_build_never_writes_over_a_data_file_its_source_reads` in the same file, for a directory build; `watch_never_writes_over_a_data_file_its_entry_reads` in `crates/mds-cli/tests/cli_watch.rs`), as is `-o` naming a module the template imports and `-o` naming any `.mds` file, imported or not (only `-o` can name one: no other route ends in `.mds`). An output whose own frontmatter declares `type: mds` — a template that generates a module — is a module itself and may replace one: it rewrites its own output in `mds build` and `mds watch` alike, and replaces a module written by hand at its output path the same way. It is judged by its text, as the file at the output path is, and is still never written over a file the run reads. A generator can replace a module that another source of the same directory run imports. See [Directory build and watch read checks](#directory-build-and-watch-read-checks). Just before the rename (below), the file at the output path is looked at in the directory the write is in, without following a symlink. A regular `.mds` file there is a module by its name alone — mds-core imports any `.mds` file — and is never read. A regular `.md` file there (each extension taken in any case: on a case-insensitive volume `-o LIB.MD` names the file `lib.md`, and `-o LIB.MDS` the file `lib.mds`) is read as opened in that directory — on Unix from the descriptor the write walked to, never by path; on Windows by path — past its first line only when that line is a frontmatter fence, and then no further than the end of its frontmatter (the first `---` after it that begins a line — all the module check looks at), nor than 10 MiB: a fence that does not close by then is no module; one that cannot be read is refused (`cannot write <path>: cannot tell whether it is an MDS module: <cause>`, the read's cause last), since nothing tells it is no module. Any regular file there is compared with each file the run reads, looked up by its path at that moment, so a file an editor has replaced since it was read is the one compared: on Unix by device and inode, so a hard link to one of them is that file; on Windows, whose standard library gives no file index, by canonical path, so a hard link to one is another file there and is written over by the rename (the other name keeps its content); a target whose canonical path cannot be had, but that is not gone, is refused there with the cause, as a look that fails is on Unix. On Windows the file at the output path is judged by the name of the file it opens: Windows drops the dots and spaces a path's last component ends in, so `-o "lib.md."` and `-o "lib.md "` write `lib.md` and are judged as `lib.md`; an output whose file name holds a `:` — NTFS stream syntax, so `-o "lib.mds::$DATA"` names the file `lib.mds` itself and `-o "lib.md:x"` a stream of `lib.md` — is refused there before anything is written (`cannot write <path>: invalid filename`), as is any write, rewrite or removal of such a name (on Unix a `:` is an ordinary character). A module is refused `cannot write <path>: refusing to replace an MDS module (an output that declares type: mds is a generated module, and is rebuilt from its source)` — the way out, which an `mds::io` error has no help line of its own to carry, ends the cause — a file the run reads `cannot write <path>: refusing to replace a file this run reads` — `mds::io`, the path as its `Compiled to` line would name it — and the file is left as it is, with no temporary file left behind. The refusal comes at the write, after the directories the write needs have been made, and removes none: `-o nd/../lib.md`, with `nd` not there yet and `lib.md` a module or a file the run reads, is refused and leaves an empty `nd`, except on Windows, which resolves `..` in a path by its text, so that `nd` is never made (the entry's refusal, above, comes before any directory is made). `mds build` given a file exits 2; given a directory it goes on with the other sources and exits 2; `mds watch` reports the refusal at startup or on the rebuild, in file and directory mode, and keeps watching — a refused write is retried by the next rebuild of that source, and does not change how the session ends (§5 "Streams and I/O failures"). The refusal comes at the write, after the `-o` extension-mismatch warning, which is printed as before. An unmarked `.md` file does not count as a module at the write. The check errs toward keeping a file: a `.md` file whose frontmatter declares `type: mds` is refused even when no import could load it — its frontmatter is not valid YAML, its closing line is `----`, it is larger than the 10 MiB a module may be, or it is not valid UTF-8 (judged with each invalid byte replaced) — since it declares itself a module, and replacing it would lose it. A module or a file the run reads put at the output path in the instant between that look and the rename is replaced.
 
 **Output writing.** Compiled outputs and `.map` sidecars written by `mds build` and `mds watch`, `.mds` sources rewritten by `mds fmt` and `mds lint --fix`, and the starter file written by `mds init`, are written to a temporary file in the target's directory and then renamed over the target: on a local filesystem a crash or kill of the run, or a full disk, never leaves a truncated file behind (excepted, on a filesystem without hard links: `mds init` without `--force`, §7.6, and `mds watch`'s write of a source's output after a change of kind, below — each is written in place into a file created exclusively, which a crash or kill while it is written can leave partly written; a write that fails, a full disk included, removes that file again while its name is still the file it created). A network or FUSE filesystem can report a full disk only when the file is closed, which the write does not check: there a compiled output, a sidecar or the starter file — which are not synced (below) — can be renamed into place truncated. Every write is made below an **anchor** — the parent of a file argument or of `-o`, `--out-dir`, a directory argument's root, or, for `build.output_dir`, the directory that contains `mds.json` — which is resolved by path, so a symlinked anchor the user named is followed (a symlinked directory argument is refused before anything is written). The parent of a file argument or of `-o`, and a single file's `--out-dir`, are resolved as typed; a directory-mode `--out-dir`, and the entry's directory or the directory argument of `mds watch`, are resolved once, when the run starts, so a symlink among them is followed to where it pointed then. `mds watch` holds its out-dir — `--out-dir`, or `build.output_dir` below the directory that contains `mds.json` — to the directory it resolved at startup: before each write below it, the path as typed (for `build.output_dir`, the directory `mds.json` was reached by) is resolved again as the write would create it, and when it now leads to a different directory — a symlink on it retargeted, or the out-dir replaced by a link — the write is refused (`cannot write <path>: the output directory now resolves to a different directory; restart mds watch to follow it`), nothing is written, and watching continues (#160). The check goes by path, and so does the write's open of its anchor, so the check also finds the directory the write is anchored at — the out-dir, the nearest directory above it once it has been deleted (the out-dir is then created below that one without following a symlink), or, for `build.output_dir`, the directory that contains `mds.json`, below which `build.output_dir`'s own directories lie, where a link, one put in place of the out-dir included, is refused as below — and the write refuses an anchor it opens that is another directory, and one gone by then, which it does not make again, in the same words: on Unix it compares the directory it opened, so a link swapped onto the path between the check and the write is refused, not followed. A deleted out-dir is created again by the next write below it, and another directory made in its place is written into; neither holds the outputs the session wrote, so a rebuild writes its output there even when it has not changed (a directory made where the old one was can be taken for it: on Windows, which tells the two apart by their creation time alone, one made under the same name moments after the old one moved away, and on a Unix filesystem that keeps no birth time, one given the deleted directory's inode number). `build.output_dir` is the repository's, not a path the user typed: its own directories lie below the anchor. Nothing below the anchor is followed (#160): a directory between the anchor and the target that is a symlink — planted before the run, swapped in while it runs, or committed as `build.output_dir` — is refused, naming the file as the user knows it and, after the cause, that directory (`cannot write out/sub/x.md: refusing to follow a symlink at out/sub`), and so is a symlink at the target, live or dangling (`cannot write <path>: refusing to replace a symlink`); nothing is written through either, and the link is left in place. A symlink that appears at the target while the write runs is replaced by the rename, never written through. `mds build` and `mds watch` create a missing anchor, by path — one that is a symlink leading nowhere is reported as a missing directory, and nothing is created — and the directories below it; `mds fmt`, `mds lint --fix` and `mds init` create no directory. On Unix the walk below the anchor goes from one open directory to the next without following a symlink, and the temporary file is created, given a replaced file's permission bits (below) and renamed in the last one. On Linux each directory on the way, the anchor included, is opened for search alone, so a directory the user may write to and search but not list (mode `-wx`, a drop box) takes a write, as it did before #160; other Unix systems, which offer mds no such open, open each to read, so there such a directory refuses the write (`cannot write <path>: Permission denied (os error 13)`). **Windows residual:** Windows has no such walk in the standard library: each directory below the anchor is checked and refused when it is a symlink or a junction (another reparse point, such as a cloud-sync placeholder, is written to), and the write then goes by path, so a directory replaced by a link between that check and the write — by another process, during the write — is followed; the anchor `mds watch` checked is compared by path there, just before that walk, so a link swapped onto the out-dir's path after the comparison is followed too. Because the output is created as a sibling temporary file and renamed into place, the destination must be a regular-file path inside a writable directory: on Unix a device file such as `/dev/null`, a FIFO or a socket at the target is refused without being opened (`cannot write <path>: not a regular file`) and left in place — write to stdout instead — and a target that names a directory, an existing one or a path ending in a separator such as `-o dist/`, is refused, leaving nothing behind. Source rewrites (`fmt`, `lint --fix`) are additionally fsynced before the rename — on Apple platforms with a full flush of the drive's cache (`F_FULLFSYNC`), and with a plain `fsync` on a filesystem that refuses that, such as some network volumes — and on Unix their directory after it, where the filesystem can sync a directory (one that refuses it does not fail a rewrite that landed). A file argument's rewrite syncs its directory as it lands; a directory run — `mds fmt <dir>`, `mds lint --fix <dir>` — syncs each directory once, when it is past the last of its files there, and shows the `Formatted:` or `Fixed:` lines of the rewrites in it only after that sync, so a status line shown still means the rewrite is durable (§7.4, §7.5). A directory that cannot be synced otherwise — its sync fails, or it cannot be opened to read for it, as a directory the user may write to but not list cannot, so on Linux a rewrite there always comes to this — leaves the rewrite landed and said so: `<path> written, but its directory could not be synced: <cause>` is reported, `mds::io`, exit 2 — in place of the `Formatted:` or `Fixed:` line that names the file, for a file argument as in a directory run, once for each rewrite in that directory — and a directory run counts the file as what it now holds (#160). Compiled outputs, sidecars and the starter file rely on the rename alone — they are regenerable, and an unconditional fsync made directory-mode startup several times slower on macOS. Because the rename gives the target a new inode, a pre-existing target's hard links (other links keep the old content), ACLs, extended attributes, and owner/group are not preserved; permission bits are preserved on Unix — the read, write and execute bits alone, never a setuid, setgid or sticky bit, and only from a file the user running mds owns: a file another user owns, in a shared directory say, lends none, and the new file has the mode a new file is created with (`0666` narrowed by the umask) (#160). This is enforced for the CLI's write sites by `crates/mds-cli/tests/write_funnel.rs`. A write that fails is `mds::io`, exit 2 (#157), worded `cannot write <path>: <cause>` whichever step failed — an output directory that cannot be created included — with the path as the output's `Compiled to` line names it and the operating system's cause; so are the refusals above and a stale `.map` sidecar that cannot be read or removed. Output to stdout (`-o -`, or stdin input with no `-o`) is written and flushed at once: a reader that has gone away (a closed pipe) ends it without an error and the exit code stands; any other stdout failure is `mds::io`, exit 2.
+
+#### Directory build and watch read checks
+
+A directory build with `--locked` takes the [read-only lock path](#712-build-manifest) first and skips the checks below.
+Other directory builds, directory-watch startup, and each directory-watch batch use this order:
+
+1. MDS checks the static import graph before the first compile. It reads modules, pages and ancestor indexes.
+   It reads no `data:` file and sends no request. It combines the paths from all sources into one read set.
+   A watch batch checks its affected sources and uses the last read sets of sources outside the batch.
+2. If any graph check fails, stops early, or gives no read record, the run or batch writes and removes nothing.
+   The initial check keeps its error code, and a refused build reports zero built outputs. This also applies to projects with no pages.
+3. MDS checks possible output paths against pages, read indexes, absent index paths and any recorded read attempts.
+   It includes the Markdown and messages targets, even when a source will produce only the other kind.
+   For a build it also checks any possible sidecars and the manifest target. A conflict gives `mds::io` (exit 2) before the first write.
+   Directory watch checks old outputs separately before removal (see **What `mds watch` removes**).
+4. A source whose Markdown target is a read module is a generator. MDS compiles generators against the modules on disk and holds their outputs in memory.
+   MDS checks the import graph of each held module with all held texts in place of the disk files.
+   A held output that is not a module, a failed proof, or a new page, index read or index probe gives `mds::io` before any output write.
+   The proof can add module paths, but it cannot extend the set of page and index inputs.
+   If the proof adds a module read for a source, MDS checks whether another source in the run can write that module.
+   If the initial check did not select that generator, MDS refuses the run with `mds::io` (build exit 2).
+   The run writes and removes nothing.
+   Build that generator first, or build in two runs.
+   If a held module and one of its consumers have different project roots, MDS also refuses the run with `mds::io` (build exit 2).
+   The run writes and removes nothing. Use the same project root for both, or build the generator first.
+5. MDS publishes the checked generators first. The other sources compile against the modules then on disk.
+   Each compile uses its own read set, not the run union. A consumer also uses the proofs of the generated modules that its graph check read.
+   A compile refuses an unproved module, page or index path with `mds::io` before it reads the file. That compile writes no output.
+
+A directory build of multiple variants combines the reads of all variants before any file write.
+Each compile uses the read set for its own source and variant.
+If a possible output would replace a module that the run reads, MDS refuses the build with `mds::io` (exit 2).
+Build the variants separately if they need to replace such a module.
+
+The merged read set can hold up to 100,000 paths and 32 MiB of path bytes.
+The run can hold up to 64 MiB of generator output, with sidecars included.
+MDS checks each cap before it adds to the set or hold. A cap refusal gives `mds::resource_limit` (exit 3) and writes nothing.
+
+The preflight and compile each read and parse the source graph. The extra proof checks each held module once more.
+Generators that the initial check finds use the old module texts, also in a chain. The run does not stage ordinary outputs.
+A later compile or write failure can leave earlier outputs in place. The live writer still checks that source's own inputs.
+If another process changes a target after the run-wide path check, only the live writer's checks apply at the write.
 
 **Private cache writes.** A response entry uses the same write path as a compiled output
 and needs no sync. MDS syncs a new key and never replaces a key. On Unix, new
@@ -3102,11 +3230,26 @@ The key location and checks are in §4.12 "Response cache".
 
 **What `mds watch` removes.** A watch session removes only an output it wrote itself for that source, and only while that file is unchanged (#160). When a source in a watched directory is deleted, the output the session last wrote for it and the other kind's output of the same name — found by the path the session wrote to, never derived from the source's name, so below an out-dir `a.b.mds`'s are `a.b.md` and `a.b.json`, never `a.md`, and a dependency outside the watched directory has none — are each removed, with `Removed <output> (source deleted)`, only if this session last wrote that file for that source and it still holds exactly the bytes it wrote there; a partial has no output and removes nothing. A source the session never wrote an output for — its compile, or every write, failed for the whole session — removes nothing either: a file where a write would put its outputs is kept, with the notice below. Beside their sources `a.b.mds` and `a.mds` both name their output `a.md` or `a.json`, so the session records for each file it writes the source it wrote it for: deleting one of the two never removes a file the session last wrote for the other. When a rebuild changes a source's kind — a template edited into messages, or back — and writes the new kind's output, the old kind's output the session last wrote for that source is removed by the same rule, without a status line, in file mode as in directory mode. A file the rule does not let it remove is kept, with one notice saying why: `Kept <output>: not written by this session` — a hand-written file, one an earlier session or `mds build` left, or one in an out-dir made since the session last wrote there — `Kept <output>: not written by this source` — one the session last wrote for another source — or `Kept <output>: changed since it was written`; `--quiet` prints none of them. The session keeps its record of a file it wrote until the file is removed, it writes another source's output there, or the source is deleted: a file kept because it was changed is told as changed each time, and restored to exactly the bytes the session wrote there it is the session's own again. A source unlinked and created again within one batch, as an editor's save, a branch checkout or `git stash` may do, is an edit and removes nothing. A source deleted while a rebuild is under way — found there by the rebuild, then gone before or while it is compiled — is a deleted source all the same: its outputs follow this rule, and no compile error is reported for it. The proof is the content: a file holding exactly the bytes the session wrote there, copied back by hand say, is removed as the session's own. An output named by an explicit `-o` is never removed.
 
+In directory mode, a deleted source or a change of output kind also checks the old output against the run's page and index paths.
+If the old output is in that set, watch keeps it even if its bytes match what the session wrote.
+Watch prints `<output> kept: another source reads it` once for that path, unless `--quiet` is set.
+
 **What `mds watch` writes after a change of kind.** When a rebuild compiles a source to the other kind than the output the session last wrote for it — a template edited into messages, or back — in file mode without `-o` as in directory mode, the output of the new kind is written only where nothing is, or over a file this session last wrote there for that source that still holds exactly the bytes it wrote (#160), whatever the source now compiles to — the same bytes included. The write gives its file that name only where nothing has it at that moment, so a file that appears after the session looked is not replaced either, and the session's own file is replaced only while it is still that file, unchanged. Anything else there — a hand-written file, one an earlier session or `mds build` left, one the session wrote for another source, one changed since the session wrote it, a symlink, a directory — is kept, with one notice, `Kept <output>: not written by this session; not overwritten`, `Kept <output>: not written by this source; not overwritten` or `Kept <output>: changed since it was written; not overwritten` (`--quiet` prints none of them); the old kind's output is kept as it was, nothing else is reported, and watching goes on. A file the session wrote there that it cannot read again — one whose mode no longer lets the user read it, say — is neither its own nor changed, as nothing tells which: the write fails, reported as any failed write is (`cannot write <path>: <cause>`, the read's cause), the file is left as it is, and watching goes on. The next save tries again: once the file is gone, the output is written, and the old kind's output removed by the rule above. The session's first write for a source — at startup, for a source created while it runs, or after a startup compile or write that failed — and every write under `-o`, which names the output whatever the kind, write over whatever is there, as `mds build` does.
 
-**When a watched file is momentarily empty.** An editor that saves by truncating a file and then writing it leaves the file empty in between, and a rebuild in that moment would publish an empty output nobody wrote (#380). So at every `--debounce`, a rebuild that finds a watched file — the entry, a file it imports or includes, the `--vars` file, in directory mode any source of the directory or a dependency of one — empty where it last saw bytes is held: nothing is compiled, written or printed, and in directory mode the whole batch waits, other sources changed meanwhile included. The hold ends at the first rebuild that finds the file written, which then rebuilds once for what was written, or one second after the rebuild that first found the file empty, whatever events, truncations or ticks came meanwhile — that deadline never moves, and is kept under `--poll-interval 0` too; it is that hold's alone: once the hold has ended, a file found emptied again — by a later rebuild's look, or after the look of the rebuild that found the file written — starts a hold of its own, with a deadline of its own, one second after the rebuild that found it; a debounce window already collecting events when it comes finishes first, so the held rebuild can run later by at most that window's cap. A file emptied after a rebuild looked, and read empty by its compile or its `--vars` load where the watcher last saw bytes, holds that rebuild the same way, whether that read then failed or not — in directory mode the one source that read it, or for the `--vars` file the whole batch — unless the deadline ended the hold in that rebuild, so a save that truncates a file while a rebuild is reading it is neither published nor reported as an error. The byte count that the read gave decides, not the file as it is when the rebuild checks: a save that ends between the read and the check is held too. A file the watcher has not seen with bytes — one the failing edit itself starts to import, say — holds nothing, and the failure is reported; and in directory mode a file the hold finds emptied is rebuilt with the batch that ends it, whether or not its own events came. A file that a held rebuild read empty stays among the files each rebuild looks at while the hold lasts, so the rebuild its own truncation event starts is held too, a file outside the directory that the source imported for the first time included. A source that drops an import of a file that is still empty waits as well, for that file to be written or for the deadline. A file truncated while a rebuild runs, after it looked — read whole before the truncation, or in directory mode not read by the batch — is still found emptied by the next rebuild, which is held; so is, in directory mode, the `--vars` file truncated while the session starts, after the startup read it. What the watcher compares with is taken before the files it describes are read, so no rebuild takes the empty file for the one it saw. A file still empty then is compiled as it is: an entry left empty is published as an empty output, an emptied `--vars` file is reported as the error it is, and an emptied import is compiled as it is — an `@include`d module gives an empty string with a warning (§4.8), and an import that no longer defines what the source uses is reported as any error is. A rebuild that writes an output empty over the non-empty one the session wrote there prints `Wrote an empty output: <output>` once (not under `--quiet`). A file empty when the session starts is compiled at once, and a file left empty after its hold is compiled at once on its next change.
+**When a watched file is momentarily empty.** An editor that saves by truncating a file and then writing it leaves the file empty in between, and a rebuild in that moment would publish an empty output nobody wrote (#380). So at every `--debounce`, a rebuild that finds a watched file — the entry, a file it imports or includes, the `--vars` file, in directory mode any source of the directory or a dependency of one — empty where it last saw bytes is held: nothing is compiled, written or printed, and in directory mode the whole batch waits, other sources changed meanwhile included. The hold ends at the first rebuild that finds the file written, which then rebuilds once for what was written, or one second after the rebuild that first found the file empty, whatever events, truncations or ticks came meanwhile — that deadline never moves, and is kept under `--poll-interval 0` too; it is that hold's alone: once the hold has ended, a file found emptied again — by a later rebuild's look, or after the look of the rebuild that found the file written — starts a hold of its own, with a deadline of its own, one second after the rebuild that found it; a debounce window already collecting events when it comes finishes first, so the held rebuild can run later by at most that window's cap. If a previously non-empty file reads empty after the batch look, the same hold applies unless its deadline has ended. In directory mode, an empty read in preflight or in the `--vars` load holds the whole batch. If only a later compile reads the file empty, the hold applies to that source. The hold applies whether the read led to an error or not. The byte count that the read gave decides, not the file as it is when the rebuild checks: a save that ends between the read and the check is held too. A file the watcher has not seen with bytes — one the failing edit itself starts to import, say — holds nothing, and the failure is reported; and in directory mode a file the hold finds emptied is rebuilt with the batch that ends it, whether or not its own events came. A file that a held rebuild read empty stays among the files each rebuild looks at while the hold lasts, so the rebuild its own truncation event starts is held too, a file outside the directory that the source imported for the first time included. A source that drops an import of a file that is still empty waits as well, for that file to be written or for the deadline. A file truncated while a rebuild runs, after it looked — read whole before the truncation, or in directory mode not read by the batch — is still found emptied by the next rebuild, which is held; so is, in directory mode, the `--vars` file truncated while the session starts, after the startup read it. What the watcher compares with is taken before the files it describes are read, so no rebuild takes the empty file for the one it saw. A file still empty then is compiled as it is: an entry left empty is published as an empty output, an emptied `--vars` file is reported as the error it is, and an emptied import is compiled as it is — an `@include`d module gives an empty string with a warning (§4.8), and an import that no longer defines what the source uses is reported as any error is. A rebuild that writes an output empty over the non-empty one the session wrote there prints `Wrote an empty output: <output>` once (not under `--quiet`). A file empty when the session starts is compiled at once, and a file left empty after its hold is compiled at once on its next change.
 
 **Data files in `mds watch`.** A data file that a compile reads (§4.12) is in its `dependencies`, and `mds watch` watches it as it watches an imported module. One edit of it gives one rebuild of each source that reads it, and a data file has no output of its own (`watch_rebuilds_once_when_a_data_file_changes` in `crates/mds-cli/tests/cli_watch.rs`).
+
+**OKF pages in `mds watch`.** In file and directory mode, watch tracks imported pages and the `index.md` paths checked for a bundle root.
+A page edit or a new index rebuilds its importers. An index that stays absent does not cause a rebuild.
+When watch arms a directory, it compares each path with what each importer read or found absent.
+Each read has its own modification time and size from the open file before its first byte read.
+Thus a change between the read and the arm can cause a rebuild without a file event.
+An edit that keeps both the modification time and size can escape this comparison.
+A lookup fault other than absence causes one rebuild and one report for that fault. An unchanged fault does not repeat them.
+
+**Directory watch after a refusal.** If a graph check or target check refuses a batch, watch writes and removes nothing.
+The session stays live. It retries those sources and pending removals on the next real change.
 
 ### 7.3 `mds check`
 
@@ -3417,7 +3560,8 @@ Applied, that means:
 | `io::Error` / `MdsError` causes interpolated into a CLI status or warning line, and the conversion error a binding's `mds::invalid_options` message wraps (`invalid options.rules: …`, Python's `invalid vars: …`) | WIRE on every surface that renders one | Single-line, and they embed paths of their own — or, for a conversion error, text of the caller's own (a symbol description, a class name) |
 | A path, identifier or cause interpolated into a diagnostic **message body** | HUMAN on terminal surfaces, WIRE on the JSON wire | Follows the message row above — it is part of prose. This is the **residual** below: it is not covered by the WIRE rows. Exception: `mds.json` rule names and config values that appear inside a warning body are governed by the WIRE row above, not this residual — the more specific row takes precedence. |
 | Compiled template output (`mds build -o -`) | not escaped | It is the command's product, not a diagnostic; redirects must stay byte-faithful |
-| Source-map `file` / `sources` / `sourcesContent`, and `CompileResult.dependencies` | not escaped | Functional references, not display text; escaping would break resolution. This is the **carve-out** below |
+| Source-map `file` / `sources` / `sourcesContent`, `CompileResult.dependencies`, and `pages[].path` | not escaped | Functional references, not display text; escaping would break resolution. This is the **carve-out** below |
+| Compile result `pages[].id`, `pages[].type`, `pages[].status` | WIRE in canonical JSON | Page labels, not functional paths |
 
 Source excerpts embedded in a rendered diagnostic frame are neutralized
 byte-length-preservingly instead of escaped, so span offsets and caret columns stay
@@ -3466,16 +3610,15 @@ gap someone forgot.
 
 ##### Carve-out: functional path references (source maps, `dependencies`)
 
-Source-map documents and `CompileResult.dependencies` are **explicitly outside** the
-per-field rule. The paths they carry are emitted **verbatim** — no escaping, no
-neutralization — in every one of these positions:
+Source-map documents, `CompileResult.dependencies` and `pages[].path` are outside the
+per-field rule. These positions get their values verbatim, with no escape or replacement:
 
 - the sidecar written by `mds build --source-map` (`<output>.map`): its `file` key,
   every entry of `sources`, and every entry of `sourcesContent`;
 - the `sourceMap` object embedded in `CompileResult::to_canonical_json()`, and hence in
   the napi / WASM / Python compile results;
-- the `dependencies` array of `CompileResult::to_canonical_json()`, which lists the imported
-  modules and then the data files that the compile read (§4.12).
+- the `dependencies` array of `CompileResult::to_canonical_json()` (§4.12);
+- the `path` in each canonical JSON `pages` record.
 
 Emitted verbatim means not escaped. It does not mean byte-identical to the internal
 module key: on Windows a native `dependencies` entry is the conventional spelling of the
@@ -3858,8 +4001,9 @@ See `canonical_manifest_matches_golden_bytes` and
 | `config` | If a config applies, its `path` (`mds.json`) and `sha256`. | `config_route_records_each_file_read_and_the_config` |
 | `run` | `mode` is `file`, `directory` or `stdin`. `base` is `config` if a config applies. Otherwise it is `entry` (source folder), `directory` (directory argument) or `cwd` (stdin). `variants` is `true` for `--all-variants` and `false` for a plain build. | `canonical_manifest_matches_golden_bytes`, `config_route_records_each_file_read_and_the_config`, `file_routes_record_exact_output_and_raw_entry_bytes`, `directory_records_exact_artifacts_and_each_sources_inputs`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `all_variants_record_each_output_and_refresh_the_configured_manifest` |
 | `variants` | A plain build has only `default`. A variant manifest has one entry for each name from `mds.json`. Each entry has `outputs`, `variables` and, if the build uses `--vars`, `vars_file`. | `canonical_manifest_matches_golden_bytes`, `hidden_vars_have_no_value_or_hash_unless_named_in_config`, `all_variants_record_each_output_and_refresh_the_configured_manifest`, `a_variant_override_does_not_allow_a_vars_file_hash` |
-| `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
+| `outputs` | Maps relative paths or `stdout` to records with `bytes`, `entry`, `inputs`, `inputs_outside_base`, optional `pages`, `remote` and `sha256`. Each sidecar has its own record. An inline map is part of the main output bytes. | `canonical_manifest_matches_golden_bytes`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `maps_and_messages_are_hashed_as_written` |
 | `inputs` | Relative paths and raw file hashes for each output's compile. The stdin key is `stdin`. Each input outside the base only adds to `inputs_outside_base`. | `config_route_records_each_file_read_and_the_config`, `stdout_and_stdin_record_exact_bytes_and_stdin_data_reads`, `an_input_outside_the_manifest_base_is_counted_only` |
+| `pages` | Maps each OKF page's `inputs` key to its first-use `id`, normalized `status` and `type`. The record has no page body or other metadata. A bundle-root `index.md` is only an input. If there are no in-base pages, the field is absent. | `manifest_pages_use_input_keys_and_keep_only_page_labels` |
 | `remote` | HTTP answer records with the declared URL `template`, `method`, `status` and `body` hash. A cache replay of the same answer gives the same record. | `remote_records_keep_templates_and_match_cache_replay` |
 
 For each output, the manifest has one HTTP answer record per request ID. It adds
@@ -3914,6 +4058,13 @@ and `final_messages_bytes_over_the_cap_are_not_written`.
 **Directory record limits.** The count ceiling is 100,000 output records, independent of the 10 MiB limit.
 The size limit can apply at a lower count. Each output has a separate ceiling of 10,000 inputs and 512 remote records.
 Each input key has a 4,096-byte limit. Each URL template has an 8,192-byte limit.
+Each page key must match an input key. The page hash comes from that compile's recorded read in `inputs`.
+The page record does not compute or store a second hash. `--manifest` does not change the compiled bytes.
+Each page `id` has a 4,096-byte limit. The writer records `type` or `status` over 1,024 bytes as `unrecorded`.
+Page records count toward the size limit. With short keys and labels, about 40 outputs with 1,024 pages each can fit.
+The actual capacity depends on the full JSON size, not a fixed page record count.
+If two directory compiles read different bytes from the same page, the build reports `a file changed between directory compiles`.
+It keeps the prior manifest. See `manifest_page_labels_apply_the_byte_limit_per_field`.
 `mds` checks these limits before it adds the output and any sidecar to the manifest.
 If a count or byte limit fails, `mds` reports `mds::resource_limit` (exit 3) and writes no manifest.
 See `directory_record_stops_at_the_output_count_limit`,
@@ -3942,6 +4093,8 @@ See `locked_reads_the_configured_manifest_unless_the_flag_sets_the_path`,
 The reader applies the 10 MiB manifest cap before it parses JSON. It refuses an unknown
 `manifest_version` or a different `run.mode`, `run.base`, or `run.variants` with exit 2.
 It gives fixed text for invalid JSON, duplicate keys, unknown fields, invalid hashes, and invalid path keys.
+It also refuses more page records than inputs, unknown page fields, a page key absent from `inputs`, or a page field over its byte limit.
+See `refuses_invalid_page_records_without_echo`.
 See `applies_file_byte_limit_before_the_json_prepass`, `refuses_unknown_manifest_version_before_the_versioned_fields`,
 `refuses_different_run_shape`, `refuses_invalid_json_and_duplicate_keys_without_echo`,
 `refuses_unknown_fields_at_each_record_level`, `refuses_bad_hashes_in_each_hash_field`, and
@@ -3955,7 +4108,7 @@ The lock reports removals even if the current config defines no variants. See
 checks variants that succeed. See `lock_keeps_checks_for_a_successful_variant_if_another_fails`.
 A failed build of a variant does not replace the manifest. See `a_failed_variant_cannot_replace_the_manifest_of_a_successful_run`.
 
-`mds` recompiles in memory and compares the output records, input records, HTTP answer records and variable records.
+`mds` recompiles in memory and compares the output, input, page, HTTP answer and variable records.
 It also compares the bytes on disk at the current build's output paths with the rebuilt bytes.
 A path found only in the old manifest is a label, not a file to open.
 For `stdout`, the check compares the rebuilt record and emits no compiled bytes.
@@ -3964,8 +4117,11 @@ See `matching_disk_and_manifest_edits_do_not_match_the_rebuild`, `a_removed_outp
 `live_remote_drift_is_reported_even_when_rendered_text_does_not_change`, and
 `variable_drift_names_the_variable_without_either_value`.
 
-The check lists differences on stderr by key: `output`, `output missing`, `input`, `remote`, and `variable`.
+The check lists differences on stderr by key: `output`, `output missing`, `input`, `pages`, `remote`, and `variable`.
 The lines show hashes, counts or whether a record is present, as applicable. They identify added and removed records.
+A `pages` line gives the output key, the page key and the field that differs, but no page value.
+See `lock_accepts_page_records_and_reports_page_field_drift_without_values` and
+`lock_compares_absent_page_records_in_both_directions`.
 On a difference, stderr can show output, input, and HTTP body and header hashes.
 Share the log of a locked build only with people who may see the manifest.
 If one source fails, the check still reports removed outputs of other sources.
@@ -3976,7 +4132,7 @@ The list ends with one `help:` line (§7.10). See `directory_lock_lists_each_kin
 `variable_drift_names_the_variable_without_either_value`, and `hidden_vars_have_no_value_or_hash_unless_named_in_config`.
 
 A match exits 0 unless an error applies. A change only to `mds_version` gives a warning and counts as a match.
-A missing output counts as a difference. A difference gives `mds::lock_mismatch` (exit 4).
+A missing output counts as a difference, even if its output directory is absent. A difference gives `mds::lock_mismatch` (exit 4).
 An unreadable disk output or one over 50 MiB gives exit 2 (§7.9).
 For a token budget breach during a lock check, see §7.8 and `locked_budget_breach_exits_five_unless_the_lock_differs`.
 See `cached_lock_keeps_all_bytes_and_times`, `version_only_drift_warns_and_succeeds`,
@@ -4010,6 +4166,8 @@ Give a file entry and exactly two `--variant` flags or exactly two `--rev` flags
 Do not mix the flags. Do not use stdin or a directory.
 The first flag names the old output and the second names the new output.
 Both compiles use the applicable variable order from §7.2. The command writes no build output or manifest.
+For a variant comparison, each compile checks its static import graph before it reads pages or modules.
+It refuses new read paths that this check did not prove. A revision comparison reads only its Git tree.
 Use the comparison to detect drift, not to prove origin.
 See `exactly_two_variant_flags_are_required`, `diff_rejects_stdin_and_directories`,
 `changed_outputs_print_a_labeled_diff_in_flag_order_without_writes`, and
@@ -4121,7 +4279,7 @@ Rules default to the severities shown below — **not all rules default to `warn
 | Rule | Default Severity | Fixable | Tier | Description |
 |------|-----------------|---------|------|-------------|
 | `unused-variable` | warn | no | C | A frontmatter variable or a data entry (§4.12) is defined but never referenced in the template body. |
-| `unused-import` | warn | suggestion¹ | B | An `@import` statement imports a name that is never used in the file. |
+| `unused-import` | warn | suggestion¹ | B | An `@import` statement imports a name that the file does not use. Use of a page member counts as use of its alias. |
 | `unused-function` | warn | suggestion¹ | B | A `@define` function is defined but never called in the file. |
 | `shadow-variable` | info (default-off²) | no | C | A variable declared in an inner scope (e.g. `@for`) shadows an outer-scope variable or data entry of the same name. |
 | `empty-block` | warn | yes (A)³ | A | A control-flow block (`@if`, `@elseif`, `@else`, `@for`, `@define`, `@message`) has an empty or whitespace-only body. |
@@ -4279,10 +4437,17 @@ name: Alice
 Hello {{name}}!
 ```
 
-The compiler uses this detection order:
-1. `.mds` extension → always treated as MDS
-2. `.md` extension + `type: mds` frontmatter → treated as MDS
-3. `.md` extension without `type: mds` → rejected (not compiled)
+The `.mds` extension identifies a module. For a `.md` module, use an unindented `type: mds` line.
+The line also accepts `type: 'mds'` or `type: "mds"`, but not a comment after the value.
+
+For a resolved `.md` entry, import, re-export or `@extends` base, MDS compares the line marker with the YAML value at `type`.
+A difference gives `mds::import` with `ambiguous module marker`.
+A malformed header on a line-marked file reports its header error. A parser limit gives `mds::resource_limit`.
+The native resolver and the Node WASM file scanner make this check before they scan the body for imports.
+If neither marker identifies a module, only a [page alias import](#okf-page-imports) can accept the file.
+
+The bundler plugins use a separate regex on the first 512 bytes to decide whether to transform a `.md` entry.
+That early check can select different files. It does not replace the compiler's marker check.
 
 ### 10.3 MDS-Specific Highlighting (Roadmap)
 

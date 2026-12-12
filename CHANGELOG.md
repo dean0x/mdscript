@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Import individual [OKF pages](spec.md#okf-page-imports) with `@import "./rule.md" as rule` (#567, part 1).
+  Use their metadata and literal body in a prompt. Watch rebuilds importers after a page or bundle index changes.
+  Compile results and build manifests list the pages that the compile reads. Lock checks compare page records.
+
+### Changed
+
+- A data value can no longer turn an output into a module.
+- A failed static import check stops all output writes and removals for a directory build or watch batch.
+  Directory watch keeps the last outputs and retries the refused batch after the next change.
+  A new read of another source's unchecked module output also stops the run.
+  See the [directory read checks](spec.md#directory-build-and-watch-read-checks).
+- A `.md` file with a line marker that disagrees with YAML `type` fails with `mds::import`.
+  An import lookup fault other than absence gives `mds::io`. The exit code stays 2.
+
 ## [0.11.0] — 2026-12-11
 
 ### Added

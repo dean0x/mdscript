@@ -149,6 +149,44 @@ The first `PATH` entry is the private directory that this block creates.
 The explicit Cargo home `bin` entry stops Cargo from putting it first.
 If you set `CARGO_HOME` in Git Bash, use a path in Git Bash format.
 
+### Check OKF output
+
+Run this manual check before you tag. Use the `mds` binary from the release candidate.
+Use the [OKF v0.3 validator](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81a/skills/okf-generate/scripts/validate.py) from commit `527e81a`.
+Use a Python 3 environment with PyYAML and a separate scratch project.
+
+Create an empty `.mdsroot` at the project root. Create `cfg.json` with `{"text":"Page text"}`.
+Create `rule.mds` in the same directory:
+
+```mds
+---
+type: Rule
+title: X
+data:
+  cfg: ./cfg.json
+---
+{{cfg.text}}
+```
+
+Create `kb/index.mds` below the project root:
+
+```mds
+---
+data:
+  cfg: ../cfg.json
+---
+# Bundle
+
+{{cfg.text}}
+```
+
+From the scratch project root, run `mds build . --out-dir dist`.
+Check that `dist/rule.md` starts with `---` and has `type: Rule` and `title: X` but no `data:` key.
+Check that `dist/kb/index.md` starts with `# Bundle` and has no frontmatter.
+Run `python3 /absolute/path/to/okf/skills/okf-generate/scripts/validate.py dist`.
+Pass `dist`, not `dist/kb`, so the check treats the index as a subdirectory index.
+Require exit 0 and no `E004`. The minimal bundle can give warnings, so do not use `--strict`.
+
 ### Check NOTICE freshness (#136)
 
 Install `cargo-about 0.9.1` from the pinned manifest.

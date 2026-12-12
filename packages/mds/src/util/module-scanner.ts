@@ -21,8 +21,8 @@ import { slidingWindow } from './sliding-window.js';
 // On Windows, O_NOFOLLOW is not defined; fall back to 0 (no-op flag) and
 // rely on a post-open lstat check instead.
 const O_NOFOLLOW: number = (constants as Record<string, number>)['O_NOFOLLOW'] ?? 0;
-// A data file is opened without a wait on a named pipe, as NativeFs opens it
-// (`ReadRule::Data`): the handle type check then refuses the pipe before a byte is read.
+// Open data and Markdown without a wait on a named pipe. The handle type check
+// refuses the pipe before a byte is read.
 // Windows has no such flag and no FIFO race; there the open is a plain open.
 const O_NONBLOCK: number = (constants as Record<string, number>)['O_NONBLOCK'] ?? 0;
 
@@ -38,6 +38,9 @@ const MAX_TRAVERSAL_DEPTH = 256;
 const MAX_DATA_FILES = 256;
 /** The engine's bound on the text of all data files in one compile (`mds::MAX_DATA_BYTES`). */
 const MAX_DATA_BYTES = 32 * 1024 * 1024;
+// Match the engine's limits for page leaves and their bundle index inputs.
+const MAX_PAGE_FILES = 1_024;
+const MAX_PAGE_BYTES_PER_COMPILE = 32 * 1024 * 1024;
 // Maximum concurrent file opens while reading ahead of the walk. Keeps file
 // descriptor usage predictable even when a module imports many siblings at once.
 const MAX_CONCURRENT_OPENS = 16;
@@ -138,7 +141,7 @@ function isWithinRoot(root: string, candidate: string): boolean {
  * Open a file descriptor with O_NOFOLLOW | O_RDONLY and the extra `flags`. Map ELOOP to
  * `symlinkError(shown)`.
  * For other open errors, use `lstat` to distinguish the two NativeFs error codes.
- * If `lstat` fails, report `mds::file_not_found` with `shown` as written.
+ * If `lstat` fails, classify its cause with `shown` as written.
  * If `lstat` succeeds, report `mds::io` with the root-relative `display` and an errno name.
  * Do not use the raw Node error text.
  *
@@ -158,7 +161,7 @@ async function openNoFollow(
     }
     throw await lstat(absolutePath).then(
       () => readError(display, err),
-      () => fileNotFoundError(shown),
+      (lookup: unknown) => lookupError(shown, lookup),
     );
   }
 }
@@ -357,6 +360,14 @@ function readError(display: string, err: unknown): PathError {
   return cannotReadError(display, typeof errno === 'string' ? errno : 'I/O error');
 }
 
+/** Only absence is file-not-found. Never quote the raw filesystem error. */
+function lookupError(shown: string, err: unknown): PathError {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOENT' || code === 'ENOTDIR') return fileNotFoundError(shown);
+  const reason = typeof code === 'string' ? code : 'I/O error';
+  return pathError('mds::io', `cannot resolve ${escapePathForMessage(shown)}: ${escapePathForMessage(reason)}`);
+}
+
 /**
  * `mds::import` for a module whose final path component is a symlink — the refusal
  * NativeFs::check_symlink_named makes for an entry path and an import alike —
@@ -443,7 +454,7 @@ function notUtf8Error(shown: string): PathError {
 /** What a path resolves to (`resolvePath`). */
 type Resolution =
   | { readonly kind: 'resolved'; readonly path: string }
-  | { readonly kind: 'unresolved' }
+  | { readonly kind: 'unresolved'; readonly error: unknown }
   | { readonly kind: 'not-utf8' };
 
 /**
@@ -457,28 +468,17 @@ async function resolvePath(path: string): Promise<Resolution> {
   let bytes: Buffer;
   try {
     bytes = await realpath(path, { encoding: 'buffer' });
-  } catch {
-    return { kind: 'unresolved' };
+  } catch (error) {
+    return { kind: 'unresolved', error };
   }
   return isUtf8(bytes) ? { kind: 'resolved', path: bytes.toString('utf8') } : { kind: 'not-utf8' };
 }
 
 /**
- * Canonicalize `path`, translating every failure — it does not exist (ENOENT), a path
- * component above it is a regular file (ENOTDIR), a symlink loop (ELOOP), a name too
- * long (ENAMETOOLONG), a directory that cannot be searched (EACCES) — into the
- * `mds::file_not_found` shape `fileNotFoundError` builds, keyed on `shown`, never
- * Node's error, which names the raw absolute path (R3 / CWE-209, #408). A canonical
- * path that is not valid UTF-8 — a directory reached through a symlink, or the working
- * directory a relative path starts from — is refused (`notUtf8Error`) before anything
- * below it is looked at: every file there would be reached through a string that names
- * another.
- *
- * Mirrors Rust `check_symlink_named`, whose `parent.canonicalize()` step maps
- * every canonicalize failure on the parent — it does not distinguish errno —
- * to `MdsError::file_not_found(shown)`. `realpath` resolves each `..` as the OS does
- * for NativeFs: physically, after the symlinks before it, on POSIX; lexically, before
- * any link is followed, on Windows.
+ * Canonicalize `path` without leaking the OS path in a lookup error. Refuse a path
+ * that is not valid UTF-8 before looking at anything below it: a lossy path can name
+ * another file. As in NativeFs, `realpath` applies `..` after links on POSIX and
+ * lexically on Windows.
  */
 async function canonicalPath(path: string, shown: string): Promise<string> {
   const resolution = await resolvePath(path);
@@ -486,7 +486,7 @@ async function canonicalPath(path: string, shown: string): Promise<string> {
     case 'resolved':
       return resolution.path;
     case 'unresolved':
-      throw fileNotFoundError(shown);
+      throw lookupError(shown, resolution.error);
     case 'not-utf8':
       throw notUtf8Error(shown);
     default: {
@@ -883,6 +883,11 @@ function keyOf(root: string, path: string): string {
   return relative(root, path).split(sep).join('/');
 }
 
+/** Match the engine's case-sensitive Markdown extension check, excluding bare `.md`. */
+function isMarkdownKey(key: string): boolean {
+  return /(?:^|[/\\])[^/\\]+\.md$/.test(key);
+}
+
 /**
  * The identity of a file as the OS reports it: its device and inode — on Windows, its
  * volume serial number and file index. Exact, as `bigint`.
@@ -902,8 +907,8 @@ async function lookupFile(path: string, shown: string): Promise<FileIdentity> {
   let stats: BigIntStats;
   try {
     stats = await lstat(path, { bigint: true });
-  } catch {
-    throw fileNotFoundError(shown);
+  } catch (err) {
+    throw lookupError(shown, err);
   }
   if (stats.isSymbolicLink()) {
     throw symlinkError(shown);
@@ -953,12 +958,12 @@ interface Located {
 
 /** A module file or data file opened, checked and read. */
 interface FileRead {
-  /** Its canonical path. */
-  readonly resolved: string;
   /** Its size in bytes. */
   readonly size: number;
   /** Its text. */
   readonly content: string;
+  /** An unmarked Markdown import; never scan its body. */
+  readonly page?: true;
 }
 
 /**
@@ -969,7 +974,7 @@ interface ReadRule {
   /** The flags the open adds to `O_RDONLY | O_NOFOLLOW`. */
   readonly openFlags: number;
   /** The engine's own checks of the bytes, in the native order, which decode them. */
-  check(bytes: Uint8Array, display: string, shown: string): string;
+  check(bytes: Uint8Array, display: string, shown: string): Pick<FileRead, 'content' | 'page'>;
 }
 
 /**
@@ -1241,30 +1246,26 @@ async function readFile(
   // A file that is not a regular file is refused before it is opened, as NativeFs
   // refuses it: opening a FIFO nobody writes to blocks (#428). A symlink is left to
   // the open below, which refuses it without following it.
-  const before = await lstat(located.path).catch(() => {
-    throw fileNotFoundError(shown);
+  const before = await lstat(located.path).catch((err: unknown) => {
+    throw lookupError(shown, err);
   });
   if (!before.isFile() && !before.isSymbolicLink()) {
     throw notRegularFileError(display);
   }
   const handle = await openNoFollow(located.path, shown, display, rule.openFlags);
   try {
-    // `openNoFollow` above already succeeded, so the file existed a moment ago; a
-    // failure here can only come from a concurrent change (TOCTOU). It is still
-    // reported as the engine would report it: `lstat`/`realpath` are NativeFs's
-    // stat and canonicalize steps (file-not-found), the fd-based `stat` is part of
-    // reading the file.
+    // Check the current path and the open handle before any byte read.
     const [stats, linkStats, resolution] = await Promise.all([
       handle.stat({ bigint: true }).catch((err: unknown) => {
         throw readError(display, err);
       }),
-      lstat(located.path).catch(() => {
-        throw fileNotFoundError(shown);
+      lstat(located.path).catch((err: unknown) => {
+        throw lookupError(shown, err);
       }),
       resolvePath(located.path),
     ]);
     if (resolution.kind === 'unresolved') {
-      throw fileNotFoundError(shown);
+      throw lookupError(shown, resolution.error);
     }
     // A canonical path that is not valid UTF-8 is not the one located, which is.
     if (linkStats.isSymbolicLink() || resolution.kind === 'not-utf8' || resolution.path !== located.resolved) {
@@ -1295,7 +1296,7 @@ async function readFile(
       throw readError(display, err);
     });
     budget?.charge(bytes.length - size);
-    return { resolved: located.resolved, size: bytes.length, content: rule.check(bytes, display, shown) };
+    return { size: bytes.length, ...rule.check(bytes, display, shown) };
   } finally {
     await closeModule(handle, display);
   }
@@ -1328,9 +1329,8 @@ async function readFile(
  *   or carries one (`mds::import`), before the filesystem is touched;
  * - an entry path or import string of more than 256 segments, counted as written
  *   (`mds::resource_limit`);
- * - a module that cannot be resolved (`mds::file_not_found`): missing, blocked by a
- *   non-directory path component, a symlink loop, a name too long, a directory that
- *   cannot be searched, or a path with no final name (one ending in `..`);
+ * - a path without a final name, or a lookup that returns ENOENT or ENOTDIR
+ *   (`mds::file_not_found`); any other lookup fault is `mds::io`;
  * - a module whose final path component is a symlink, judged by that component's own
  *   file type (O_NOFOLLOW open; `lstat` where O_NOFOLLOW is unavailable) (`mds::import`,
  *   `symlinks are not allowed in imports: <path as written>`, #408). The scanner
@@ -1355,11 +1355,10 @@ async function readFile(
  *   was opened`);
  * - a file over the engine's 10 MiB per-file cap (`mds::resource_limit`) or whose
  *   bytes are not valid UTF-8 (`mds::io`), then a file that is neither a `.mds` file
- *   nor a `.md` file declaring `type: mds` (`mds::not_mds`, `not an MDS file: <path as
- *   typed>`, #417) — refused by the engine's own `preflightModule`, the checks the
- *   native backend makes on every file it reads, which also decodes the file (a
- *   leading byte-order mark kept). A file that is not an MDS file is refused before
- *   any import-like line in it is followed.
+ *   nor a `.md` file declaring `type: mds`. The engine's `preflightModule` checks
+ *   marker agreement before its type verdict. An unmarked Markdown import goes in
+ *   the map as a leaf. The resolver checks the import form and validates the page.
+ *   The scanner loads the ancestor indexes it needs, with separate page input caps.
  *
  * `readData` is `true` for a compile, which reads the local data files that the `data:`
  * entries of each module name (#405), and `false` for a check or a lint, which read no
@@ -1535,6 +1534,10 @@ export async function buildModulesMap(
   const dataReadAheads = new Map<string, Promise<Settled<FileRead | undefined>>>();
   /** Keys of the data files in `modules`. */
   const dataKeys = new Set<string>();
+  const pageKeys = new Set<string>();
+  let pageBytes = 0;
+  /** Each index's first line verdict, or null if the path is absent. */
+  const indexProbes = new Map<string, boolean | null>();
   /** The refusal of each data file the scan refused (`BuildModulesMapResult.dataRefusals`). */
   const dataRefusals = new Map<string, unknown>();
   /** The data refusals that `walkData` throws with their whole context: no walk adds more. */
@@ -1555,17 +1558,30 @@ export async function buildModulesMap(
 
   const moduleRule: ReadRule = {
     openFlags: 0,
-    // The engine's own checks, in the native order — the per-file cap and UTF-8 (#414),
-    // then the file type (#417) — decode it: it refuses exactly the files the native
-    // backend refuses, and a file that is not an MDS file is refused before any
-    // import-like line in it is followed.
-    check: (bytes, display, shown) => engine.preflightModule(bytes, display, shown),
+    check: (bytes, display, shown) => ({ content: engine.preflightModule(bytes, display, shown) }),
   };
+  const markdownEntryRule: ReadRule = { ...moduleRule, openFlags: O_NONBLOCK };
   const dataRule: ReadRule = {
     openFlags: O_NONBLOCK,
-    // The per-file cap and UTF-8, as for a module; a data file is not an MDS file.
-    check: (bytes, display) => engine.preflightData(bytes, display),
+    check: (bytes, display) => ({ content: engine.preflightData(bytes, display) }),
   };
+  const markdownImportRule: ReadRule = {
+    openFlags: O_NONBLOCK,
+    check(bytes, display, shown) {
+      try {
+        return moduleRule.check(bytes, display, shown);
+      } catch (err) {
+        // The engine checks bytes and marker agreement before the type verdict.
+        // Keep a non-module as a leaf. Only the resolver interprets it as a page.
+        if (!isMdsError(err) || err.code !== 'mds::not_mds') throw err;
+        return { content: engine.preflightData(bytes, display), page: true };
+      }
+    },
+  };
+
+  function importReadRule(key: string): ReadRule {
+    return isMarkdownKey(key) ? markdownImportRule : moduleRule;
+  }
 
   /**
    * The read-ahead budget: `maxAggregateSize` bytes, each file admitted by its fstat
@@ -1613,7 +1629,7 @@ export async function buildModulesMap(
     if (known || reads.has(key)) {
       return { located, read: undefined };
     }
-    const rule = data ? dataRule : moduleRule;
+    const rule = data ? dataRule : importReadRule(key);
     const reading = settle(readFile(projectRoot, located.value, record.path, rule, readAheadBudget));
     reads.set(key, reading);
     const read = await reading;
@@ -1654,6 +1670,9 @@ export async function buildModulesMap(
 
   /** Check the alias before the engine can use it for any import. */
   function checkAndRecordAlias(located: Located, shown: string): void {
+    if (indexProbes.get(located.key) === null || indexProbes.get(located.aliasKey) === null) {
+      throw aliasConflictError(shown);
+    }
     const refusal = aliasRefusal(modules, aliases, located, shown, dotDotAliases);
     if (refusal !== undefined) {
       throw refusal;
@@ -1681,6 +1700,73 @@ export async function buildModulesMap(
     if (hasDotDotAfterName(shown)) {
       dotDotAliases.add(aliasKey);
     }
+  }
+
+  /** Admit a page leaf or an index input before it enters the virtual map. */
+  function keepPageInput(key: string, read: FileRead): void {
+    if (pageKeys.has(key)) return;
+    if (pageKeys.size >= MAX_PAGE_FILES) {
+      throw resourceLimitError(`too many OKF page inputs (max ${MAX_PAGE_FILES} files)`);
+    }
+    const total = pageBytes + read.size;
+    if (total > MAX_PAGE_BYTES_PER_COMPILE) {
+      throw resourceLimitError(`OKF page inputs exceed ${MAX_PAGE_BYTES_PER_COMPILE} bytes per compile`);
+    }
+    pageBytes = total;
+    pageKeys.add(key);
+    modules[key] = read.content;
+  }
+
+  /** Mirror the core's index probe, but keep its text for the virtual filesystem. */
+  async function probeIndex(dir: string): Promise<boolean> {
+    const path = join(dir, 'index.md');
+    const shown = keyOf(projectRoot, path);
+    const known = indexProbes.get(shown);
+    if (known !== undefined) return known === true;
+
+    try {
+      const id = await lookupFile(path, shown);
+      const resolved = await canonicalFile(path, dir, shown);
+      const hostileErr = resolvedPathError(resolved, shown);
+      if (hostileErr !== undefined) throw hostileErr;
+      const key = keyOf(projectRoot, resolved);
+      const located = { key, aliasKey: shown, path, dir, resolved, id };
+      const read = await readFile(projectRoot, located, shown, dataRule);
+      checkAndRecordAlias(located, shown);
+      if (Object.hasOwn(modules, key) && modules[key] !== read.content) throw fileChangedError(shown);
+      keepPageInput(key, read);
+      const fence = read.content === '---' || read.content.startsWith('---\n') || read.content.startsWith('---\r\n');
+      indexProbes.set(shown, fence);
+      return fence;
+    } catch (err) {
+      if (!isMdsError(err)) throw err;
+      if (err.code === 'mds::file_not_found') {
+        if (aliases.has(shown) || Object.hasOwn(modules, shown)) throw aliasConflictError(shown);
+        indexProbes.set(shown, null);
+        return false;
+      }
+      const parts = refusalParts.get(err);
+      if (parts?.code === 'mds::import' && parts.detail.startsWith('symlinks are not allowed in imports: ')) {
+        throw pathError('mds::io', `cannot probe ${escapePathForMessage(shown)}: a symbolic link is not an index file`);
+      }
+      if (err.code === 'mds::io') {
+        throw pathError('mds::io', `cannot probe ${escapePathForMessage(shown)}: ${err.message}`);
+      }
+      throw err;
+    }
+  }
+
+  async function probeAncestors(start: string): Promise<void> {
+    let dir = start;
+    for (let i = 0; i <= MAX_TRAVERSAL_DEPTH; i += 1) {
+      if (await probeIndex(dir) || dir === projectRoot) return;
+      const parent = dirname(dir);
+      if (parent === dir || !isWithinRoot(projectRoot, parent)) {
+        throw escapesProjectError(keyOf(projectRoot, start));
+      }
+      dir = parent;
+    }
+    throw resourceLimitError('too many ancestor directories for an OKF page');
   }
 
   /**
@@ -1727,13 +1813,22 @@ export async function buildModulesMap(
       checkAndRecordAlias(located, shown);
       return;
     }
-    admit(depth);
-
-    // A module its own import's read-ahead did not read is taken from the read-ahead of
-    // another import of it, or read here, whatever its size: the per-file cap bounds it.
+    const markdown = isMarkdownKey(key);
+    const maybePage = markdown && depth > 0;
+    if (!maybePage) admit(depth);
+    const rule = depth === 0 && markdown ? markdownEntryRule : importReadRule(key);
+    // The walk reads anything that its read-ahead budget left unread.
     const read = readAheadOutcome === undefined
-      ? (await readAheadRead(key, readAheadReads)) ?? (await readFile(projectRoot, located, shown, moduleRule))
+      ? (await readAheadRead(key, readAheadReads)) ?? (await readFile(projectRoot, located, shown, rule))
       : unwrap(readAheadOutcome);
+    if (read.page) {
+      checkAndRecordAlias(located, shown);
+      keepPageInput(key, read);
+      await probeAncestors(located.dir);
+      completed.add(key);
+      return;
+    }
+    if (maybePage) admit(depth);
     // The WASM backend's own guard, checked in walk order once the module has passed
     // every check native makes on it — the per-file cap, UTF-8 and the file type — so
     // it never reports a module native refuses, whichever reads the read-ahead budget

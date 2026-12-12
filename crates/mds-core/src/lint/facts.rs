@@ -26,7 +26,7 @@ use crate::limits::MAX_NESTING_DEPTH;
 pub struct ImportFact {
     /// Raw path string as written in source (not normalized).
     pub path: String,
-    /// Import kind (Alias / Merge / Selective).
+    /// Import kind (module alias, page alias, merge or selective).
     pub kind: ImportKind,
     /// Alias name for `@import "path" as alias` forms.
     pub alias: Option<String>,
@@ -45,8 +45,10 @@ pub struct ImportFact {
 /// Import kind discriminant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportKind {
-    /// `@import "path" as alias`
+    /// `@import "path" as alias` of an MDS module.
     Alias,
+    /// `@import "path" as alias` of an OKF page.
+    PageAlias,
     /// `@import "path"` (merge — injects all exports + `prompt` into scope)
     Merge,
     /// `@import { name1, name2 } from "path"`
@@ -212,6 +214,21 @@ pub struct AnalysisContext {
     // ── Shadow pairs ─────────────────────────────────────────────────────────
     /// Enumerated shadow variable pairs (for `shadow-variable` rule).
     pub shadow_pairs: Vec<ShadowPair>,
+}
+
+impl AnalysisContext {
+    /// Use the check gate's resolved aliases, not the import path extension.
+    pub(super) fn classify_page_aliases(&mut self, page_aliases: &HashSet<String>) {
+        for import in &mut self.imports {
+            if import
+                .alias
+                .as_deref()
+                .is_some_and(|alias| page_aliases.contains(alias))
+            {
+                import.kind = ImportKind::PageAlias;
+            }
+        }
+    }
 }
 
 // ── Walk scope (private) ───────────────────────────────────────────────────────

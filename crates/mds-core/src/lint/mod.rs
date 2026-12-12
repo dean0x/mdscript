@@ -20,7 +20,8 @@
 //!
 //! ## Architecture invariants
 //!
-//! - The resolver modules, `validator.rs`, and runtime `Scope` are NEVER touched by this module.
+//! - The rules read resolved page alias names from the check gate. They do not
+//!   call the resolver or read page text.
 //! - No new mds-core dependencies (zero-dep budget for WASM size).
 //! - Per-file fresh resolve (v1): no cross-file ModuleCache "optimization".
 //! - Non-generic rule dispatch: no monomorphization per rule.
@@ -41,6 +42,8 @@ pub use diagnostic::{
     neutralize_source_for_render, sanitize_control_chars, sanitize_control_chars_wire, FixLineSpan,
     LintDiagnostic, LintResult, ParseSeverityError, Severity, TextEdit,
 };
+
+use std::collections::HashSet;
 
 use crate::error::MdsError;
 use crate::{lexer, parser};
@@ -74,6 +77,7 @@ pub(crate) fn lint_source(
     source: &str,
     filename: &str,
     config: &LintConfig,
+    page_aliases: Option<&HashSet<String>>,
 ) -> Result<LintResult, MdsError> {
     // Re-parse the entry source independently (mirrors scan_imports, lib.rs:952).
     let tokens = lexer::tokenize(source, filename)?;
@@ -82,7 +86,10 @@ pub(crate) fn lint_source(
     let is_partial = is_partial_by_name(filename);
     let is_extends = module.extends.is_some();
 
-    let ctx = collect_facts(&module, is_partial || is_extends, source)?;
+    let mut ctx = collect_facts(&module, is_partial || is_extends, source)?;
+    if let Some(aliases) = page_aliases.filter(|aliases| !aliases.is_empty()) {
+        ctx.classify_page_aliases(aliases);
+    }
 
     // A file is standalone when it has no @import or @extends — Tier B fixes (unused-import,
     // unused-function) are only safe for standalone files because removing an export changes
@@ -147,7 +154,7 @@ mod tests {
     use crate::lint::config::LintConfig;
 
     fn lint_str(source: &str) -> Result<LintResult, MdsError> {
-        lint_source(source, "test.mds", &LintConfig::default())
+        lint_source(source, "test.mds", &LintConfig::default(), None)
     }
 
     #[test]

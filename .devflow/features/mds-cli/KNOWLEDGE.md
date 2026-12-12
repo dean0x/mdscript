@@ -1,9 +1,9 @@
 ---
 feature: mds-cli
 name: MDS CLI (mds-cli)
-description: "Use when you change build, diff (variants or --rev), check, watch, init, mds.json, exit codes, the manifest, --locked, Git reads or a CLI gate table. Keywords: --variant, --rev, git.rs, --locked, GitRunner."
+description: "Use when you change build, diff, check, watch, mds.json, exit codes, the manifest, --locked, run admission or OKF page reads. Keywords: --locked, --rev, GitRunner, readset, PageReadSet, rule 2, rule 3."
 category: component-patterns
-directories: ["crates/mds-cli/"]
+directories: ["crates/mds-cli/src", "crates/mds-cli/src/build", "crates/mds-cli/src/watch", "crates/mds-cli/tests"]
 referencedFiles:
   - crates/mds-cli/src/main.rs
   - crates/mds-cli/src/input.rs
@@ -40,16 +40,22 @@ referencedFiles:
   - crates/mds-cli/tests/cli_variants.rs
   - crates/mds-cli/tests/broken_pipe.rs
   - crates/mds-cli/tests/path_labels.rs
+  - crates/mds-cli/src/build/directory.rs
+  - crates/mds-cli/src/build/readset.rs
+  - crates/mds-cli/src/watch/admission.rs
+  - crates/mds-cli/src/watch/pages.rs
+  - crates/mds-cli/tests/cli_pages.rs
+  - crates/mds-cli/tests/cli_watch_truncate.rs
   - crates/mds-cli/Cargo.toml
 created: 2026-06-26
-updated: 2026-12-11
+updated: 2026-12-12
 ---
 
 # MDS CLI (mds-cli)
 
 ## Rules
 
-- **KB-AP-1** Never `expect`/index the walk result for a walked file's pin: a missing entry must fail only that file through `walked_pin`'s `Result` (see Walked entries and source readers).
+- **KB-AP-1** Never `expect`/index the walk result for a walked file's pin: a missing entry must give an error through `walked_pin`'s `Result` (a failed file for check, fmt and lint; a stopped run for build) (see Walked entries and source readers).
 - **KB-AP-2** Never name the canonical absolute path in a `read_canonical_source` refusal: it can leak a hostile ancestor name; use the typed path via `safe_path`.
 - **KB-INV-1** A directory rewrite (`fmt`, `lint --fix`) lands in the directory held before the replace, whatever the path leads to by then (see Gotchas).
 - **KB-AP-3** Never copy the method-grant text into the CLI: `parse_methods` shows `mds::METHOD_GRANT_GRAMMAR`, the one owner of that text; a copy drifts from `Method`.
@@ -86,12 +92,17 @@ updated: 2026-12-11
 - **KB-INV-24** `mds diff --from-cache` opens an existing cache read-only and never creates a folder or a key. It sends no request and takes no `--allow-net` flag. A cache miss is exit 2.
 - **KB-INV-25** Every Git call of `mds diff --rev` goes through `GitRunner` (no shell) after `validate_revision` has passed both revisions, and under one phase deadline with output and count caps. A failed call kills and reaps the direct child, then waits a short reader grace and detaches the reader (see Revision diff).
 - **KB-AP-12** Never trust a green local sweep for CI: the CI Rust jobs float on stable, so a lint added after the local compiler (for example `byte_char_slices`) fails CI only. Update stable and run clippy with `-D warnings` before a push.
+- **KB-INV-26** A directory build or watch batch writes and removes nothing until every read-set preflight, rule 3 and the generator proof pass. A preflight failure stops the run (see Run admission).
+- **KB-INV-27** Rule 3 compares resolved paths, never text: resolved path, case-insensitive name, and device and inode on Unix.
+- **KB-AP-13** Never add a build path that compiles a directory source before the run admission: it can read a file that the same run then replaces.
+- **KB-INV-28** `mds watch` keeps an old output that another source reads, and prints one `kept` note per path.
+- **KB-INV-29** A page record key (`pages` in the manifest and lock) must also be a key of `inputs` of the same output.
 
 ## Overview
 
 The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff --variant`. Only `mds diff --rev` runs `git`, and only to read.
 
-The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary.
+The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary. A directory `build` first passes a run admission (see Run admission): a preflight failure stops the run before any write, so the continue-on-error summary holds only after admission passes. Pages of an OKF knowledge base that a source reads are inputs of the run: the read set covers them.
 
 Two cross-cutting refusal systems now live at the front of every code path, both keyed on comparing **canonical forms**, never raw text (#408-style comparisons):
 - **#413** — one shared directory-argument resolver (`input::resolve_directory_argument`) used by all five directory-mode subcommands, replacing five ad hoc per-subcommand checks.
@@ -102,9 +113,10 @@ Two cross-cutting refusal systems now live at the front of every code path, both
 - Subcommand dispatch: `main.rs` parses args (clap) and calls `run_build` (build.rs), `run_check` (defined in `main.rs`, not build.rs), `run_watch` (watch.rs); `run_init` (main.rs) handles `mds init`
 - `diff.rs`: `run_diff` for `mds diff` (two variants or two revisions, no writes); `main.rs` parses its flags and checks for exactly two `--variant` or two `--rev` flags. `git.rs`: the Git plumbing for `--rev`
 - `input.rs`: the one directory-argument resolver shared by `build`/`check`/`fmt`/`lint`/`watch` (#413)
-- `build.rs`: build dispatch, the directory compile loop, and shared helpers (`compile_to_content`, `ensure_existing_mds_file`). The `build/` children handle each input mode, config, variables, output paths and source maps.
+- `build.rs`: build dispatch, the directory compile loop, and shared helpers (`compile_to_content`, `ensure_existing_mds_file`, `compile_pinned_to_content`, `DirectorySummary`, `print_directory_summary`). The `build/` children handle each input mode, config, variables, output paths and source maps.
+- `build/readset.rs`: the read set of a run (`walk_read_set`, `PageReadSet`), rule 3 (`DirectoryBoundary`, `ProtectedPaths`), the generator proof (`HeldModules`) and the run caps. `build.rs` and `diff.rs` call it; `watch/admission.rs` and `watch/pages.rs` do the same work for `mds watch`
 - `output.rs`: directory-mode shared machinery (`OutputBase`, `output_path_for`, `collect_mds_files`, `is_partial`, `probe_and_remove_stale`, `canonicalize_out_dir`), forbidden-path-character refusals, atomic writes, display/escape helpers
-- `watch.rs`: file/directory watch loop; `WatchedPath`/`Watched` own the typed-vs-canonical duality for every watched path; `compile_and_write`/`CompileWriteOutcome` own the single-file startup route
+- `watch.rs`: file/directory watch loop; `WatchedPath`/`Watched` own the typed-vs-canonical duality for every watched path; `compile_and_write`/`CompileWriteOutcome` own the single-file startup route. `watch/admission.rs` (run admission per batch) and `watch/pages.rs` (page stamps) are its children
 - Does NOT: implement compiler logic, manage modules, or handle imports
 
 ## Standard Structure
@@ -127,7 +139,7 @@ A `.md` entry that declares `type: mds` compiles to Markdown, and its default ou
 2. Looks the file **name** up in that directory, so `PAGE.md` and `page.md` give one identity on a case-insensitive volume.
 3. Keeps a symlinked or absent name as it is (the link is the entry a write replaces).
 
-Every route to a compiled entry's output goes through `admit_output`: `mds build` file mode (`EntryPaths { typed: &input, canonical: &input }`; `file_identity` canonicalizes it) and every `mds watch` file-mode route (startup compile, the startup Markdown fallback, every rebuild). **Directory mode is unaffected**: it compiles `.mds` files, whose outputs are `.md`/`.json`.
+Every route to a compiled entry's output goes through `admit_output`: `mds build` file mode (`EntryPaths { typed: &input, canonical: &input }`; `file_identity` canonicalizes it) and every `mds watch` file-mode route (startup compile, the startup Markdown fallback, every rebuild). **Directory mode has its own check**: it compiles `.mds` files, whose outputs are `.md`/`.json`, so this entry check does not apply. A directory run needs rule 3 of the run admission instead (see Run admission).
 
 ### watch.rs — `WatchedPath`/`Watched` (typed-vs-canonical duality, #417/#413)
 
@@ -155,6 +167,32 @@ One type serves the file-mode entry, the directory-mode root and every source be
 
 - **Per-source retarget**: `ensure_unmoved` returning `Err` in `compile_source` is caught by `compile_one_source`'s `Err` arm (`eprint_error` + `state.record_error(src)`): non-fatal, that source is skipped until it changes again.
 - **Startup output-route refusal, no stdout fallback**: `dir_watch_startup` calls `resolve_output_base(...)?` before the walk. An unresolvable route ends `mds watch <dir>` at startup, exit 2, nothing compiled. The base is resolved once and never re-derived.
+
+### Run admission (`build/readset.rs`, `build.rs`; KB-INV-26, KB-INV-27, KB-AP-13)
+
+A directory `build` proves the whole run safe before it writes or removes one file. A source can read pages (OKF knowledge pages), a read `index.md`, a missing file it probed, or a file whose read failed. A write over any of these would change what the run reads. The order is fixed:
+
+1. `--locked` first: a locked run skips admission and checks each source with no write.
+2. **Read-set preflight.** `DirectoryCompile::preflight_directory` calls `readset::walk_read_set` for every source with the same pinned `NativeFs` as the compile. It is the only catch of `mds::page_read_set_native_fs`; the `panic_hook.rs` gate lists it as `READ_SET_CATCH`.
+3. **Rule 2.** Any preflight failure: the run writes and removes nothing. It prints `note: no output written: the read set of the run is incomplete` and `0 built, N failed`. A preflight panic gives exit 101. The exit code is the highest-ranked code of the reported errors.
+4. **Rule 3.** `DirectoryBoundary` and `ProtectedPaths` refuse an output path or `.map` path that matches a page, a read `index.md`, an absent probe or a failed attempt. The manifest path gets the same check. The match uses the resolved path, the case-insensitive name, and device and inode on Unix (KB-INV-27). The error is `mds::io`: "refusing to replace a file this run reads".
+5. **Generator proof.** A source whose Markdown target is a module that the run reads is a generator. Its compile is held (`HeldModules`) and proved against the union of all read sets. The proof refuses: held text that is not an MDS module ("a generated module is not a module"; `write::declares_a_module` decides), a read the run did not check, a different project root for the proof and the consumer (`check_module_proof_roots`), and a new module read that another source can generate but the first check did not select (`check_late_module_reads`). A generator reads modules as they were at run start, so a chain of generators sees older text.
+6. **Compile under read admission.** Each other source compiles and publishes one at a time.
+
+- **Caps.** `MAX_RUN_READ_PATHS`, `MAX_RUN_READ_PATH_BYTES` and `MAX_RUN_HELD_OUTPUT_BYTES` in `readset.rs` bound the run. A breach is `ResourceLimit`, exit 3.
+- **Cache.** `NetRun::enable_directory_cache` opens a writable cache only after the proof. Before it, the cache is locked or read-only.
+- **Variants.** A multi-variant directory build calls `admit_directory_variants`: one union for all variants, and a generator in any variant is refused. A single variant keeps the generator proof.
+- **Write split.** `write_file` is now `record_output` (up to the lock branch and the budget check) and `publish_output` (the write and the stale removal). `DirectoryNet` is `Local` or `Shared`.
+- **`mds diff`, working tree.** `walk_read_set` plus read admission run for each compile (`compile_pinned_to_content`). `--rev` reads only Git trees and needs none.
+- **Test pause.** The debug hook `MDS_TEST_PAUSE_AFTER_ADMISSION` (`pause_after_admission`) sits beside `MDS_TEST_PAUSE_AFTER_WALK`; `panic_hook.rs` has needles for both. Tests: `dir_build.rs`, `cli_pages.rs`.
+
+### Watch admission and page inputs (`watch/admission.rs`, `watch/pages.rs`; KB-INV-28)
+
+- **Admission per batch.** `collect_dir_reads` walks the read set of each source into `DirReadHistory`; its `WalkOutcome` is `Ready`, `Held` or `Refused`. `DirAdmission::prepare_dir_run` runs at startup and in every batch with the same rules as the build (rule 3, generator proof, `HeldModules`). A refused startup or batch writes and removes nothing. The sources count as errored, the watch stays live, and the deletions carry to the next real change.
+- **Page stamps.** `PageWatch` and `WatchInputs::from_compile` record a stamp (`Observation`: `Absent`, `Present`, `OtherFileType`, `Fault`) for each page, read `index.md`, absent probe and failed attempt. After the watch arms, `reconcile` compares the stamps and schedules the importer when one changes. A persistent fault is reported once (`has_reported_fault`, `report_failure`).
+- **Kept outputs.** `retire_admitted_output` and `keep_read_output` keep an old output that another source reads. The watch prints `<output> kept: another source reads it` once for each path, unless `--quiet`.
+- **Graph edges.** Page inputs are edges of the dependency graph, also under an excluded directory.
+- **Test hook.** `MDS_TEST_PAUSE_BEFORE_LATE_LOOK`; tests in `cli_watch_truncate.rs` and `cli_watch.rs`.
 
 ### build/net.rs — the network flags of `mds build` (#405)
 
@@ -193,12 +231,13 @@ The flag fields are in `main.rs` (`Commands::Build`). `NetFlags` keeps them as t
 - **Conflict checks (KB-INV-10).** `check_distinct` compares `file_identity` values, never text. The manifest path must differ from every input, the config, the vars file, TLS root files, cache reads, each output and its `.map` sidecar, and the stale sibling. The vars file must not also be `mds.json` or a compile input. These run before the compile where the paths are known, and again on the files the compile read.
 - **Capture.** `CompileCapture` holds a `ReadLog::with_digest` log, the stdin hash and the answers the fetch observer saw. `finish` turns `digests()` into input keys (KB-INV-7), refuses a file that changed between reads (digest `None`), and sorts the remote records. A directory run keeps one `DirectoryRecord`: it never holds output text, only digests, and refuses a file whose digest differs between two compiles.
 - **Remote records (KB-INV-11).** The body hash and header hash are `unrecorded` when the request had a secret header or the response chain held a secret. Headers are recorded only for an answer whose request is an envelope input; the hash keeps the envelope headers by lower-case name, in received order for a repeated name, each framed by its length.
+- **Pages (KB-INV-29).** Each output has a `pages` map of the OKF pages it read: `id`, `status` and `type` per page. The map is omitted when empty, and each key must be in `inputs` (`check_pages`). A label longer than `limits::MAX_PAGE_LABEL_BYTES` is recorded as `unrecorded`. `output_size_floor` and `check_per_output_counts` count pages. `CompileCapture::finish` takes `Option<&CompileOutput>` in place of remote inputs, and `record_pages` needs the digest of the canonical read. `CompileOutput` also carries `pages` and `watch_paths`. Tests: `cli_pages.rs`, `cli_manifest.rs`.
 - **Variables (KB-INV-12).** A variable is recorded in clear only if its name is in `record_values` or it comes from a variant; else it is `unrecorded`. It checks value depth (KB-INV-16). `build_runtime_vars_for_manifest` reads the vars file through one digest log and keeps its keys before `--set` overrides.
 - **Limits (KB-AP-8, KB-INV-8).** `manifest::limits` holds the output, per-output input, per-output remote, key, template and size caps; the `record.rs` unit tests pin each one with an at-cap control. `output_size_floor` is a lower bound of the encoded bytes of one output, and `next_size_floor` adds it to the running floor and refuses above the file-size cap. `canonical_bytes` re-checks with a capped writer, so the exact bytes never exceed the cap. The manifest is written once at the end; any earlier failure keeps the prior file. Message: `Manifest written to <path>` on stderr unless quiet.
 
 ### Lock check (`build/lock.rs`)
 
-`mds build --locked` rebuilds in memory and compares the result with the manifest of the same target (`--manifest` wins, else `build.manifest.path`; none gives exit 2). `LockCheck::load_if_locked` reads it before any compile (`read_manifest`: size cap, UTF-8, duplicate keys, version, then `decode_manifest` against the current `run`; KB-AP-9). `read_output` hashes the file at each output path. A missing file is a difference; an unreadable or over-cap file is reported at once (exit 2) and the check goes on. `finish` compares config, outputs, inputs, remote answers and variables (KB-INV-15) and prints one stderr line per difference (a variable line names the variable, never a value), then one `help:` line. A line can show output, input, and HTTP body and header hashes; the log is for people who may see the manifest (`SECURITY.md`, spec §7.12). It returns `LockMismatch` only for a difference; a changed `mds_version` alone warns. See KB-INV-13 (exit 4 rank) and KB-INV-14.
+`mds build --locked` rebuilds in memory and compares the result with the manifest of the same target (`--manifest` wins, else `build.manifest.path`; none gives exit 2). `LockCheck::load_if_locked` reads it before any compile (`read_manifest`: size cap, UTF-8, duplicate keys, version, then `decode_manifest` against the current `run`; KB-AP-9). `read_output` hashes the file at each output path. A missing file is a difference; an unreadable or over-cap file is reported at once (exit 2) and the check goes on. `finish` compares config, outputs, inputs, remote answers and variables (KB-INV-15) and prints one stderr line per difference (a variable line names the variable, never a value), then one `help:` line. A line can show output, input, and HTTP body and header hashes; the log is for people who may see the manifest (`SECURITY.md`, spec §7.12). `decode_pages` reads the `pages` map, and the compare prints one line for each changed page field (`pages ... key / path / field`). It returns `LockMismatch` only for a difference; a changed `mds_version` alone warns. See KB-INV-13 (exit 4 rank) and KB-INV-14.
 
 ### Named variants (`build/config.rs`, `build/vars.rs`, `build.rs`, `build/out_paths.rs`)
 
@@ -214,7 +253,7 @@ The flag fields are in `main.rs` (`Commands::Build`). `NetFlags` keeps them as t
 `mds diff FILE --variant OLD --variant NEW` (or `--rev OLD --rev NEW`, see Revision diff) compiles one file twice and prints a unified diff. The two flag kinds conflict in clap. `main.rs` checks for exactly two of the chosen kind (`invalid_options`).
 
 - **Inputs.** `run_diff` refuses stdin and a directory (`diff requires a file entry`). It merges variables like a build (`build_runtime_vars_for_variants(args, false)`); the variant route then calls `with_variant` per side and needs both names in `mds.json`.
-- **No writes (KB-INV-23).** It calls `compile_to_content` with default options and no capture. The only stdout is the patch (`write_stdout`). The status line (`No differences:` or `Differences:`, entry through `safe_path`) goes to stderr, and `--quiet` hides it.
+- **No writes (KB-INV-23).** It calls `compile_pinned_to_content` with default options and no capture, after `walk_read_set` for a working-tree compile (see Run admission). The only stdout is the patch (`write_stdout`). The status line (`No differences:` or `Differences:`, entry through `safe_path`) goes to stderr, and `--quiet` hides it.
 - **Exit codes.** 0 equal, `DIFFERENCE_EXIT` (4) different. Both compiles always run. A compile failure prints no patch; if both fail, `higher_ranked_exit_code` picks the higher (`two_failed_compiles_return_the_higher_exit_code_in_either_order`). A closed pipe does not change the code.
 - **Text and display.** `render_unified_diff_labeled` diffs the original lines. Only `colorize_unified_diff` escapes, and only hunk lines on a terminal, so two lines that differ in bytes but look the same still show as a changed pair (`labeled_diff_shows_changes_with_the_same_terminal_display`). `render_unified_diff` (`fmt --diff`, `lint --diff`) escapes before it diffs and has no time bound: never use it here. Labels are `<entry> (<variant>)` from `variant_diff_label`, each field escaped.
 - **Time bound.** The labeled render sets a search deadline in `render_unified_diff_in_mode`. After it the result is an approximate edit sequence (`labeled_diff_has_a_time_bound_for_large_different_outputs`). The bound does not cover the compile or the output.
@@ -255,7 +294,7 @@ File-mode build uses `mds::compile_with_deps`; stdin uses `mds::compile_str_with
 ### Walked entries and source readers
 
 - `collect_mds_files_detailed` returns `WalkResult`: file paths, their no-follow metadata, and the default-exclusion count.
-- `output::walked_pin(walk, file, typed_dir, canonical_dir)` derives the expected canonical key from the same walk. It adds the walked device and inode on Unix. It returns `Result`: a file outside the typed root, or without walk metadata, gives `mds::io` ("missing or invalid walk metadata"), never a panic. Build, check, fmt and lint each fail only that file (per-file failure path, `fail_count`/`FileTally::Error`); the compile-only catch boundaries are unchanged.
+- `output::walked_pin(walk, file, typed_dir, canonical_dir)` derives the expected canonical key from the same walk. It adds the walked device and inode on Unix. It returns `Result`: a file outside the typed root, or without walk metadata, gives `mds::io` ("missing or invalid walk metadata"), never a panic. Check, fmt and lint each fail only that file (per-file failure path, `fail_count`/`FileTally::Error`); the compile-only catch boundaries are unchanged. Build does the same only after the run admission passes: a source that fails the read-set preflight stops the whole build run with no write (rule 2, see Run admission).
 - Directory build and check pass `NativeFs::with_entry_pin(walked_pin(...))` to `compile_native_fs` and `check_native_fs`, respectively.
 - Directory lint reports use `lint_native_fs` with that pin. Core lint applies its rules to the check gate's entry text; it performs no entry re-read.
 - Directory fmt and lint fix/preview paths pass the pin through `lint::read_source_file` to `read_canonical_source`.
@@ -273,8 +312,8 @@ File-mode build uses `mds::compile_with_deps`; stdin uses `mds::compile_str_with
 Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks the result):
 - 0: success. A `--locked` match, or a change only to `mds_version` (a warning), exits 0 if no error applies. `mds diff` exits 0 when the two outputs are equal.
 - 1: compile/logic error, and `mds::var_conflict` (`--set` and `--set-string` with one key) on every subcommand that takes the flags. A directory build ranks file failures via `higher_ranked_exit_code` (KB-INV-13). `eprint_file_failure` also records I/O, resource-limit and internal failures in the output state.
-- 2: a clap usage error (a flag with no `requires` partner, a network flag on a command that has none, `--locked` with `--allow-methods`); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal, and `--locked` with `--cache` and no `--offline`); I/O or filesystem error (`Io`, `FileNotFound`, `NotMdsFile`), including (#265) a forbidden path character in an output value (typed or resolved), a `build.output_dir` with `..`, a directory argument that is a symlink or the filesystem root (#413), the #425 entry-overwrite refusal, and every `--locked` manifest read refusal (missing file, wrong shape, invalid JSON, a run shape that differs from the current build) or unreadable output. Every variant refusal is exit 2 too: an invalid `variants` config, an unknown name, stdin, a named selection with a manifest or `--locked`, and `mds diff` with stdin, a directory, a cache miss, or any Git failure (bad revision, no Git, time limit, cap).
-- 3: `MdsError::ResourceLimit`, including every manifest count, key, template, size and value-depth limit (KB-INV-8). A manifest path conflict, a config the manifest cannot resolve and a target that is not a prior manifest are exit 2 (`mds::io`).
+- 2: a clap usage error (a flag with no `requires` partner, a network flag on a command that has none, `--locked` with `--allow-methods`); `MdsError::NetworkDenied`, `Network` and `InvalidOptions` (every `build/net.rs` refusal, and `--locked` with `--cache` and no `--offline`); I/O or filesystem error (`Io`, `FileNotFound`, `NotMdsFile`), including (#265) a forbidden path character in an output value (typed or resolved), a `build.output_dir` with `..`, a directory argument that is a symlink or the filesystem root (#413), the #425 entry-overwrite refusal, the rule 3 refusal ("refusing to replace a file this run reads"), a read-set lookup that fails for a reason other than absence (`look_error` in `readset.rs` gives `mds::io`; a missing file stays `mds::file_not_found`; both exit 2), a forbidden-name or unreadable source in a directory build (the preflight stops the run: `0 built, 1 failed`, no output), and every `--locked` manifest read refusal (missing file, wrong shape, invalid JSON, a run shape that differs from the current build) or unreadable output. Every variant refusal is exit 2 too: an invalid `variants` config, an unknown name, stdin, a named selection with a manifest or `--locked`, and `mds diff` with stdin, a directory, a cache miss, or any Git failure (bad revision, no Git, time limit, cap).
+- 3: `MdsError::ResourceLimit`, including every manifest count, key, template, size and value-depth limit (KB-INV-8). The run read-path and held-byte caps (`MAX_RUN_READ_PATHS`, `MAX_RUN_READ_PATH_BYTES`, `MAX_RUN_HELD_OUTPUT_BYTES`) are exit 3 too, as are the manifest page limits. A manifest path conflict, a config the manifest cannot resolve and a target that is not a prior manifest are exit 2 (`mds::io`).
 - 4: `LockMismatch` (`mds::lock_mismatch`): the `--locked` build differs from the manifest (KB-INV-13). `mds diff` also uses 4 (`DIFFERENCE_EXIT`) when the two outputs differ.
 - 5: `TokenBudget` (`mds::token_budget`): the final main output estimate exceeds `build.token_budget`. A lock difference outranks the breach. See `locked_budget_breach_exits_five_unless_the_lock_differs`. `mds watch` does not give this code (KB-INV-18). An invalid `build.token_budget` fails config load with exit 2 for each command that loads `mds.json` (`build`, `watch`, `lint`, `fmt <dir>`); `cli_tokens.rs` has one `*_rejects_an_invalid_token_budget` test for each.
 - 101: internal compiler error or panic (`PANIC_EXIT`).
@@ -293,6 +332,7 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 - **KB-AP-8: a record inserted before its checks**: one oversized output would drop the whole run's report late, at encode time. `DirectoryRecord::artifacts` runs the count, byte and `next_size_floor` checks first; the `directory_record_*` unit tests in `record.rs` assert the empty state after each refusal, and `directory_size_floor_accepts_the_limit_but_not_one_more_byte` pins the boundary.
 - **KB-AP-9: a lock reader that follows a record**: `read_manifest` reads only the `WriteTarget` the build gives it. Output keys in the recorded manifest are labels: `a_removed_output_key_is_not_opened` pins that. Every refusal is fixed text with no parser echo (`refuses_invalid_json_and_duplicate_keys_without_echo`), so a hostile manifest cannot reach the terminal.
 - **KB-AP-10: a helper named like a compile-path call**: the `panic_hook.rs` gate (`each_catch_wraps_one_compile_call_and_nothing_else`) follows calls by name, not by type. A method of mds-cli named like a call on the compile path (for example `start`) gives a false edge, and the gate then blames a write that no catch reaches. Rename the method; do not widen the gate. The compile path calls `CompileCapture::finish` and `LockCheck::finish`, so the method that writes the manifest after the run is `RunRecord::finish_run`: a method named `finish` would put that write inside every catch.
+- **KB-AP-13: a directory source compiled before the run admission**: a build path that compiles a source first can publish an output over a page, a read `index.md` or a generator input that a later source reads. Every unlocked directory route goes through the preflight, rule 3 and the generator proof (see Run admission). Add a new route behind `admit_directory_targets`, never beside it.
 - **KB-AP-11: a subcommand with no gate rows**: the gates scan the crate, so a new subcommand fails four tests until it joins their tables (see Gate tables for a new subcommand). Do not skip a row with an allowance; add the test the row names.
 
 ## Gotchas
@@ -312,7 +352,7 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 - Watch derives the extension from `compiled.kind.extension()` after each compile. On deletion (kind unknown) it probes both `.md` and `.json`.
 - `CompileOutput` in `build.rs` (content, kind, deps) is a local struct, not `mds::CompiledOutput`.
 - `build.output_dir` rejects `..` in single-file and directory mode (`mds::io`, exit 2): forbidden characters in `load_config`, traversal in `resolve_output_path_for_kind`/`resolve_output_base`.
-- Forbidden path characters (#265) are refused UP FRONT: `-o`/`--output`/`--out-dir`/`--manifest` via `build::reject_forbidden_output_flags`, `build.output_dir` in `load_config`, `mds init <filename>` in `main.rs`, a directory argument via `input::resolve_directory_argument`, all through `output::reject_forbidden_output_path` (a thin wrapper over `mds::reject_forbidden_path`). `-o`/`--out-dir`/`build.output_dir` also run `reject_forbidden_resolved_output_path`, which canonicalizes the deepest EXISTING ancestor (`resolve_existing_prefix`) and scans the resolved form, so a symlink or hostile-named working directory is refused before anything is created. The message names the value **as typed**.
+- Forbidden path characters (#265) are refused UP FRONT: `-o`/`--output`/`--out-dir`/`--manifest` via `build::reject_forbidden_output_flags`, `build.output_dir` in `load_config`, `mds init <filename>` in `main.rs`, a directory argument via `input::resolve_directory_argument`, all through `output::reject_forbidden_output_path` (a thin wrapper over `mds::reject_forbidden_path`). `-o`/`--out-dir`/`build.output_dir` also run `reject_forbidden_resolved_output_path`, which canonicalizes the deepest EXISTING ancestor (`resolve_existing_prefix`) and scans the resolved form, so a symlink or hostile-named working directory is refused before anything is created. The message names the value **as typed**. The per-file refusal of a hostile-named source is different: the walker still collects the file, but rule 2 of the run admission stops the writes in `build` and `watch` (see Run admission); `forbidden_paths.rs` covers it.
 - `build::ensure_existing_mds_file` (typed forbidden-character scan, `try_exists()`, `.mds` check) serves ONLY `fmt.rs` and `lint.rs`. `build`/`check`/`watch` rely on mds-core's resolver checks inside `compile_with_deps`/`compile_str_with_deps`, and on `resolve_directory_argument` in directory mode.
 - `mds check` never loads `mds.json`. `fmt` loads it only in directory mode.
 - `watch::canonicalize_vars_path` checks `--vars` for forbidden characters BEFORE the `exists()` probe.
@@ -323,6 +363,11 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 - `write.rs` owns file writes; `tests/write_funnel.rs` checks for raw write sites. Use the sync tier for source rewrites, the rename-only tier for reproducible outputs, the private tiers for cache files (KB-INV-4).
 - An empty directory, or one with only partial `.mds` files, fails for `build`, `check`, `fmt` and `lint` (#204, #387), except a `--locked` build.
 - KB-INV-1: rewrite writer contract (`write.rs` `read_stamped`/`replace_if_unchanged`). `tests/anchored_writes.rs` covers `fmt <dir>` and `lint --fix <dir>` with a folder swapped for a symlink between read and replace (debug-assertions pause hook, Unix only): the held file gets the rewrite, the victim keeps its bytes, and a test-side edit must change the victim snapshot (control). The "swapped before its read" tests expect a refusal.
+- Gate tables, changed by the run admission. `COMPILE_CATCHES` in `panic_hook.rs` lists `compile_directory_file` of `build.rs` (no longer `run_build_directory`), and the separate `READ_SET_CATCH` row names `walk_read_set` of `build/readset.rs`. The `build.rs` print-site floor in `SITE_FLOORS` of `print_discipline.rs` changed: read the number from the table.
+- KB-INV-26: the admission stops the run before any write, so a preflight failure leaves the old outputs and the old manifest as they were. Debug pauses `MDS_TEST_PAUSE_AFTER_WALK` and `MDS_TEST_PAUSE_AFTER_ADMISSION` let a test change a file between the steps.
+- KB-INV-27: rule 3 never compares path text. It uses the resolved path, the case-insensitive name, and device and inode on Unix, so a case variant or a second name of one file is still refused.
+- KB-INV-28: a watch rebuild that would delete an output stops when another source still reads that file as a page or a module. The note appears once for each path (`cli_watch.rs`).
+- KB-INV-29: `check_pages` (`manifest.rs`) refuses a page key that is not in `inputs` of the same output.
 - `tests/panic_hook.rs` `build_entry_points_leave_debug_panics_off` scans the python, napi, wasm (`packages/mds-wasm/package.json`) and release-workflow build inputs, and asserts the wasm input is present so the gate cannot omit it.
 - `run_after_walk` (`tests/common/mod.rs`) takes its poll bounds from `READY_TIMEOUT`; `after_walk_wait_covers_the_readiness_timeout` pins that.
 - KB-AP-6: `PATH_FREE_ERRORS` in `tests/print_discipline.rs` lists, per file and expression, the exact count of error values a message shows with no path helper, with its reason text (the `net.rs` `reason` entry covers `PolicyError`, `NarrowError` and `mds_fetch::SetupError`). A new or removed site fails the test until its count and reason change. Counts are per file: a moved site needs its entry moved. `SITE_FLOORS` lists a floor of print sites per `build/` file (`lock.rs` has one).
@@ -336,7 +381,7 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 - `crates/mds-cli/src/diff.rs` — `DiffArgs`, `DiffSides`, `run_diff`, `compile_variant`, `compile_revision` (the two catches of `mds diff`), `revision_net`
 - `crates/mds-cli/src/git.rs` — `validate_revision`, `GitRunner`, `parse_tree`, `read_blobs`; `tests/cli_diff_rev.rs` and `tests/git_fixture/mod.rs` — revision diff tests and the temporary repo
 - `crates/mds-cli/src/input.rs` — `resolve_directory_argument` (#413)
-- `crates/mds-cli/src/build.rs` — `run_build`, `run_build_directory`, `compile_to_content`, `exit_code`, `LockMismatch`, `ensure_existing_mds_file` (fmt, lint and diff), `CompileOutput`, `VariantSelection`, `named_variant`, `run_variants`
+- `crates/mds-cli/src/build.rs` — `run_build`, `run_build_directory`, `preflight_directory`, `record_output`/`publish_output`, `compile_pinned_to_content`, `compile_to_content`, `exit_code`, `LockMismatch`, `ensure_existing_mds_file` (fmt, lint and diff), `CompileOutput`, `VariantSelection`, `named_variant`, `run_variants`
 - `crates/mds-cli/src/build/admit.rs` — `EntryPaths`, `file_identity`, `resolve_dir_as_created`, `refuse_output_over_entry`, `admit_output` (#425)
 - `crates/mds-cli/src/build/config.rs` — `load_config`, `parse_config(bytes, shown)`, config types, `VariantConfig`, `valid_variant_name`, `MAX_VARIANTS`
 - `crates/mds-cli/src/build/vars.rs`, `out_paths.rs` — `RuntimeVars::with_variant`, `VarSource`, `build_runtime_vars_for_variants`; `variant_output_base`
@@ -344,6 +389,9 @@ Exit codes (`build::exit_code` maps an error; `output::final_exit_code` ranks th
 - `crates/mds-cli/tests/broken_pipe.rs`, `path_labels.rs` — the closed-stream `Cell` table; `LABEL_TABLE` against spec §7.10
 - `crates/mds-cli/src/build/directory.rs` — directory build; makes the one `NetRun` of the run with the repeated-build mark
 - `crates/mds-cli/src/build/single.rs` — file and stdin build modes
+- `crates/mds-cli/src/build/readset.rs` — `walk_read_set`, `PageReadSet`, `DirectoryBoundary`, `ProtectedPaths`, `HeldModules`, `check_module_proof_roots`, `check_late_module_reads`, the run caps
+- `crates/mds-cli/src/watch/admission.rs`, `watch/pages.rs` — `DirReadHistory`, `collect_dir_reads`, `DirAdmission::prepare_dir_run`; `PageWatch`, `WatchInputs`, `Observation`
+- `crates/mds-cli/tests/cli_pages.rs`, `cli_watch_truncate.rs` — OKF page tests (build, manifest, lock); watch tests with the late-look pause
 - `crates/mds-cli/src/build/net.rs` — `NetFlags`, `NetRun::from_flags`, `effective_policy`, `parse_methods`
 - `crates/mds-cli/src/build/cache.rs` — `DiskCache` (`open` with read-only mode), entry format, key setup, `offline_refusal`, `run_clear`
 - `crates/mds-cli/src/build/manifest.rs` — `ManifestTarget`, manifest types, `check_config_manifest_name`, `is_prior_manifest`, `check_distinct`, limits, `check_value_depth`, `canonical_bytes`, `relativize`

@@ -148,6 +148,20 @@ fn a_function_from_a_module_with_data_cannot_supply_a_role() {
 }
 
 #[test]
+fn an_imported_function_that_returns_a_page_member_cannot_supply_a_role() {
+    let page = ("roles.md", "---\ntype: Rule\nrole: user\n---\n");
+    let part = (
+        "roles.mds",
+        "@import \"./roles.md\" as page\n@define make():\n{{page.meta.role}}\n@end\n",
+    );
+    let head = "@import \"./roles.mds\" as roles\n";
+    let literal = format!("{head}@message user:\nBody\n@end\n");
+    assert_eq!(roles(&literal, &[part, page], None).unwrap(), ["user"]);
+    let dynamic = format!("{head}@message {{{{roles.make()}}}}:\nBody\n@end\n");
+    assert_data_role(roles(&dynamic, &[part, page], None), "main.mds");
+}
+
+#[test]
 fn a_function_that_calls_a_module_with_data_cannot_supply_a_role() {
     let main = "@import \"./outer.mds\" as outer\n@message {{outer.role()}}:\nBody\n@end\n";
     let outer = (

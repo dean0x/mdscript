@@ -52,15 +52,22 @@ impl DataContext<'_> {
         Ok(())
     }
 
-    fn string(self, text: &str) -> Result<Value, MdsError> {
-        // CRLF is the only exception to the class rule. Remove its CR in values only.
-        let mut rest = text;
-        while let Some((prefix, suffix)) = rest.split_once("\r\n") {
-            self.check_chars(prefix)?;
-            rest = suffix;
+    // CRLF is the only exception to the class rule. Return whether it occurs.
+    fn check_crlf(self, text: &str) -> Result<bool, MdsError> {
+        let mut segments = text.split("\r\n");
+        if let Some(first) = segments.next() {
+            self.check_chars(first)?;
         }
-        self.check_chars(rest)?;
-        let text = if rest.len() == text.len() {
+        let mut has_crlf = false;
+        for segment in segments {
+            self.check_chars(segment)?;
+            has_crlf = true;
+        }
+        Ok(has_crlf)
+    }
+
+    fn string(self, text: &str) -> Result<Value, MdsError> {
+        let text = if !self.check_crlf(text)? {
             text.to_owned()
         } else {
             // `replace` can reserve more than the result length. Bound allocation
@@ -93,6 +100,24 @@ impl DataContext<'_> {
         }
         Ok(Value::Number(n))
     }
+}
+
+/// Check data text without changing its line endings.
+pub(crate) fn check_data_text_preserving_crlf(
+    text: &str,
+    label: DataLabel<'_>,
+    field: &str,
+) -> Result<(), MdsError> {
+    let path = DataPath {
+        parent: None,
+        segment: Segment::Key(field),
+    };
+    DataContext {
+        label,
+        path: Some(&path),
+    }
+    .check_crlf(text)
+    .map(|_| ())
 }
 
 fn conversion_error(data: DataPolicy<'_>, reason: &str) -> MdsError {
@@ -218,10 +243,17 @@ impl Value {
                     let key = match k {
                         serde_yaml_ng::Value::String(s) => s,
                         other => {
-                            return Err(conversion_error(data, &format!(
+                            let reason = format!(
                                 "MDS only supports string keys in objects; found {} key — use a quoted string key instead",
                                 yaml_type_name(other)
-                            )));
+                            );
+                            return Err(match data {
+                                Some(data) => data.label.non_string_key(
+                                    data.path.map(ToString::to_string).as_deref(),
+                                    &reason,
+                                ),
+                                None => MdsError::yaml_error(reason),
+                            });
                         }
                     };
                     let path = DataPath {

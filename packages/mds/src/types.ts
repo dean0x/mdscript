@@ -54,13 +54,13 @@ export interface MarkdownResult {
   /** Non-fatal diagnostic messages produced during compilation. */
   warnings: string[];
   /**
-   * Paths of every file transitively imported by the source, in first-resolution
-   * order, then of the local data files that the compile read, in first-read order.
-   * The entry is not listed, and each file occurs once. A data entry that a runtime
-   * variable replaces adds no path. The native backend emits absolute canonical
-   * paths; the WASM backend emits project-root-relative POSIX paths. Entries are
-   * untrusted functional references (spec.md "Carve-out: functional path references")
-   * — resolve relative entries against the project root before filesystem use.
+   * Imported modules in resolution order. Then local data files, then pages and
+   * bundle indexes, each in first-read order. The entry is absent and each file occurs once.
+   * A data entry that a runtime variable replaces adds no path.
+   * Native paths are absolute and canonical. WASM paths are virtual keys, which
+   * are project-root-relative POSIX paths for `compileFile`.
+   * These are untrusted functional references. Resolve relative `compileFile` paths
+   * against the project root before filesystem use.
    */
   dependencies: string[];
   /**
@@ -73,6 +73,8 @@ export interface MarkdownResult {
    * the compile filled one or more.
    */
   remoteInputs?: RemoteInput[];
+  /** Pages in first-read order. Absent if the compile reads no page. */
+  pages?: PageRecord[];
 }
 
 /**
@@ -86,13 +88,13 @@ export interface MessagesResult {
   /** Non-fatal diagnostic messages produced during compilation. */
   warnings: string[];
   /**
-   * Paths of every file transitively imported by the source, in first-resolution
-   * order, then of the local data files that the compile read, in first-read order.
-   * The entry is not listed, and each file occurs once. A data entry that a runtime
-   * variable replaces adds no path. The native backend emits absolute canonical
-   * paths; the WASM backend emits project-root-relative POSIX paths. Entries are
-   * untrusted functional references (spec.md "Carve-out: functional path references")
-   * — resolve relative entries against the project root before filesystem use.
+   * Imported modules in resolution order. Then local data files, then pages and
+   * bundle indexes, each in first-read order. The entry is absent and each file occurs once.
+   * A data entry that a runtime variable replaces adds no path.
+   * Native paths are absolute and canonical. WASM paths are virtual keys, which
+   * are project-root-relative POSIX paths for `compileFile`.
+   * These are untrusted functional references. Resolve relative `compileFile` paths
+   * against the project root before filesystem use.
    */
   dependencies: string[];
   /**
@@ -100,6 +102,8 @@ export interface MessagesResult {
    * the compile filled one or more.
    */
   remoteInputs?: RemoteInput[];
+  /** Pages in first-read order. Absent if the compile reads no page. */
+  pages?: PageRecord[];
 }
 
 /**
@@ -112,6 +116,18 @@ export interface RemoteInput {
   entry: string;
   template: string;
   origin: string;
+}
+
+/** A page that the compile read. A bundle index has no record. */
+export interface PageRecord {
+  /** The verbatim dependency path: a native absolute canonical path or a virtual map key. */
+  path: string;
+  /** The page ID from its first use, wire-escaped. */
+  id: string;
+  /** The page type, wire-escaped. */
+  type: string;
+  /** The page status, wire-escaped. */
+  status: string;
 }
 
 /**

@@ -29,6 +29,51 @@ fn diff(dir: &Path, entry: &str, flags: &[&str]) -> Output {
 }
 
 #[test]
+fn variant_diff_reads_a_page_without_writing_outputs() {
+    let page = "---\ntype: Rule\ntitle: Page title\n---\n";
+    let dir = project(&[
+        ("mds.json", CONFIG),
+        (
+            "main.mds",
+            "@import \"./rule.md\" as rule\n{{rule.meta.title}} {{name}}\n",
+        ),
+        ("rule.md", page),
+    ]);
+    let out = diff(dir.path(), "main.mds", &[]);
+    let (code, patch) = code_and_stdout(&out);
+    assert_eq!(code, Some(4), "{}", stderr_of(&out));
+    assert!(patch.contains("-Page title one\n+Page title two\n"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("rule.md")).unwrap(),
+        page
+    );
+    assert!(!dir.path().join("main.md").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn variant_diff_refuses_a_page_first_named_after_admission() {
+    let dir = project(&[
+        ("mds.json", CONFIG),
+        ("main.mds", "{{name}}\n"),
+        ("rule.md", "---\ntype: Rule\n---\n"),
+    ]);
+    let root = dir.path();
+    let source = "@import \"./rule.md\" as rule\n{{rule.id}} {{name}}\n";
+    let out =
+        common::run_after_admission(command(root, &["diff", "main.mds"]).args(VARIANTS), || {
+            fs::write(root.join("main.mds"), source).unwrap();
+        });
+    assert_eq!(code_and_stdout(&out), (Some(2), String::new()));
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("mds::io") && stderr.contains("rule.md"),
+        "{stderr}"
+    );
+    assert_eq!(diff(root, "main.mds", &[]).status.code(), Some(4));
+}
+
+#[test]
 fn changed_outputs_print_a_labeled_diff_in_flag_order_without_writes() {
     let source = "{{name}} {{count}} {{text}}\n";
     let config = CONFIG.replacen(

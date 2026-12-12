@@ -30,6 +30,30 @@ impl Fixture {
     }
 }
 
+#[test]
+fn revision_diff_reads_the_page_from_each_tree() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.mds",
+        "@import \"./rule.md\" as rule\n{{rule.meta.title}}\n",
+    );
+    fixture.write("rule.md", "---\ntype: Rule\ntitle: Old\n---\n");
+    fixture.commit("first");
+    fixture.write("rule.md", "---\ntype: Rule\ntitle: New\n---\n");
+    fixture.commit("second");
+    fs::remove_file(fixture.repo.join("rule.md")).unwrap();
+
+    let out = fixture
+        .diff("main.mds", ["first", "second"])
+        .output()
+        .unwrap();
+    let (code, patch) = code_and_stdout(&out);
+    assert_eq!(code, Some(4), "{}", stderr_of(&out));
+    assert!(patch.contains("-Old\n+New\n"));
+    assert!(!fixture.repo.join("rule.md").exists());
+    assert!(!fixture.repo.join("main.md").exists());
+}
+
 fn simple_repo() -> Fixture {
     let fixture = Fixture::new();
     fixture.write("main.mds", "one\n");

@@ -17,6 +17,8 @@ use crate::{FileSystem, MdsError, Value};
 pub(crate) struct State {
     pub(crate) compile: bool,
     pub(crate) pending: bool,
+    /// This compile read a page or bound a file or URL value.
+    pub(crate) bound_external: bool,
     pub(crate) files: IndexMap<String, Arc<Value>>,
     pub(crate) entries: usize,
     pub(crate) bytes: usize,

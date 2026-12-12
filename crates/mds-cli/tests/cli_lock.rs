@@ -76,6 +76,59 @@ fn save_manifest(dir: &Path, doc: &Value) {
     fs::write(dir.join(REPORT), serde_json::to_vec(doc).unwrap()).unwrap();
 }
 
+#[test]
+fn lock_accepts_page_records_and_reports_page_field_drift_without_values() {
+    let old = "status-before-edit";
+    let new = "status-after-edit";
+    let dir = project(&[
+        ("main.mds", "@import \"./rule.md\" as rule\n{{rule.id}}\n"),
+        ("rule.md", &format!("---\ntype: Rule\nstatus: {old}\n---\n")),
+    ]);
+    build(dir.path(), "main.mds", &[]);
+    assert_code(&run(dir.path(), "main.mds", &["--locked"]), 0);
+    fs::write(
+        dir.path().join("rule.md"),
+        format!("---\ntype: Rule\nstatus: {new}\n---\n"),
+    )
+    .unwrap();
+
+    let out = run(dir.path(), "main.mds", &["--locked"]);
+    assert_not_echoed(&out, old);
+    assert_not_echoed(&out, new);
+    assert_code(&out, 4);
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|line| line == "pages main.md / rule.md / status: recorded and current differ"));
+}
+
+#[test]
+fn lock_compares_absent_page_records_in_both_directions() {
+    let dir = project(&[
+        ("main.mds", "@import \"./rule.md\" as rule\n{{rule.id}}\n"),
+        ("rule.md", "---\ntype: Rule\n---\n"),
+    ]);
+    build(dir.path(), "main.mds", &[]);
+    let mut doc = read_manifest(dir.path());
+    let output = &mut doc["variants"]["default"]["outputs"]["main.md"];
+    output.as_object_mut().unwrap().remove("pages");
+    save_manifest(dir.path(), &doc);
+    assert_one_difference(
+        &run(dir.path(), "main.mds", &["--locked"]),
+        "pages main.md / rule.md / presence: recorded and current differ",
+    );
+
+    fs::write(dir.path().join("main.mds"), "Rule\n").unwrap();
+    build(dir.path(), "main.mds", &[]);
+    let mut doc = read_manifest(dir.path());
+    let output = &mut doc["variants"]["default"]["outputs"]["main.md"];
+    output["pages"] = json!({"main.mds": {"id": "entry", "status": "stable", "type": "Rule"}});
+    save_manifest(dir.path(), &doc);
+    assert_one_difference(
+        &run(dir.path(), "main.mds", &["--locked"]),
+        "pages main.md / main.mds / presence: recorded and current differ",
+    );
+}
+
 fn set_old_time(path: &Path) {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
     File::options()
@@ -284,6 +337,106 @@ fn directory_lock_lists_each_kind_of_drift_and_keeps_stale_files() {
     assert!(path.join("out/removed.md").is_file());
     assert!(!path.join("out/missing.md").exists());
     assert!(!path.join("out/new.md").exists());
+}
+
+const PAGE_SOURCE: &str = "@import \"./rule.md\" as p\n{{p.type}}\n";
+const PAGE_TEXT: &str = "---\ntype: Rule\n---\nRule text\n";
+const DIRECTORY_OUTPUT: &[&str] = &["--out-dir", "out"];
+const LOCKED_DIRECTORY: &[&str] = &["--out-dir", "out", "--locked"];
+
+#[test]
+fn locked_directory_with_pages_does_not_recreate_a_missing_output_or_directory() {
+    for remove_directory in [false, true] {
+        let dir = project(&[("main.mds", PAGE_SOURCE), ("rule.md", PAGE_TEXT)]);
+        let root = dir.path();
+        build(root, ".", DIRECTORY_OUTPUT);
+        assert_code(&run(root, ".", LOCKED_DIRECTORY), 0);
+        let output_dir = root.join("out");
+        let output = output_dir.join("main.md");
+        let expected = format!(
+            "output missing out/main.md: recorded {}, on disk absent",
+            sri(b"Rule\n")
+        );
+        let report = root.join(REPORT);
+        set_old_time(&report);
+        let previous = snapshot(&report);
+
+        fs::remove_file(&output).unwrap();
+        if remove_directory {
+            fs::remove_dir(&output_dir).unwrap();
+        }
+        assert_one_difference(&run(root, ".", LOCKED_DIRECTORY), &expected);
+        assert_eq!(snapshot(&report), previous);
+        assert!(!output.exists());
+        if remove_directory {
+            assert!(!output_dir.exists());
+        } else {
+            assert_eq!(fs::read_dir(output_dir).unwrap().count(), 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_directory_with_pages_leaves_read_only_outputs_and_stale_files_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = project(&[("main.mds", PAGE_SOURCE), ("rule.md", PAGE_TEXT)]);
+    let root = dir.path();
+    build(root, ".", &["--out-dir", "out", "--source-map"]);
+    let out_dir = root.join("out");
+    let stale = out_dir.join("main.json");
+    let paths = [
+        out_dir.join("main.md"),
+        out_dir.join("main.md.map"),
+        stale.clone(),
+        root.join(REPORT),
+    ];
+    fs::write(
+        stale,
+        "[\n  {\n    \"role\": \"user\",\n    \"content\": \"Old\"\n  }\n]\n",
+    )
+    .unwrap();
+    let previous = paths.each_ref().map(|path| {
+        set_old_time(path);
+        snapshot(path)
+    });
+    let writable = fs::metadata(&out_dir).unwrap().permissions();
+    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let before = fs::metadata(&out_dir).unwrap().modified().unwrap();
+    let out = run(root, ".", &["--out-dir", "out", "--source-map", "--locked"]);
+    let after = fs::metadata(&out_dir).unwrap().modified().unwrap();
+    fs::set_permissions(&out_dir, writable).unwrap();
+
+    assert_code(&out, 0);
+    assert_eq!(before, after);
+    assert_eq!(paths.each_ref().map(|path| snapshot(path)), previous);
+    assert_eq!(fs::read_dir(out_dir).unwrap().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_directory_with_pages_bypasses_checks_for_an_unused_write_target() {
+    let dir = project(&[("main.mds", PAGE_SOURCE), ("rule.md", PAGE_TEXT)]);
+    let root = dir.path();
+    build(root, ".", DIRECTORY_OUTPUT);
+    // A normal Markdown publish considers this sibling for stale removal.
+    let stale = root.join("out/main.json");
+    fs::hard_link(root.join("rule.md"), &stale).unwrap();
+    let report = root.join(REPORT);
+    set_old_time(&report);
+    let previous = snapshot(&report);
+
+    assert_code(&run(root, ".", LOCKED_DIRECTORY), 0);
+    let out = run(root, ".", DIRECTORY_OUTPUT);
+    assert_code(&out, 2);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to replace a file this run reads"),
+        "{stderr}"
+    );
+    assert_eq!(snapshot(&report), previous);
+    assert_eq!(fs::read(stale).unwrap(), PAGE_TEXT.as_bytes());
 }
 
 #[test]

@@ -1,0 +1,280 @@
+//! Exercise OKF page inputs and outputs through the CLI.
+
+mod common;
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process::{Output, Stdio};
+
+const IMPORT: &str = "@import \"./rule.md\" as rule\n";
+const PAGE: &str = "---\ntype: Rule\ntitle: Approve\n---\n";
+
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".mdsroot"), "").unwrap();
+    fs::write(dir.path().join("mds.json"), "{}").unwrap();
+    for (name, text) in files {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    common::mds_bin()
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn expect_success(out: &Output) {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn expect_exit(out: &Output, code: i32, message: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    assert!(stderr.contains(message), "expected {message:?}: {stderr}");
+}
+
+#[test]
+fn build_renders_page_title_and_normalizes_body_for_markdown() {
+    let source = format!("{IMPORT}# {{{{rule.meta.title}}}}\n{{{{rule.body}}}}\n");
+    let page = "---\r\ntype: Rule\r\ntitle: Approve\r\n---\r\nOne\r\nTwo\r\n\r\n";
+    let dir = project(&[("main.mds", &source), ("rule.md", page)]);
+    let root = dir.path();
+
+    expect_success(&run(root, &["build", "main.mds"]));
+    assert_eq!(
+        fs::read(root.join("main.md")).unwrap(),
+        b"# Approve\nOne\nTwo\n"
+    );
+}
+
+#[test]
+fn a_case_variant_can_serve_as_a_page_and_an_index() {
+    const INDEX_IMPORT: &str = "@import \"./kb/Index.md\" as index\n";
+    const RULE_IMPORT: &str = "@import \"./kb/rule.md\" as rule\n";
+    let dir = project(&[("kb/Index.md", PAGE), ("kb/rule.md", PAGE)]);
+    let root = dir.path();
+    match fs::metadata(root.join("kb/index.md")) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skip: temp directory has case-sensitive file names");
+            return;
+        }
+        Err(err) => panic!("cannot check file name case: {err}"),
+    }
+
+    for imports in [[INDEX_IMPORT, RULE_IMPORT], [RULE_IMPORT, INDEX_IMPORT]] {
+        fs::write(
+            root.join("main.mds"),
+            format!(
+                "{}{}{{{{index.id}}}}: {{{{index.meta.title}}}}, {{{{rule.id}}}}\n",
+                imports[0], imports[1]
+            ),
+        )
+        .unwrap();
+        expect_success(&run(root, &["check", "main.mds"]));
+        expect_success(&run(root, &["build", "main.mds"]));
+        assert_eq!(
+            fs::read(root.join("main.md")).unwrap(),
+            b"Index: Approve, rule\n"
+        );
+    }
+}
+
+#[test]
+fn a_deleted_page_reports_the_import_line_on_build_and_check() {
+    let source = format!("# Title\n{IMPORT}{{{{rule.meta.title}}}}\n");
+    let dir = project(&[("main.mds", &source), ("rule.md", PAGE)]);
+    let root = dir.path();
+    expect_success(&run(root, &["check", "main.mds"]));
+    expect_success(&run(root, &["build", "main.mds"]));
+    fs::remove_file(root.join("rule.md")).unwrap();
+
+    for cmd in ["build", "check"] {
+        let out = run(root, &[cmd, "main.mds"]);
+        expect_exit(&out, 2, "mds::file_not_found");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("main.mds:2:"), "{stderr}");
+        assert!(stderr.contains(IMPORT.trim_end()), "{stderr}");
+    }
+    assert_eq!(
+        fs::read(root.join("main.md")).unwrap(),
+        b"# Title\nApprove\n"
+    );
+}
+
+#[test]
+fn build_refuses_a_page_as_the_entry() {
+    let dir = project(&[("rule.md", PAGE)]);
+    let root = dir.path();
+    let out = run(root, &["build", "rule.md", "-o", "out.md"]);
+
+    expect_exit(&out, 2, "mds::not_mds");
+    assert!(!root.join("out.md").exists());
+    assert_eq!(fs::read(root.join("rule.md")).unwrap(), PAGE.as_bytes());
+
+    fs::write(root.join("rule.md"), "---\ntype: mds\n---\nModule\n").unwrap();
+    expect_success(&run(root, &["build", "rule.md", "-o", "out.md"]));
+    assert_eq!(fs::read(root.join("out.md")).unwrap(), b"Module\n");
+}
+
+#[test]
+fn an_output_cannot_replace_a_page_or_its_bundle_index() {
+    const INDEX: &str = "---\ntitle: Bundle\n---\n";
+    let dir = project(&[
+        (
+            "main.mds",
+            "@import \"./kb/rule.md\" as rule\n{{rule.id}}\n",
+        ),
+        ("kb/rule.md", PAGE),
+        ("kb/index.md", INDEX),
+    ]);
+    let root = dir.path();
+
+    expect_exit(
+        &run(root, &["build", "main.mds", "-o", "out.md"]),
+        0,
+        "Compiled to",
+    );
+    assert_eq!(fs::read(root.join("out.md")).unwrap(), b"rule\n");
+    for (target, before) in [("kb/rule.md", PAGE), ("kb/index.md", INDEX)] {
+        let out = run(root, &["build", "main.mds", "-o", target]);
+        expect_exit(&out, 2, "mds::io");
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("refusing to replace a file this run reads"));
+        assert_eq!(fs::read(root.join(target)).unwrap(), before.as_bytes());
+    }
+}
+
+#[test]
+fn build_refuses_a_module_header_from_a_page_body() {
+    let source = format!("{IMPORT}{{{{rule.body}}}}\n");
+    let dir = project(&[
+        ("main.mds", &source),
+        ("rule.md", &format!("{PAGE}Plain text.\n")),
+    ]);
+    let root = dir.path();
+    expect_success(&run(root, &["build", "main.mds"]));
+    let output = root.join("main.md");
+    assert_eq!(fs::read(&output).unwrap(), b"Plain text.\n");
+    fs::remove_file(&output).unwrap();
+    fs::write(
+        root.join("rule.md"),
+        format!("{PAGE}---\r\ntype: mds\r\n---\r\nText.\r\n"),
+    )
+    .unwrap();
+
+    let out = run(root, &["build", "main.mds"]);
+    expect_exit(&out, 1, "mds::data");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("a data value can no longer turn an output")
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn build_refuses_a_module_header_from_a_rendered_page_title() {
+    let source = format!("{IMPORT}---\ntype: Rule\ntitle: {{{{rule.meta.title}}}}\n---\n");
+    let dir = project(&[
+        ("main.mds", &source),
+        ("rule.md", "---\ntype: Rule\ntitle: x\n---\n"),
+    ]);
+    let root = dir.path();
+    expect_success(&run(root, &["build", "main.mds"]));
+    let output = root.join("main.md");
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        b"---\ntype: Rule\ntitle: x\n---\n"
+    );
+    fs::remove_file(&output).unwrap();
+    fs::write(
+        root.join("rule.md"),
+        "---\ntype: Rule\ntitle: \"x\\ntype: mds\"\n---\n",
+    )
+    .unwrap();
+
+    let out = run(root, &["build", "main.mds"]);
+    expect_exit(&out, 1, "mds::data");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("a data value can no longer turn an output")
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn a_generated_page_has_a_fence_and_a_valid_page_header() {
+    let dir = project(&[
+        (
+            "rule.mds",
+            "---\ntype: Rule\ntitle: X\ndata:\n  cfg: ./cfg.json\n---\n{{cfg.text}}\n",
+        ),
+        ("cfg.json", r#"{"text":"Page text"}"#),
+        (
+            "reader.mds",
+            &format!("{IMPORT}{{{{rule.type}}}} {{{{rule.meta.title}}}}\n{{{{rule.body}}}}\n"),
+        ),
+    ]);
+    let root = dir.path();
+    expect_exit(&run(root, &["build", "rule.mds"]), 0, "Compiled to");
+    let text = fs::read_to_string(root.join("rule.md")).unwrap();
+    assert_eq!(text.split('\n').next(), Some("---"));
+    assert!(!text.contains("data:"));
+
+    // Import the emitted header as an OKF page, not as an MDS module.
+    expect_exit(&run(root, &["build", "reader.mds"]), 0, "Compiled to");
+    assert_eq!(
+        fs::read(root.join("reader.md")).unwrap(),
+        b"Rule X\nPage text\n"
+    );
+}
+
+#[test]
+fn a_generated_subdirectory_index_has_no_frontmatter() {
+    let dir = project(&[
+        (
+            "kb/index.mds",
+            "---\ndata:\n  cfg: ./cfg.json\n---\n{{cfg.text}}\n",
+        ),
+        ("kb/cfg.json", r##"{"text":"# Bundle"}"##),
+    ]);
+    let root = dir.path();
+
+    expect_exit(&run(root, &["build", "."]), 0, "1 built");
+    assert_eq!(fs::read(root.join("kb/index.md")).unwrap(), b"# Bundle\n");
+}
+
+#[test]
+fn build_exits_three_at_one_page_over_the_file_cap() {
+    let dir = project(&[]);
+    let root = dir.path();
+    let mut source = String::new();
+    for n in 0..mds::MAX_PAGE_FILES {
+        fs::write(root.join(format!("rule{n}.md")), PAGE).unwrap();
+        writeln!(source, "@import \"./rule{n}.md\" as rule{n}").unwrap();
+    }
+    let entry = root.join("main.mds");
+    source.push_str("{{rule0.meta.title}}\n");
+    fs::write(&entry, &source).unwrap();
+    expect_success(&run(root, &["build", "main.mds"]));
+    let output = root.join("main.md");
+    assert_eq!(fs::read(&output).unwrap(), b"Approve\n");
+    fs::remove_file(&output).unwrap();
+    fs::write(root.join("extra.md"), PAGE).unwrap();
+    fs::write(entry, format!("@import \"./extra.md\" as extra\n{source}")).unwrap();
+
+    let out = run(root, &["build", "main.mds"]);
+    expect_exit(&out, 3, "mds::resource_limit");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("too many OKF page inputs"));
+    assert!(!output.exists());
+}

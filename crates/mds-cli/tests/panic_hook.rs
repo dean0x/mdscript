@@ -613,6 +613,23 @@ mod default_output {
         format!("---\nunused: 1\n---\nHello {name}\n")
     }
 
+    #[test]
+    fn directory_build_checks_the_read_set_before_the_first_compile() {
+        let dir = batch(|name| format!("Hello {name}\n"));
+        let d = dir.path().join("d");
+        std::fs::write(d.join("c.mds"), "@import \"./missing.mds\" as missing\n").unwrap();
+        let run = run_args(
+            dir.path(),
+            &["build", "d"],
+            Some("compile:a"),
+            Backtrace::Unset,
+            Stderr::Piped,
+        );
+        assert_eq!(run.code, Some(2), "stderr:\n{}", run.stderr);
+        assert!(run.stderr.contains("0 built, 1 failed"), "{}", run.stderr);
+        assert!(!d.join("b.md").exists());
+    }
+
     /// `mds build <dir>` goes on past a file whose compile panics (#389): the other two are
     /// compiled and written, the one that panicked is not and counts as failed, and the text
     /// is the panic's one report.
@@ -1927,8 +1944,11 @@ fn the_pause_after_a_walk_is_compiled_only_into_debug_builds() {
     let sources = crate_sources();
     let gate = DebugGate {
         module: "walk_pause_trigger",
-        needles: &[("MDS_TEST_PAUSE_AFTER_WALK", true)],
-        fns: &["pause_after_walk"],
+        needles: &[
+            ("MDS_TEST_PAUSE_AFTER_WALK", true),
+            ("MDS_TEST_PAUSE_AFTER_ADMISSION", true),
+        ],
+        fns: &["pause_after_walk", "pause_after_admission"],
     };
     let found = gate_findings(&sources, &gate);
     assert!(found.is_empty(), "{}", found.join("\n"));
@@ -2201,7 +2221,7 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
         "compile_pinned_to_content(\n",
         "                    fs,\n",
         "                    file,\n",
-        "                    runtime_vars.clone(),\n",
+        "                    runtime_vars,\n",
         "                    quiet,\n",
         "                    opts,\n",
         "                    net,\n",
@@ -2281,6 +2301,15 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
             appended("watch.rs", "let _ = crate::output::catch_panic(|| src);"),
             "outside its places",
             "a `catch_panic` outside its places",
+        ),
+        (
+            replaced(
+                "build/readset.rs",
+                "mds::page_read_set_native_fs(fs, path, vars, overlay)",
+                "mds::page_read_set_native_fs(fs, path, vars, overlay); std::fs::remove_file(path).ok()",
+            ),
+            "more than its one call",
+            "a removal beside the read-set walk",
         ),
         (
             replaced(
@@ -2853,7 +2882,7 @@ fn machinery_findings(sources: &[(String, String)], allowed: &[(&str, &str, &str
 /// Where each per-file catch sits in mds-cli's sources, as (file, the `fn` it is in).
 /// Each catches one compile in a directory run, variant run, or watch session (#389).
 const COMPILE_CATCHES: &[(&str, &str)] = &[
-    ("build.rs", "run_build_directory"),
+    ("build.rs", "compile_directory_file"),
     ("build/single.rs", "build_single"),
     ("diff.rs", "compile_variant"),
     ("diff.rs", "compile_revision"),
@@ -2941,15 +2970,20 @@ const STATE_CHANGES: &[&str] = &[
     "print", "&mut", "=", "!", "|", ";", "{",
 ];
 
-/// Where mds-cli calls `catch_panic` outside its test modules, as (file, the `fn` it is
-/// in): `main`, around the whole command, and `catch_compile`.
-const PANIC_CATCHES: &[(&str, &str)] = &[("main.rs", "main"), ("output.rs", "catch_compile")];
+/// Where mds-cli calls `catch_panic` outside its test modules, as (file, function).
+const PANIC_CATCHES: &[(&str, &str)] = &[
+    ("main.rs", "main"),
+    ("output.rs", "catch_compile"),
+    READ_SET_CATCH,
+];
+const READ_SET_CATCH: (&str, &str) = ("build/readset.rs", "walk_read_set");
 
 /// What is wrong with the per-file catches in `sources` (see
 /// [`each_catch_wraps_one_compile_call_and_nothing_else`]); empty when nothing is.
 fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
     let mut placed: Vec<(String, String)> = Vec::new();
+    let mut read_set_catches = 0;
     for (name, src) in sources {
         let code = blank(src, true);
         let tests = mod_body(&code, "tests");
@@ -2968,7 +3002,7 @@ fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
                 .collect()
         };
         for (at, inside) in calls("catch_compile") {
-            if let Err(reason) = catch_closure(&code, at) {
+            if let Err(reason) = catch_closure(&code, at, None) {
                 found.push(format!(
                     "{name}:{} (`{inside}`): {reason}",
                     line_of(&code, at)
@@ -2977,6 +3011,16 @@ fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
             placed.push((name.clone(), inside));
         }
         for (at, inside) in calls("catch_panic") {
+            if (name.as_str(), inside.as_str()) == READ_SET_CATCH {
+                read_set_catches += 1;
+                if let Err(reason) = catch_closure(&code, at, Some("mds::page_read_set_native_fs"))
+                {
+                    found.push(format!(
+                        "{name}:{} (`{inside}`): {reason}",
+                        line_of(&code, at)
+                    ));
+                }
+            }
             if !PANIC_CATCHES.contains(&(name.as_str(), inside.as_str())) {
                 found.push(format!(
                     "{name}:{}: `catch_panic` in `{inside}`, outside its places",
@@ -2984,6 +3028,11 @@ fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
                 ));
             }
         }
+    }
+    if read_set_catches != 1 {
+        found.push(format!(
+            "the read-set walk must hold one catch; it holds {read_set_catches}"
+        ));
     }
     for (file, in_fn) in COMPILE_CATCHES {
         let count = placed
@@ -3011,15 +3060,18 @@ fn catch_findings(sources: &[(String, String)]) -> Vec<String> {
 /// second argument is `AssertUnwindSafe(|| <one call>)`, the call one of
 /// [`COMPILE_CALLS`], nothing chained onto it, and none of [`STATE_CHANGES`] in its
 /// arguments.
-fn catch_closure(code: &str, at: usize) -> Result<(), String> {
+fn catch_closure(code: &str, at: usize, walk: Option<&str>) -> Result<(), String> {
     let open = at + code[at..].find('(').ok_or("no argument list")?;
     let close = closing_paren(code, open).ok_or("an argument list that never closes")?;
     let args = top_level_parts(&code[open + 1..close]);
-    let [_label, closure] = args.as_slice() else {
-        return Err(format!(
-            "takes {} arguments, not a label and a closure",
-            args.len()
-        ));
+    let closure = match (walk, args.as_slice()) {
+        (Some(_), [closure]) | (None, [_, closure]) => closure,
+        _ => {
+            return Err(format!(
+                "takes {} arguments, not the expected count",
+                args.len()
+            ))
+        }
     };
     let closure: String = closure.split_whitespace().collect();
     let body = closure
@@ -3046,7 +3098,10 @@ fn catch_closure(code: &str, at: usize) -> Result<(), String> {
     {
         return Err(format!("its closure wraps more than one call: `{body}`"));
     }
-    if !COMPILE_CALLS.iter().any(|(call, _)| *call == callee) {
+    if !walk.map_or_else(
+        || COMPILE_CALLS.iter().any(|(call, _)| *call == callee),
+        |walk| walk == callee,
+    ) {
         return Err(format!(
             "its closure calls `{callee}`, which is not a compile"
         ));

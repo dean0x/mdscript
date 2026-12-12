@@ -1114,6 +1114,59 @@ fn dir_mode_a_source_created_during_a_hold_is_compiled_with_a_vars_edit() {
     OutputLog::default().wait_for(&new_out, "New two", EMPTY_HOLD_DEADLINE + TIMEOUT);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn dir_mode_a_preflight_empty_read_holds_every_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    std::fs::create_dir(&root).unwrap();
+    let shared = root.join("_shared.mds");
+    let vars = dir.path().join("vars.json");
+    let go = dir.path().join("go");
+    std::fs::write(&shared, "One\n").unwrap();
+    std::fs::write(
+        root.join("a.mds"),
+        "@import \"./_shared.mds\" as s\n@include s\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("b.mds"), "B {{v}}\n").unwrap();
+    std::fs::write(&vars, r#"{"v":"old"}"#).unwrap();
+
+    let (mut child, tap) = spawn_ready(
+        mds_bin()
+            .arg("watch")
+            .arg(&root)
+            .arg("--vars")
+            .arg(&vars)
+            .args(["--debounce", "50", "--poll-interval", "0"])
+            .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+            .stdout(Stdio::null()),
+    );
+    let a_out = root.join("a.md");
+    let b_out = root.join("b.md");
+    assert_eq!(std::fs::read_to_string(&b_out).unwrap(), "B old\n");
+    write_atomic(&vars, r#"{"v":"new"}"#);
+    wait_for_the_pause(&go.with_extension("paused"), &tap, "vars batch");
+    let hold = Hold::start(&shared);
+    std::fs::write(&go, "").unwrap();
+    let mut log = OutputLog::default();
+    log.poll_for(&b_out, TRUNCATE_HOLD);
+    let timing = hold.write_and_close("Two\n");
+    log.wait_for(&b_out, "B new", TIMEOUT);
+    OutputLog::default().wait_for(&a_out, "Two", TIMEOUT);
+    let stderr = tap.finish_text(&mut child);
+    if strict_claims_apply(
+        "dir_mode_a_preflight_empty_read_holds_every_output",
+        &timing,
+        "whole batch",
+    ) {
+        assert!(
+            log.first_holding("B new").unwrap() >= timing.written,
+            "no output may precede the end of the hold; {stderr}"
+        );
+    }
+}
+
 /// A source truncated while its rebuild is under way — after the rebuild looked and found
 /// it full, before its compile read it — is held as one the look found empty is: the
 /// empty read is never published, and the write that follows is. The debug build's pause

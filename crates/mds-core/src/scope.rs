@@ -388,6 +388,7 @@ pub struct Scope {
     frontmatter: Option<Arc<VarLayer>>,
     pending_data: Option<Arc<HashSet<String>>>,
     pending_prompt: bool,
+    page_aliases: Option<HashSet<String>>,
     /// The data entry names of this scope, replayed entries included.
     data_names: Option<Arc<HashSet<String>>>,
     /// A function, namespace or prompt bound in this scope can return data.
@@ -496,6 +497,7 @@ impl Scope {
             frontmatter: None,
             pending_data: None,
             pending_prompt: false,
+            page_aliases: None,
             data_names: None,
             bound_data: false,
             vars_generation: 0,
@@ -565,6 +567,24 @@ impl Scope {
             .expect("BUG: scope has no frames")
             .vars
             .insert(name.to_string(), slot);
+    }
+
+    pub(crate) fn set_page_alias(&mut self, name: &str, value: Arc<Value>) {
+        self.page_aliases
+            .get_or_insert_with(HashSet::new)
+            .insert(name.to_owned());
+        self.set_var_shared(name, value);
+        self.mark_frame_data();
+    }
+
+    pub(crate) fn is_page_alias(&self, name: &str) -> bool {
+        self.page_aliases
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+
+    pub(crate) fn take_page_aliases(&mut self) -> HashSet<String> {
+        self.page_aliases.take().unwrap_or_default()
     }
 
     pub(crate) fn set_pending_data(&mut self, names: HashSet<String>) {

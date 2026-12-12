@@ -313,6 +313,14 @@ pub(crate) const MAX_DATA_LEVELS: usize = 16;
 /// Dense data can reach the compile memory budget before the byte aggregate.
 pub(crate) const MAX_DATA_BYTES_PER_COMPILE: usize = 32 * 1024 * 1024;
 
+// ── Page limits ───────────────────────────────────────────────────────────────
+
+/// Maximum distinct page and bundle index files admitted in one compile.
+pub(crate) const MAX_PAGE_FILES: usize = 1_024;
+
+/// Maximum total source bytes admitted for distinct pages and bundle index files.
+pub(crate) const MAX_PAGE_BYTES_PER_COMPILE: usize = 32 * 1024 * 1024;
+
 // ── Network limits ────────────────────────────────────────────────────────────
 
 /// Maximum distinct requests of one compile, redirect hops included: 64.
