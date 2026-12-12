@@ -9978,12 +9978,15 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
         let control = tempfile::tempdir().unwrap();
         let go = control.path().join("go");
         let paused = control.path().join("go.paused");
+        let tick_log = control.path().join("ticks");
+        let tick_rebuilds = || std::fs::read_to_string(&tick_log).map_or(0, |t| t.lines().count());
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
                 .args(args)
                 .args(["--debounce", "100", "--poll-interval", "100"])
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+                .env("MDS_TEST_TICK_REBUILD_LOG", &tick_log)
                 .stdout(Stdio::null()),
         );
         let output = root.join("src/a.md");
@@ -10002,18 +10005,22 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
             "rebuild before the listing fault",
         );
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o100)).unwrap();
-        std::fs::remove_file(&paused).unwrap();
+        // The access change is an event too, and it can start a rebuild after this one.
+        // Only the ticks that find the unchanged fault must start none (#585).
+        let before_fault = tick_rebuilds();
         std::fs::write(&go, "").unwrap();
         let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| {
             common::diagnostic_contains(text, "cannot read ../bundle/pages: Permission denied")
         });
-        let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        // Let three or more ticks run with the fault unchanged.
+        std::thread::sleep(Duration::from_millis(350));
+        let tick_rebuilt = tick_rebuilds() != before_fault;
         let unchanged = text_of(&output).as_deref() == Some(before.as_str());
         std::fs::set_permissions(&pages, perms).unwrap();
         assert!(reported.is_ok(), "{args:?}: {}", tap.text());
         assert!(
-            !rebuilt_again,
-            "{args:?}: a second rebuild ran; {}",
+            !tick_rebuilt,
+            "{args:?}: a tick rebuilt for the unchanged fault; {}",
             tap.text()
         );
         assert!(unchanged, "{args:?}: output changed during the fault");
