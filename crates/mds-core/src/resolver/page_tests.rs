@@ -1,6 +1,8 @@
 use super::{read_page, PageRegistry};
 use crate::evaluator::budget::{MemBudget, Part};
-use crate::limits::{MAX_FILE_SIZE, MAX_PAGE_BYTES_PER_COMPILE, MAX_PAGE_FILES};
+use crate::limits::{
+    MAX_FILE_SIZE, MAX_PAGE_BYTES_PER_COMPILE, MAX_PAGE_FILES, MAX_TRAVERSAL_DEPTH,
+};
 use crate::resolver::read_set::PageReadSet;
 use crate::resolver::{runtime_layer, ModuleCache, ModuleCtx};
 use crate::{FileSystem, MdsError, ModuleRef, NativeFs, Value, VirtualFs};
@@ -406,6 +408,62 @@ fn absent_and_non_fence_probes_stop_at_the_project_root() {
         absent,
         ["project/index.md", "project/knowledge/rules/index.md"]
     );
+}
+
+#[test]
+fn custom_probe_refuses_a_page_outside_the_project_root_before_reads() {
+    let mut fs = ProbeFs::new(HashMap::from([("outside/index.md".into(), "---".into())]));
+    fs.root = Some("project");
+
+    let err = PageRegistry::default()
+        .bundle_root(&fs, "outside/a.md", &mut MemBudget::default())
+        .unwrap_err();
+
+    let diagnostic = err.serialize();
+    assert_eq!(diagnostic.code, "mds::io");
+    assert!(diagnostic
+        .message
+        .contains("page is outside the project root"));
+    assert!(fs.reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn native_probe_reaches_the_root_at_the_depth_limit_and_refuses_one_more() {
+    let tree = tempfile::tempdir().unwrap();
+    let root = tree.path();
+    let entry = root.join("main.mds");
+    let bridge_dir = root.join("start/here");
+    let bridge = bridge_dir.join("bridge.mds");
+    // Native resolution caps each import string, not the full path from the root.
+    let at_limit = "d/".repeat(MAX_TRAVERSAL_DEPTH - 2);
+    std::fs::create_dir_all(bridge_dir.join(&at_limit).join("d")).unwrap();
+    for (path, source) in [
+        (root.join(".mdsroot"), ""),
+        (root.join("index.md"), "---\n"),
+        (
+            entry.clone(),
+            "@import \"./start/here/bridge.mds\" as bridge\n",
+        ),
+        (bridge_dir.join(&at_limit).join("a.md"), PAGE),
+        (bridge_dir.join(&at_limit).join("d/a.md"), PAGE),
+    ] {
+        std::fs::write(path, source).unwrap();
+    }
+
+    std::fs::write(&bridge, format!("@import \"./{at_limit}a.md\" as a\n")).unwrap();
+    let result = crate::compile_file(entry.to_str().unwrap()).unwrap();
+    assert_eq!(result.pages[0].id, format!("start/here/{at_limit}a"));
+    assert!(result.dependencies.last().unwrap().ends_with("index.md"));
+
+    std::fs::write(&bridge, format!("@import \"./{at_limit}d/a.md\" as a\n")).unwrap();
+    let diagnostic = crate::compile_file(entry.to_str().unwrap())
+        .map(|_| ())
+        .unwrap_err()
+        .serialize();
+    assert_eq!(diagnostic.code, "mds::resource_limit");
+    assert!(diagnostic
+        .message
+        .contains("too many ancestor directories for an OKF page"));
 }
 
 #[test]

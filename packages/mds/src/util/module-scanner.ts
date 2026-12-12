@@ -1761,11 +1761,13 @@ export async function buildModulesMap(
     for (let i = 0; i <= MAX_TRAVERSAL_DEPTH; i += 1) {
       if (await probeIndex(dir) || dir === projectRoot) return;
       const parent = dirname(dir);
+      // locateImport already checks that the canonical path is within the project root.
       if (parent === dir || !isWithinRoot(projectRoot, parent)) {
         throw escapesProjectError(keyOf(projectRoot, start));
       }
       dir = parent;
     }
+    // normalizeVirtualKey and aliasRefusal cap the page key before the probe starts.
     throw resourceLimitError('too many ancestor directories for an OKF page');
   }
 
