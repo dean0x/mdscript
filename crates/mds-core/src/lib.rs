@@ -43,6 +43,7 @@ pub(crate) mod arity;
 pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod data;
+mod directory_observations;
 pub(crate) mod error;
 pub(crate) mod escape_class;
 pub(crate) mod evaluator;
@@ -77,6 +78,7 @@ pub use data::request::{
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
+pub use directory_observations::DependencyDir;
 pub use formatter::{format_str, format_str_named, format_str_with};
 pub use fs::{
     check_module_bytes, effective_parent, read_at_most, reject_forbidden_path, DirEntry,
@@ -199,49 +201,6 @@ impl PageRecord {
     }
 }
 
-/// A directory entered by a page collection walk.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DependencyDir {
-    path: String,
-    names: Vec<String>,
-    #[cfg(not(target_arch = "wasm32"))]
-    collection_entries: Option<usize>,
-}
-
-impl DependencyDir {
-    /// Create a directory record from its dependency path and sorted names.
-    #[must_use]
-    pub fn new(path: String, names: Vec<String>) -> Self {
-        Self {
-            path,
-            names,
-            #[cfg(not(target_arch = "wasm32"))]
-            collection_entries: None,
-        }
-    }
-
-    /// The total number of children listed in this tree, if a collection starts here.
-    /// This count includes assets, skipped names and every entered subdirectory's children.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[must_use]
-    pub fn collection_entries(&self) -> Option<usize> {
-        self.collection_entries
-    }
-
-    /// The directory path, in the same form as [`CompileResult::dependencies`].
-    #[must_use]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// The sorted names that the walk would read or enter, as listed.
-    #[must_use]
-    pub fn names(&self) -> &[String] {
-        &self.names
-    }
-}
-
 /// The result of compiling an MDS template with full dependency tracking.
 ///
 /// Returned by every `compile*` entry point. The `output` is intrinsic to the
@@ -333,17 +292,7 @@ impl CompileResult {
                 })
                 .collect(),
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
-            #[cfg(target_arch = "wasm32")]
-            dependency_dirs: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            dependency_dirs: cache
-                .take_walked_directories()
-                .map(|(path, dir)| DependencyDir {
-                    path: path_form(&path),
-                    names: dir.names,
-                    collection_entries: dir.collection_entries,
-                })
-                .collect(),
+            dependency_dirs: cache.take_walked_directories(path_form),
         }
     }
 

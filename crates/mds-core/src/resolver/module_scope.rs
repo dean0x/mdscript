@@ -315,7 +315,6 @@ impl ModuleCache {
         let page_bytes_before = self.pages.retained_bytes();
         let fs = &*self.fs;
         let pages_registry = &mut self.pages;
-        #[cfg(not(target_arch = "wasm32"))]
         let walked_directories = &mut self.walked_directories;
         let check_pages = &mut self.check_pages;
         let data = &mut self.data;
@@ -391,7 +390,7 @@ impl ModuleCache {
                         Source::File(written) => written,
                         Source::Collection { pages, root } => {
                             let mark = mem.mark();
-                            let (items, _walk) = super::walk::Walk::read_collection(
+                            let (items, walk) = super::walk::Walk::read_collection(
                                 fs,
                                 node.dir,
                                 pages,
@@ -400,32 +399,7 @@ impl ModuleCache {
                                 mem,
                             )?;
                             let has_pages = !items.is_empty();
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                // The walk records directories in postorder, with its root last.
-                                let total = _walk.directories.len();
-                                for (index, (dir, names)) in
-                                    _walk.directories.into_iter().enumerate()
-                                {
-                                    let entries = (index + 1 == total).then_some(_walk.entry_count);
-                                    if let Some(prior) = walked_directories.get_mut(&dir) {
-                                        prior.collection_entries =
-                                            prior.collection_entries.max(entries);
-                                    } else {
-                                        mem.charge(
-                                            Part::Buffers,
-                                            super::walk::directory_observation_bytes(&dir, &names),
-                                        )?;
-                                        walked_directories.insert(
-                                            dir,
-                                            super::DirectoryObservation {
-                                                names,
-                                                collection_entries: entries,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
+                            walked_directories.merge(walk.directories, mem)?;
                             // Count the array's Arc and each owned item before cloning.
                             let bytes = items.iter().try_fold(
                                 size_of::<Value>() + 2 * size_of::<usize>(),

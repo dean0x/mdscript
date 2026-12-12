@@ -192,9 +192,7 @@ struct Candidate {
 #[derive(Default)]
 pub(super) struct Walk {
     candidates: BTreeMap<String, Candidate>,
-    pub(super) directories: Vec<(String, Vec<String>)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) entry_count: usize,
+    pub(super) directories: crate::directory_observations::WalkDirectories,
     pub(super) skipped: Vec<(String, &'static str)>,
 }
 
@@ -213,10 +211,6 @@ impl Walk {
             .transpose()?;
         let mut scan = Scan::new(fs, mem, None, None, Some(&mut registry.collection_budget));
         scan.enter(&dir, &dir, 0)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            scan.walk.entry_count = MAX_PAGE_WALK_ENTRIES - scan.remaining;
-        }
         let mut walk = scan.walk;
         // All ids gain the same ancestor prefix, so it cannot change their order.
         let root = match explicit {
@@ -484,12 +478,9 @@ impl<'a> Scan<'a> {
             }
         }
         if OBSERVE && self.set.is_none() {
-            self.mem.charge(
-                Part::Temp,
-                dir.len()
-                    .checked_add(2 * size_of::<(String, Vec<String>)>()),
-            )?;
-            self.walk.directories.push((dir.to_owned(), names));
+            self.walk
+                .directories
+                .record(dir, names, depth == 0, self.remaining, self.mem)?;
         }
         Ok(())
     }
@@ -539,19 +530,6 @@ impl<'a> Scan<'a> {
         }
         Ok(())
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option<usize> {
-    names.iter().try_fold(
-        dir.len()
-            .checked_add(2 * size_of::<(String, super::DirectoryObservation)>())?,
-        |bytes, name| {
-            bytes
-                .checked_add(name.len())?
-                .checked_add(2 * size_of::<String>())
-        },
-    )
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]

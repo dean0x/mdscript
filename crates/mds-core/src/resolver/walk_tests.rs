@@ -36,6 +36,7 @@ fn code(error: MdsError) -> String {
     error.serialize().code
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_and_virtual_items_use_the_same_id_order() {
     let temp = tempfile::tempdir().unwrap();
@@ -72,8 +73,8 @@ fn native_and_virtual_items_use_the_same_id_order() {
     ] {
         let (items, walk) = read(fs, base, Some("./pages")).unwrap();
         assert_eq!(ids(&items), ["B", "a", "a-b", "a/b"]);
-        assert_eq!(walk.directories.len(), 2);
-        let names = &walk
+        assert_eq!(walk.directories.iter().count(), 2);
+        let names = walk
             .directories
             .iter()
             .find(|(dir, _)| Path::new(dir).ends_with("pages"))

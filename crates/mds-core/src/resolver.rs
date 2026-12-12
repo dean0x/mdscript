@@ -180,12 +180,6 @@ pub(crate) fn charge_scan_tree(tokens: &[Token], len: usize) -> Result<(), MdsEr
         .map(|_| ())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct DirectoryObservation {
-    pub(crate) names: Vec<String>,
-    pub(crate) collection_entries: Option<usize>,
-}
-
 /// Module cache to avoid re-resolving the same file or virtual key.
 ///
 /// Supports multiple filesystem backends via the [`FileSystem`] trait.
@@ -213,8 +207,7 @@ pub struct ModuleCache {
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
     pages: page::PageRegistry,
-    #[cfg(not(target_arch = "wasm32"))]
-    walked_directories: IndexMap<String, DirectoryObservation>,
+    walked_directories: crate::directory_observations::WalkedDirectories,
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
     lint_page_aliases: Option<HashSet<String>>,
@@ -293,8 +286,7 @@ impl ModuleCache {
             analyze_data: false,
             source_snapshot: None,
             pages: page::PageRegistry::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            walked_directories: IndexMap::new(),
+            walked_directories: crate::directory_observations::WalkedDirectories::default(),
             check_pages: None,
             lint_page_aliases: None,
             graph_refusal: None,
@@ -454,11 +446,11 @@ impl ModuleCache {
         self.pages.records()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_walked_directories(
         &mut self,
-    ) -> impl Iterator<Item = (String, DirectoryObservation)> {
-        std::mem::take(&mut self.walked_directories).into_iter()
+        path_form: fn(&str) -> String,
+    ) -> Vec<crate::DependencyDir> {
+        self.walked_directories.take(path_form)
     }
 
     pub(crate) fn absent_page_probes(&self) -> impl Iterator<Item = &str> {
