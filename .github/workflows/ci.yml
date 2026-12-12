@@ -246,12 +246,13 @@ jobs:
       # Python and CLI release builds keep their build time. The `build` script
       # in packages/mds-wasm/package.json, which release.yml runs, passes the
       # same setting, so this job measures a binary built as the release builds
-      # it. `wasm-pack test --release` below builds a test binary that is not
-      # shipped, so it does not take the setting.
+      # it. Core opt-level 2 reduces size. Local benchmarks show no material
+      # change in template compile time. The native build profiles do not change.
+      # `wasm-pack test --release` builds a test binary, not a release artifact.
       - name: Build (nodejs + web targets)
         run: |
-          wasm-pack build crates/mds-wasm --target nodejs --out-dir pkg -- --config profile.release.codegen-units=1
-          wasm-pack build crates/mds-wasm --target web --out-dir pkg-web -- --config profile.release.codegen-units=1
+          wasm-pack build crates/mds-wasm --target nodejs --out-dir pkg -- --config profile.release.codegen-units=1 --config profile.release.package.mds-core.opt-level=2
+          wasm-pack build crates/mds-wasm --target web --out-dir pkg-web -- --config profile.release.codegen-units=1 --config profile.release.package.mds-core.opt-level=2
       - name: Smoke-test built artifact
         run: |
           node -e "
@@ -435,10 +436,9 @@ jobs:
         run: npm run build:native -w @mdscript/mds-napi
       # Build the WASM pkg so the WASM fallback (and wasm-backend tests) work.
       - uses: ./.github/actions/setup-wasm
-      # Same codegen setting as the wasm job (#491), so the tests use the binary
-      # shape that the release ships.
+      # Use the same WASM release profile options as the size check and release.
       - name: Build WASM (nodejs)
-        run: wasm-pack build crates/mds-wasm --target nodejs --out-dir pkg -- --config profile.release.codegen-units=1
+        run: wasm-pack build crates/mds-wasm --target nodejs --out-dir pkg -- --config profile.release.codegen-units=1 --config profile.release.package.mds-core.opt-level=2
       - name: Build TS packages
         run: npm run build --workspaces --if-present
       # Every publishable workspace is built by this point (napi addon above,

@@ -318,8 +318,8 @@ impl CompileResult {
     /// - Messages: `{ kind: "messages", messages: [{role,content},...], warnings: string[], dependencies: string[] }`
     ///
     /// The **inactive payload field is ABSENT** — a markdown result has no `messages`
-    /// key; a messages result has no `output` key. Explicit field-by-field construction
-    /// via `serde_json::json!()` prevents serde derive from injecting unwanted keys.
+    /// key; a messages result has no `output` key. The map has only the fields
+    /// that the result needs.
     ///
     /// # Sanitization
     ///
@@ -376,54 +376,43 @@ impl CompileResult {
                     .into()
             });
 
-        let mut obj = match self.output {
-            CompiledOutput::Markdown(text) => serde_json::json!({
-                "kind": "markdown",
-                "output": text,
-                "warnings": warnings,
-                "dependencies": dependencies,
-            }),
+        let (kind, payload_key, payload) = match self.output {
+            CompiledOutput::Markdown(text) => ("markdown", "output", text.into()),
             CompiledOutput::Messages(msgs) => {
-                let messages: serde_json::Value = msgs
+                let messages = msgs
                     .into_iter()
-                    .map(|m| {
-                        serde_json::json!({
-                            "role": m.role,
-                            "content": m.content,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                serde_json::json!({
-                    "kind": "messages",
-                    "messages": messages,
-                    "warnings": warnings,
-                    "dependencies": dependencies,
-                })
+                    .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+                    .collect::<Vec<_>>();
+                ("messages", "messages", messages.into())
             }
         };
+        let mut obj = serde_json::Map::new();
+        obj.insert("kind".into(), kind.into());
+        obj.insert(payload_key.into(), payload);
+        obj.insert("warnings".into(), warnings);
+        obj.insert("dependencies".into(), dependencies);
         if let Some(sm) = source_map_val {
-            obj["sourceMap"] = sm;
+            obj.insert("sourceMap".into(), sm);
         }
         if let Some(inputs) = remote_inputs {
-            obj["remoteInputs"] = inputs;
+            obj.insert("remoteInputs".into(), inputs);
         }
         if !self.pages.is_empty() {
-            obj["pages"] = self
+            let pages = self
                 .pages
                 .into_iter()
                 .map(|page| {
-                    serde_json::json!({
-                        "path": page.path,
-                        "id": wire(&page.id),
-                        "type": wire(&page.page_type),
-                        "status": wire(&page.status),
-                    })
+                    let mut record = serde_json::Map::new();
+                    record.insert("path".into(), page.path.into());
+                    record.insert("id".into(), wire(&page.id));
+                    record.insert("type".into(), wire(&page.page_type));
+                    record.insert("status".into(), wire(&page.status));
+                    serde_json::Value::Object(record)
                 })
-                .collect::<Vec<_>>()
-                .into();
+                .collect::<Vec<_>>();
+            obj.insert("pages".into(), pages.into());
         }
-        obj
+        serde_json::Value::Object(obj)
     }
 }
 
