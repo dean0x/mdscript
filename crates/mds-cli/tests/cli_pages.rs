@@ -45,6 +45,110 @@ fn expect_exit(out: &Output, code: i32, message: &str) {
     assert!(stderr.contains(message), "expected {message:?}: {stderr}");
 }
 
+const COLLECTION_HEADER: &str = "---\ndata:\n  rules: {pages: ./rules, root: ./rules}\n---\n";
+
+#[test]
+fn build_sorts_collection_ids_by_bytes() {
+    let source = format!("{COLLECTION_HEADER}@for rule in rules:\n{{{{rule.id}}}}\n@end\n");
+    let p = project(&[
+        ("main.mds", &source),
+        ("rules/a/b.md", PAGE),
+        ("rules/a-b.md", PAGE),
+        ("rules/a.md", PAGE),
+        ("rules/B.md", PAGE),
+    ]);
+    let out = run(p.path(), &["build", "main.mds", "-o", "-"]);
+    expect_success(&out);
+    assert_eq!(out.stdout, b"B\na\na-b\na/b\n");
+}
+
+#[test]
+fn build_selects_collection_by_cli_stage() {
+    let source = format!("{COLLECTION_HEADER}@for rule in rules:\n@if contains(rule.tags, stage):\n{{{{rule.id}}}}\n@end\n@end\n");
+    let p = project(&[
+        ("main.mds", &source),
+        (
+            "rules/a.md",
+            "---\ntype: Rule\ntags: [release, docs]\n---\n",
+        ),
+        ("rules/b.md", "---\ntype: Rule\ntags: draft\n---\n"),
+        ("rules/c.md", "---\ntype: Rule\ntags: release\n---\n"),
+    ]);
+    let out = run(
+        p.path(),
+        &["build", "main.mds", "-o", "-", "--set", "stage=release"],
+    );
+    expect_success(&out);
+    assert_eq!(out.stdout, b"a\nc\n");
+}
+
+#[test]
+fn check_pages_exits_three_one_directory_over_the_depth_cap() {
+    let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/a.md", PAGE)]);
+    let mut path = p.path().join("rules");
+    for _ in 0..mds::MAX_PAGE_DEPTH {
+        path.push("d");
+    }
+    fs::create_dir_all(&path).unwrap();
+    expect_success(&run(p.path(), &["check", "--pages", "main.mds"]));
+    fs::create_dir(path.join("d")).unwrap();
+    expect_exit(
+        &run(p.path(), &["check", "--pages", "main.mds"]),
+        3,
+        "mds::resource_limit",
+    );
+}
+
+#[test]
+fn check_pages_reports_a_link_without_reading_its_target() {
+    let bad = "---\ntype: [bad\n---\n";
+    let regular = "---\ntype: Rule\nstatus: deprecated\n---\n";
+    let p = project(&[
+        ("main.mds", COLLECTION_HEADER),
+        ("rules/regular.md", regular),
+        ("bad.md", bad),
+    ]);
+    let link = p.path().join("rules/link.md");
+    if !common::make_symlink(&p.path().join("bad.md"), &link) {
+        return;
+    }
+    let out = run(p.path(), &["check", "--pages", "main.mds"]);
+    expect_success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|line| line.contains("page-skipped")
+            && line.contains("link.md")
+            && line.contains("symbolic link")),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("page-deprecated") && line.contains("regular.md")),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_pages_reports_a_fifo_instead_of_reading_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = project(&[("main.mds", COLLECTION_HEADER), ("rules/regular.md", PAGE)]);
+    let fifo =
+        std::ffi::CString::new(p.path().join("rules/pipe.md").as_os_str().as_bytes()).unwrap();
+    // SAFETY: The CString is valid for the call and names a new file in the fixture.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let out = run(p.path(), &["check", "--pages", "main.mds"]);
+    expect_success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|line| line.contains("page-skipped")
+            && line.contains("pipe.md")
+            && line.contains("special file")),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn build_renders_page_title_and_normalizes_body_for_markdown() {
     let source = format!("{IMPORT}# {{{{rule.meta.title}}}}\n{{{{rule.body}}}}\n");

@@ -1,6 +1,139 @@
 mod common;
 use common::{fixture, make_symlink, mds_bin};
 
+const CHECK_COLLECTION: &str = "  rules: {pages: ./rules, root: ./rules}\n";
+
+fn check_pages_project(entries: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".mdsroot"), "").unwrap();
+    std::fs::create_dir(dir.path().join("rules")).unwrap();
+    std::fs::write(
+        dir.path().join("main.mds"),
+        format!("---\ndata:\n{CHECK_COLLECTION}{entries}---\nHello.\n"),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn plain_check_skips_a_bad_collection_page_but_check_pages_refuses_it() {
+    let dir = check_pages_project("");
+    std::fs::write(dir.path().join("rules/bad.md"), "---\ntype: [bad\n---\n").unwrap();
+    let check = |args: &[&str]| {
+        mds_bin()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(check(&["check", "main.mds"]).status.success());
+    let output = check(&["check", "--pages", "main.mds"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("mds::yaml") && stderr.contains("bad.md"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn check_pages_reports_empty_and_skipped_collections_with_reasons() {
+    let dir = check_pages_project("");
+    for (name, text) in [
+        ("fence.md", "---\ntype: Rule\n"),
+        ("list.md", "---\n- Rule\n---\n"),
+        ("marker.md", "---\ntype: mds # note\n---\n"),
+    ] {
+        std::fs::write(dir.path().join("rules").join(name), text).unwrap();
+    }
+    let out = mds_bin()
+        .current_dir(dir.path())
+        .args(["check", "--pages", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("empty-collection"), "{stderr}");
+    for (name, reason) in [
+        ("fence.md", "unclosed"),
+        ("list.md", "mapping"),
+        ("marker.md", "ambiguous module marker"),
+    ] {
+        assert!(
+            stderr.lines().any(|line| line.contains("page-skipped")
+                && line.contains(name)
+                && line.contains(reason)),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn check_pages_reports_the_replacement_of_a_deprecated_page() {
+    let dir = check_pages_project("");
+    std::fs::write(
+        dir.path().join("rules/old.md"),
+        "---\ntype: Rule\nstatus: deprecated\nsuperseded_by: rules/new\n---\n",
+    )
+    .unwrap();
+    let check = |args: &[&str]| {
+        mds_bin()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = check(&["check", "--pages", "main.mds"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| line.contains("page-deprecated")
+            && line.contains("old.md")
+            && line.contains("rules/new")),
+        "{stderr}"
+    );
+    let quiet = check(&["check", "--pages", "--quiet", "main.mds"]);
+    assert!(quiet.status.success() && quiet.stderr.is_empty());
+}
+
+#[test]
+fn check_pages_reads_neither_broken_data_nor_remote_data() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _probe = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    listener.accept().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dir = check_pages_project(&format!(
+        "  broken: ./bad.json\n  web: https://127.0.0.1:{port}/web\n"
+    ));
+    std::fs::write(dir.path().join("bad.json"), "{").unwrap();
+    let run = |args: &[&str]| {
+        mds_bin()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check = run(&["check", "--pages", "main.mds"]);
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        check.status.success() && stderr.contains("empty-collection"),
+        "{stderr}"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    // Replay the URL so the build reaches the local data file.
+    let build = run(&["build", "main.mds", "-o", "-", "--set", "web=replayed"]);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        !build.status.success() && stderr.contains("bad.json"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn check_stdin_valid() {
     let mut child = mds_bin()

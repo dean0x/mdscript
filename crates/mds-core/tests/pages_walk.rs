@@ -476,6 +476,18 @@ fn plain_check_keeps_a_collection_pending_without_a_read() {
         .iter()
         .any(|w| w.starts_with("data pending;") && w.contains("rules")));
     assert_eq!(p.log.digests().len(), 1);
+    let options = mds::CheckOptions::new();
+    assert!(!options.pages);
+    let options = options.with_pages(true);
+    assert!(options.pages);
+    assert_code(
+        mds::check_collecting_warnings_opts(&entry, None, options),
+        "mds::yaml",
+    );
+    let runtime = HashMap::from([("rules".into(), mds::Value::from("replayed"))]);
+    let ((), warnings) =
+        mds::check_collecting_warnings_opts(&entry, Some(runtime), options).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     assert_code(mds::compile_with_deps(&entry, None), "mds::yaml");
 }
 

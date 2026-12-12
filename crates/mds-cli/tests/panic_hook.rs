@@ -2268,8 +2268,8 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
         (
             replaced(
                 "main.rs",
-                "mds::check_native_fs(fs, file, runtime_vars.clone()))",
-                "mds::check_native_fs(fs, file, runtime_vars.clone()).map(|c| c))",
+                "mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options))",
+                "mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options).map(|c| c))",
             ),
             "more than its one call",
             "a call chained onto the compile",
@@ -2277,8 +2277,8 @@ fn each_catch_wraps_one_compile_call_and_nothing_else() {
         (
             replaced(
                 "main.rs",
-                "AssertUnwindSafe(|| mds::check_native_fs(fs, file, runtime_vars.clone()))",
-                "|| mds::check_native_fs(fs, file, runtime_vars.clone())",
+                "AssertUnwindSafe(|| mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options))",
+                "|| mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options)",
             ),
             "AssertUnwindSafe",
             "a closure not wrapped in `AssertUnwindSafe`",
@@ -2904,7 +2904,7 @@ const COMPILE_CALLS: &[(&str, Option<&str>)] = &[
     // The compile of one file of an `mds build` directory run: each network round compiles
     // the file again through the walk's pin, and the sends of a round run inside it.
     ("compile_pinned_to_content", Some("build.rs")),
-    ("mds::check_native_fs", None),
+    ("mds::check_native_fs_opts", None),
     ("format_source_named", Some("fmt.rs")),
     ("mds::lint_native_fs", None),
     ("run_fix_pipeline", Some("lint.rs")),

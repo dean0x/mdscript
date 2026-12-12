@@ -315,6 +315,7 @@ impl ModuleCache {
         let page_bytes_before = self.pages.retained_bytes();
         let fs = &*self.fs;
         let pages_registry = &mut self.pages;
+        let check_pages = &mut self.check_pages;
         let data = &mut self.data;
         let analyze_data = self.analyze_data;
         // The module that the compile starts from: only its entries can send a secret or
@@ -366,6 +367,9 @@ impl ModuleCache {
                         }
                         if !data.pending {
                             return Err(MdsError::internal());
+                        }
+                        if let Some(check) = check_pages {
+                            (check.visit)(fs, &node, pages_registry, mem, &mut check.warnings)?;
                         }
                         let name = &node.entry.name;
                         mem.charge(

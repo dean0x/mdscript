@@ -214,6 +214,9 @@ enum Commands {
         /// Set a runtime variable as a string (repeatable, no type coercion; e.g. --set-string count=3 sets count to the string "3"; repeating a key warns, last value wins)
         #[arg(long = "set-string", value_name = "KEY=VALUE", value_parser = parse_key_value)]
         set_string_vars: Vec<(String, String)>,
+        /// Inspect page collections without reading data files or URLs
+        #[arg(long)]
+        pages: bool,
     },
     /// Reformat MDS file(s) in place (opinionated, safety-gated)
     ///
@@ -437,6 +440,7 @@ fn run_check(
     vars: Option<PathBuf>,
     set_vars: Vec<(String, String)>,
     set_string_vars: Vec<(String, String)>,
+    pages: bool,
     quiet: bool,
 ) -> Result<()> {
     use build::read_stdin;
@@ -452,6 +456,7 @@ fn run_check(
     // Resolve the input: explicit path/stdin, or auto-detect from cwd.
     // run_check does not print a banner on auto-detect — check is a silent validation.
     let (input, _) = resolve_input(input, "check")?;
+    let options = mds::CheckOptions::new().with_pages(pages);
 
     // Directory mode: validate every non-partial .mds file in the tree.
     if input != std::path::Path::new("-") && input.is_dir() {
@@ -459,7 +464,7 @@ fn run_check(
         // (a symlink, the filesystem root, a forbidden character — all `mds::io`).
         let canonical_dir =
             input::resolve_directory_argument(&input).map_err(miette::Error::from)?;
-        return run_check_directory(&input, &canonical_dir, runtime_vars, quiet);
+        return run_check_directory(&input, &canonical_dir, runtime_vars, options, quiet);
     }
 
     // Single-file / stdin path.
@@ -469,8 +474,9 @@ fn run_check(
         // (resolver's SOURCE_LABEL). Relabel to the uniform CLI sentinel here, at the
         // boundary that knows the input was stdin. `None` is the working directory,
         // shown as "." (see `read_stdin`).
-        let ((), warnings) = mds::check_str_collecting_warnings(&source, None, runtime_vars)
-            .map_err(|e| output::relabel_stdin_error(&e, &source))?;
+        let ((), warnings) =
+            mds::check_str_collecting_warnings_opts(&source, None, runtime_vars, options)
+                .map_err(|e| output::relabel_stdin_error(&e, &source))?;
         if !quiet {
             for w in &warnings {
                 output::eprint_warning(w);
@@ -479,8 +485,8 @@ fn run_check(
             output::ewriteln!("OK: {STDIN_DISPLAY_LABEL}");
         }
     } else {
-        let ((), warnings) =
-            mds::check_collecting_warnings(&input, runtime_vars).map_err(miette::Error::from)?;
+        let ((), warnings) = mds::check_collecting_warnings_opts(&input, runtime_vars, options)
+            .map_err(miette::Error::from)?;
         if !quiet {
             for w in &warnings {
                 output::eprint_warning(w);
@@ -501,6 +507,7 @@ fn run_check_directory(
     dir: &std::path::Path,
     canonical_dir: &std::path::Path,
     runtime_vars: Option<std::collections::HashMap<String, mds::Value>>,
+    options: mds::CheckOptions,
     quiet: bool,
 ) -> Result<()> {
     use output::{collect_mds_files_detailed, is_partial};
@@ -564,7 +571,7 @@ fn run_check_directory(
         let fs = mds::NativeFs::new().with_entry_pin(pin);
         let checked = output::catch_compile(
             file,
-            AssertUnwindSafe(|| mds::check_native_fs(fs, file, runtime_vars.clone())),
+            AssertUnwindSafe(|| mds::check_native_fs_opts(fs, file, runtime_vars.clone(), options)),
         );
         match checked {
             Ok(Ok(warnings)) => {
@@ -768,7 +775,8 @@ fn run(cli: Cli) -> Result<()> {
             vars,
             set_vars,
             set_string_vars,
-        } => run_check(input, vars, set_vars, set_string_vars, quiet),
+            pages,
+        } => run_check(input, vars, set_vars, set_string_vars, pages, quiet),
         Commands::Fmt { input, check, diff } => fmt::run_fmt(fmt::FmtArgs {
             input,
             check,

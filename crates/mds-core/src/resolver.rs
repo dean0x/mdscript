@@ -198,6 +198,7 @@ pub struct ModuleCache {
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
     pages: page::PageRegistry,
+    check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
     lint_page_aliases: Option<HashSet<String>>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
@@ -275,6 +276,7 @@ impl ModuleCache {
             analyze_data: false,
             source_snapshot: None,
             pages: page::PageRegistry::default(),
+            check_pages: None,
             lint_page_aliases: None,
             graph_refusal: None,
             budget: EvalBudget::default(),
@@ -316,6 +318,19 @@ impl ModuleCache {
         let mut cache = Self::with_fs(fs);
         cache.analyze_data = true;
         cache
+    }
+
+    pub(crate) fn checking(fs: Box<dyn FileSystem>, options: crate::CheckOptions) -> Self {
+        let mut cache = Self::tooling(fs);
+        cache.check_pages = options.pages.then(walk::PageCheck::new);
+        cache
+    }
+
+    pub(crate) fn take_check_warnings(&mut self, mut warnings: Vec<String>) -> Vec<String> {
+        if let Some(check) = self.check_pages.take() {
+            warnings.extend(check.warnings);
+        }
+        warnings
     }
 
     pub(crate) fn linting(fs: Box<dyn FileSystem>) -> Self {

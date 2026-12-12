@@ -14,6 +14,88 @@ use crate::{
 
 type Listing = Arc<Vec<DirEntry>>;
 
+type CheckCollection = fn(
+    &dyn FileSystem,
+    &crate::data::graph::Node<'_>,
+    &mut PageRegistry,
+    &mut MemBudget,
+    &mut Vec<String>,
+) -> Result<(), MdsError>;
+
+pub(super) struct PageCheck {
+    // Only the opt-in check entry points reference the warning code.
+    pub(super) visit: CheckCollection,
+    pub(super) warnings: Vec<String>,
+}
+
+impl PageCheck {
+    pub(super) fn new() -> Self {
+        Self {
+            visit: Self::check_collection,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn check_collection(
+        fs: &dyn FileSystem,
+        node: &crate::data::graph::Node<'_>,
+        registry: &mut PageRegistry,
+        mem: &mut MemBudget,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), MdsError> {
+        let crate::data::decl::Source::Collection { pages, root } = &node.entry.source else {
+            return Ok(());
+        };
+        let mark = mem.mark();
+        let (items, walk) =
+            Walk::read_collection(fs, node.dir, pages, root.as_deref(), registry, mem)?;
+        let mut warn = |text: String| {
+            mem.charge(
+                Part::Buffers,
+                text.capacity().checked_add(2 * size_of::<String>()),
+            )?;
+            warnings.push(text);
+            Ok::<(), MdsError>(())
+        };
+        for (path, reason) in walk.skipped {
+            warn(format!("page-skipped: {path}: {reason}"))?;
+        }
+        if items.is_empty() {
+            let path = crate::escape_path_for_message(pages);
+            let location = crate::error::data_location(node.module, Some(&node.entry.name), None);
+            warn(format!("empty-collection: {location}: {path}"))?;
+        }
+        for item in items {
+            let Value::Object(fields) = &*item else {
+                return Err(MdsError::internal());
+            };
+            if !matches!(fields.get("status"), Some(Value::String(status)) if status == "deprecated")
+            {
+                continue;
+            }
+            let Some(Value::String(path)) = fields.get("path") else {
+                return Err(MdsError::internal());
+            };
+            let path = crate::escape_path_for_message(path);
+            let replacement = match fields.get("meta") {
+                Some(Value::Object(meta)) => meta.get("superseded_by"),
+                _ => None,
+            };
+            let warning = match replacement {
+                Some(value) => {
+                    let value = value.to_string();
+                    let value = crate::escape_path_for_message(&value);
+                    format!("page-deprecated: {path}; superseded_by: {value}")
+                }
+                None => format!("page-deprecated: {path}"),
+            };
+            warn(warning)?;
+        }
+        mem.release_to(mark);
+        Ok(())
+    }
+}
+
 /// Cache of completed collection listings for one read-admission run.
 ///
 /// Share this memo only among preflights of the same run. Compile walks open
@@ -125,7 +207,10 @@ impl Walk {
                 mem,
             )? {
                 Ok(value) => items.push(value),
-                Err(reason) => walk.skipped.push((candidate.key, reason)),
+                Err(reason) => {
+                    let path = crate::source_path::display_path_for(fs, &candidate.key);
+                    walk.skipped.push((path, reason));
+                }
             }
         }
         Ok((items, walk))
@@ -308,7 +393,9 @@ impl<'a> Scan<'a> {
             };
             if let Some(reason) = skip {
                 if self.set.is_none() {
-                    let shown = escaped_name(entry);
+                    let parent = crate::source_path::display_path_for(self.fs, dir);
+                    let parent = crate::escape_path_for_message(&parent);
+                    let shown = format!("{parent}/{}", escaped_name(entry));
                     self.mem.charge(
                         Part::Temp,
                         shown.len().checked_add(2 * size_of::<(String, &str)>()),

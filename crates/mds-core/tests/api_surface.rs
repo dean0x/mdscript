@@ -788,6 +788,17 @@ fn native_entry_pin_and_entry_points_are_public() {
 }
 
 #[test]
+fn check_options_support_explicit_page_inspection() {
+    let opts = mds::CheckOptions::new();
+    assert!(!opts.pages);
+    let opts = opts.with_pages(true);
+    assert!(opts.pages);
+    let ((), warnings) =
+        mds::check_str_collecting_warnings_opts("Hello\n", None, None, opts).unwrap();
+    assert!(warnings.is_empty());
+}
+
+#[test]
 fn native_fs_new_exists() {
     let _fs = NativeFs::new();
 }
@@ -1280,6 +1291,8 @@ fn scan_import_records_list_local_data_files_as_a_separate_kind() {
         "  remote: https://example.com/data.json\n",
         "  other: ../shared/other.yml\n",
         "  odd: ./lib.mds\n",
+        "  pages: {pages: ../kb/./rules, root: ../kb}\n",
+        "  again_pages: {pages: ../kb/./rules}\n",
         "---\n",
         "@extends \"./base.mds\"\n",
         "@import \"./part.mds\" as part\n",
@@ -1289,7 +1302,7 @@ fn scan_import_records_list_local_data_files_as_a_separate_kind() {
             .expect("the source scans")
             .into_iter()
             .map(|record| {
-                if record.kind.name() == "data" {
+                if matches!(record.kind.name(), "data" | "pages") {
                     assert_eq!(record.frontmatter_index, None, "{record:?}");
                     assert_eq!(record.span, None, "{record:?}");
                 }
@@ -1301,6 +1314,7 @@ fn scan_import_records_list_local_data_files_as_a_separate_kind() {
         ("./item.json".to_owned(), "data"),
         ("../shared/other.yml".to_owned(), "data"),
         ("./lib.mds".to_owned(), "data"),
+        ("../kb/./rules".to_owned(), "pages"),
     ];
     let modules = [
         ("./lib.mds".to_owned(), "frontmatter"),

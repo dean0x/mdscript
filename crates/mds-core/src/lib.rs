@@ -1067,6 +1067,43 @@ pub fn check_collecting_warnings(
     check_native_fs(NativeFs::new(), path, runtime_vars).map(|warnings| ((), warnings))
 }
 
+/// Options for the warning-collecting check APIs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOptions {
+    /// Inspect collections for page errors and warnings. Do not bind their values.
+    pub pages: bool,
+}
+
+impl CheckOptions {
+    /// Create options for the default check, which does not open collections.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable or disable inspection of page collections.
+    #[must_use]
+    pub fn with_pages(mut self, pages: bool) -> Self {
+        self.pages = pages;
+        self
+    }
+}
+
+/// Like [`check_collecting_warnings`], with optional inspection of page collections.
+///
+/// # Errors
+/// Returns check errors, and with `pages` enabled, collection walk and page errors.
+#[must_use = "warnings should be used"]
+pub fn check_collecting_warnings_opts(
+    path: impl AsRef<Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    options: CheckOptions,
+) -> Result<((), Vec<String>), MdsError> {
+    check_native_fs_opts(NativeFs::new(), path, runtime_vars, options)
+        .map(|warnings| ((), warnings))
+}
+
 /// Check a native entry with a caller-built filesystem and return its warnings.
 /// Use [`NativeFs::with_entry_pin`] to require a known entry key or parent directory.
 ///
@@ -1078,15 +1115,28 @@ pub fn check_native_fs(
     entry: impl AsRef<Path>,
     runtime_vars: Option<HashMap<String, Value>>,
 ) -> Result<Vec<String>, MdsError> {
-    let path = entry.as_ref();
-    let path_str = path_to_str(path)?;
+    check_native_fs_opts(fs, entry, runtime_vars, CheckOptions::default())
+}
+
+/// Like [`check_native_fs`], with optional inspection of page collections.
+///
+/// # Errors
+/// Returns check errors, and with `pages` enabled, collection walk and page errors.
+#[must_use = "warnings should be used"]
+pub fn check_native_fs_opts(
+    fs: NativeFs,
+    entry: impl AsRef<Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    options: CheckOptions,
+) -> Result<Vec<String>, MdsError> {
+    let path_str = path_to_str(entry.as_ref())?;
     let vars = runtime_vars.unwrap_or_default();
-    let mut cache = ModuleCache::tooling(Box::new(fs));
+    let mut cache = ModuleCache::checking(Box::new(fs), options);
     let mut warnings = vec![];
     // Dispatch on output shape so a messages template's mixed-content check runs
     // during validation; the CompiledOutput itself is discarded.
     cache.resolve_path_intrinsic(path_str, &vars, &mut warnings)?;
-    Ok(warnings)
+    Ok(cache.take_check_warnings(warnings))
 }
 
 /// Check (validate) MDS source from a string and return any collected warnings without rendering output.
@@ -1111,12 +1161,26 @@ pub fn check_str_collecting_warnings(
     base_dir: Option<&Path>,
     runtime_vars: Option<HashMap<String, Value>>,
 ) -> Result<((), Vec<String>), MdsError> {
+    check_str_collecting_warnings_opts(source, base_dir, runtime_vars, CheckOptions::default())
+}
+
+/// Like [`check_str_collecting_warnings`], with optional inspection of page collections.
+///
+/// # Errors
+/// Returns check errors, and with `pages` enabled, collection walk and page errors.
+#[must_use = "warnings should be used"]
+pub fn check_str_collecting_warnings_opts(
+    source: &str,
+    base_dir: Option<&Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+    options: CheckOptions,
+) -> Result<((), Vec<String>), MdsError> {
     let vars = runtime_vars.unwrap_or_default();
     let dir = resolve_base_dir(base_dir)?;
-    let mut cache = ModuleCache::tooling(Box::new(NativeFs::new()));
+    let mut cache = ModuleCache::checking(Box::new(NativeFs::new()), options);
     let mut warnings = vec![];
     cache.resolve_source_intrinsic(source, &dir, &vars, &mut warnings)?;
-    Ok(((), warnings))
+    Ok(((), cache.take_check_warnings(warnings)))
 }
 
 #[derive(Clone, Copy)]
@@ -2503,8 +2567,9 @@ pub fn compile_file(path: &str) -> Result<CompileResult, MdsError> {
 /// - `@export name from "path"` → path
 /// - `@export * from "path"` → path
 /// - `@export name` (named, no path) → skipped
-/// - Frontmatter `data:` entries → skipped: data files are not modules
-///   ([`scan_import_records`] lists them as [`ImportKind::Data`] records)
+/// - Frontmatter `data:` entries → skipped: data files and collection directories are
+///   not modules ([`scan_import_records`] lists them as [`ImportKind::Data`] and
+///   [`ImportKind::Pages`] records)
 ///
 /// The `@extends` path comes first, then the frontmatter paths, then the body's: the
 /// order [`scan_import_records`] gives a module [`ResolveAs::Standalone`].
@@ -2531,7 +2596,7 @@ pub fn compile_file(path: &str) -> Result<CompileResult, MdsError> {
 pub fn scan_imports(source: &str) -> Result<Vec<String>, MdsError> {
     let paths: indexmap::IndexSet<String> = scan_import_records(source, ResolveAs::Standalone)?
         .into_iter()
-        .filter(|record| record.kind != ImportKind::Data)
+        .filter(|record| !matches!(record.kind, ImportKind::Data | ImportKind::Pages))
         .map(|record| record.path)
         .collect();
     Ok(paths.into_iter().collect())
@@ -2553,10 +2618,12 @@ pub enum ImportKind {
     ExportFrom,
     /// The local file of a frontmatter `data:` entry: a data file, never a module.
     Data,
+    /// The directory of a frontmatter `pages` entry: never a module.
+    Pages,
 }
 
 impl ImportKind {
-    /// The kind's name: `extends`, `frontmatter`, `import`, `export-from` or `data`.
+    /// The kind's name: `extends`, `frontmatter`, `import`, `export-from`, `data` or `pages`.
     ///
     /// # Examples
     ///
@@ -2572,6 +2639,7 @@ impl ImportKind {
             ImportKind::Import => "import",
             ImportKind::ExportFrom => "export-from",
             ImportKind::Data => "data",
+            ImportKind::Pages => "pages",
         }
     }
 }
@@ -2638,14 +2706,15 @@ pub enum ResolveAs {
 /// raises some of their errors before its engine runs; it reports them with this
 /// context, so they match the native backend's (#414).
 ///
-/// The [`ImportKind::Data`] records come last, in both orders: the local file path
-/// of each frontmatter `data:` entry, as written, once per path, in declaration
-/// order. A data file is not a module. A data record has no span and no frontmatter
-/// index, and a module record of the same path stays a separate record. URL entries
-/// are not listed. The scan does not know the file type, so it also lists the
-/// entries of a plain `.md` file, which a compile keeps as a variable. A declaration
-/// error, more entries than one module can declare included, leaves out every data
-/// record of the module and fails nothing: the compile reports it before any read.
+/// After the module records, the scan lists [`ImportKind::Data`] records for local
+/// data files, then [`ImportKind::Pages`] records for collection directories. Each
+/// kind lists the paths as written, once per path, in declaration order. Neither
+/// kind has a span or frontmatter index. A module record of the same path stays
+/// separate. The scan lists neither URL entries nor the contents of collections.
+/// The scan does not know the file type, so it also lists declarations of a plain
+/// `.md` file, which a compile keeps as variables. A declaration error, more
+/// entries than one module can declare included, omits both kinds: the compile
+/// reports the error before any read.
 ///
 /// # Errors
 ///
@@ -2718,6 +2787,7 @@ pub fn scan_import_records(
         _ => Ok(()),
     };
     let mut data = indexmap::IndexSet::new();
+    let mut pages = indexmap::IndexSet::new();
     if let Some(fm) = module.frontmatter.as_ref() {
         let yaml = match resolver::parse_frontmatter_yaml(&fm.raw) {
             Ok(yaml) => Some(yaml),
@@ -2751,10 +2821,17 @@ pub fn scan_import_records(
             .and_then(|map| map.get("data"))
             .map(|field| data::decl::parse_declarations(field, "", &mut mem))
         {
-            data.extend(entries.into_iter().filter_map(|entry| match entry.source {
-                data::decl::Source::File(path) => Some(path),
-                data::decl::Source::Url(_) | data::decl::Source::Collection { .. } => None,
-            }));
+            for entry in entries {
+                match entry.source {
+                    data::decl::Source::File(path) => {
+                        data.insert(path);
+                    }
+                    data::decl::Source::Collection { pages: path, .. } => {
+                        pages.insert(path);
+                    }
+                    data::decl::Source::Url(_) => {}
+                }
+            }
         }
     }
 
@@ -2785,15 +2862,19 @@ pub fn scan_import_records(
     // imports, so the cursor starts over at most once — around the @extends base,
     // wherever it is listed — and walks the source about twice at most.
     let mut positions = error::LineColumns::new(source);
-    // A data file is a leaf read after every module, so its records come last.
+    // Data and collection records follow all module records.
     let data = data
         .into_iter()
         .map(|path| (path, (ImportKind::Data, Placement::Data)));
+    let pages = pages
+        .into_iter()
+        .map(|path| (path, (ImportKind::Pages, Placement::Data)));
     Ok(first
         .into_iter()
         .chain(found)
         .chain(last)
         .chain(data)
+        .chain(pages)
         .map(|(path, (kind, placement))| {
             let (frontmatter_index, span) = match placement {
                 Placement::Data => (None, None),
