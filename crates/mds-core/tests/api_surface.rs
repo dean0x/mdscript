@@ -912,7 +912,9 @@ fn external_backend_can_list_but_cannot_read_without_a_listed_read_override() {
     let verify = fs.verify_listed("pages", "item.md").unwrap_err();
     let (default, _) = IdentityFs::new(HashMap::new());
     let list = default.list_dir("pages", 1).unwrap_err();
-    for error in [list, read, verify] {
+    let dir = default.normalize_list_dir("", "./pages").unwrap_err();
+    let root = default.normalize_bundle_root("", "./pages").unwrap_err();
+    for error in [list, read, verify, dir, root] {
         assert_eq!(diagnostic_code(&error).as_deref(), Some("mds::io"));
         assert!(error
             .to_string()

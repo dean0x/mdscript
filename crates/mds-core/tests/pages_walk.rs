@@ -1,9 +1,18 @@
 //! Filesystem limits and identity checks for collection walks.
 
 use mds::{
-    DirEntryKind, FileSystem, MdsError, NativeFs, ReadLog, VirtualFs, MAX_PAGE_WALK_ENTRIES,
+    DirEntry, DirEntryKind, FileSystem, MdsError, NativeFs, ReadLog, VirtualFs,
+    MAX_PAGE_WALK_ENTRIES,
 };
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 use tempfile::TempDir;
 
 fn assert_code<T: std::fmt::Debug>(result: Result<T, MdsError>, code: &str) {
@@ -309,23 +318,74 @@ fn native_ordinary_replacement_of_listed_directory_is_refused() {
     assert_code(p.fs.list_dir(key, 1), "mds::io");
 }
 
+#[test]
+fn native_relisting_refuses_a_changed_child() {
+    let p = Project::new();
+    fs::write(p.child("a.md"), RULE).unwrap();
+    let pages = p.pages();
+    let entries = [DirEntry::new("a.md", DirEntryKind::File)];
+    assert_eq!(p.fs.list_dir(&pages, 1).unwrap(), entries);
+    assert_eq!(p.fs.list_dir(&pages, 1).unwrap(), entries);
+
+    // Keep the old file alive so the replacement cannot reuse its identity.
+    fs::rename(p.child("a.md"), p.temp.path().join("old.md")).unwrap();
+    fs::write(p.child("a.md"), RULE).unwrap();
+    let error = p.fs.list_dir(&pages, 1).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::io");
+    assert!(error
+        .message
+        .ends_with("the file changed while it was opened"));
+}
+
+#[cfg(any(unix, windows))]
+fn check_native_directory_link_replacement(create_link: impl FnOnce(&Path, &Path)) {
+    let p = Project::new();
+    fs::create_dir(p.child("sub")).unwrap();
+    fs::write(p.child("sub/a.md"), RULE).unwrap();
+    let pages = p.pages();
+    assert_eq!(
+        p.fs.list_dir(&pages, 1).unwrap(),
+        [DirEntry::new("sub", DirEntryKind::Directory)]
+    );
+    let sub = Path::new(&pages).join("sub");
+    let key = sub.to_str().unwrap();
+    assert_eq!(
+        p.fs.list_dir(key, 1).unwrap(),
+        [DirEntry::new("a.md", DirEntryKind::File)]
+    );
+
+    // The target keeps the pinned identity. The link itself must cause refusal.
+    let old = p.temp.path().join("old");
+    fs::rename(p.child("sub"), &old).unwrap();
+    create_link(&old, &p.child("sub"));
+    assert_eq!(sub.canonicalize().unwrap(), old.canonicalize().unwrap());
+    assert_code(p.fs.list_dir(key, 1), "mds::io");
+    assert!(p.log.digests().is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn native_link_replacement_of_listed_directory_is_refused() {
-    let p = Project::new();
-    fs::create_dir(p.child("sub")).unwrap();
-    fs::create_dir(p.temp.path().join("outside")).unwrap();
-    fs::write(p.temp.path().join("outside/a.md"), "outside").unwrap();
-    let pages = p.pages();
-    assert_eq!(
-        p.fs.list_dir(&pages, 1).unwrap()[0].kind,
-        DirEntryKind::Directory
-    );
-    fs::rename(p.child("sub"), p.temp.path().join("old")).unwrap();
-    std::os::unix::fs::symlink(p.temp.path().join("outside"), p.child("sub")).unwrap();
-    let sub = Path::new(&pages).join("sub");
-    assert_code(p.fs.list_dir(sub.to_str().unwrap(), 1), "mds::io");
-    assert!(p.log.digests().is_empty());
+    check_native_directory_link_replacement(|target, link| {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    });
+}
+
+#[cfg(windows)]
+fn create_junction(target: &Path, link: &Path) {
+    assert!(std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_junction_replacement_of_listed_directory_is_refused() {
+    check_native_directory_link_replacement(create_junction);
 }
 
 #[cfg(windows)]
@@ -333,13 +393,7 @@ fn native_link_replacement_of_listed_directory_is_refused() {
 fn windows_listing_classifies_junction_as_link() {
     let p = Project::new();
     fs::create_dir(p.child("sub")).unwrap();
-    assert!(std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(p.child("junction"))
-        .arg(p.child("sub"))
-        .status()
-        .unwrap()
-        .success());
+    create_junction(&p.child("sub"), &p.child("junction"));
     let pages = p.pages();
     let entries = p.fs.list_dir(&pages, 2).unwrap();
     let junction = entries
@@ -758,18 +812,80 @@ fn overlapping_collections_pay_for_each_copy_on_a_valid_graph() {
     }
 }
 
+struct CandidateReadFs {
+    fs: VirtualFs,
+    reads: Arc<AtomicUsize>,
+}
+
+impl FileSystem for CandidateReadFs {
+    fn resolve_entry(&self, path: &str) -> Result<String, MdsError> {
+        self.fs.resolve_entry(path)
+    }
+
+    fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.fs.normalize_in_dir(dir, relative)
+    }
+
+    fn parent_dir(&self, key: &str) -> String {
+        self.fs.parent_dir(key)
+    }
+
+    fn read(&self, key: &str) -> Result<String, MdsError> {
+        if key.starts_with("pages/") {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.fs.read(key)
+    }
+
+    fn is_markdown(&self, key: &str) -> bool {
+        self.fs.is_markdown(key)
+    }
+
+    fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.fs.normalize_list_dir(dir, relative)
+    }
+
+    fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.fs.normalize_bundle_root(dir, relative)
+    }
+
+    fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        self.fs.list_dir(dir, max_entries)
+    }
+
+    fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.fs.read_listed(dir, name)
+    }
+
+    fn verify_listed(&self, dir: &str, name: &str) -> Result<String, MdsError> {
+        self.fs.verify_listed(dir, name)
+    }
+}
+
 #[test]
 fn compile_walk_refuses_case_collisions_before_candidate_reads() {
+    let compile = |a, b| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let fs = CandidateReadFs {
+            fs: VirtualFs::new(HashMap::from([
+                ("entry.mds".into(), COLLECTION.into()),
+                (format!("pages/{a}"), RULE.into()),
+                (format!("pages/{b}"), RULE.into()),
+            ])),
+            reads: Arc::clone(&reads),
+        };
+        let result = mds::compile_virtual_fs(fs, "entry.mds", None, Default::default());
+        (result, reads.load(Ordering::Relaxed))
+    };
+    let (result, reads) = compile("A.md", "b.md");
+    assert_eq!(result.unwrap().dependencies, ["pages/A.md", "pages/b.md"]);
+    assert_eq!(reads, 2);
+
     for (a, b) in [("A.md", "a.md"), ("Rules/a.md", "rules/a.md")] {
-        let fs = VirtualFs::new(std::collections::HashMap::from([
-            ("entry.mds".into(), COLLECTION.into()),
-            (format!("pages/{a}"), RULE.into()),
-            (format!("pages/{b}"), RULE.into()),
-        ]));
-        assert_code(
-            mds::compile_virtual_fs(fs, "entry.mds", None, Default::default()),
-            "mds::data",
-        );
+        let (result, reads) = compile(a, b);
+        assert_code(result, "mds::data");
+        assert_eq!(reads, 0, "candidate reads for {a} and {b}");
     }
 }
 

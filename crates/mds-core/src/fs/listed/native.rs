@@ -409,7 +409,7 @@ fn invalid_listing() -> io::Error {
     io::Error::other("directory entry changed or could not be verified")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod fs_tests {
     use super::*;
     use crate::FileSystem;

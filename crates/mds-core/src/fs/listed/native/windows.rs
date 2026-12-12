@@ -213,3 +213,63 @@ pub(super) fn open_candidate(
     // SAFETY: a successful NtOpenFile transfers ownership of this live handle.
     Ok(unsafe { File::from_raw_handle(opened) })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Entry = FILE_ID_BOTH_DIR_INFO;
+    const STRIDE: usize = size_of::<Entry>();
+    const NAME: usize = offset_of!(Entry, FileName);
+    const LENGTH: usize = offset_of!(Entry, FileNameLength);
+    const NEXT: usize = offset_of!(Entry, NextEntryOffset);
+
+    fn put<const N: usize>(bytes: &mut [u8], offset: usize, value: [u8; N]) {
+        bytes[offset..offset + N].copy_from_slice(&value);
+    }
+
+    fn record(name: u16, id: u64, attrs: u32, next: u32) -> [u8; STRIDE] {
+        let mut bytes = [0; STRIDE];
+        put(&mut bytes, NAME, name.to_le_bytes());
+        put(&mut bytes, LENGTH, 2_u32.to_le_bytes());
+        put(&mut bytes, NEXT, next.to_le_bytes());
+        put(&mut bytes, offset_of!(Entry, FileId), id.to_le_bytes());
+        put(
+            &mut bytes,
+            offset_of!(Entry, FileAttributes),
+            attrs.to_le_bytes(),
+        );
+        bytes
+    }
+
+    #[test]
+    fn decode_entry_accepts_two_records_and_refuses_invalid_fields() {
+        let valid = [
+            record(u16::from(b'a'), 11, 0, STRIDE as u32),
+            record(u16::from(b'b'), 22, FILE_ATTRIBUTE_DIRECTORY, 0),
+        ]
+        .concat();
+        let (name, kind, id, rest) = decode_entry(&valid).unwrap();
+        assert_eq!((name, kind, id), ("a".into(), DirEntryKind::File, 11));
+        assert_eq!(rest, &valid[STRIDE..]);
+        let (name, kind, id, rest) = decode_entry(rest).unwrap();
+        assert_eq!((name, kind, id), ("b".into(), DirEntryKind::Directory, 22));
+        assert!(rest.is_empty());
+
+        // Change one field of the same valid record for each case.
+        for (label, offset, value) in [
+            ("zero name length", LENGTH, 0),
+            ("odd name length", LENGTH, 3),
+            ("next offset inside name", NEXT, NAME as u32 + 1),
+            ("next offset at buffer end", NEXT, valid.len() as u32),
+            ("next offset past buffer", NEXT, valid.len() as u32 + 8),
+        ] {
+            let mut bytes = valid.clone();
+            put(&mut bytes, offset, value.to_le_bytes());
+            assert!(decode_entry(&bytes).is_none(), "{label}");
+        }
+        let mut bytes = valid;
+        put(&mut bytes, NAME, 0_u16.to_le_bytes());
+        assert!(decode_entry(&bytes).is_none(), "embedded NUL");
+    }
+}
