@@ -387,8 +387,7 @@ impl<'a> Scan<'a> {
                 return Err(MdsError::io("directory listing returned a duplicate name"));
             }
             previous = Some(&entry.name);
-            let raw = entry.name.as_encoded_bytes();
-            if skip_name(raw) {
+            if skip_name(entry.name.as_encoded_bytes()) {
                 continue;
             }
             let skip = match entry.kind {
@@ -409,7 +408,7 @@ impl<'a> Scan<'a> {
                 }
                 continue;
             }
-            if entry.kind == DirEntryKind::File && !markdown_name(raw) {
+            if !entry.is_page_walk_entry() {
                 continue;
             }
             let name = checked_name(entry)?;
@@ -508,6 +507,17 @@ pub(super) fn directory_observation_bytes(dir: &str, names: &[String]) -> Option
 
 fn entry_limit() -> MdsError {
     MdsError::resource_limit("page walk exceeds remaining directory entry budget")
+}
+
+impl DirEntry {
+    /// Whether a collection walk considers this name and file type.
+    #[must_use]
+    pub fn is_page_walk_entry(&self) -> bool {
+        let raw = self.name.as_encoded_bytes();
+        !skip_name(raw)
+            && (self.kind == DirEntryKind::Directory
+                || (self.kind == DirEntryKind::File && markdown_name(raw)))
+    }
 }
 
 fn skip_name(raw: &[u8]) -> bool {

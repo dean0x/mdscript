@@ -28,11 +28,11 @@ pub(crate) fn walk_read_set(
     }))
 }
 
-pub(super) fn run_listing_memo() -> PageWalkMemo {
+pub(crate) fn run_listing_memo() -> PageWalkMemo {
     PageWalkMemo::new(MAX_RUN_READ_PATHS, MAX_RUN_READ_PATH_BYTES)
 }
 
-pub(super) fn walk_build_read_set(
+pub(crate) fn walk_build_read_set(
     fs: NativeFs,
     path: &Path,
     vars: Option<&HashMap<String, Value>>,
@@ -187,12 +187,17 @@ struct WalkedPaths {
     entered: HashSet<PathBuf>,
 }
 
+enum WalkedTarget {
+    Clear(PathLook),
+    Protected(&'static str),
+}
+
 impl WalkedPaths {
     fn contains_ancestor(&self, path: &Path) -> bool {
         path.ancestors().any(|dir| self.roots.contains_key(dir))
     }
 
-    fn check_write(&self, target: &WriteTarget) -> Result<PathLook, MdsError> {
+    fn inspect_write(&self, target: &WriteTarget) -> Result<WalkedTarget, MdsError> {
         let refused = || target_error(target, "cannot resolve a write against a walked collection");
         let below = crate::write::Below::of(target).map_err(|_| refused())?;
         let mut creates_directory = false;
@@ -201,8 +206,7 @@ impl WalkedPaths {
         })
         .map_err(|_| refused())?;
         if creates_directory {
-            return Err(target_error(
-                target,
+            return Ok(WalkedTarget::Protected(
                 "would create a directory inside a walked collection",
             ));
         }
@@ -213,12 +217,18 @@ impl WalkedPaths {
         if found.path.file_name().is_some_and(page_candidate_name)
             && self.contains_ancestor(mds::effective_parent(&found.path))
         {
-            return Err(target_error(
-                target,
+            return Ok(WalkedTarget::Protected(
                 "would write a page candidate inside a walked collection",
             ));
         }
-        Ok(found)
+        Ok(WalkedTarget::Clear(found))
+    }
+
+    fn check_write(&self, target: &WriteTarget) -> Result<PathLook, MdsError> {
+        match self.inspect_write(target)? {
+            WalkedTarget::Clear(found) => Ok(found),
+            WalkedTarget::Protected(reason) => Err(target_error(target, reason)),
+        }
     }
 }
 
@@ -230,7 +240,7 @@ fn page_candidate_name(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Single builds use the directory observations of the compile they will publish.
-pub(super) fn guard_collection_outputs<'a>(
+pub(crate) fn guard_collection_outputs<'a>(
     dirs: &[DependencyDir],
     probes: &[String],
     targets: impl IntoIterator<Item = &'a WriteTarget>,
@@ -274,7 +284,7 @@ pub(super) fn guard_collection_outputs<'a>(
 
 /// Count new entries once across every possible target, including variants.
 #[derive(Default)]
-pub(super) struct RunOutputEntries {
+pub(crate) struct RunOutputEntries {
     new_targets: HashSet<PathBuf>,
     added: HashMap<PathBuf, usize>,
 }
@@ -428,9 +438,27 @@ impl ProtectedPaths {
     pub(crate) fn resolve_watch_target(
         &self,
         target: &WriteTarget,
+        entries: &mut RunOutputEntries,
+        roots: RootPaths<'_>,
     ) -> Result<Option<PathBuf>, MdsError> {
-        self.resolve_run_target(target, look_up_path)
-            .map(|found| found.map(|found| found.path))
+        self.resolve_run_target(target, look_up_path)?
+            .map(|found| {
+                entries.count(&found, &self.walked, roots)?;
+                Ok(found.path)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn protects_retirement(&self, target: &WriteTarget) -> Result<bool, MdsError> {
+        if self.walked.roots.is_empty() {
+            return self
+                .resolve_run_target(target, look_up_path)
+                .map(|found| found.is_none());
+        }
+        Ok(match self.walked.inspect_write(target)? {
+            WalkedTarget::Clear(found) => self.protects(&found),
+            WalkedTarget::Protected(_) => true,
+        })
     }
 
     fn resolve_run_target(
@@ -443,13 +471,17 @@ impl ProtectedPaths {
         } else {
             self.walked.check_write(target)?
         };
+        Ok((!self.protects(&found)).then_some(found))
+    }
+
+    fn protects(&self, found: &PathLook) -> bool {
         let name_matches = self.names.contains(&OutputName::of(&found.path));
         #[cfg(unix)]
         let name_matches = name_matches
             || found
                 .identity
                 .is_some_and(|id| self.identities.contains(&id));
-        Ok((!name_matches).then_some(found))
+        name_matches
     }
 }
 
@@ -559,9 +591,13 @@ fn look_error(shown: &Path, error: &std::io::Error) -> MdsError {
     }
 }
 
-pub(crate) fn target_error(target: &WriteTarget, cause: &'static str) -> MdsError {
+pub(crate) fn target_error(target: &WriteTarget, reason: &'static str) -> MdsError {
     MdsError::Io {
-        message: format!("cannot write {}: {cause}", safe_path(&target.shown)),
+        message: format!(
+            "cannot write {}: {}",
+            safe_path(&target.shown),
+            safe_inline(reason)
+        ),
     }
 }
 

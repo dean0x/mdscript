@@ -2549,6 +2549,16 @@ fn compile_and_write(
     .map_err(miette::Error::from)?;
     let inputs = compile_inputs(Some(&entry.canonical), &compiled.dependencies, reads);
     let watch = WatchInputs::from_compile(&compiled, &log);
+    if let Err(error) = crate::build::readset::guard_collection_outputs(
+        &compiled.dependency_dirs,
+        &compiled.watch_paths,
+        output_path.iter(),
+    ) {
+        return Ok(CompileWriteOutcome::WriteFailed {
+            deps: watch,
+            failure: Some(error.into()),
+        });
+    }
     Ok(
         match write_session_output(
             output_path.as_ref(),
@@ -2815,6 +2825,7 @@ fn liveness_probe_file(
 fn handle_fs_event_file(
     msg: Msg,
     foi: &HashSet<PathBuf>,
+    page_watch: &mut PageWatch,
     rx: &mpsc::Receiver<Msg>,
     debounce_ms: u64,
     clear: bool,
@@ -2834,7 +2845,9 @@ fn handle_fs_event_file(
             if !is_content_event(&event.kind) {
                 return FileEventAction::Skip;
             }
-            if !event_is_relevant(event, foi) {
+            if !event_is_relevant(event, foi)
+                && !page_watch.collection_event(&event.paths, event.need_rescan())
+            {
                 return FileEventAction::Skip; // Not relevant — skip debounce entirely.
             }
             false
@@ -2921,6 +2934,8 @@ fn rebuild_file(
             startup_race_probe();
         }
         sync_file_watch_dirs(ctx, watcher, state, &dirs);
+    }
+    if flow.is_continue() && state.hold.deadline().is_none() {
         state.reconcile_pages = state.page_watch.reconcile();
     }
     end_rebuild_clear(&state.hold);
@@ -3025,7 +3040,8 @@ fn run_file_rebuild(
     let entry = &ctx.entry;
     // Keep the compile's dependencies even if the write fails. For page inputs, reconcile
     // their read stamps after arming, which follows the attempt to write the output.
-    let dirs = dirs_to_watch(&entry.canonical, &deps, ctx.vars_path.as_deref());
+    let mut dirs = dirs_to_watch(&entry.canonical, &deps, ctx.vars_path.as_deref());
+    dirs.extend(pages.collection_dirs().cloned());
     if pages.is_empty() {
         sync_file_watch_dirs(ctx, watcher, state, &dirs);
     } else {
@@ -3082,6 +3098,18 @@ fn run_file_rebuild(
             .is_none_or(|prev| *prev != compiled.content);
 
     if !content_changed {
+        return ControlFlow::Continue(());
+    }
+    if let Err(error) = crate::build::readset::guard_collection_outputs(
+        &compiled.dependency_dirs,
+        &compiled.watch_paths,
+        output_path.iter(),
+    ) {
+        settle(
+            SettleInto::File(state),
+            Some(error.into()),
+            Settle::MarkErrored(&entry.canonical),
+        );
         return ControlFlow::Continue(());
     }
     // #326: the vars-file duplicate-key warnings are re-reported once for each rebuild
@@ -3161,6 +3189,21 @@ fn run_file_rebuild(
                 .filter(|_| kind_changed)
                 .cloned()
             {
+                if crate::build::readset::guard_collection_outputs(
+                    &compiled.dependency_dirs,
+                    &compiled.watch_paths,
+                    [&stale],
+                )
+                .is_err()
+                {
+                    if !ctx.quiet {
+                        crate::output::ewriteln!(
+                            "{} kept: another source reads it",
+                            safe_path(&stale.shown)
+                        );
+                    }
+                    return ControlFlow::Continue(());
+                }
                 let stale_key = OutputKey::of(Some(&stale));
                 let gone = retire_output(
                     &stale,
@@ -3872,7 +3915,8 @@ mod file_startup {
         // Arm the dependency directories the compile just reported. Dirs already armed by
         // [`arm_pre_read`] are skipped; anything still unarmed — including a pre-arm
         // attempt that failed — is a hard startup error, as it was before the reorder.
-        let init_dirs = dirs_to_watch(&entry.canonical, &initial_deps, vars_path.as_deref());
+        let mut init_dirs = dirs_to_watch(&entry.canonical, &initial_deps, vars_path.as_deref());
+        init_dirs.extend(page_watch.collection_dirs().cloned());
         let unarmed: Vec<PathBuf> = init_dirs.difference(&watched_dirs).cloned().collect();
         for dir in unarmed {
             match watcher.watch(&dir, RecursiveMode::NonRecursive) {
@@ -4051,8 +4095,14 @@ mod file_startup {
         }
 
         fn on_message(&mut self, msg: Msg, rx: &mpsc::Receiver<Msg>) -> ControlFlow<StopReason> {
-            let action =
-                handle_fs_event_file(msg, &self.state.foi, rx, self.debounce_ms, self.clear);
+            let action = handle_fs_event_file(
+                msg,
+                &self.state.foi,
+                &mut self.state.page_watch,
+                rx,
+                self.debounce_ms,
+                self.clear,
+            );
             match action {
                 FileEventAction::Skip => ControlFlow::Continue(()),
                 FileEventAction::Stop => ControlFlow::Break(StopReason::Interrupted),
@@ -4318,9 +4368,9 @@ impl DirWatchState {
         run: &crate::build::readset::ProtectedPaths,
         quiet: bool,
     ) {
-        match run.resolve_watch_target(out) {
-            Ok(None) => self.keep_read_output(out, quiet),
-            Ok(Some(_)) => {
+        match run.protects_retirement(out) {
+            Ok(true) => self.keep_read_output(out, quiet),
+            Ok(false) => {
                 self.kept_reads.remove(&out.path);
                 self.retire(src, out, now, why, quiet);
             }
@@ -4418,6 +4468,13 @@ impl DirWatchState {
             .flatten()
             .filter_map(|dep| dep.parent())
             .filter(|parent| !parent.starts_with(root))
+            .chain(
+                self.page_watches
+                    .values()
+                    .flat_map(PageWatch::collection_dirs)
+                    .filter(|dir| dir.as_path() != root)
+                    .map(PathBuf::as_path),
+            )
             .map(Path::to_path_buf)
             .collect()
     }
@@ -5549,6 +5606,12 @@ fn handle_fs_event_dir(
     changed.extend(drained.paths);
     rescan |= drained.rescan;
 
+    for (source, watch) in &mut state.page_watches {
+        if watch.collection_event(&changed, rescan) {
+            state.reconcile_pages.insert(source.clone());
+        }
+    }
+
     // Check if the vars file changed — before the filters below drop the paths in the
     // out-dir and in the hidden directories and `node_modules/` below the root: a `--vars`
     // file there is read by every compile all the same (#380).
@@ -5613,7 +5676,7 @@ fn handle_fs_event_dir(
         vars_changed |= found.vars_changed;
     }
 
-    if mds_changed.is_empty() && !vars_changed {
+    if mds_changed.is_empty() && !vars_changed && state.reconcile_pages.is_empty() {
         return DirEventOutcome::Skip; // Nothing relevant changed.
     }
 
@@ -6530,7 +6593,16 @@ fn process_dir_batch(
             // them from an incomplete or refused run.
             state.held.carry(
                 &Batch {
-                    paths: changed.clone(),
+                    paths: changed
+                        .iter()
+                        .filter(|path| {
+                            !state
+                                .page_watches
+                                .get(*path)
+                                .is_some_and(PageWatch::has_reported_listing_fault)
+                        })
+                        .cloned()
+                        .collect(),
                     vars_changed,
                 },
                 root,
@@ -10089,6 +10161,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingWatcher {
         calls: Vec<WatchCall>,
+        modes: Vec<RecursiveMode>,
         /// Fail every watch, as notify reports one the OS refused.
         refuse: bool,
     }
@@ -10098,7 +10171,8 @@ mod tests {
             Ok(Self::default())
         }
 
-        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+        fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            self.modes.push(mode);
             self.calls.push(WatchCall::Watch(path.to_path_buf()));
             if self.refuse {
                 return Err(notify::Error::generic("refused"));
@@ -10175,6 +10249,83 @@ mod tests {
             .filter(|call| matches!(call, WatchCall::Watch(_)))
             .collect();
         assert_eq!(arms, expected.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn watch_collection_arms_each_entered_directory_once() {
+        let (_base_dir, base) = canonical_tempdir();
+        let (_out_dir, out) = canonical_tempdir();
+        let root = base.join("src");
+        let collection = base.join("rules");
+        let child = collection.join("child");
+        for path in [&root, &collection] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(base.join(".mdsroot"), "").unwrap();
+        let source = root.join("a.mds");
+        std::fs::write(
+            &source,
+            "---\ndata:\n  rules: {pages: ../rules, root: ../rules}\n---\nReady\n",
+        )
+        .unwrap();
+        let ctx = dir_ctx(&root, &out);
+        let mut state = empty_dir_state();
+        let mut liveness = idle_liveness();
+        let mut watcher = RecordingWatcher::default();
+
+        rebuild_dir_batch(
+            &ctx,
+            &BTreeSet::from([source.clone()]),
+            false,
+            &mut state,
+            None,
+        );
+        arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+        state.reconcile_page_inputs();
+        assert!(state.reconcile_pages.is_empty());
+        assert_eq!(watcher.calls, [WatchCall::Watch(collection.clone())]);
+
+        let asset = collection.join("image.bin");
+        let dot = collection.join(".draft.md");
+        for path in [&asset, &dot] {
+            std::fs::write(path, "first").unwrap();
+            assert!(!state
+                .page_watches
+                .get_mut(&source)
+                .unwrap()
+                .collection_event([path], false));
+            std::fs::write(path, "updated").unwrap();
+            assert!(!state
+                .page_watches
+                .get_mut(&source)
+                .unwrap()
+                .collection_event([path], false));
+        }
+        std::fs::remove_file(asset).unwrap();
+        assert!(state
+            .page_watches
+            .get_mut(&source)
+            .unwrap()
+            .collection_event([&collection], false));
+        assert!(!state
+            .page_watches
+            .get_mut(&source)
+            .unwrap()
+            .collection_event([&collection], false));
+
+        std::fs::create_dir(&child).unwrap();
+        state.reconcile_page_inputs();
+        assert_eq!(state.reconcile_pages, BTreeSet::from([source]));
+        rebuild_dir_batch(&ctx, &BTreeSet::new(), false, &mut state, None);
+        for _ in 0..3 {
+            arm_external_dirs_after_rebuild(&ctx, &mut watcher, &mut liveness, &state);
+            state.reconcile_page_inputs();
+            assert!(state.reconcile_pages.is_empty());
+        }
+        assert_eq!(
+            watcher.calls,
+            [WatchCall::Watch(collection), WatchCall::Watch(child)]
+        );
     }
 
     /// A rebuild that watches or unwatches a directory outside the root makes the next
@@ -10773,6 +10924,7 @@ mod tests {
                 let skipped = handle_fs_event_file(
                     modify_event(other.to_str().unwrap()),
                     &foi,
+                    &mut PageWatch::default(),
                     &rx,
                     0,
                     clear,
@@ -10784,6 +10936,7 @@ mod tests {
                 let action = handle_fs_event_file(
                     modify_event(entry.to_str().unwrap()),
                     &foi,
+                    &mut PageWatch::default(),
                     &rx,
                     0,
                     clear,

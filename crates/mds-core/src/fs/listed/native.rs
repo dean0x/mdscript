@@ -92,6 +92,33 @@ fn is_component(path: &Path) -> bool {
 }
 
 impl NativeFs {
+    /// Observe names and kinds in a previously walked canonical directory.
+    /// This opens no candidate file and follows no links along the directory path.
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be listed within the entry budget.
+    pub fn observe_page_directory(
+        path: &Path,
+        budget: usize,
+    ) -> Result<Option<Vec<DirEntry>>, MdsError> {
+        let display = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(".");
+        let key = path.to_str().ok_or_else(|| not_resolved(display))?;
+        validate_entry_path(key)?;
+        crate::fs::check_segment_count(key)?;
+        let (file, id) = match platform::open_canonical_directory(path) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(read_error(display, error)),
+        };
+        platform::enumerate(file, id, budget.min(MAX_PAGE_WALK_ENTRIES), display)
+            .map(|entries| Some(entries.into_iter().map(|(entry, _)| entry).collect()))
+    }
+
     pub(in crate::fs) fn normalize_native_list_dir(
         &self,
         dir: &str,
