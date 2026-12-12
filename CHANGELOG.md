@@ -16,12 +16,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A data value can no longer turn an output into a module.
-- A failed static import check stops all output writes and removals for a directory build or watch batch.
-  Directory watch keeps the last outputs and retries the refused batch after the next change.
-  A new read of another source's unchecked module output also stops the run.
-  See the [directory read checks](spec.md#directory-build-and-watch-read-checks).
-- A `.md` file with a line marker that disagrees with YAML `type` fails with `mds::import`.
-  An import lookup fault other than absence gives `mds::io`. The exit code stays 2.
+- **BREAKING (CLI): `mds build <dir>` and directory watch batches stop before any output write or removal if a static import graph check fails.**
+  One syntax error, missing import, unreadable or oversized source, or refused file name is enough.
+  The build reports `0 built, N failed` and keeps the exit code for the errors it finds.
+  Correct the reported errors and run the build again. Directory watch keeps the last outputs and retries after the next change.
+  `mds build --locked` keeps its read-only path.
+  See the [directory build and watch read checks](spec.md#directory-build-and-watch-read-checks).
+- **BREAKING (CLI): directory builds and watch batches refuse output paths that match a page or `index.md` path they read.**
+  The refusal also applies to an `index.md` path that MDS checked but did not find.
+  The run reports `mds::io` and writes no outputs. Use `--out-dir` to choose a separate output directory.
+- **BREAKING (CLI): a directory build of multiple variants refuses to replace a module the run reads.**
+  It reports `mds::io` and writes no outputs. Build the variants separately.
+- **BREAKING (CLI): a directory build or watch batch refuses a generated module if its consumer has a different project root.**
+  The run reports `mds::io` before any output write.
+  Use one project root for the generator and its consumer, or build the generator first.
+  A new read of another source's unchecked module output also stops the run with `mds::io` before any write.
+  If this happens, build the generator of that module first.
+- **BREAKING (CLI): a `.md` import with a line marker that disagrees with YAML `type` fails with `mds::import`.**
+  An import lookup fault other than absence now gives `mds::io` and still exits 2.
+- **BREAKING (CLI): a module import of a `.md` file without `type: mds` gives `mds::import` (exit 1), not `mds::not_mds` (exit 2).**
+  This also applies to `@export … from`, frontmatter `imports:`, and `@extends`.
+  Use `@import "<path>" as <name>` to read the file as an OKF page.
+  A page used as the entry still gives `mds::not_mds` (exit 2).
 
 ## [0.11.0] — 2026-12-11
 

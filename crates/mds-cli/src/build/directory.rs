@@ -443,16 +443,16 @@ impl RecordedOutput {
 
 /// Record a successful directory compile. A lock check also reads the existing outputs.
 ///
-/// **I/O failures (#157):** an output directory that cannot be created, an output or
-/// `.map` sidecar that cannot be written, and a stale sibling that cannot be read or
-/// whose proven removal fails are each reported as one `mds::io` error through
-/// [`crate::output::eprint_io_failure`], which records it for the exit code, so the run
-/// exits 2 while the other files are still built. A compile that fails is reported
-/// through [`crate::output::eprint_file_failure`], which records it the same way when it
-/// is an I/O or file-system failure — a source that cannot be read, say — and as a
-/// resource limit when it is one, so the run exits 3. All but the stale sibling count
-/// their file as failed; its file was built. A run whose failures are only template
-/// errors exits 1.
+/// A build that writes outputs must pass the directory read checks before this step.
+/// Those checks refuse unreadable sources before any output write.
+///
+/// **I/O failures (#157):** after the read checks, the build can continue after an
+/// individual compile or write error. A failed output or `.map` sidecar write,
+/// a failed directory creation, and a stale sibling read or removal failure give
+/// `mds::io` through [`crate::output::eprint_io_failure`]. A compile error goes
+/// through [`crate::output::eprint_file_failure`]. A template error gives exit 1.
+/// An I/O error gives exit 2. A resource limit gives exit 3. The highest rank wins.
+/// A stale sibling error does not count its file as failed: the output was written.
 ///
 /// Subtree mirroring: with `--out-dir`, mirrors the source subtree into the out-dir
 /// with the intrinsic extension per file (AC-FUNC-16). Without `--out-dir`, each
