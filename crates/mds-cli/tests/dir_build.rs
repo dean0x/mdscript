@@ -3936,7 +3936,11 @@ fn dir_build_collection_refuses_new_directory_in_each_source_order() {
         let (code, stderr) = build_in(root, &["src", "--out-dir", "src/rules"]);
         assert_eq!(code, Some(2), "{stderr}");
         assert!(
-            stderr.contains("mds::io") && diagnostic_contains(&stderr, "walked collection"),
+            stderr.contains("mds::io")
+                && diagnostic_contains(
+                    &stderr,
+                    "would create a directory inside a walked collection"
+                ),
             "{stderr}"
         );
         assert!(!root.join("src/rules/index.md").exists());
@@ -4064,7 +4068,11 @@ fn dir_build_collection_protects_outputs_of_all_variants() {
         } else {
             assert_eq!(code, Some(2), "{stderr}");
             assert!(
-                stderr.contains("mds::io") && stderr.contains("collection"),
+                stderr.contains("mds::io")
+                    && diagnostic_contains(
+                        &stderr,
+                        "would create a directory inside a walked collection"
+                    ),
                 "{stderr}"
             );
             assert!(!root.join("src/rules/first").exists());

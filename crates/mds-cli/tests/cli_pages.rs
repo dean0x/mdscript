@@ -382,6 +382,9 @@ fn build_exits_three_at_one_page_over_the_file_cap() {
     assert!(!output.exists());
 }
 
+const PAGE_CANDIDATE: &str = "would write a page candidate inside a walked collection";
+const CREATE_DIRECTORY: &str = "would create a directory inside a walked collection";
+
 #[test]
 fn build_refuses_collection_candidate_outputs() {
     let p = project(&[
@@ -389,16 +392,20 @@ fn build_refuses_collection_candidate_outputs() {
         ("rules/deep/rule.md", PAGE),
     ]);
     let root = p.path();
-    for target in [
-        "rules/new.md",
-        "rules/deep/new.MD",
-        "rules/missing/new.md",
-        "rules/deep/../new.md",
-        "rules/deep/rule.md/new.md",
+    for (target, reason) in [
+        ("rules/new.md", PAGE_CANDIDATE),
+        ("rules/deep/new.MD", PAGE_CANDIDATE),
+        ("rules/deep/../new.md", PAGE_CANDIDATE),
+        ("rules/missing/new.md", CREATE_DIRECTORY),
+        ("rules/missing/out.json", CREATE_DIRECTORY),
+        (
+            "rules/deep/rule.md/new.md",
+            "cannot resolve a write against a walked collection",
+        ),
     ] {
         let out = run(root, &["build", "main.mds", "-o", target]);
         expect_exit(&out, 2, "mds::io");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("collection"));
+        expect_exit(&out, 2, reason);
         assert!(!root.join("rules/new.md").exists());
         assert!(!root.join("rules/deep/new.MD").exists());
         assert!(!root.join("rules/missing").exists());
@@ -433,9 +440,12 @@ fn build_checks_the_collection_at_the_resolved_output_parent() {
     ]);
     let root = p.path();
     std::os::unix::fs::symlink("rules/deep", root.join("alias")).unwrap();
-    for target in ["alias/new.md", "rules/missing/../../outside.json"] {
+    for (target, reason) in [
+        ("alias/new.md", PAGE_CANDIDATE),
+        ("rules/missing/../../outside.json", CREATE_DIRECTORY),
+    ] {
         let out = run(root, &["build", "main.mds", "-o", target]);
-        expect_exit(&out, 2, "collection");
+        expect_exit(&out, 2, reason);
     }
     assert!(!root.join("rules/deep/new.md").exists());
     assert!(!root.join("rules/missing").exists());
@@ -471,6 +481,24 @@ fn single_build_counts_sidecar_and_manifest_before_any_write() {
     }
     expect_success(&run_with(&[]));
     assert_eq!(fs::read(&main).unwrap(), b"Built\n");
+}
+
+#[test]
+fn build_refuses_an_index_this_compile_probes() {
+    let implicit = "---\ndata:\n  rules: {pages: ./kb/rules}\n---\n# Index\n";
+    let p = project(&[("main.mds", implicit), ("kb/rules/a.md", PAGE)]);
+    let root = p.path();
+    let index = root.join("kb/index.md");
+    let args = ["build", "main.mds", "-o", "kb/index.md"];
+
+    let out = run(root, &args);
+    expect_exit(&out, 2, "refusing to replace an index this compile probes");
+    assert!(!index.exists());
+
+    let explicit = implicit.replace("./kb/rules}", "./kb/rules, root: ./kb/rules}");
+    fs::write(root.join("main.mds"), explicit).unwrap();
+    expect_success(&run(root, &args));
+    assert_eq!(fs::read(index).unwrap(), b"# Index\n");
 }
 
 #[test]
