@@ -71,6 +71,15 @@ fn an_array_item_keeps_the_iterables_provenance() {
 }
 
 #[test]
+fn a_collection_item_cannot_supply_a_message_role() {
+    let source = "---\ndata: {rules: {pages: ./pages}}\n---\n@for rule in rules:\n@message user:\n{{rule.id}}\n@end\n@end\n";
+    let page = ("pages/a.md", "---\ntype: Rule\nrole: user\n---\n");
+    assert_eq!(roles(source, &[page], None).unwrap(), ["user"]);
+    let dynamic = source.replace("@message user:", "@message {{rule.meta.role}}:");
+    assert_data_role(roles(&dynamic, &[page], None), "main.mds");
+}
+
+#[test]
 fn an_object_key_keeps_the_iterables_provenance() {
     let body = "@for key, value in settings:\n@message {{key}}:\nBody\n@end\n@end\n";
     let control = format!("---\nsettings: {{user: label}}\n---\n{body}");

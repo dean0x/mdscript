@@ -325,8 +325,12 @@ impl DataGraphWalk<'_> {
             self.pages
                 .remember_page(self.fs, target, text, mem)
                 .map_err(attach)?;
-            self.pages
+            let root = self
+                .pages
                 .bundle_root_recorded(fs, key, mem, self.read_set.as_deref_mut(), &read_text)
+                .map_err(attach)?;
+            self.pages
+                .remember_import_root(key, root, mem)
                 .map_err(attach)?;
             return Ok(None);
         }

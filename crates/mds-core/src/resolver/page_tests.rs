@@ -50,6 +50,17 @@ impl FileSystem for ProbeFs {
         self.reads.lock().unwrap().push(key.to_owned());
         self.files.read_data(key)
     }
+    fn normalize_list_dir(&self, dir: &str, path: &str) -> Result<String, MdsError> {
+        self.files.normalize_list_dir(dir, path)
+    }
+    fn list_dir(&self, dir: &str, max: usize) -> Result<Vec<crate::DirEntry>, MdsError> {
+        self.reads.lock().unwrap().push(format!("{dir}/"));
+        self.files.list_dir(dir, max)
+    }
+    fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        self.reads.lock().unwrap().push(format!("{dir}/{name}"));
+        self.files.read_listed(dir, name)
+    }
     fn is_markdown(&self, key: &str) -> bool {
         self.files.is_markdown(key)
     }
@@ -226,6 +237,67 @@ fn late_lookup_refusal_keeps_attempts_but_drops_the_page_registry() {
     assert_eq!(err.code, serialized.code);
     assert_eq!(err.message, serialized.message);
     assert!(!reads.lock().unwrap().iter().any(|key| key == "local.json"));
+}
+
+#[test]
+fn late_graph_refusal_precedes_collection_binding_and_releases_page_bytes() {
+    let valid = "---\ndata: {rules: {pages: ./rules, root: ./rules}}\n---\n@import \"./docs/a.md\" as a\n{{a.type}} {{length(rules)}}\n";
+    let invalid = valid.replace("{{a.type}}", "@import \"./absent.mds\"\n{{a.type}}");
+    let fs = || {
+        ProbeFs::new(HashMap::from([
+            ("docs/a.md".into(), PAGE.into()),
+            ("rules/b.md".into(), PAGE.into()),
+        ]))
+    };
+    let (cache_fs, control_fs) = (fs(), fs());
+    let reads = Arc::clone(&cache_fs.reads);
+    let control_reads = Arc::clone(&control_fs.reads);
+    let mut cache = ModuleCache::compiling(Box::new(cache_fs));
+    let runtime = runtime_layer(&HashMap::new());
+    let root = root_ctx(&invalid, &runtime);
+    let (mark, ready) = cache.begin_module(root.key, &runtime, 0);
+    ready.unwrap();
+    let before = cache.budget.mem.buffers;
+    cache.prepare_data(&root, &mut Vec::new()).unwrap();
+    let saved = cache.graph_refusal.as_ref().unwrap().serialize();
+    assert_eq!(saved.code, "mds::module_not_found");
+    assert_eq!(saved.span.as_ref().unwrap().line, Some(5));
+    assert_eq!(cache.pages.retained_bytes(), 0);
+    assert!(!cache.pages.contains_page("docs/a.md"));
+    assert_eq!(cache.budget.mem.buffers, before);
+    let retained = cache.retained;
+    let error = cache
+        .process_module_intrinsic(&root, false, &mut Vec::new())
+        .unwrap_err()
+        .serialize();
+    assert_eq!(error, saved);
+    assert_eq!(
+        *reads.lock().unwrap(),
+        ["docs/a.md", "docs/index.md", "index.md", "absent.mds"]
+    );
+    // Only module setup can keep bytes after the refused preflight.
+    assert_eq!(cache.budget.mem.buffers, before + cache.kept);
+    assert_eq!(cache.retained, retained);
+    assert_eq!(cache.data.entries, 0);
+    cache.close_module(mark);
+    assert!(cache.pop_resolving(root.key).is_err());
+
+    let mut control = ModuleCache::compiling(Box::new(control_fs));
+    let output = control
+        .resolve_source_intrinsic(valid, "", &HashMap::new(), &mut Vec::new())
+        .unwrap();
+    assert_eq!(output, crate::CompiledOutput::Markdown("Rule 1\n".into()));
+    assert_eq!(
+        *control_reads.lock().unwrap(),
+        [
+            "docs/a.md",
+            "docs/index.md",
+            "index.md",
+            "rules/",
+            "rules/b.md"
+        ]
+    );
+    assert!(control.budget.mem.buffers >= control.pages.retained_bytes());
 }
 
 #[test]

@@ -279,8 +279,8 @@ struct PageFile {
     content: PageContent,
     payload_bytes: usize,
     bytes: usize,
-    // Each root gets a value. The first root supplies the provenance id.
-    values: IndexMap<String, Arc<Value>>,
+    // A preflight import can reserve the first root before any value is built.
+    values: IndexMap<String, Option<Arc<Value>>>,
 }
 
 enum Input {
@@ -452,6 +452,23 @@ impl PageRegistry {
         }
     }
 
+    /// Mark the first use without allocating a second copy of the page value.
+    pub(super) fn remember_import_root(
+        &mut self,
+        key: &str,
+        root: String,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        let Some(Input::Page(file)) = self.inputs.get_mut(key) else {
+            return Err(MdsError::internal());
+        };
+        if file.values.is_empty() {
+            self.charge += mem.charge(Part::Buffers, root_slot_bytes(root.capacity()))?;
+            file.values.insert(root, None);
+        }
+        Ok(())
+    }
+
     /// Serve an import from the memo. A missing key must never cause a second read.
     pub(super) fn replay(
         &mut self,
@@ -462,20 +479,24 @@ impl PageRegistry {
         let Some(Input::Page(file)) = self.inputs.get_mut(key) else {
             return Err(MdsError::internal());
         };
-        if let Some(value) = file.values.get(root) {
+        let slot = file.values.get_mut(root);
+        if let Some(Some(value)) = slot.as_ref() {
             return Ok(Arc::clone(value));
         }
         let relative = page_id(key, root).ok_or_else(MdsError::internal)?;
         // The seven field names use 28 bytes in the outer table.
-        let size = file
-            .payload_bytes
-            .checked_add(relative.len())
-            .and_then(|n| {
-                n.checked_add(root.len())?
-                    .checked_add(table_bytes(7, size_of::<(String, Value)>())?)?
-                    .checked_add(28 + size_of::<Value>() + 2 * size_of::<usize>())?
-                    .checked_add(2 * size_of::<(String, Arc<Value>)>())
-            });
+        let size = (|| {
+            let slot_bytes = if slot.is_none() {
+                root_slot_bytes(root.len())?
+            } else {
+                0
+            };
+            file.payload_bytes
+                .checked_add(relative.len())?
+                .checked_add(table_bytes(7, size_of::<(String, Value)>())?)?
+                .checked_add(28 + size_of::<Value>() + 2 * size_of::<usize>())?
+                .checked_add(slot_bytes)
+        })();
         self.charge += mem.charge(Part::Buffers, size)?;
         let id = if cfg!(windows) && Path::new(key).is_absolute() {
             relative.replace('\\', "/")
@@ -483,7 +504,12 @@ impl PageRegistry {
             relative.to_owned()
         };
         let value = Arc::new(file.content.clone().into_value(id));
-        file.values.insert(root.to_owned(), Arc::clone(&value));
+        if let Some(slot) = slot {
+            *slot = Some(Arc::clone(&value));
+        } else {
+            file.values
+                .insert(root.to_owned(), Some(Arc::clone(&value)));
+        }
         Ok(value)
     }
 
@@ -664,7 +690,7 @@ impl PageRegistry {
                 return None;
             };
             let (_, value) = file.values.first()?;
-            let Value::Object(members) = value.as_ref() else {
+            let Value::Object(members) = value.as_deref()? else {
                 return None;
             };
             let Value::String(id) = members.get("id")? else {
@@ -700,6 +726,10 @@ fn check_listed_key(returned: &str, key: &str) -> Result<(), MdsError> {
             crate::escape_path_for_message(key_filename(key)),
         )))
     }
+}
+
+fn root_slot_bytes(root: usize) -> Option<usize> {
+    root.checked_add(2 * size_of::<(String, Option<Arc<Value>>)>())
 }
 
 fn input_bytes(key: &str) -> Option<usize> {

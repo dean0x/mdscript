@@ -3,7 +3,7 @@
 use mds::{
     DirEntryKind, FileSystem, MdsError, NativeFs, ReadLog, VirtualFs, MAX_PAGE_WALK_ENTRIES,
 };
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::HashMap, fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 
 fn assert_code<T: std::fmt::Debug>(result: Result<T, MdsError>, code: &str) {
@@ -39,9 +39,13 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        Self::with_digest(|_| [0; 32])
+    }
+
+    fn with_digest(digest: fn(&[u8]) -> [u8; 32]) -> Self {
         let temp = TempDir::new().unwrap();
         fs::create_dir(temp.path().join("pages")).unwrap();
-        let log = Arc::new(ReadLog::with_digest(|_| [0; 32]));
+        let log = Arc::new(ReadLog::with_digest(digest));
         let fs = NativeFs::new().with_read_log(Arc::clone(&log));
         let base = fs.anchor_base_dir(temp.path().to_str().unwrap()).unwrap();
         Self {
@@ -58,6 +62,16 @@ impl Project {
 
     fn child(&self, relative: &str) -> std::path::PathBuf {
         self.temp.path().join("pages").join(relative)
+    }
+}
+
+fn assert_dependency_order(result: &mds::CompileResult, expected: &[&str]) {
+    assert_eq!(result.dependencies.len(), expected.len());
+    for (key, path) in result.dependencies.iter().zip(expected) {
+        assert!(
+            Path::new(key).ends_with(path),
+            "{key:?} does not end with {path:?}"
+        );
     }
 }
 
@@ -331,7 +345,11 @@ fn preflight_lists_winners_without_reading_candidate_bodies() {
 fn compile_walk_propagates_page_yaml_and_character_errors() {
     let p = Project::new();
     let entry = p.temp.path().join("entry.mds");
-    fs::write(&entry, COLLECTION).unwrap();
+    fs::write(
+        &entry,
+        COLLECTION.replace("Hello.", "@for rule in rules:\n{{rule.body}}\n@end"),
+    )
+    .unwrap();
     let page = p.child("a.md");
     for (text, code) in [
         (
@@ -349,24 +367,229 @@ fn compile_walk_propagates_page_yaml_and_character_errors() {
         assert_eq!(err.code, code);
         assert!(err.message.contains("a.md"));
     }
+    fs::write(&page, RULE).unwrap();
+    let result = mds::compile_with_deps(&entry, None).unwrap();
+    assert_eq!(result.pages[0].id, "a");
+    assert_eq!(result.into_markdown().unwrap(), "Body.\n");
 }
 
 #[test]
 fn compile_walk_reads_pages_in_id_order_and_checks_the_explicit_root() {
     let p = Project::new();
     let entry = p.temp.path().join("entry.mds");
-    fs::write(&entry, COLLECTION).unwrap();
+    let source = COLLECTION.replace("Hello.", "@for rule in rules:\n{{rule.id}}\n@end");
+    fs::write(&entry, &source).unwrap();
     fs::create_dir(p.child("a")).unwrap();
-    for name in ["a/b.md", "a-b.md", "a.md", "B.md"] {
-        fs::write(p.child(name), RULE).unwrap();
+    fs::create_dir(p.child(".hidden")).unwrap();
+    fs::create_dir(p.child("node_modules")).unwrap();
+    let mut files = HashMap::from([("entry.mds".into(), source)]);
+    for (name, text) in [
+        ("a/b.md", RULE),
+        ("a-b.md", RULE),
+        ("a.md", RULE),
+        ("B.md", RULE),
+        ("a/index.md", "---\n"),
+        ("README.md", "Not a page."),
+        ("log.md", RULE),
+        (".hidden/c.md", RULE),
+        ("node_modules/d.md", RULE),
+        ("img.png", RULE),
+        ("mod.md", "---\ntype: mds\n---\n"),
+    ] {
+        fs::write(p.child(name), text).unwrap();
+        files.insert(format!("pages/{name}"), text.into());
     }
-    fs::write(p.child("a/index.md"), "---\n").unwrap();
-    let err = mds::compile_native_fs(p.fs, &entry, None, Default::default()).unwrap_err();
-    assert!(err.to_string().contains("binding is unavailable"));
-    let keys = p.log.digests();
-    assert_eq!(keys.len(), 5);
-    for path in ["B.md", "a.md", "a-b.md", "a/b.md"] {
-        assert!(keys.iter().any(|(key, _)| Path::new(key).ends_with(path)));
+    let native = mds::compile_with_deps(&entry, None).unwrap();
+    let virtual_result = mds::compile_virtual(files.clone(), "entry.mds", None).unwrap();
+    let expected = ["B", "a", "a-b", "a/b"];
+    for result in [native, virtual_result] {
+        assert!(result
+            .pages
+            .iter()
+            .map(|page| page.id.as_str())
+            .eq(expected));
+        assert_dependency_order(
+            &result,
+            &[
+                "pages/B.md",
+                "pages/README.md",
+                "pages/a.md",
+                "pages/a-b.md",
+                "pages/a/b.md",
+                "pages/mod.md",
+            ],
+        );
+        assert_eq!(result.into_markdown().unwrap(), "B\na\na-b\na/b\n");
+    }
+
+    for name in ["B.md", "a-b.md"] {
+        fs::remove_file(p.child(name)).unwrap();
+        files.remove(&format!("pages/{name}"));
+    }
+    for result in [
+        mds::compile_with_deps(&entry, None).unwrap(),
+        mds::compile_virtual(files, "entry.mds", None).unwrap(),
+    ] {
+        assert!(result
+            .pages
+            .iter()
+            .map(|page| page.id.as_str())
+            .eq(["a", "a/b"]));
+        assert_eq!(result.into_markdown().unwrap(), "a\na/b\n");
+    }
+}
+
+#[test]
+fn collection_loop_selects_pages_by_runtime_stage() {
+    let source = COLLECTION.replace(
+        "Hello.",
+        "@for rule in rules:\n@if contains(rule.tags, stage):\n{{rule.id}}\n@end\n@end",
+    );
+    let files = HashMap::from([
+        ("entry.mds".into(), source),
+        (
+            "pages/a.md".into(),
+            "---\ntype: Rule\ntags: [release, docs]\n---\n".into(),
+        ),
+        (
+            "pages/b.md".into(),
+            "---\ntype: Rule\ntags: draft\n---\n".into(),
+        ),
+        (
+            "pages/c.md".into(),
+            "---\ntype: Rule\ntags: release\n---\n".into(),
+        ),
+    ]);
+    let vars = HashMap::from([("stage".into(), mds::Value::from("release"))]);
+    let result = mds::compile_virtual(files, "entry.mds", Some(vars)).unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "a\nc\n");
+}
+
+#[test]
+fn plain_check_keeps_a_collection_pending_without_a_read() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, COLLECTION.replace("Hello.", "{{rules}}")).unwrap();
+    fs::write(p.child("a.md"), "---\ntype: [bad\n---\n").unwrap();
+    let warnings = mds::check_native_fs(p.fs, &entry, None).unwrap();
+    assert!(warnings
+        .iter()
+        .any(|w| w.starts_with("data pending;") && w.contains("rules")));
+    assert_eq!(p.log.digests().len(), 1);
+    assert_code(mds::compile_with_deps(&entry, None), "mds::yaml");
+}
+
+#[test]
+fn only_collections_with_pages_set_the_final_markdown_guard() {
+    let header = "---\ntype: mds\n---\nPlain text.\n";
+    let source = COLLECTION.replace("Hello.\n", header);
+    let files = |key: &str| {
+        HashMap::from([
+            ("entry.mds".into(), source.clone()),
+            (key.into(), RULE.into()),
+        ])
+    };
+    let empty = mds::compile_virtual(files("pages/asset.png"), "entry.mds", None).unwrap();
+    assert!(empty.pages.is_empty());
+    assert_eq!(empty.into_markdown().unwrap(), header);
+    let nonempty = mds::compile_virtual(files("pages/a.md"), "entry.mds", None)
+        .unwrap_err()
+        .serialize();
+    assert_eq!(nonempty.code, "mds::data");
+    assert!(nonempty.message.contains("MDS module"));
+}
+
+#[test]
+fn collections_and_imports_share_the_page_file_cap() {
+    let cap = mds::MAX_PAGE_FILES;
+    for (count, import, outside) in [
+        (cap, "", false),
+        (cap + 1, "", false),
+        (cap - 1, "@import \"./outside.md\" as outside\n", true),
+        (cap, "@import \"./outside.md\" as outside\n", true),
+        (cap, "@import \"./pages/p0000.md\" as first\n", false),
+    ] {
+        let mut files: HashMap<_, _> = (0..count)
+            .map(|i| (format!("pages/p{i:04}.md"), RULE.into()))
+            .collect();
+        files.insert(
+            "entry.mds".into(),
+            COLLECTION.replace("Hello.\n", &format!("{import}{{{{length(rules)}}}}\n")),
+        );
+        if outside {
+            files.insert("outside.md".into(), RULE.into());
+        }
+        let result = mds::compile_virtual(files, "entry.mds", None);
+        if count + usize::from(outside) == cap {
+            let result = result.unwrap();
+            assert_eq!(result.pages.len(), cap);
+            assert_eq!(result.dependencies.len(), cap);
+            assert_eq!(result.into_markdown().unwrap(), format!("{count}\n"));
+        } else {
+            let error = result.unwrap_err().serialize();
+            assert_eq!(error.code, "mds::resource_limit");
+            assert!(error.message.contains("too many OKF page inputs"));
+        }
+    }
+}
+
+#[test]
+fn collection_page_bytes_pass_at_the_unique_input_cap() {
+    let chunk = mds::MAX_PAGE_BYTES_PER_COMPILE / 4;
+    let page = format!("{RULE}{}", "x".repeat(chunk - RULE.len()));
+    let source = COLLECTION.replace("Hello.", "@for rule in rules:\n{{rule.type}}\n@end");
+    for excess in [0, 1] {
+        let mut files = HashMap::from([("entry.mds".into(), source.clone())]);
+        for i in 0..4 {
+            files.insert(
+                format!("pages/{i}.md"),
+                if i == 3 && excess == 1 {
+                    format!("{page}x")
+                } else {
+                    page.clone()
+                },
+            );
+        }
+        let result = mds::compile_virtual(files, "entry.mds", None);
+        if excess == 0 {
+            let result = result.unwrap();
+            assert_eq!(result.pages.len(), 4);
+            assert_eq!(result.into_markdown().unwrap(), "Rule\n".repeat(4));
+        } else {
+            let error = result.unwrap_err().serialize();
+            assert_eq!(error.code, "mds::resource_limit");
+            assert!(error.message.contains("OKF page inputs exceed"));
+        }
+    }
+}
+
+#[test]
+fn overlapping_collections_pay_for_each_copy_on_a_valid_graph() {
+    let page = format!("{RULE}{}", "x".repeat(5 * 1024 * 1024 + 256 * 1024));
+    assert!(4 * page.len() < mds::MAX_PAGE_BYTES_PER_COMPILE);
+    for entries in [1, 8] {
+        let mut source = String::from("---\ndata:\n");
+        for i in 0..entries {
+            use std::fmt::Write;
+            writeln!(source, "  rules{i}: {{pages: ./pages, root: ./}}").unwrap();
+        }
+        source.push_str(
+            "---\n@import \"./pages/0.md\" as imported\n{{length(rules0)}} {{imported.id}}\n",
+        );
+        let mut files = HashMap::from([("entry.mds".into(), source)]);
+        for i in 0..4 {
+            files.insert(format!("pages/{i}.md"), page.clone());
+        }
+        let result = mds::compile_virtual(files, "entry.mds", None);
+        if entries == 1 {
+            let result = result.unwrap();
+            assert_eq!(result.pages.len(), 4);
+            assert_eq!(result.into_markdown().unwrap(), "4 pages/0\n");
+        } else {
+            let error = result.unwrap_err().serialize();
+            assert_eq!(error.code, "mds::resource_limit");
+            assert!(error.message.contains("compile memory exceeds"));
+        }
     }
 }
 
@@ -434,6 +657,89 @@ fn run_memo_reuses_a_listing_across_sources_with_different_roots() {
     );
     let (_, result) = run(&second, &mut mds::PageWalkMemo::new(2, 1024));
     assert_code(result, "mds::resource_limit");
+}
+
+#[test]
+fn a_collection_and_an_import_read_each_page_once_and_keep_distinct_ids() {
+    use std::cell::Cell;
+    thread_local! {
+        static READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    let p = Project::with_digest(|bytes| {
+        READS.with(|reads| {
+            let (a, q) = reads.get();
+            reads.set((
+                a + usize::from(bytes == RULE.as_bytes()),
+                q + usize::from(bytes == b"---\ntype: Fact\n---\n"),
+            ));
+        });
+        [0; 32]
+    });
+    let entry = p.temp.path().join("entry.mds");
+    let source = "---\ndata: {rules: {pages: ./pages}}\n---\n@import \"./pages/sub/a.md\" as a\n{{a.id}}\n@for rule in rules:\n{{rule.id}}\n@end\n";
+    fs::write(&entry, source).unwrap();
+    fs::create_dir(p.child("sub")).unwrap();
+    fs::write(p.child("sub/index.md"), "---\n").unwrap();
+    fs::write(p.child("sub/a.md"), RULE).unwrap();
+    fs::write(p.child("q.md"), "---\ntype: Fact\n---\n").unwrap();
+    let result = mds::compile_native_fs(p.fs, &entry, None, Default::default()).unwrap();
+    READS.with(|reads| assert_eq!(reads.get(), (1, 1)));
+    assert!(result
+        .pages
+        .iter()
+        .map(|page| page.id.as_str())
+        .eq(["a", "pages/q"]));
+    assert_dependency_order(
+        &result,
+        &["pages/sub/a.md", "pages/sub/index.md", "pages/q.md"],
+    );
+    assert_eq!(result.into_markdown().unwrap(), "a\npages/q\npages/sub/a\n");
+}
+
+#[test]
+fn both_collection_roots_bind_their_ids_and_the_first_supplies_provenance() {
+    for (first, second) in [("./pages", "./"), ("./", "./pages")] {
+        let source = format!("---\ndata:\n  first: {{pages: ./pages, root: {first}}}\n  second: {{pages: ./pages, root: {second}}}\n---\n@for rule in first:\n{{{{rule.id}}}}\n@end\n@for rule in second:\n{{{{rule.id}}}}\n@end\n");
+        let files = HashMap::from([
+            ("entry.mds".into(), source),
+            ("pages/a.md".into(), RULE.into()),
+        ]);
+        let result = mds::compile_virtual(files, "entry.mds", None).unwrap();
+        let ids = if first == "./pages" {
+            ["a", "pages/a"]
+        } else {
+            ["pages/a", "a"]
+        };
+        assert!(result
+            .pages
+            .iter()
+            .map(|page| page.id.as_str())
+            .eq([ids[0]]));
+        assert_eq!(result.dependencies, ["pages/a.md"]);
+        assert_eq!(
+            result.into_markdown().unwrap(),
+            format!("{}\n{}\n", ids[0], ids[1])
+        );
+    }
+}
+
+#[test]
+fn runtime_replacement_does_not_list_or_read_an_existing_collection() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, COLLECTION.replace("Hello.", "{{rules}}")).unwrap();
+    fs::write(p.child("a.md"), RULE).unwrap();
+    let vars = HashMap::from([("rules".into(), mds::Value::from("runtime"))]);
+    let (set, result) = mds::page_read_set_native_fs(NativeFs::new(), &entry, Some(&vars), None);
+    result.unwrap();
+    assert_eq!(set.walked_directories().count(), 0);
+    let admitted = p.fs.with_read_admission(Arc::new(set));
+    // A list call on the replay path would fail admission.
+    let result = mds::compile_native_fs(admitted, &entry, Some(vars), Default::default()).unwrap();
+    assert!(result.dependencies.is_empty());
+    assert!(result.pages.is_empty());
+    assert_eq!(p.log.digests().len(), 1);
+    assert_eq!(result.into_markdown().unwrap(), "runtime\n");
 }
 
 #[test]
