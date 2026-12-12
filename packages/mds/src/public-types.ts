@@ -31,6 +31,7 @@ export type {
   NetSession,
   NetworkOptions,
   NetworkSecret,
+  PageRecord,
   RemoteInput,
   RuleSeverity,
   SourceMapV3,

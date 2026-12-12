@@ -232,7 +232,7 @@ export type ResultKind = 'compile' | 'check' | 'lint' | 'step';
  *   kind='need': assert requests is an array; assert bodyBytesLeft is an integer of 0
  *                or more.
  *
- * For kind='compile', an optional remoteInputs field must be an array.
+ * For kind='compile', optional remoteInputs and pages fields must be arrays.
  * Extra fields on a valid result are silently tolerated.
  * Throws an Error with code `mds::invalid_backend_result` on mismatch.
  */
@@ -291,10 +291,11 @@ export function assertResultShape(result: unknown, kind: ResultKind): void {
           `unknown or missing "kind" field: expected "markdown" or "messages", got ${JSON.stringify(resultKind)}`,
         );
       }
-      // remoteInputs is optional on both kinds; when present it must be an array
-      // (O(1) — its elements are never read).
-      if ('remoteInputs' in r && !Array.isArray(r['remoteInputs'])) {
-        throw makeShapeError(kind, `"remoteInputs" must be an array when present`);
+      // Check optional arrays on both kinds without access to their elements.
+      for (const field of ['remoteInputs', 'pages']) {
+        if (field in r && !Array.isArray(r[field])) {
+          throw makeShapeError(kind, `"${field}" must be an array when present`);
+        }
       }
       break;
     }

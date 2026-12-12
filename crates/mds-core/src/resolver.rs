@@ -11,6 +11,7 @@
 //! | `inheritance` | Effective blocks and region layout |
 //! | `module` | Resolved module data, exports, and module type checks |
 //! | `module_scope` | Definition collection, scope construction, and export validation |
+//! | `page` | OKF page reader, registry, bundle-root probes, and marker agreement |
 //! | `process` | Module processing, output evaluation, and source-map finalization |
 //! | `ModuleCache`, its fields, `fmt`, `default`, `new`, `native`, `virtual_fs`, `with_fs`, and `dependencies` | The root owns the cache state and its transition funnel |
 //! | `ModuleMark` and `ModuleProbe` | Budget state and test data for cache transitions |
@@ -34,7 +35,28 @@ mod imports;
 mod inheritance;
 mod module;
 mod module_scope;
+mod page;
 mod process;
+mod read_set;
+pub mod virtual_modules;
+
+use page::{is_page_target, ImportForm};
+
+enum ImportTarget {
+    Module(Arc<ResolvedModule>),
+    Page(Arc<Value>),
+}
+
+impl ImportTarget {
+    fn into_module(self) -> Result<Arc<ResolvedModule>, MdsError> {
+        match self {
+            Self::Module(module) => Ok(module),
+            Self::Page(_) => Err(MdsError::internal()),
+        }
+    }
+}
+
+pub use page::check_marker_agreement;
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -97,6 +119,7 @@ use module_scope::{
 };
 #[cfg(test)]
 use process::{apply_map_degradation, charge_finalize, FinalizeCosts};
+pub use read_set::PageReadSet;
 
 /// Maximum import depth to prevent stack overflow from deeply chained imports.
 const MAX_IMPORT_DEPTH: usize = 64;
@@ -172,6 +195,9 @@ pub struct ModuleCache {
     data: crate::data::resolve::State,
     analyze_data: bool,
     source_snapshot: Option<process::SourceSnapshot>,
+    pages: page::PageRegistry,
+    /// Resolved aliases of the lint entry. `None` means no lint consumer.
+    lint_page_aliases: Option<HashSet<String>>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
     /// then runs without a snapshot, so the fault that it meets first is reported.
     /// A data bind returns this refusal and reads nothing, and a compile that meets
@@ -246,6 +272,8 @@ impl ModuleCache {
             data: crate::data::resolve::State::default(),
             analyze_data: false,
             source_snapshot: None,
+            pages: page::PageRegistry::default(),
+            lint_page_aliases: None,
             graph_refusal: None,
             budget: EvalBudget::default(),
             retained: 0,
@@ -288,6 +316,16 @@ impl ModuleCache {
         cache
     }
 
+    pub(crate) fn linting(fs: Box<dyn FileSystem>) -> Self {
+        let mut cache = Self::tooling(fs);
+        cache.lint_page_aliases = Some(HashSet::new());
+        cache
+    }
+
+    pub(crate) fn into_lint_page_aliases(self) -> Option<HashSet<String>> {
+        self.lint_page_aliases
+    }
+
     pub(crate) fn has_pending_data(&self) -> bool {
         self.data.pending
     }
@@ -302,6 +340,40 @@ impl ModuleCache {
         Ok((Arc::new(source), capacity))
     }
 
+    /// Return module text or remember a page for replay. A page is never a module snapshot.
+    fn read_target(
+        &mut self,
+        module: ModuleRef<'_>,
+        form: ImportForm,
+        site: Option<&ImportSite<'_>>,
+    ) -> Result<Option<(Arc<String>, usize)>, MdsError> {
+        let key = module.key;
+        let attach = |err| attach_target_error(site, err);
+        if self.pages.contains_page(key) {
+            form.allows_page(module).map_err(attach)?;
+            return Ok(None);
+        }
+
+        let maybe_page =
+            module::key_extension(key) == Some("md") && !matches!(form, ImportForm::Entry);
+        if !maybe_page {
+            self.check_module_count(key)?;
+        }
+        let (source, read_bytes) = self.read_module(key)?;
+        if is_page_target(module, &source, form).map_err(attach)? {
+            // A page can come from a fresh read only, not a module snapshot.
+            let source = Arc::try_unwrap(source).map_err(|_| MdsError::internal())?;
+            self.pages
+                .remember_page(&*self.fs, module, source, &mut self.budget.mem)
+                .map_err(attach)?;
+            return Ok(None);
+        }
+        if maybe_page {
+            self.check_module_count(key)?;
+        }
+        Ok(Some((source, read_bytes)))
+    }
+
     fn normalize_module_edge(&self, ctx: &ModuleCtx<'_>, path: &str) -> Result<String, MdsError> {
         if let Some(snapshot) = &self.source_snapshot {
             return snapshot
@@ -312,27 +384,42 @@ impl ModuleCache {
         self.fs.normalize_in_dir(ctx.base_dir, path)
     }
 
-    /// Returns normalized keys of all modules resolved during compilation,
-    /// in first-resolution order (depth-first traversal), then the keys of the
-    /// local data files the compile read, in first-read order.
+    /// Return resolved module keys in depth-first resolution order. Next list local
+    /// data files in first-read order, then pages and index files in first-read order.
     ///
-    /// This includes the entry module itself. Use this after a successful
-    /// `resolve_path` / `resolve_key` / `resolve_source` call to obtain the
-    /// dependency graph. Callers that want to exclude the entry point should
-    /// filter it out themselves (see `compile_virtual_with_deps`).
+    /// This includes the entry module if it is in the cache. Use this after a
+    /// successful `resolve_path` / `resolve_key` / `resolve_source` call.
     ///
-    /// A key occurs once: a data file that a module import also names is listed
-    /// with the modules. Only a compile entry point reads data files, so a cache
-    /// from [`ModuleCache::new`], [`ModuleCache::native`], [`ModuleCache::virtual_fs`]
-    /// or [`ModuleCache::with_fs`] lists modules only. A data entry that a runtime
-    /// variable replaces reads no file, and no URL is ever listed.
+    /// A key occurs once, in the first group that contains it. Only a compile entry
+    /// point reads local data files. A runtime variable that replaces a data entry
+    /// adds no dependency, and no URL or absent probe is listed.
     pub fn dependencies(&self) -> Vec<String> {
+        self.dependency_keys().map(str::to_owned).collect()
+    }
+
+    pub(crate) fn dependency_keys(&self) -> impl Iterator<Item = &str> {
         let data = self
             .data
             .files
             .keys()
             .filter(|key| !self.modules.contains_key(*key));
-        self.modules.keys().chain(data).cloned().collect()
+        let page_inputs =
+            self.pages.read_inputs().map(|(key, _)| key).filter(|key| {
+                !self.modules.contains_key(*key) && !self.data.files.contains_key(*key)
+            });
+        self.modules
+            .keys()
+            .chain(data)
+            .map(String::as_str)
+            .chain(page_inputs)
+    }
+
+    pub(crate) fn page_records(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+        self.pages.records()
+    }
+
+    pub(crate) fn absent_page_probes(&self) -> impl Iterator<Item = &str> {
+        self.pages.absent_paths()
     }
 
     fn commit_retained(&mut self, kept: usize) {
@@ -365,7 +452,7 @@ impl ModuleCache {
             key: &key,
             typed: path,
         };
-        self.resolve_by_key(entry, &runtime_layer(runtime_vars), None, warnings)
+        self.resolve_by_key(entry, &runtime_layer(runtime_vars), warnings)
     }
 
     /// Resolve a module from a filesystem path string, dispatching on output shape.
@@ -423,18 +510,26 @@ impl ModuleCache {
         self.resolve_intrinsic_by_key_opts(entry, &runtime_layer(runtime_vars), opts, warnings)
     }
 
-    /// Resolve a module by its normalized key.
-    ///
-    /// This is the core resolution loop: cache check → depth check →
-    /// cycle detection → read → validate type → process → cache insert.
-    /// `module.typed` only names the module when it is not an MDS file (#417).
+    /// Resolve an entry module by its normalized key.
     fn resolve_by_key(
         &mut self,
         module: ModuleRef<'_>,
         runtime_vars: &Arc<VarLayer>,
-        import_site: Option<ImportSite<'_>>,
         warnings: &mut Vec<String>,
     ) -> Result<Arc<ResolvedModule>, MdsError> {
+        self.resolve_target(module, runtime_vars, ImportForm::Entry, None, warnings)?
+            .into_module()
+    }
+
+    /// Resolve an edge through the module cache or the page registry.
+    fn resolve_target(
+        &mut self,
+        module: ModuleRef<'_>,
+        runtime_vars: &Arc<VarLayer>,
+        form: ImportForm,
+        import_site: Option<ImportSite<'_>>,
+        warnings: &mut Vec<String>,
+    ) -> Result<ImportTarget, MdsError> {
         let key = module.key;
         // Step 1: cache hit — return immediately without reading, UNLESS the cached
         // entry is a skeleton (resolved as an @extends base: collect-only, never
@@ -443,7 +538,9 @@ impl ModuleCache {
         // for the base. Fall through to a full compile and upgrade the entry in place,
         // reusing the skeleton's Arcs so existing descendants keep Arc-sharing (A1).
         let upgrade = match self.modules.get(key) {
-            Some(cached) if !cached.is_skeleton => return Ok(Arc::clone(cached)),
+            Some(cached) if !cached.is_skeleton => {
+                return Ok(ImportTarget::Module(Arc::clone(cached)));
+            }
             cached => cached.is_some(),
         };
 
@@ -456,21 +553,18 @@ impl ModuleCache {
         // Step 3: depth guard.
         self.check_import_depth()?;
 
-        // Step 3.5: module count guard (REL-2, applies PF-004).
-        self.check_module_count(key)?;
-
-        // Step 4: read the file only on a cache miss.
-        let (source, read_bytes) = self.read_module(key)?;
-
-        // Step 5: determine if markdown (for frontmatter type-key handling).
+        let Some((source, read_bytes)) = self.read_target(module, form, import_site.as_ref())?
+        else {
+            let mem = &mut self.budget.mem;
+            let value = self
+                .pages
+                .bundle_root(&*self.fs, key, mem)
+                .and_then(|root| self.pages.replay(key, &root, mem))
+                .map_err(|err| attach_target_error(import_site.as_ref(), err))?;
+            self.data.bound_external = true;
+            return Ok(ImportTarget::Page(value));
+        };
         let is_md = self.fs.is_markdown(key);
-
-        // Attach a type refusal here, before recursion. A spanless frontmatter
-        // refusal from a child must not acquire this module's importing directive.
-        check_module_type(module, &source).map_err(|err| match import_site {
-            Some(site) => site.attach_type_error(err),
-            None => err,
-        })?;
 
         // Mark as resolving before recursing into process_module.
         // IndexSet preserves insertion order, so it serves as both the set (O(1) lookup)
@@ -520,7 +614,7 @@ impl ModuleCache {
         }
 
         self.finish_root()?;
-        Ok(arc)
+        Ok(ImportTarget::Module(arc))
     }
 
     /// Resolve an entry module by its key.
@@ -542,7 +636,7 @@ impl ModuleCache {
             key: &resolved,
             typed: key,
         };
-        self.resolve_by_key(entry, &runtime_layer(runtime_vars), None, warnings)
+        self.resolve_by_key(entry, &runtime_layer(runtime_vars), warnings)
     }
 
     /// Resolve a module from an in-memory source string.
@@ -685,6 +779,7 @@ impl ModuleCache {
 
         let source = self.fs.read(key)?;
         let is_md = self.fs.is_markdown(key);
+        page::check_marker_agreement(entry, &source)?;
         check_module_type(entry, &source)?;
 
         let (mark, read) = self.begin_module(key, runtime_vars, source.capacity());
@@ -915,6 +1010,13 @@ impl ModuleCache {
 impl Default for ModuleCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn attach_target_error(site: Option<&ImportSite<'_>>, err: MdsError) -> MdsError {
+    match site {
+        Some(site) => site.attach_target_error(err),
+        None => err,
     }
 }
 

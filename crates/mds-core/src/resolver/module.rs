@@ -334,17 +334,7 @@ impl<'a> ModuleKey<'a> {
 /// # Ok::<(), mds::MdsError>(())
 /// ```
 pub fn check_module_type(module: ModuleRef<'_>, source: &str) -> Result<(), MdsError> {
-    let key = module.key;
-    // Extract extension from the key string (split on '/' and '\\' for portability).
-    let filename = key.rsplit(['/', '\\']).next().unwrap_or(key);
-    // Guard against dotfiles: a filename that starts with '.' and contains no
-    // further '.' (e.g. ".mds") has no extension — reject it the same way
-    // Path::extension() would return None for such files.
-    let ext = if filename.starts_with('.') && !filename[1..].contains('.') {
-        None
-    } else {
-        filename.rsplit('.').next().filter(|e| *e != filename)
-    };
+    let ext = key_extension(module.key);
 
     if ext == Some("mds") {
         return Ok(());
@@ -358,6 +348,21 @@ pub fn check_module_type(module: ModuleRef<'_>, source: &str) -> Result<(), MdsE
     Err(MdsError::not_mds_file(
         crate::lint::escape_path_for_message(module.typed).into_owned(),
     ))
+}
+
+pub(super) fn key_filename(key: &str) -> &str {
+    // Split on both separators, independent of the host platform.
+    key.rsplit(['/', '\\']).next().unwrap_or(key)
+}
+
+pub(super) fn key_extension(key: &str) -> Option<&str> {
+    let filename = key_filename(key);
+    // A bare dotfile (such as ".mds") has no extension.
+    if filename.starts_with('.') && !filename[1..].contains('.') {
+        None
+    } else {
+        filename.rsplit('.').next().filter(|e| *e != filename)
+    }
 }
 
 /// Return `true` if a frontmatter line declares `type: mds` at the top level.

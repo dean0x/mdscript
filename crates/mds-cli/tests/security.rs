@@ -1317,18 +1317,17 @@ fn lint_plural_unknown_rule_names_escape_control_bytes() {
 /// Vector: POSIX permits a newline inside a filename and the user never types the name
 /// — `mds build <dir>` discovers it by directory walk. Before #265 the file was built and
 /// its name reached a status line, where only escaping stood between the two embedded
-/// newlines and two forged `Clean:`/`OK:` lines. Since #265 the name is refused before
-/// anything is read: the walker still collects it, and that one file fails with
-/// `mds::io` naming U+000A while its sibling builds.
+/// newlines and two forged `Clean:`/`OK:` lines. The walker still collects the file.
+/// The source preflight refuses its name with `mds::io` and names U+000A.
+/// Rule 2 stops all writes.
 ///
-/// Positive controls (PF-013): the refusal names the codepoint, the displayed name shows
-/// exactly the two escaped newlines, the genuine summary is pinned, and `ok.mds` really
-/// was built — so a run that silently skipped the hostile file, or built nothing, fails.
+/// The refusal names the codepoint, the displayed name shows both escaped newlines,
+/// and the summary counts the failure. A run that skips the hostile file fails this test.
 ///
 /// Unix-only: Windows filesystems reject a newline in a filename outright.
 #[cfg(unix)]
 #[test]
-fn build_refuses_a_newline_in_a_filename_and_builds_its_sibling() {
+fn build_refuses_a_newline_in_a_filename_without_writes() {
     let dir = tempfile::tempdir().unwrap();
     let hostile = "evil.mds\nClean: real.mds\nOK: all-fine.mds";
     std::fs::write(dir.path().join(hostile), "Hello!\n").unwrap();
@@ -1350,8 +1349,7 @@ fn build_refuses_a_newline_in_a_filename_and_builds_its_sibling() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // ── The hostile file is refused, per file: the refusal is `mds::io`, so the
-    //    directory run exits 2 (`N built, M failed`, #157) ────────────────────────
+    // Rule 2 stops the run when the source preflight refuses the file.
     assert_eq!(out.status.code(), Some(2), "got: {combined}");
     assert!(
         combined.contains("mds::io"),
@@ -1362,7 +1360,7 @@ fn build_refuses_a_newline_in_a_filename_and_builds_its_sibling() {
         "the refusal must name U+000A; got: {combined}"
     );
     assert!(
-        combined.lines().any(|l| l.trim() == "1 built, 1 failed"),
+        combined.lines().any(|l| l.trim() == "0 built, 1 failed"),
         "genuine summary; got: {combined}"
     );
 
@@ -1384,16 +1382,9 @@ fn build_refuses_a_newline_in_a_filename_and_builds_its_sibling() {
         );
     }
 
-    // ── The sibling still builds ────────────────────────────────────────────
-    assert_eq!(
-        std::fs::read_to_string(out_dir.join("ok.md")).unwrap(),
-        "Sibling!\n",
-        "the sibling must be built; got: {combined}"
-    );
-    assert_eq!(
-        std::fs::read_dir(&out_dir).unwrap().count(),
-        1,
-        "nothing is written for the refused file"
+    assert!(
+        !out_dir.exists(),
+        "rule 2 stops every write; got: {combined}"
     );
 }
 

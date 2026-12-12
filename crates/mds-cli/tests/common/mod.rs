@@ -435,11 +435,25 @@ fn after_walk_wait_covers_the_readiness_timeout() {
 /// Run one directory command with a fixture change after its walk.
 #[allow(dead_code)]
 pub fn run_after_walk(cmd: &mut Command, change: impl FnOnce()) -> std::process::Output {
+    run_at_build_pause(cmd, "MDS_TEST_PAUSE_AFTER_WALK", change)
+}
+
+/// Run one directory build with a fixture change after its admission checks.
+#[allow(dead_code)]
+pub fn run_after_admission(cmd: &mut Command, change: impl FnOnce()) -> std::process::Output {
+    run_at_build_pause(cmd, "MDS_TEST_PAUSE_AFTER_ADMISSION", change)
+}
+
+fn run_at_build_pause(
+    cmd: &mut Command,
+    trigger: &str,
+    change: impl FnOnce(),
+) -> std::process::Output {
     let gate = tempfile::tempdir().unwrap();
     let go = gate.path().join("go");
     let paused = gate.path().join("go.paused");
     let mut child = ChildGuard(
-        cmd.env("MDS_TEST_PAUSE_AFTER_WALK", &go)
+        cmd.env(trigger, &go)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

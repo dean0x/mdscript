@@ -28,6 +28,7 @@ import {
 } from '../dist/backend/contract.js';
 import { createWasmBackend, initWasmNode, validateWasmShape } from '../dist/backend/wasm.js';
 import { createNativeBackend } from '../dist/backend/native.js';
+import { buildModulesMap } from '../dist/util/module-scanner.js';
 import { roundState } from '../dist/net/driver.js';
 import { wasmRequest } from '../dist/net/request.js';
 
@@ -64,6 +65,92 @@ test('native and WASM conversion errors share their code and field prefix', asyn
     () => assertClean({ compile: () => ({ output: 'wrong' }) }),
     assert.AssertionError,
   );
+});
+
+test('napi and WASM return the same page records apart from the path form', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mds-page-result-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, '.mdsroot'), '');
+  const entry = path.join(root, 'main.mds');
+  const page = '---\ntype: Rule\nstatus: review\n---\nBody\n';
+  await writeFile(path.join(root, 'note.md'), page);
+  const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const wasm = await initWasmNode();
+  for (const body of ['{{note.type}}\n', '@message user:\n{{note.type}}\n@end\n']) {
+    await writeFile(entry, '@import "./note.md" as note\n' + body);
+    const native = await napi.compileFile(entry);
+    const { entryFilename: filename, modules, aliases } = await buildModulesMap(entry, wasm, true);
+    const source = modules[filename];
+    delete modules[filename];
+    const virtual = wasm.compile(source, { filename, modules, moduleAliases: aliases });
+    assert.deepEqual(virtual.pages, [{ path: 'note.md', id: 'note', type: 'Rule', status: 'review' }]);
+    assert.deepEqual(native.pages, [{ ...virtual.pages[0], path: native.dependencies[0] }]);
+    assert.ok(path.isAbsolute(native.pages[0].path));
+  }
+  assert.equal(Object.hasOwn(napi.compile('No page\n'), 'pages'), false);
+  assert.equal(Object.hasOwn(wasm.compile('No page\n'), 'pages'), false);
+});
+
+test('the WASM scanner refuses a Markdown marker or header error before a body scan', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mds-page-marker-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, '.mdsroot'), '');
+  const entry = path.join(root, 'main.mds');
+  const note = path.join(root, 'note.md');
+  await writeFile(entry, '@import "./note.md" as note\nOK\n');
+  const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const wasm = await initWasmNode();
+  const scanned = [];
+  const scanner = {
+    ...wasm,
+    scanImportRecords(source, asBase) {
+      scanned.push(source);
+      return wasm.scanImportRecords(source, asBase);
+    },
+  };
+  const summarize = ({ code, message }) => ({ code, message });
+  for (const [header, code] of [
+    ['title: "A\ntype: mds\nB"\ntype: Rule', 'mds::import'],
+    ['type: mds # note', 'mds::import'],
+    ['type: mds\ntitle: [', 'mds::yaml'],
+  ]) {
+    const source = `---\n${header}\n---\n@import "./absent.mds" as child\n`;
+    await writeFile(note, source);
+    scanned.length = 0;
+    let expected;
+    assert.throws(() => napi.compileFile(entry), (err) => {
+      expected = summarize(err);
+      return err.code === code;
+    });
+    await assert.rejects(() => buildModulesMap(entry, scanner, true), expected);
+    assert.deepEqual(scanned, ['@import "./note.md" as note\nOK\n']);
+  }
+  const control = '---\ntype: mds\n---\nBody\n';
+  await writeFile(note, control);
+  const { modules } = await buildModulesMap(entry, scanner, true);
+  assert.equal(modules['note.md'], control);
+  assert.ok(scanned.includes(control));
+});
+
+test('napi lintVirtual caps page keys and UTF-8 bytes separately from modules', () => {
+  const { lintVirtual } = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const modules = { 'main.mds': 'OK\n' };
+  const pages = Object.fromEntries(Array.from({ length: 1024 }, (_, i) => [`p${i}.md`, 'Page']));
+  assert.ok(Array.isArray(lintVirtual({ ...modules, ...pages }, 'main.mds').files));
+  assert.throws(() => lintVirtual({ ...modules, ...pages, 'extra.md': '' }, 'main.mds'), {
+    code: 'mds::resource_limit', message: 'modules exceeds maximum page file count of 1024 (1025 provided)',
+  });
+  const marked = Object.fromEntries(Array.from({ length: 257 }, (_, i) => [`m${i}.md`, '---\ntype: mds\n---\n']));
+  assert.throws(() => lintVirtual({ ...modules, ...marked }, 'main.mds'), {
+    code: 'mds::resource_limit', message: 'modules exceeds maximum module count of 257 (258 provided)',
+  });
+
+  const text = 'é'.repeat(4 * 1024 * 1024);
+  const full = { ...modules, 'a.md': text, 'b.md': text, 'c.md': text, 'd.md': text };
+  assert.ok(Array.isArray(lintVirtual(full, 'main.mds').files));
+  assert.throws(() => lintVirtual({ ...full, 'd.md': text + 'x' }, 'main.mds'), {
+    code: 'mds::resource_limit', message: 'modules page aggregate size exceeds maximum of 33554432 bytes',
+  });
 });
 
 // #483: both backends refuse a BigInt in `vars` or `rules`, and the values that pass
@@ -884,6 +971,16 @@ describe('backend contract — assertResultShape step and readNetLimits', () => 
     assert.doesNotThrow(() => assertResultShape({ ...messages, remoteInputs: [] }, 'compile'));
     assertShapeError(() => assertResultShape({ ...markdown, remoteInputs: {} }, 'compile'), 'remoteInputs');
     assertShapeError(() => assertResultShape({ ...messages, remoteInputs: 'x' }, 'compile'), 'remoteInputs');
+  });
+
+  test('pages is optional on both compile results and must be an array when present', () => {
+    const messages = { kind: 'messages', messages: [], warnings: [], dependencies: [] };
+    const page = { path: 'note.md', id: 'note', type: 'Rule', status: 'review' };
+    for (const result of [markdown, messages]) {
+      assert.doesNotThrow(() => assertResultShape(result, 'compile'));
+      assert.doesNotThrow(() => assertResultShape({ ...result, pages: [page] }, 'compile'));
+      assertShapeError(() => assertResultShape({ ...result, pages: page }, 'compile'), 'pages');
+    }
   });
 
   test('U-BC22: readNetLimits reads each limit as a positive integer and refuses each other value', () => {

@@ -158,7 +158,7 @@ mod tests {
     const RULE_NAME: &str = "literal-directive";
 
     fn lint(source: &str) -> LintResult {
-        lint_source(source, "test.mds", &LintConfig::default()).unwrap()
+        lint_source(source, "test.mds", &LintConfig::default(), None).unwrap()
     }
 
     fn flagged_lines<'a>(source: &'a str, result: &LintResult) -> Vec<&'a str> {
@@ -288,7 +288,7 @@ mod tests {
         let default = lint(source).to_canonical_json();
         assert_eq!(default["files"][0]["diagnostics"][0]["fixable"], false);
         assert!(unknown.is_none());
-        assert!(lint_source(source, "test.mds", &config)
+        assert!(lint_source(source, "test.mds", &config, None)
             .unwrap()
             .diagnostics
             .is_empty());

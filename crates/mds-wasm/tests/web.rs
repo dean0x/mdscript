@@ -232,6 +232,70 @@ fn virtual_map_bounds_module_and_data_bytes_apart() {
     }
 }
 
+#[wasm_bindgen_test]
+fn virtual_page_count_is_separate_from_module_and_data_counts() {
+    let mut modules: JsonMap = (1..257)
+        .map(|i| (format!("m{i}.md"), "---\ntype: mds\n---\nOK\n".into()))
+        .collect();
+    modules.insert("m0.mds".into(), "OK\n".into());
+    for i in 0..256 {
+        modules.insert(format!("d{i}.json"), "1".into());
+    }
+    for i in 0..1_024 {
+        modules.insert(format!("p{i}.md"), "---\ntype: Rule\n---\n".into());
+    }
+    mds_wasm::lint_virtual(to_js_object(&modules), "m0.mds", JsValue::NULL)
+        .expect("1,024 page keys must pass apart from module and data keys");
+    for call in [mds_wasm::compile, mds_wasm::check, mds_wasm::lint] {
+        call("OK\n", modules_opts(&modules.clone().into())).expect("page count at the cap");
+    }
+
+    let refused = |message: &str| vec![("mds::resource_limit".into(), message.into()); 4];
+    modules.insert("index.md".into(), "# Index\n".into());
+    assert_eq!(
+        map_refusals(&modules),
+        refused("<label> exceeds maximum entry count of 1537 (1538 provided)")
+    );
+    // Leave one data slot free so the next refusal reaches the per-kind cap.
+    modules.remove("d255.json");
+    assert_eq!(
+        map_refusals(&modules),
+        refused("<label> exceeds maximum page file count of 1024 (1025 provided)")
+    );
+    modules.remove("index.md");
+    modules.insert("m-extra.md".into(), "---\ntype: mds\n---\n".into());
+    assert_eq!(
+        map_refusals(&modules),
+        refused("<label> exceeds maximum module count of 257 (258 provided)")
+    );
+}
+
+#[wasm_bindgen_test]
+fn virtual_page_byte_cap_counts_utf8_bytes_apart_from_modules() {
+    const MIB: usize = 1 << 20;
+    let mut modules = JsonMap::new();
+    modules.insert("m0.mds".into(), "OK\n".into());
+    for i in 0..4 {
+        modules.insert(format!("p{i}.md"), "é".repeat(4 * MIB).into());
+    }
+    mds_wasm::lint_virtual(to_js_object(&modules), "m0.mds", JsValue::NULL)
+        .expect("32 MiB of pages must pass with separate module bytes");
+    mds_wasm::compile("OK\n", modules_opts(&modules.clone().into()))
+        .expect("32 MiB of pages must pass in options.modules");
+
+    modules.insert("p4.md".into(), "x".into());
+    assert_eq!(
+        map_refusals(&modules),
+        vec![
+            (
+                "mds::resource_limit".into(),
+                "<label> page aggregate size exceeds maximum of 33554432 bytes".into(),
+            );
+            4
+        ]
+    );
+}
+
 // ── compile tests ─────────────────────────────────────────────────────────────
 
 #[wasm_bindgen_test]
@@ -1278,6 +1342,67 @@ fn preflight_module_refuses_a_non_mds_file_naming_it_as_typed() {
     mds_wasm::preflight_module(b"hi\n".to_vec(), "Doc.mds", "./doc.txt").unwrap();
     mds_wasm::preflight_module(b"---\ntype: mds\n---\nhi\n".to_vec(), "page.md", "page.md")
         .unwrap();
+}
+
+#[wasm_bindgen_test]
+fn preflight_module_checks_md_marker_and_header_before_body_scan() {
+    for (header, code) in [
+        ("title: \"A\ntype: mds\nB\"\ntype: Rule", "mds::import"),
+        ("type: mds # note", "mds::import"),
+        ("type: mds\ntitle: [", "mds::yaml"),
+    ] {
+        let source = format!("---\n{header}\n---\n@import \"./absent.mds\" as child\n");
+        let native = mds::compile_virtual(
+            [("note.md".to_owned(), source.clone())].into(),
+            "note.md",
+            None,
+        )
+        .unwrap_err()
+        .serialize();
+        assert_eq!(native.code, code);
+        let err =
+            mds_wasm::preflight_module(source.into_bytes(), "note.md", "note.md").unwrap_err();
+        assert_eq!(get_str(&err, "code"), native.code);
+        assert_eq!(get_str(&err, "message"), native.message);
+    }
+}
+
+#[wasm_bindgen_test]
+fn preflight_module_preserves_the_yaml_budget_refusal() {
+    let source = format!("---\ntype: mds\n# {}\n---\n", "x".repeat(1024 * 1024));
+    let err = mds_wasm::preflight_module(source.into_bytes(), "note.md", "note.md").unwrap_err();
+    assert_eq!(get_str(&err, "code"), "mds::resource_limit");
+    assert!(get_str(&err, "message").contains("frontmatter"));
+}
+
+#[wasm_bindgen_test]
+fn page_results_match_rust_canonical_json() {
+    for source in [
+        "No page\n",
+        "@import \"./note.md\" as note\n{{note.type}}\n",
+        "@import \"./note.md\" as note\n@message user:\n{{note.type}}\n@end\n",
+    ] {
+        let inputs = [
+            ("main.mds", source),
+            ("note.md", "---\ntype: Rule\nstatus: review\n---\nBody\n"),
+        ];
+        let native = mds::compile_virtual(
+            inputs.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+            "main.mds",
+            None,
+        )
+        .unwrap()
+        .to_canonical_json();
+        let wasm = mds_wasm::compile(
+            source,
+            modules_opts(&serde_json::json!({ "note.md": inputs[1].1 })),
+        )
+        .unwrap();
+        let actual: serde_json::Value = serde_wasm_bindgen::from_value(wasm).unwrap();
+        assert_eq!(native.get("pages").is_some(), source.contains("@import"));
+        assert_eq!(actual.get("pages"), native.get("pages"));
+        assert_eq!(actual["dependencies"], native["dependencies"]);
+    }
 }
 
 // ── Local data (#405) ────────────────────────────────────────────────────────
@@ -3013,6 +3138,20 @@ fn compile_step_binds_a_get_entry_and_a_head_envelope_entry() {
         templates,
         ["https://api.example/user", "https://api.example/ping"]
     );
+}
+
+#[wasm_bindgen_test]
+fn compile_step_refuses_module_output_from_a_url_entry() {
+    let source = "---\ndata: {remote: 'https://a.example/value'}\n---\n{{remote}}";
+    let options = serde_json::json!({ "network": step_network(&["a.example"]) });
+    let need = compile_step(source, &options, &start_state()).unwrap();
+    assert_eq!(need["kind"], "need");
+    let resume = |body| compile_step(source, &options, &answer_each(&need, &ok_answer(body)));
+    // JSON string responses: "ok" and a Markdown module with body "Body".
+    let done = resume("Im9rIg==").unwrap();
+    assert_eq!(done["result"]["output"], "ok\n");
+    let err = resume("Ii0tLVxudHlwZTogbWRzXG4tLS1cbkJvZHlcbiI=").unwrap_err();
+    assert_eq!(get_str(&err, "code"), "mds::data");
 }
 
 /// The shared encoder vector file of the Rust, napi, Python and WASM step tests.

@@ -1,9 +1,8 @@
 //! #265: the CLI refuses paths carrying a forbidden path character at input.
 //!
-//! - The directory walker keeps collecting: a hostile-named file fails on its own
-//!   (`mds::io`, the name shown escaped) while its siblings are processed, under every
-//!   directory-mode subcommand — `build`, `check`, `fmt`, `lint` and `watch` — each with
-//!   its existing per-file-failure exit code, and `watch` keeps running.
+//! - The directory walker keeps collecting. A hostile-named source gives `mds::io`
+//!   with its escaped name. Rule 2 stops directory build and watch writes when the
+//!   source preflight fails. Watch stays live. Check, fmt, and lint process siblings.
 //! - `-o`/`--output`, `--out-dir` and `mds.json` `build.output_dir` are refused UP FRONT
 //!   (`mds::io`, exit 2), before any input is read.
 //! - A `..` component in `build.output_dir` is `mds::io`, exit 2.
@@ -127,8 +126,8 @@ fn assert_names_as_typed(text: &str, frame: Frame<'_>, shown: &str, resolved: &P
 // Unix-only: a Windows file name cannot hold a C0 control, so the hostile file the
 // matrix needs cannot be created there.
 //
-// The refusal is `mds::io`, an I/O or file-system failure, so a directory build, check
-// or fmt that meets it exits 2 while its siblings are still processed (#157).
+// The refusal is `mds::io`. Directory build, check, and fmt exit 2. Only build and
+// watch use rule 2 to stop writes when the source preflight fails.
 
 #[cfg(unix)]
 mod walker {
@@ -149,22 +148,14 @@ mod walker {
     }
 
     #[test]
-    fn build_refuses_the_hostile_file_and_builds_its_sibling() {
+    fn build_refuses_the_hostile_file_without_writes() {
         let (dir, shown) = tree();
         let (code, text) = run(dir.path(), &["build", ".", "--out-dir", "out"]);
-        assert_eq!(
-            code,
-            Some(2),
-            "an mds::io per-file failure exits 2; got: {text}"
-        );
+        assert_eq!(code, Some(2), "got: {text}");
         assert_refusal(&text, ESC, &shown, "build");
-        assert!(is_line(&text, "1 built, 1 failed"), "got: {text}");
-        let out = dir.path().join("out");
-        assert_eq!(
-            std::fs::read_to_string(out.join("ok.md")).unwrap(),
-            "Hello!\n"
-        );
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "only ok.md");
+        // Rule 2 stops every write when the source preflight fails.
+        assert!(is_line(&text, "0 built, 1 failed"), "got: {text}");
+        assert!(!dir.path().join("out").exists());
     }
 
     /// A file under a hostile-named DIRECTORY fails the same way: its entry path
@@ -184,8 +175,9 @@ mod walker {
             &format!("./sub{}dir/a.mds", escaped(ESC)),
             "build dir",
         );
-        assert!(is_line(&text, "1 built, 1 failed"), "got: {text}");
-        assert!(dir.path().join("out").join("ok.md").is_file());
+        // Rule 2 stops every write when the source preflight fails.
+        assert!(is_line(&text, "0 built, 1 failed"), "got: {text}");
+        assert!(!dir.path().join("out").exists());
     }
 
     #[test]
@@ -234,8 +226,7 @@ mod walker {
         );
     }
 
-    /// Watch starts, refuses the hostile file, builds the sibling, and keeps running:
-    /// an edit to the sibling after the refusal is still rebuilt.
+    /// Watch refuses the startup run, then builds the sibling after the refusal clears.
     ///
     /// The refusal names the file as walked from the root as typed — `src/evil…` for
     /// `watch src`, the form `build src` shows — never the canonical absolute path
@@ -269,11 +260,13 @@ mod walker {
             }
             false
         };
+        // Rule 2 stops every startup write when the source preflight fails.
         assert!(
-            wait_for(&out.join("ok.md"), "Hello!"),
-            "sibling built at startup"
+            !out.join("ok.md").exists(),
+            "sibling must not build at startup"
         );
 
+        std::fs::remove_file(src.join(format!("evil{ESC}[31m.mds"))).unwrap();
         write_atomic(&src.join("ok.mds"), "Edited!\n");
         assert!(
             wait_for(&out.join("ok.md"), "Edited!"),

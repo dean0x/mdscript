@@ -11,7 +11,7 @@ directories:
   - crates/mds-python/src
   - packages/mds/src
 created: 2026-07-11
-updated: 2026-11-30
+updated: 2026-12-12
 ---
 
 # mds lint — Static Analysis Engine and Tiered --fix
@@ -625,7 +625,7 @@ LintDiagnostic.fix_removals (FixLineSpan)  OR  .fix_edits (TextEdit)
 
 **`apply_plan_unchecked`'s Panics section was wrong until 24f0d28**: an earlier rustdoc claimed it "does not panic — invalid spans produce no change (the edit is skipped with a `debug_assert` violation in debug builds)". That is backwards for the out-of-bounds case: `splice_edit`'s `debug_assert!(false, …)` PANICS in a debug build (naming `start`/`end`/`len`) and only a RELEASE build (where the assert compiles out) reaches the `return;` that skips the edit. A non-char-boundary `start`/`end` within bounds panics in every build regardless — `debug_assert!` fires first in debug, but `String::replace_range` itself panics in release too. `plan_fixes`/`plan_fixes_with_options` never hand back a plan that trips either case (edits are sorted, and an overlap-rejected plan has its edits cleared, though it still trips the debug-build `overlap_rejected` check) — only a direct external caller of `apply_plan_unchecked` with a hand-built `FixPlan` can hit this.
 
-**WASM size limit history**: raised 700K→750K (S2 lint rules), 750K→800K (S4 full surface), 800K→850K (v0.4.0 dogfood remediation). Lowered to **821,000 bytes** in PR #492 (#491): one codegen unit for every crate cut the CI binary to 790,820 B, and the limit was that size plus a 30,000 B margin. Raised to **854,000 bytes** for PR #527 (#405): its CI size of 823,539 B plus the same 30,000 B margin. Raised to **975,000 bytes** for PR #529 (#405, local data sources): its CI size of 944,833 B plus the same margin; opt-level "z" for mds-core was rejected (51.4% slower compiles). Raised to **1,104,000 bytes** for PR #542 (#405, the WASM step API): its CI size of 1,073,251 B plus the same margin. The limit is a tripwire for growth no change asked for, not a feature budget; the reason is in `ci.yml` ("WHY THIS LIMIT EXISTS"), and `release.yml` must use the same `WASM_SIZE_LIMIT`.
+**WASM size limit history**: raised 700K→750K (S2 lint rules), 750K→800K (S4 full surface), 800K→850K (v0.4.0 dogfood remediation). Lowered to **821,000 bytes** in PR #492 (#491): one codegen unit for every crate cut the CI binary to 790,820 B, and the limit was that size plus a 30,000 B margin. Raised to **854,000 bytes** for PR #527 (#405): its CI size of 823,539 B plus the same 30,000 B margin. Raised to **975,000 bytes** for PR #529 (#405, local data sources): its CI size of 944,833 B plus the same margin; opt-level "z" for mds-core was rejected (51.4% slower compiles). Raised to **1,104,000 bytes** for PR #542 (#405, the WASM step API): its CI size of 1,073,251 B plus the same margin. Raised to **1,121,000 bytes** in PR #582 (#567, OKF knowledge pages), by founder decision: its CI size of 1,110,909 B plus 10,000 B; the same PR compiles mds-core with opt-level 2 in WASM release builds. The limit is a tripwire for growth no change asked for, not a feature budget; the reason is in `ci.yml` ("WHY THIS LIMIT EXISTS"), and `release.yml` must use the same `WASM_SIZE_LIMIT`.
 
 **Two-pass artifact for `\{x\}` remnants**: Fixing a `\{x\}` remnant removes the backslash, leaving bare `{x}`. On the NEXT lint pass, that `{x}` is flagged as a `legacy-interpolation` single-brace expression. Two `--fix` runs are needed to fully migrate.
 

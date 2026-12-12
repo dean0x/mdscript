@@ -57,14 +57,15 @@ impl ModuleCache {
     }
 
     /// Start a new compile budget only at the root of resolution. The root then
-    /// charges the compiler's copy of the caller variables once, as buffers: it
-    /// stays out of `retained` and out of every module mark.
+    /// charges the caller variables and restores the live page charge as buffers.
+    /// Neither charge belongs to `retained` or to a module mark.
     fn start_resolution(&mut self, key: &str, runtime: &VarLayer) -> Result<usize, MdsError> {
         let mut layer = Ok(0);
         if self.resolving.is_empty() {
             self.budget = EvalBudget::default();
             self.data.entries = 0;
             self.data.pending = false;
+            self.data.bound_external = false;
             self.kept = 0;
             self.commit_retained(0);
             #[cfg(test)]
@@ -76,7 +77,10 @@ impl ModuleCache {
                     self.budget.mem.charge(Part::Temp, Some(seed)).unwrap();
                 }
             }
-            layer = self.budget.mem.charge(Part::Buffers, runtime.bytes());
+            let bytes = runtime
+                .bytes()
+                .and_then(|n| n.checked_add(self.pages.retained_bytes()));
+            layer = self.budget.mem.charge(Part::Buffers, bytes);
         }
         self.resolving.insert(key.to_string());
         layer

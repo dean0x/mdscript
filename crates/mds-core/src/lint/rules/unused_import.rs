@@ -10,9 +10,8 @@
 //!
 //! ### Alias import (`@import "path" as alias`)
 //!
-//! Used when `alias` appears as:
-//! - `Expr::QualifiedCall { namespace: alias, .. }` — `{alias.func(...)}`
-//! - `IncludeDirective { alias }` — `@include alias`
+//! A module alias is used by a qualified call or `@include`. A page alias
+//! is used as a value, for example in `{{alias.body}}`.
 //!
 //! ### Selective import (`@import { name1, name2 } from "path"`)
 //!
@@ -91,10 +90,21 @@ pub(crate) fn check(
                 // Always treated as used (conservative — cross-file analysis needed).
                 continue;
             }
-            ImportKind::Alias => {
+            ImportKind::Alias | ImportKind::PageAlias => {
                 let alias = imp.alias.as_deref().unwrap_or("");
-                let is_used =
-                    ctx.used_namespaces.contains(alias) || ctx.used_include_aliases.contains(alias);
+                let (is_used, help) = if imp.kind == ImportKind::PageAlias {
+                    (
+                        ctx.used_vars.contains(alias),
+                        "Remove the @import or use a page member such as `alias.body`.",
+                    )
+                } else {
+                    (
+                        ctx.used_namespaces.contains(alias)
+                            || ctx.used_include_aliases.contains(alias),
+                        "Remove the @import or use the alias with @include or as \
+                         a qualified call (`alias.func(...)`).",
+                    )
+                };
                 if !is_used {
                     let diag = make_diag(
                         severity,
@@ -103,11 +113,7 @@ pub(crate) fn check(
                             "Import alias '{}' from '{}' is never used.",
                             alias, imp.path
                         ),
-                        Some(
-                            "Remove the @import or use the alias with @include or as \
-                             a qualified call (`alias.func(...)`)."
-                                .to_string(),
-                        ),
+                        Some(help.to_owned()),
                         imp.offset,
                         "@import".len(),
                     );

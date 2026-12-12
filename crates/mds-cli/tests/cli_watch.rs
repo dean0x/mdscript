@@ -202,6 +202,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// - `watch_dir_mode_idle_tick_fires_under_event_flood`
 /// - `i19_dir_watch_liveness_self_heal_rebuild_warns_about_vars_file_duplicate`
 /// - `watch_help_example_src_poll_interval_500_self_heals`
+/// - `watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused`
 /// - `watch_dir_failed_rebuild_write_keeps_the_compiled_dependencies`
 /// - `watch_dir_mode_tick_rebuilds_an_md_module_s_importer_and_never_the_module`
 ///
@@ -1874,25 +1875,23 @@ fn watch_dir_mode_never_compiles_an_md_dependency_outside_the_root_as_an_entry()
         "a.md is written at startup; stderr: {}",
         tap.text()
     );
-    settle_queued_events(&tap, &root.join("barrier.mds"), "settle");
+    let other_out = out.join("b.md");
+    assert_eq!(text_of(&other_out).as_deref(), Some("B one\n"));
 
-    // The module loses its frontmatter. Two rebuilds with a change follow, each of which
-    // seeds the sources that failed, and a dependency that failed with them.
+    // Each edit retries the failed importer. Rule 2 keeps the sibling output.
+    let refusal = "shared/m.md is not an OKF page:";
     write_atomic(&module, "No frontmatter now\n");
-    settle_queued_events(&tap, &root.join("barrier.mds"), "broken");
-    write_atomic(&other, "B two\n");
-    assert!(
-        wait_for_file_contains(&out.join("b.md"), "B two", TIMEOUT),
-        "control: a rebuild with a change runs; stderr: {}",
-        tap.text()
-    );
-    settle_queued_events(&tap, &root.join("barrier.mds"), "after_b_two");
-    write_atomic(&other, "B three\n");
-    assert!(
-        wait_for_file_contains(&out.join("b.md"), "B three", TIMEOUT),
-        "control: a second rebuild with a change runs; stderr: {}",
-        tap.text()
-    );
+    let mut stderr = wait_for_tap(&tap, refusal, TIMEOUT);
+    for text in ["B two\n", "B three\n"] {
+        write_atomic(&other, text);
+        stderr = wait_for_tap_count(
+            &tap,
+            refusal,
+            count_occurrences(&stderr, refusal) + 1,
+            TIMEOUT,
+        );
+        assert_eq!(text_of(&other_out).as_deref(), Some("B one\n"));
+    }
 
     // The module is a module again: the edge from the source to it stayed.
     write_atomic(&module, "---\ntype: mds\n---\nModule two\n");
@@ -1901,19 +1900,21 @@ fn watch_dir_mode_never_compiles_an_md_dependency_outside_the_root_as_an_entry()
         "the edit that makes the module one again rebuilds the source; stderr: {}",
         tap.text()
     );
-    settle_queued_events(&tap, &root.join("barrier.mds"), "end");
+    assert!(wait_for_file_contains(&other_out, "B three", TIMEOUT));
+    assert!(!out.join("m.md").exists());
 
     let stderr_text = tap.finish_text(&mut child);
-    let squashed = squash(&stderr_text);
-    let refusals = count_occurrences(&squashed, &squash("not an MDS file:"));
-    let through_import = count_occurrences(&squashed, &squash("not an MDS file: ../shared/m.md"));
+    let refusals = count_occurrences(&stderr_text, "mds::");
     assert!(
-        through_import >= 1,
-        "control: the import of the plain `.md` is refused; stderr: {stderr_text}"
+        refusals >= 3,
+        "each failed batch reports the import refusal"
     );
     assert_eq!(
-        refusals - through_import,
-        0,
+        (refusals, refusals),
+        (
+            count_occurrences(&stderr_text, refusal),
+            count_occurrences(&stderr_text, r#"@import "../shared/m.md" as m"#),
+        ),
         "the module is refused through its importer only, never compiled as an entry; \
          stderr: {stderr_text}"
     );
@@ -3624,7 +3625,8 @@ fn watch_dir_mode_create_missing_partial_heals_importer() {
 
 /// A non-`_` file is both a top-level target AND imported by another file.
 /// Editing it updates its own output AND rebuilds the importer.
-/// Deleting it removes its own output AND recompiles the importer (with error).
+/// Its deletion reports the broken import and keeps both outputs under rule 2.
+/// Once the importer no longer needs it, the next batch removes its output.
 #[test]
 fn watch_dir_mode_dual_role_node_edit_and_delete() {
     let dir = tempfile::tempdir().unwrap();
@@ -3642,7 +3644,7 @@ fn watch_dir_mode_dual_role_node_edit_and_delete() {
 
     let out_dir = dir.path().join("out");
 
-    let (mut child, _stderr_tap) = spawn_ready(
+    let (mut child, tap) = spawn_ready(
         mds_bin()
             .args([
                 "watch",
@@ -3688,12 +3690,24 @@ fn watch_dir_mode_dual_role_node_edit_and_delete() {
         "editing dual.mds must rebuild consumer.md (importer)"
     );
 
-    // Delete dual.mds — dual.md should be removed; consumer.md should recompile (with error).
     std::fs::remove_file(&dual).unwrap();
+    wait_for_tap(&tap, "mds::file_not_found", TIMEOUT);
+    // Rule 2 forbids retirement when the importer's preflight fails.
+    assert!(out_dir.join("dual.md").exists());
+    assert_eq!(
+        text_of(&out_dir.join("consumer.md")).as_deref(),
+        Some("Dual V2 (updated)\n")
+    );
 
+    write_atomic(&consumer, "Standalone consumer\n");
+    assert!(wait_for_file_contains(
+        &out_dir.join("consumer.md"),
+        "Standalone consumer",
+        TIMEOUT
+    ));
     assert!(
         wait_for_file_gone(&out_dir.join("dual.md"), TIMEOUT),
-        "dual.md must be removed when dual.mds is deleted"
+        "dual.md must be removed once the preflight passes"
     );
 
     // The watcher must stay alive.
@@ -6746,9 +6760,9 @@ fn watch_dir_through_a_retargeted_link_is_refused() {
 /// unmoved; the startup walk skips symlinked directories, but a rebuild compiles the
 /// sources it already knows. The rebuild of `sub/x.mds` is refused (`mds::io`, naming
 /// its walked path as typed) and nothing is written from outside the tree, rather than
-/// compiling the outside file into the watched one's output. The vars-file edit rebuilds
-/// every known source; `top.mds` rebuilding is its positive control, and before the swap
-/// an edit under the unchanged subdirectory rebuilds.
+/// compiling the outside file into the watched one's output. The vars-file edit retries
+/// every known source, but rule 2 keeps their outputs. Before and after the swap, an edit
+/// under the real subdirectory rebuilds. After restoration, `top.mds` uses the new vars.
 ///
 /// Runs on every OS; the walked path is named in the platform's separator.
 #[test]
@@ -6770,7 +6784,7 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
         mds_bin()
             .current_dir(dir.path())
             .args(["watch", "root", "--out-dir", "out", "--vars", "vars.json"])
-            .args(["--debounce", "0", "--poll-interval", "0", "-q"])
+            .args(["--debounce", "0", "--poll-interval", "100", "-q"])
             .stdout(Stdio::null()),
     );
     assert!(
@@ -6790,12 +6804,9 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
         return;
     }
     write_atomic(&vars, r#"{"v": "2"}"#);
-    assert!(
-        wait_for_file_contains(&out.join("top.md"), "Top 2", TIMEOUT),
-        "control: the vars edit rebuilds every known source; stderr: {}",
-        tap.text()
-    );
     let stderr = wait_for_tap(&tap, "watched file now resolves", TIMEOUT);
+    // Rule 2 stops the entire batch at the source path refusal.
+    assert_eq!(text_of(&out.join("top.md")).as_deref(), Some("Top 1\n"));
     let walked = Path::new("root").join("sub").join("x.mds");
     assert!(
         squash(&stderr).contains(&squash(&format!(
@@ -6810,6 +6821,21 @@ fn watch_dir_source_under_a_subdirectory_swapped_for_a_link_is_refused() {
         "Inside 1 again\n",
         "nothing is written from outside the tree; stderr: {stderr}"
     );
+
+    remove_symlink(&root.join("sub"));
+    std::fs::rename(dir.path().join("sub.old"), root.join("sub")).unwrap();
+    // The idle tick detects the edit if it occurs before the OS watch is active again.
+    write_atomic(&root.join("sub").join("x.mds"), "Inside {{v}} restored\n");
+    assert!(
+        wait_for_file_contains(&x_out, "Inside 2 restored", TICK_TIMEOUT),
+        "stderr: {}",
+        tap.text()
+    );
+    assert!(wait_for_file_contains(
+        &out.join("top.md"),
+        "Top 2",
+        TICK_TIMEOUT
+    ));
     drop(child);
 }
 
@@ -8936,6 +8962,817 @@ fn assert_one_rebuild(args: &[&str], stderr: &str) {
     );
 }
 
+const PAGE_IMPORT: &str =
+    "@import \"../bundle/pages/rule.md\" as rule\nID: {{rule.id}}\n{{rule.body}}\n";
+const WATCH_PAGE: &str = "---\ntype: Rule\n---\nFirst body\n";
+
+fn admission_watch(root: &Path) -> Command {
+    let mut cmd = mds_bin();
+    cmd.current_dir(root)
+        .args(["watch", "src", "--poll-interval", "0", "--debounce", "100"])
+        .stdout(Stdio::null());
+    cmd
+}
+
+/// [`admission_watch`] with a short idle tick. macOS FSEvents can lose the events of a
+/// file that the fixture wrote just before the watch armed: its later edits and its
+/// deletion included. The product recovers such a change with the idle tick, so a test
+/// that waits for an edit of such a file uses this session and [`TICK_TIMEOUT`]. The tick
+/// can split edits into more batches, so a test that needs one batch for several edits
+/// uses [`admission_watch`].
+fn admission_watch_ticked(root: &Path) -> Command {
+    let mut cmd = mds_bin();
+    cmd.current_dir(root)
+        .args([
+            "watch",
+            "src",
+            "--poll-interval",
+            "100",
+            "--debounce",
+            "100",
+        ])
+        .stdout(Stdio::null());
+    cmd
+}
+
+#[test]
+fn watch_admission_refuses_a_page_target_at_startup_in_both_orders() {
+    for (writer, reader) in [("a", "z"), ("z", "a")] {
+        let base = page_watch_fixture("Other output\n");
+        let root = base.path();
+        let src = root.join("src");
+        std::fs::remove_file(src.join("a.mds")).unwrap();
+        let page = src.join(format!("{writer}.md"));
+        std::fs::write(&page, WATCH_PAGE).unwrap();
+        std::fs::write(src.join(format!("{writer}.mds")), "Writer\n").unwrap();
+        std::fs::write(
+            src.join(format!("{reader}.mds")),
+            format!("@import \"./{writer}.md\" as p\n{{{{p.body}}}}\n"),
+        )
+        .unwrap();
+
+        let (mut child, tap) = spawn_ready(&mut admission_watch(root));
+        let stderr = tap.finish_text(&mut child);
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        assert!(!src.join(format!("{reader}.md")).exists());
+        assert_eq!(text_of(&page).as_deref(), Some(WATCH_PAGE));
+    }
+}
+
+#[test]
+fn watch_admission_keeps_an_idle_readers_page_on_kind_change() {
+    let base = page_watch_fixture(WATCH_PAGE);
+    let root = base.path();
+    let src = root.join("src");
+    let page = src.join("a.md");
+    let writer = src.join("a.mds");
+    let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(root));
+    let original = std::fs::read(&page).unwrap();
+    write_atomic(&src.join("b.mds"), "@import \"./a.md\" as p\n{{p.body}}\n");
+    assert!(
+        wait_for_file_contains(&src.join("b.md"), "First body", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+
+    write_atomic(&writer, "@message user:\nNew kind\n@end\n");
+    wait_for_tap(&tap, "kept: another source reads it", TICK_TIMEOUT);
+    assert!(!src.join("a.json").exists());
+    assert_eq!(std::fs::read(&page).unwrap(), original);
+
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        count_occurrences(&stderr, "kept: another source reads it"),
+        1
+    );
+}
+
+#[test]
+fn watch_admission_keeps_a_new_readers_page_on_generator_deletion() {
+    const KEPT: &str = "kept: another source reads it";
+    for replacement in [None, Some("---\ntype: Rule\n---\nEdited body\n")] {
+        let base = page_watch_fixture(WATCH_PAGE);
+        let src = base.path().join("src");
+        let page = src.join("a.md");
+        let writer = src.join("a.mds");
+        let reader = src.join("b.mds");
+        let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(base.path()));
+        assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+        write_atomic(&reader, "@import \"./a.md\" as p\n{{p.body}}\n");
+        assert!(
+            wait_for_file_contains(&src.join("b.md"), "First body", TIMEOUT),
+            "{}",
+            tap.text()
+        );
+        if let Some(text) = replacement {
+            write_atomic(&page, text);
+            assert!(wait_for_file_contains(
+                &src.join("b.md"),
+                "Edited body",
+                TIMEOUT
+            ));
+        }
+        assert!(!tap.text().contains(KEPT));
+
+        std::fs::remove_file(&writer).unwrap();
+        wait_for_tap(&tap, KEPT, TICK_TIMEOUT);
+        assert_eq!(
+            std::fs::read(&page).unwrap(),
+            replacement.unwrap_or(WATCH_PAGE).as_bytes()
+        );
+
+        // After the reader goes, the session can replace the page again.
+        std::fs::remove_file(reader).unwrap();
+        assert!(wait_for_file_gone(&src.join("b.md"), TIMEOUT));
+        write_atomic(&writer, "New output\n");
+        assert!(
+            wait_for_file_contains(&page, "New output", TICK_TIMEOUT),
+            "{}",
+            tap.text()
+        );
+        let stderr = tap.finish_text(&mut child);
+        assert_eq!(count_occurrences(&stderr, KEPT), 1, "{stderr}");
+    }
+}
+
+/// A batch can name a generator that did not change, for example from an event that the
+/// system gives late. Its output is then the same bytes, so it replaces no file that a
+/// new reader in the same batch reads, and the batch must build the reader.
+#[test]
+fn watch_admission_builds_a_new_reader_beside_an_unchanged_generator() {
+    let base = page_watch_fixture(WATCH_PAGE);
+    let src = base.path().join("src");
+    let page = src.join("a.md");
+    let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(base.path()));
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+
+    // One debounce window: the new reader, and an event for the unchanged generator.
+    write_atomic(&src.join("b.mds"), "@import \"./a.md\" as p\n{{p.body}}\n");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(src.join("a.mds"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    assert!(
+        wait_for_file_contains(&src.join("b.md"), "First body", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+
+    // A real change of the generator is still refused while the reader reads the page.
+    write_atomic(&src.join("a.mds"), "---\ntype: Rule\n---\nSecond body\n");
+    wait_for_tap(
+        &tap,
+        "refusing to replace a file this run reads",
+        TICK_TIMEOUT,
+    );
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        count_occurrences(&stderr, "kept: another source reads it"),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn watch_admission_stops_startup_and_recovers_all_sources() {
+    let base = page_watch_fixture("@import \"./_missing.mds\" as m\n@include m\n");
+    let root = base.path();
+    let src = root.join("src");
+    std::fs::write(src.join("b.mds"), "Other\n").unwrap();
+    std::fs::write(src.join("b.json"), "Stale\n").unwrap();
+    let (mut child, tap) = spawn_ready(&mut admission_watch(root));
+    let stderr = tap.text();
+    assert!(stderr.contains("mds::file_not_found"), "{stderr}");
+    assert!(!src.join("b.md").exists());
+    assert_eq!(text_of(&src.join("b.json")).as_deref(), Some("Stale\n"));
+
+    write_atomic(&src.join("_missing.mds"), "Fixed\n");
+    assert!(wait_for_file_contains(&src.join("a.md"), "Fixed", TIMEOUT));
+    assert!(wait_for_file_contains(&src.join("b.md"), "Other", TIMEOUT));
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, "mds::file_not_found"), 1);
+}
+
+#[test]
+fn watch_admission_refuses_a_batch_before_writes_or_retirement() {
+    let base = page_watch_fixture("Old A\n");
+    let root = base.path();
+    let src = root.join("src");
+    let vars = root.join("vars.json");
+    std::fs::write(&vars, r#"{"v":"old"}"#).unwrap();
+    std::fs::write(src.join("b.mds"), "B {{v}}\n").unwrap();
+    std::fs::write(src.join("c.mds"), "Delete me\n").unwrap();
+    let (mut child, tap) = spawn_ready(admission_watch(root).arg("--vars").arg(&vars));
+
+    write_atomic(
+        &src.join("a.mds"),
+        "@import \"./_missing.mds\" as m\n@include m\n",
+    );
+    std::fs::remove_file(src.join("c.mds")).unwrap();
+    write_atomic(&vars, r#"{"v":"new"}"#);
+    wait_for_tap(&tap, "mds::file_not_found", TIMEOUT);
+    assert_eq!(text_of(&src.join("a.md")).as_deref(), Some("Old A\n"));
+    assert_eq!(text_of(&src.join("b.md")).as_deref(), Some("B old\n"));
+    assert!(src.join("c.md").exists());
+
+    write_atomic(&src.join("_missing.mds"), "Fixed\n");
+    assert!(wait_for_file_contains(&src.join("a.md"), "Fixed", TIMEOUT));
+    assert!(wait_for_file_contains(&src.join("b.md"), "B new", TIMEOUT));
+    wait_for_tap(&tap, "Removed ", TIMEOUT);
+    assert!(!src.join("c.md").exists());
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, "mds::file_not_found"), 1);
+}
+
+#[test]
+fn watch_admission_blocks_every_output_when_an_idle_source_reads_the_page() {
+    const REFUSAL: &str = "refusing to replace a file this run reads";
+    let base = page_watch_fixture("@import \"./_body.mds\" as b\n@include b\n");
+    let src = base.path().join("src");
+    let part = src.join("_body.mds");
+    let page = src.join("z.md");
+    let reader = src.join("b.mds");
+    std::fs::write(&part, "First body\n").unwrap();
+    std::fs::write(
+        src.join("z.mds"),
+        "---\ntype: Rule\n---\n@import \"./_body.mds\" as b\n@include b\n",
+    )
+    .unwrap();
+    let (mut child, tap) = spawn_ready(&mut admission_watch_ticked(base.path()));
+    assert_eq!(std::fs::read(&page).unwrap(), WATCH_PAGE.as_bytes());
+    write_atomic(&reader, "@import \"./z.md\" as p\nReader: {{p.body}}\n");
+    assert!(
+        wait_for_file_contains(&src.join("b.md"), "Reader: First body", TIMEOUT),
+        "{}",
+        tap.text()
+    );
+    assert!(!tap.text().contains(REFUSAL));
+
+    // One edit puts both generators in the batch, but not the page's reader.
+    write_atomic(&part, "Second body\n");
+    wait_for_tap(&tap, REFUSAL, TICK_TIMEOUT);
+    for (name, bytes) in [
+        ("a.md", "First body\n"),
+        ("z.md", WATCH_PAGE),
+        ("b.md", "Reader: First body\n"),
+    ] {
+        assert_eq!(
+            std::fs::read(src.join(name)).unwrap(),
+            bytes.as_bytes(),
+            "{name}"
+        );
+    }
+
+    // The same batch can update both outputs once the reader drops the import.
+    write_atomic(&reader, "No page read\n");
+    for name in ["a.md", "z.md"] {
+        assert!(
+            wait_for_file_contains(&src.join(name), "Second body", TIMEOUT),
+            "{name}"
+        );
+    }
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(count_occurrences(&stderr, REFUSAL), 1, "{stderr}");
+}
+
+#[test]
+fn watch_admission_refuses_a_late_generator_at_startup_and_in_a_batch() {
+    let old = "---\ntype: mds\n---\nOld body\n";
+    let new = "---\ntype: mds\n---\nNew body\n";
+    let importing = "---\ntype: mds\n---\n@import \"./b.md\" as b\n@include b\n";
+    let safe_vars = serde_json::json!({"module": old, "dependency": old}).to_string();
+    let conflict_vars = serde_json::json!({"module": importing, "dependency": new}).to_string();
+    for startup in [true, false] {
+        let base = page_watch_fixture("@import \"./z.md\" as z\n@include z\n");
+        let root = base.path();
+        let src = root.join("src");
+        let vars = root.join("vars.json");
+        for (name, text) in [
+            ("b.md", old),
+            ("z.md", old),
+            ("b.mds", "{{dependency}}\n"),
+            ("z.mds", "{{module}}\n"),
+        ] {
+            std::fs::write(src.join(name), text).unwrap();
+        }
+        std::fs::write(&vars, if startup { &conflict_vars } else { &safe_vars }).unwrap();
+        let (mut child, tap) = spawn_ready(admission_watch(root).args(["--vars", "vars.json"]));
+        if !startup {
+            assert_eq!(text_of(&src.join("a.md")).as_deref(), Some("Old body\n"));
+            write_atomic(&vars, &conflict_vars);
+            wait_for_tap(&tap, "mds::io", TIMEOUT);
+        }
+        let stderr = tap.finish_text(&mut child);
+        assert!(stderr.contains("mds::io"), "{stderr}");
+        assert!(stderr.contains("generates."), "{stderr}");
+        assert_eq!(text_of(&src.join("b.md")).as_deref(), Some(old));
+        assert_eq!(text_of(&src.join("z.md")).as_deref(), Some(old));
+        let expected = (!startup).then_some("Old body\n");
+        assert_eq!(text_of(&src.join("a.md")).as_deref(), expected);
+    }
+}
+
+#[test]
+fn watch_admission_refuses_a_nested_root_generator_at_startup() {
+    assert_watch_generator_root_refusal(true, true);
+}
+
+#[test]
+fn watch_admission_refuses_a_nested_root_generator_in_a_batch() {
+    assert_watch_generator_root_refusal(true, false);
+}
+
+#[test]
+fn watch_admission_refuses_a_fallback_root_generator_at_startup() {
+    assert_watch_generator_root_refusal(false, true);
+}
+
+#[test]
+fn watch_admission_refuses_a_fallback_root_generator_in_a_batch() {
+    assert_watch_generator_root_refusal(false, false);
+}
+
+fn assert_watch_generator_root_refusal(nested_markers: bool, startup: bool) {
+    const OLD_MODULE: &str = "---\ntype: mds\n---\nOld body\n";
+    const NEW_MODULE: &str = "---\ntype: mds\n---\n@import \"./page.md\" as p\n{{p.body}}\n";
+    const CONSUMER: &str = "@import \"./inner/generator.md\" as g\n@include g\n";
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("inner")).unwrap();
+    let consumer = src.join("z-consumer.mds");
+    let vars = root.join("vars.json");
+    let conflict = serde_json::json!({"module": NEW_MODULE, "index": "New index"}).to_string();
+    let prior = serde_json::json!({"module": OLD_MODULE, "index": "Prior index"}).to_string();
+    for (name, text) in [
+        ("index.md", "Prior index\n"),
+        ("index.mds", "{{index}}\n"),
+        ("inner/page.md", WATCH_PAGE),
+        (
+            "inner/witness.mds",
+            "@import \"./page.md\" as p\n{{p.body}}\n",
+        ),
+        ("inner/generator.md", OLD_MODULE),
+        ("inner/generator.mds", "{{module}}\n"),
+    ] {
+        std::fs::write(src.join(name), text).unwrap();
+    }
+    if nested_markers {
+        std::fs::write(src.join(".mdsroot"), "").unwrap();
+        std::fs::write(src.join("inner/.mdsroot"), "").unwrap();
+    }
+    std::fs::write(&consumer, if startup { CONSUMER } else { "Old body\n" }).unwrap();
+    std::fs::write(&vars, if startup { &conflict } else { &prior }).unwrap();
+
+    let (mut child, tap) = spawn_ready(admission_watch(root).args(["--vars", "vars.json"]));
+    if !startup {
+        assert_eq!(
+            text_of(&src.join("z-consumer.md")).as_deref(),
+            Some("Old body\n")
+        );
+        write_atomic(&consumer, CONSUMER);
+        // A vars edit selects all sources, even if watch handles the consumer edit first.
+        write_atomic(&vars, &conflict);
+        wait_for_tap(&tap, "runs.", TIMEOUT);
+    }
+    let stderr = tap.finish_text(&mut child);
+    assert_eq!(
+        text_of(&src.join("index.md")).as_deref(),
+        Some("Prior index\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        text_of(&src.join("inner/generator.md")).as_deref(),
+        Some(OLD_MODULE)
+    );
+    assert_eq!(
+        text_of(&src.join("z-consumer.md")).as_deref(),
+        (!startup).then_some("Old body\n")
+    );
+    assert_eq!(
+        text_of(&src.join("inner/witness.md")).as_deref(),
+        (!startup).then_some("First body\n")
+    );
+    assert!(stderr.contains("mds::io"), "{stderr}");
+    let shown = Path::new("src");
+    let expected = format!(
+        "{} and generated module {} have different project roots. Build the generator first, or build in two runs.",
+        shown.join("z-consumer.mds").display(),
+        shown.join("inner").join("generator.md").display(),
+    );
+    let message = stderr.replace('│', "");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words(&message).contains(&words(&expected)), "{stderr}");
+}
+
+#[test]
+fn watch_admission_publishes_proved_modules_before_consumers() {
+    let base = page_watch_fixture("@import \"./z.md\" as z\n@include z\n");
+    let root = base.path();
+    let src = root.join("src");
+    std::fs::write(src.join("z.md"), "---\ntype: mds\n---\nOld module\n").unwrap();
+    let page = src.join("page.md");
+    let witness = src.join("witness.mds");
+    std::fs::write(&page, WATCH_PAGE).unwrap();
+    std::fs::write(&witness, "@import \"./page.md\" as p\n{{p.body}}\n").unwrap();
+    std::fs::write(src.join("z.mds"), "{{module}}\n").unwrap();
+    let module = "---\ntype: mds\n---\n@import \"./page.md\" as p\nNew module: {{p.body}}";
+    std::fs::write(
+        root.join("vars.json"),
+        serde_json::json!({"module": module}).to_string(),
+    )
+    .unwrap();
+
+    let (mut child, tap) = spawn_ready(admission_watch(root).args(["--vars", "vars.json"]));
+    assert!(
+        text_of(&src.join("a.md")).is_some_and(|text| text.contains("New module: First body")),
+        "{}",
+        tap.text()
+    );
+
+    std::fs::remove_file(&witness).unwrap();
+    // The original reader is gone. The consumer of the replaced module still
+    // protects the page, although its original preflight used the old module.
+    write_atomic(&src.join("page.mds"), "New page output\n");
+    wait_for_tap(&tap, "refusing to replace a file this run reads", TIMEOUT);
+    assert_eq!(text_of(&page).as_deref(), Some(WATCH_PAGE));
+    let _ = tap.finish_text(&mut child);
+}
+
+fn page_watch_fixture(source: &str) -> tempfile::TempDir {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::create_dir(base.path().join("src")).unwrap();
+    std::fs::create_dir_all(base.path().join("bundle/pages")).unwrap();
+    std::fs::write(base.path().join(".mdsroot"), "").unwrap();
+    std::fs::write(base.path().join("src/a.mds"), source).unwrap();
+    std::fs::write(base.path().join("bundle/pages/rule.md"), WATCH_PAGE).unwrap();
+    base
+}
+
+#[test]
+fn watch_rebuilds_once_when_an_imported_page_changes() {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let stderr = one_edit(
+            base.path(),
+            args,
+            &base.path().join("bundle/pages/rule.md"),
+            "---\ntype: Rule\n---\nSecond body\n",
+            ("First body", "Second body"),
+        );
+        assert_one_rebuild(args, &stderr);
+    }
+}
+
+#[test]
+fn watch_rebuilds_when_a_probed_index_appears_or_changes() {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let stderr = one_edit(
+            base.path(),
+            args,
+            &base.path().join("bundle/index.md"),
+            "---\ntitle: Bundle\n---\n",
+            ("ID: bundle/pages/rule", "ID: pages/rule"),
+        );
+        assert_one_rebuild(args, &stderr);
+
+        std::fs::write(base.path().join("src/a.mds"), PAGE_IMPORT).unwrap();
+        let stderr = one_edit(
+            base.path(),
+            args,
+            &base.path().join("bundle/index.md"),
+            "# No fence\n",
+            ("ID: pages/rule", "ID: bundle/pages/rule"),
+        );
+        assert_one_rebuild(args, &stderr);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[track_caller]
+fn assert_reconciles_after_new_page_read(changed: &str, text: &str, expected: &str) {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture("No imports yet\n");
+        let root = base.path();
+        let output = root.join("src/a.md");
+        let release = root.join("go");
+        let (mut child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "0", "--poll-interval", "0"])
+                .env(READ_PAUSE, &release)
+                .stdout(Stdio::null()),
+        );
+        assert_eq!(text_of(&output).as_deref(), Some("No imports yet\n"));
+
+        write_atomic(&root.join("src/a.mds"), PAGE_IMPORT);
+        wait_paused(&root.join("go.paused"), &mut child, &tap, "page read");
+        // No rename. This directory has no watch when this compile first finds the page.
+        std::fs::write(root.join(changed), text).unwrap();
+        std::fs::write(release, "").unwrap();
+        assert!(
+            wait_for_file_contains(&output, expected, TIMEOUT),
+            "{args:?}: the rebuild must see the change to {changed}; stderr: {}",
+            tap.text()
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_reconciles_an_in_place_page_edit_after_read() {
+    assert_reconciles_after_new_page_read(
+        "bundle/pages/rule.md",
+        "---\ntype: Rule\n---\nEdited after the read\n",
+        "ID: bundle/pages/rule\nEdited after the read",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_reconciles_an_index_created_after_a_rebuild_probe() {
+    assert_reconciles_after_new_page_read(
+        "bundle/index.md",
+        "---\ntitle: Bundle\n---\n",
+        "ID: pages/rule\nFirst body",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn watch_does_not_rebuild_for_an_unchanged_absent_index() {
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let root = base.path();
+        let release = root.join("go");
+        let paused = root.join("go.paused");
+        std::fs::write(&release, "").unwrap();
+        let (_child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "100", "--poll-interval", "100"])
+                .env(READ_PAUSE, &release)
+                .stdout(Stdio::null()),
+        );
+        let stamp = || {
+            std::fs::metadata(&paused)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        // FSEvents can deliver the fixture's source events after readiness. Measure
+        // from the last read marker. A recurring false rebuild must still fail.
+        let mut observed = stamp();
+        assert!(text_of(&root.join("src/a.md"))
+            .is_some_and(|text| text.contains("ID: bundle/pages/rule")));
+        let quiet = Duration::from_millis(350);
+        let mut quiet_since = Instant::now();
+        for _ in 0..(TIMEOUT.as_millis() / 10) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = stamp();
+            if now != observed {
+                observed = now;
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= quiet {
+                break;
+            }
+        }
+        assert!(
+            quiet_since.elapsed() >= quiet,
+            "{args:?}: no quiet interval while the index stays absent; {}",
+            tap.text()
+        );
+
+        std::fs::write(root.join("bundle/index.md"), "---\ntitle: Bundle\n---\n").unwrap();
+        wait_for_tap(&tap, "Recompiled ", TIMEOUT);
+        assert_ne!(stamp(), observed, "{args:?}: the marker detects a rebuild");
+    }
+}
+
+#[cfg(feature = "startup-race-probe")]
+#[test]
+fn watch_reconciles_an_index_created_in_the_startup_arm_window() {
+    let base = page_watch_fixture(PAGE_IMPORT);
+    let root = base.path();
+    let output = root.join("src/a.md");
+    let (_child, tap) = spawn_unsynchronized(
+        mds_bin()
+            .current_dir(root)
+            .args(["watch", "src", "--debounce", "0", "--poll-interval", "0"])
+            .stdout(Stdio::null()),
+    );
+    assert!(wait_for_file_contains_tight(
+        &output,
+        "ID: bundle/pages/rule",
+        STARTUP_WINDOW_TIMEOUT
+    ));
+    std::fs::write(root.join("bundle/index.md"), "---\ntitle: Bundle\n---\n").unwrap();
+    assert!(
+        wait_for_file_contains(&output, "ID: pages/rule", TIMEOUT),
+        "the creation precedes the watch and must still rebuild; stderr: {}",
+        tap.text()
+    );
+}
+
+#[cfg(all(debug_assertions, feature = "startup-race-probe"))]
+#[test]
+fn watch_reconciles_each_startup_reader_against_its_own_stamp() {
+    let base = page_watch_fixture(PAGE_IMPORT);
+    let root = base.path();
+    std::fs::write(root.join("src/b.mds"), PAGE_IMPORT).unwrap();
+    let page = root.join("bundle/pages/rule.md");
+    let original_time = std::fs::metadata(&page).unwrap().modified().unwrap();
+    let release = root.join("go");
+    let (mut child, tap) = spawn_unsynchronized(
+        mds_bin()
+            .current_dir(root)
+            .args(["watch", "src", "--debounce", "0", "--poll-interval", "0"])
+            .env(READ_PAUSE, &release)
+            .stdout(Stdio::null()),
+    );
+    wait_paused(
+        &root.join("go.paused"),
+        &mut child,
+        &tap,
+        "first source read",
+    );
+    std::fs::write(&page, "---\ntype: Rule\n---\nSecond version\n").unwrap();
+    std::fs::write(release, "").unwrap();
+    assert!(wait_for_file_contains_tight(
+        &root.join("src/b.md"),
+        "Second version",
+        STARTUP_WINDOW_TIMEOUT
+    ));
+    // Restore both bytes and mtime. Only b's read now differs from the file.
+    std::fs::write(&page, WATCH_PAGE).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&page)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    assert!(wait_for_file_contains(
+        &root.join("src/b.md"),
+        "First body",
+        TIMEOUT
+    ));
+    wait_for_tap(&tap, "Recompiled ", TIMEOUT);
+    assert_eq!(
+        lines_starting(&tap.finish_text(&mut child), "Recompiled ").len(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_reports_a_persistent_page_lookup_fault_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid reads the effective user id and takes no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let root = base.path();
+        let blocked = root.join("bundle/pages");
+        let perms = std::fs::metadata(&blocked).unwrap().permissions();
+        let go = root.join("go");
+        let vars = root.join("vars.json");
+        std::fs::write(&go, "").unwrap();
+        std::fs::write(&vars, "{}").unwrap();
+        let (mut child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "100", "--poll-interval", "100", "--vars"])
+                .arg(&vars)
+                .env("MDS_TEST_PAUSE_BEFORE_LATE_LOOK", &go)
+                .stdout(Stdio::null()),
+        );
+        assert!(text_of(&root.join("src/a.md"))
+            .unwrap()
+            .contains("First body"));
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let report = poll_tap_until(&tap, TIMEOUT, |text| text.contains("mds::io"));
+        let unrelated = root.join("src/b.md");
+        if args[1] == "src" {
+            let paused = root.join("go.paused");
+            #[cfg(debug_assertions)]
+            if paused.exists() {
+                std::fs::remove_file(&paused).unwrap();
+            }
+            write_atomic(&root.join("src/b.mds"), "Unrelated source\n");
+            // A vars edit walks every source, including the importer with the fault.
+            write_atomic(&vars, "{\"unused\":true}");
+            #[cfg(debug_assertions)]
+            wait_paused(&paused, &mut child, &tap, "unrelated preflight");
+        }
+        // Let three more polls run while the fault stays. Restore access before assertions.
+        std::thread::sleep(Duration::from_millis(350));
+        let held = !unrelated.exists();
+        std::fs::set_permissions(&blocked, perms).unwrap();
+        if args[1] == "src" {
+            assert!(
+                held,
+                "an incomplete admission must not publish another output"
+            );
+            assert!(wait_for_file_contains(
+                &unrelated,
+                "Unrelated source",
+                TIMEOUT
+            ));
+        }
+        let stderr = tap.finish_text(&mut child);
+        assert!(
+            report.is_ok(),
+            "{args:?}: lookup fault must be reported; {stderr}"
+        );
+        assert_eq!(
+            count_occurrences(&stderr, "mds::io"),
+            1,
+            "{args:?}: {stderr}"
+        );
+        assert!(text_of(&root.join("src/a.md"))
+            .unwrap()
+            .contains("First body"));
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid reads the effective user id and takes no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for args in ENTRY_AND_DIRECTORY {
+        let base = page_watch_fixture(PAGE_IMPORT);
+        let root = base.path();
+        let go = root.join("go");
+        let paused = root.join("go.paused");
+        let index = root.join("bundle/index.md");
+        let staged = root.join("unreadable");
+        std::fs::write(&staged, "---\ntitle: Bundle\n---\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (mut child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(root)
+                .args(args)
+                .args(["--debounce", "100", "--poll-interval", "100"])
+                .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+                .stdout(Stdio::null()),
+        );
+        assert!(text_of(&root.join("src/a.md"))
+            .unwrap()
+            .contains("ID: bundle/pages/rule"));
+        assert!(!paused.exists());
+
+        std::fs::rename(staged, &index).unwrap();
+        assert_eq!(
+            std::fs::File::open(&index).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        wait_paused(
+            &paused,
+            &mut child,
+            &tap,
+            "first rebuild on the index fault",
+        );
+        // A second rebuild writes a fresh marker, even if it does not report the fault.
+        std::fs::remove_file(&paused).unwrap();
+        std::fs::write(&go, "").unwrap();
+        wait_for_tap(&tap, "cannot probe", TIMEOUT);
+        let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        let stderr = tap.finish_text(&mut child);
+        assert_eq!(
+            count_occurrences(&stderr, "mds::io"),
+            1,
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            count_occurrences(&stderr, "cannot probe"),
+            1,
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !rebuilt_again && !paused.exists(),
+            "{args:?}: a second rebuild ran; {stderr}"
+        );
+        assert!(text_of(&root.join("src/a.md"))
+            .unwrap()
+            .contains("ID: bundle/pages/rule"));
+    }
+}
+
 /// A dependency reached through a symlinked directory is keyed by the path the compile
 /// reports for it — the link's target — and notify reports the edit under the same path:
 /// one edit, one rebuild. The target lies outside the directory argument, so directory
@@ -10086,17 +10923,21 @@ fn watch_removes_the_output_a_deleted_source_was_written_to() {
         );
     }
 
-    std::fs::remove_file(src.join("a.b.mds")).unwrap();
     std::fs::remove_file(shared.join("x.mds")).unwrap();
-    // The importer's compile reports the missing import before the batch handles its
-    // deletions; the marker's save comes after it, in a batch of its own.
-    let broken = poll_tap_until(&tap, TIMEOUT, |text| {
-        text.contains("file not found") || text.contains("No such file")
-    });
-    assert!(
-        broken.is_ok(),
-        "control: the importer recompiles; stderr: {broken:?}"
+    let missing = "mds::file_not_found";
+    let broken = wait_for_tap(&tap, missing, TIMEOUT);
+    std::fs::remove_file(src.join("a.b.mds")).unwrap();
+    wait_for_tap_count(
+        &tap,
+        missing,
+        count_occurrences(&broken, missing) + 1,
+        TIMEOUT,
     );
+    // Rule 2 defers retirement until the importer's preflight can finish.
+    assert_eq!(text_of(&out.join("a.b.md")).as_deref(), Some("A dot B\n"));
+
+    write_atomic(&src.join("importer.mds"), "No import\n");
+    assert!(wait_for_file_gone(&out.join("a.b.md"), TIMEOUT));
     write_atomic(&src.join("zz.mds"), ORDER_MARKER_SOURCE);
     wait_for_tap(&tap, ORDER_MARKER_LINE, TIMEOUT);
     let stderr = tap.finish_text(&mut child);
@@ -11807,6 +12648,94 @@ fn watch_refuses_a_parent_changed_after_its_path_check() {
             }
         }
     }
+}
+
+/// Save a new file after the rebuild resolves the entry and before it opens the file.
+#[cfg(all(debug_assertions, unix))]
+fn watch_saves_after_entry_resolution((mode, cwd, args, _): (&str, &str, &[&str], &str)) {
+    let base = notes_with(&[("chat.mds", "Original\n")]);
+    let notes = base.path().join("notes");
+    let (src, out) = (notes.join("chat.mds"), notes.join("chat.md"));
+    let (go, paused) = (base.path().join("go"), base.path().join("go.paused"));
+    std::fs::write(&go, "").unwrap();
+    let (mut child, tap) = spawn_ready(
+        mds_bin()
+            .current_dir(base.path().join(cwd))
+            .args(args)
+            .args(["--debounce", "0", "--poll-interval", "0"])
+            .env("MDS_TEST_PAUSE_AFTER_WATCH_ENTRY_RESOLVE", &go)
+            .stdout(Stdio::null()),
+    );
+    assert_eq!(text_of(&out).as_deref(), Some("Original\n"));
+    std::fs::remove_file(&paused).unwrap();
+    std::fs::remove_file(&go).unwrap();
+    write_atomic(&src, "Start a rebuild\n");
+    wait_paused(&paused, &mut child, &tap, "after entry resolution");
+    write_atomic(&src, "Saved during the rebuild\n");
+    std::fs::write(&go, "").unwrap();
+
+    assert!(
+        wait_for_file_contains(&out, "Saved during the rebuild", TIMEOUT),
+        "{mode}: the saved content must reach the output; stderr: {}",
+        tap.text()
+    );
+    let stderr = tap.finish_text(&mut child);
+    assert!(
+        !squash(&stderr).contains(&squash("the file changed while it was opened")),
+        "{mode}: an atomic save must not report a read error; stderr: {stderr}"
+    );
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn watch_file_keeps_a_save_after_entry_resolution() {
+    watch_saves_after_entry_resolution(CHAT_SESSIONS[0]);
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn watch_dir_keeps_a_save_after_entry_resolution() {
+    watch_saves_after_entry_resolution(CHAT_SESSIONS[1]);
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn watch_dir_keeps_a_save_after_import_resolution() {
+    let template = "@import \"./module.md\" as m\n@include m\n";
+    let base = notes_with(&[("chat.mds", template), ("module.md", MODULE)]);
+    let notes = base.path().join("notes");
+    let (src, module, out) = (
+        notes.join("chat.mds"),
+        notes.join("module.md"),
+        notes.join("chat.md"),
+    );
+    let (go, paused) = (base.path().join("go"), base.path().join("go.paused"));
+    std::fs::write(&go, "").unwrap();
+    let (mut child, tap) = spawn_ready(
+        mds_bin()
+            .current_dir(base.path())
+            .args(["watch", "notes", "--debounce", "0", "--poll-interval", "0"])
+            .env("MDS_TEST_PAUSE_AFTER_WATCH_IMPORT_RESOLVE", &go)
+            .stdout(Stdio::null()),
+    );
+    assert!(text_of(&out).unwrap().contains("Hi X"));
+    std::fs::remove_file(&paused).unwrap();
+    std::fs::remove_file(&go).unwrap();
+    write_atomic(&src, format!("Start a rebuild\n{template}"));
+    wait_paused(&paused, &mut child, &tap, "after import resolution");
+    write_atomic(&module, "---\ntype: mds\n---\nSaved module text\n");
+    std::fs::write(&go, "").unwrap();
+
+    let saved = wait_for_file_contains(&out, "Saved module text", TIMEOUT);
+    let stderr = tap.finish_text(&mut child);
+    assert!(
+        !squash(&stderr).contains(&squash("the file changed while it was opened")),
+        "an atomic save must not report an import read error; stderr: {stderr}"
+    );
+    assert!(
+        saved,
+        "the saved module must reach the output; stderr: {stderr}"
+    );
 }
 
 // ── #425: an output never replaces an MDS module ─────────────────────────────

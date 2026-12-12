@@ -4,7 +4,7 @@ use crate::data::resolve::Chain;
 
 use super::{
     apply_block_overrides, attach_import_span, build_cycle_string, build_scope_from_frontmatter,
-    bytes, check_child_only_blocks, check_module_type, evaluate_messages_seeded, is_visible_export,
+    bytes, check_child_only_blocks, evaluate_messages_seeded, is_visible_export,
     merged_frontmatter_layer, parse_frontmatter_imports_from_yaml, parse_frontmatter_mapping,
     seed_effective_blocks, spliced_regions, validate_exports, validate_import_path, validator, Arc,
     CollectedDefs, EffectiveBlock, EvalBudget, ExtendsComponents, FrontmatterImport, ImportSite,
@@ -578,13 +578,10 @@ impl ModuleCache {
         // Depth guard (E6).
         self.check_import_depth()?;
 
-        // Module count guard (REL-2, applies PF-004).
-        self.check_module_count(key)?;
-
-        // PF-004: read via FileSystem trait — NEVER std::fs.
-        let (source, read_bytes) = self.read_module(key)?;
+        let (source, read_bytes) = self
+            .read_target(module, super::ImportForm::Module, Some(&import_site))?
+            .ok_or_else(MdsError::internal)?;
         let is_md = self.fs.is_markdown(key);
-        check_module_type(module, &source).map_err(|err| import_site.attach_type_error(err))?;
 
         let (mark, read) = self.begin_module(key, runtime_vars, read_bytes);
         let resolved = read.and_then(|()| {

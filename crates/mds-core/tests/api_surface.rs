@@ -149,6 +149,15 @@ fn check_module_type_function_exists() {
 }
 
 #[test]
+fn marker_agreement_function_is_public() {
+    let check: for<'a> fn(mds::ModuleRef<'a>, &str) -> Result<(), MdsError> =
+        mds::check_marker_agreement;
+    let module = mds::ModuleRef::keyed("note.md").typed("./note.md");
+    let err = check(module, "---\ntype: mds # note\n---\n").unwrap_err();
+    assert_eq!(err.serialize().code, "mds::import");
+}
+
+#[test]
 fn module_count_exceeded_constructor_is_public() {
     let constructor: fn() -> MdsError = mds::module_count_exceeded;
     let err = constructor();
@@ -470,6 +479,17 @@ fn mds_error_variants_exist() {
     }
 }
 
+#[test]
+fn page_error_variants_have_named_constructors() {
+    let import: fn(&str) -> MdsError = MdsError::page_import_form;
+    let yaml: fn(&str, &'static str) -> MdsError = MdsError::page_yaml;
+    assert_eq!(import("a.md").serialize().code, "mds::import");
+    assert_eq!(
+        yaml("a.md", "invalid YAML frontmatter").serialize().code,
+        "mds::yaml"
+    );
+}
+
 /// The data error variants are `#[non_exhaustive]`, so an external crate builds each
 /// one with its named constructor. A data file miss has the code of a module miss, and
 /// its constructor escapes the key for the message.
@@ -658,6 +678,8 @@ fn constants_have_expected_values() {
     assert_eq!(mds::MAX_MODULE_ALIASES, 65_536);
     assert_eq!(mds::MAX_DATA_FILES, 256);
     assert_eq!(mds::MAX_DATA_BYTES, 32 * 1024 * 1024);
+    assert_eq!(mds::MAX_PAGE_FILES, 1_024);
+    assert_eq!(mds::MAX_PAGE_BYTES_PER_COMPILE, 32 * 1024 * 1024);
     assert_eq!(mds::MAX_DATA_REFS_PER_ENTRY, 256);
     assert_eq!(mds::MAX_REQUESTS_PER_COMPILE, 64);
     assert_eq!(mds::MAX_REQUESTS_PER_RUN, 512);
@@ -1292,6 +1314,70 @@ fn compile_result_to_json() {
         json.contains("\"markdown\""),
         "missing markdown kind: {json}"
     );
+}
+
+#[test]
+fn canonical_json_includes_pages_only_when_read() {
+    let no_page = mds::compile_str("@message user:\nHello!\n@end\n")
+        .unwrap()
+        .to_canonical_json();
+    assert!(no_page.get("pages").is_none());
+
+    let modules = HashMap::from([
+        (
+            "main.mds".into(),
+            "@import \"./note.md\" as note\n@message user:\n{{note.body}}\n@end\n".into(),
+        ),
+        (
+            "note.md".into(),
+            "---\ntype: \"Rule\\nname\"\nstatus: \"draft\\nname\"\n---\nHello!\n".into(),
+        ),
+    ]);
+    let with_page = mds::compile_virtual(modules, "main.mds", None)
+        .unwrap()
+        .to_canonical_json();
+    assert_eq!(with_page["kind"], "messages");
+    assert_eq!(
+        with_page["pages"],
+        serde_json::json!([
+            {"path": "note.md", "id": "note", "type": r"Rule\u000Aname", "status": r"draft\u000Aname"},
+        ])
+    );
+}
+
+#[test]
+fn canonical_page_paths_stay_verbatim_but_labels_are_wire_escaped() {
+    // Construct the wire fixture directly: built-in backends refuse this path at input.
+    let mut result = mds::compile_str("Hello!").unwrap();
+    let path = "a\nb.md";
+    let read_key = "internal/a\nb.md";
+    let record = mds::PageRecord::new(
+        path.into(),
+        "a\nb".into(),
+        "Ru\nle".into(),
+        "re\nview".into(),
+        read_key.into(),
+    );
+    assert_eq!(record.read_key(), read_key);
+    result.dependencies.push(path.into());
+    result.pages.push(record);
+    result.watch_paths.push("index.md".into());
+    let serialized = serde_json::to_value(&result).unwrap();
+    assert!(serialized.get("watch_paths").is_none());
+    assert_eq!(
+        serialized["pages"],
+        serde_json::json!([{"path": path, "id": "a\nb", "type": "Ru\nle", "status": "re\nview"}])
+    );
+    let wire = result.to_canonical_json();
+    assert_eq!(wire["pages"][0]["path"], wire["dependencies"][0]);
+    assert_eq!(
+        wire["pages"],
+        serde_json::json!([
+            {"path": path, "id": r"a\u000Ab", "type": r"Ru\u000Ale", "status": r"re\u000Aview"},
+        ])
+    );
+    assert!(wire.get("watch_paths").is_none());
+    assert!(wire.get("watchPaths").is_none());
 }
 
 #[test]
@@ -3204,9 +3290,10 @@ fn step_api_exists() {
 }
 
 #[test]
-fn native_string_compile_and_read_digest_apis_exist() {
+fn native_string_compile_and_read_log_apis_exist() {
     type Hash = fn(&[u8]) -> [u8; 32];
     type Digests = Vec<(String, Option<[u8; 32]>)>;
+    type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
     type Compile = fn(
         mds::NativeFs,
         &str,
@@ -3218,6 +3305,34 @@ fn native_string_compile_and_read_digest_apis_exist() {
     let _: Compile = mds::compile_str_native_fs;
     let _: fn(Hash) -> mds::ReadLog = mds::ReadLog::with_digest;
     let _: fn(&mds::ReadLog) -> Digests = mds::ReadLog::digests;
+    let _: fn(&mds::ReadLog, &str) -> Stamp = mds::ReadLog::stamp;
+}
+
+#[test]
+fn native_page_read_set_api_exists() {
+    type Vars<'a> = Option<&'a HashMap<String, mds::Value>>;
+    type Overlay<'a> = Option<&'a HashMap<String, String>>;
+    type Preflight = (mds::PageReadSet, Result<(), MdsError>);
+    type ReadSetFn = fn(mds::NativeFs, &Path, Vars<'_>, Overlay<'_>) -> Preflight;
+
+    let _: ReadSetFn =
+        |fs, path, vars, overlay| mds::page_read_set_native_fs(fs, path, vars, overlay);
+    let _: fn() -> mds::PageReadSet = mds::PageReadSet::new;
+    let _: fn(&mut mds::PageReadSet, &mds::PageReadSet, usize, usize) -> Result<(), MdsError> =
+        mds::PageReadSet::merge_capped;
+    let _: fn(mds::NativeFs, std::sync::Arc<mds::PageReadSet>) -> mds::NativeFs =
+        mds::NativeFs::with_read_admission;
+
+    let set = mds::PageReadSet::new();
+    for keys in [
+        set.modules().collect::<Vec<&str>>(),
+        set.pages().collect(),
+        set.indexes().collect(),
+        set.absent_probes().collect(),
+        set.failed_attempts().collect(),
+    ] {
+        assert!(keys.is_empty());
+    }
 }
 
 /// #405: a host sender binds a secret header through the policy again before it writes

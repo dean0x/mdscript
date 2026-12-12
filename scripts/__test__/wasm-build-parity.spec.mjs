@@ -1,13 +1,9 @@
 /**
  * WASM build parity (#491).
  *
- * 1. Every `wasm-pack build` command in a workflow, a repo script or a package
- *    build script passes `--config profile.release.codegen-units=1`. The ci.yml
- *    wasm job measures the size, the `@mdscript/mds-wasm` build script makes the
- *    binary that release.yml publishes, and the CI js job tests the binary.
- *    Without the setting in one of them, CI measures or tests a binary that the
- *    release does not build. `wasm-pack test` builds a test binary that is not
- *    shipped, so it is out of scope.
+ * 1. Each `wasm-pack build` command uses one codegen unit and core opt-level 2.
+ *    The CI size check, CI JS tests and release must use the same settings.
+ *    `wasm-pack test` does not make a release artifact.
  * 2. release.yml and ci.yml set the same WASM_SIZE_LIMIT, and each compares the
  *    size against that variable, not against a literal number.
  *
@@ -26,6 +22,7 @@ const list = (dir, ext) =>
   readdirSync(join(ROOT, dir)).filter((f) => f.endsWith(ext)).map((f) => `${dir}/${f}`);
 
 const CODEGEN = '--config profile.release.codegen-units=1';
+const CORE_OPT = '--config profile.release.package.mds-core.opt-level=2';
 
 /** Returns the `wasm-pack build` commands in `text` (comment lines skipped). */
 function wasmBuilds(text) {
@@ -36,10 +33,10 @@ function wasmBuilds(text) {
     .filter((cmd) => cmd.includes('wasm-pack build'));
 }
 
-/** Returns a list of `<source>: <command>` for each build without CODEGEN. */
-function buildsWithoutCodegen(sources) {
+/** List build commands without the specified option. */
+function buildsWithoutOption(sources, option) {
   return sources.flatMap(([name, text]) =>
-    wasmBuilds(text).filter((c) => !c.includes(CODEGEN)).map((c) => `${name}: ${c.trim()}`),
+    wasmBuilds(text).filter((c) => !c.includes(option)).map((c) => `${name}: ${c.trim()}`),
   );
 }
 
@@ -61,13 +58,10 @@ function limitProblems(ciText, releaseText) {
 }
 
 describe('WASM build parity (#491)', () => {
-  test('each wasm-pack build command passes one codegen unit', () => {
-    // Positive controls: a command without the setting is reported; a comment is not a command.
-    assert.equal(
-      buildsWithoutCodegen([['planted', 'run: wasm-pack build crates/mds-wasm --target web']]).length,
-      1,
-      'control: a planted command without the setting must be reported',
-    );
+  test('each wasm-pack build command uses the same release profile options', () => {
+    const build = 'run: wasm-pack build crates/mds-wasm --target web --';
+    assert.equal(buildsWithoutOption([['planted', `${build} ${CORE_OPT}`]], CODEGEN).length, 1);
+    assert.equal(buildsWithoutOption([['planted', `${build} ${CODEGEN}`]], CORE_OPT).length, 1);
     assert.equal(wasmBuilds('# wasm-pack build in a comment').length, 0, 'control: comments are skipped');
 
     const packageScripts = readdirSync(join(ROOT, 'packages')).flatMap((dir) => {
@@ -91,7 +85,9 @@ describe('WASM build parity (#491)', () => {
     assert.equal(count('packages/mds-wasm script build'), 2, 'packages/mds-wasm build script: expected 2 commands');
     assert.equal(count('scripts/build-wasm.sh'), 2, 'scripts/build-wasm.sh: expected 2 commands');
 
-    assert.deepEqual(buildsWithoutCodegen(sources), [], `wasm-pack build without ${CODEGEN}`);
+    for (const option of [CODEGEN, CORE_OPT]) {
+      assert.deepEqual(buildsWithoutOption(sources, option), [], `wasm-pack build without ${option}`);
+    }
   });
 
   test('release.yml and ci.yml enforce the same WASM size limit', () => {
