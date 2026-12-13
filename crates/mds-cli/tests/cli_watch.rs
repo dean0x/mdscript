@@ -228,6 +228,17 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// `--poll-interval` a test might reasonably choose.
 const TICK_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Upper bound for a wait that only an OS event can satisfy, where macOS can send the
+/// event late.
+///
+/// Under the parallel stress of the collection tests, macOS FSEvents sent an event
+/// 2,445 ms after its write, which is more than [`TIMEOUT`] (#585). This bound is a
+/// failure bound too: an event that never comes still fails the wait. The waits that use
+/// it have no idle tick, so a lost watch still fails:
+/// - [`save_until_watched`] (4 attempts in this bound)
+/// - the event-only recovery in `watch_collection_recovers_from_a_file_mode_walk_entry_fault`
+const LATE_EVENT_TIMEOUT: Duration = TICK_TIMEOUT;
+
 /// Upper bound for the deliberately unsynchronized startup-window tests.
 ///
 /// Those tests race the watcher's own startup, so their wait spans whatever remains of
@@ -9676,13 +9687,13 @@ fn assert_file_watch_output_entry_limit(startup: bool) {
 }
 
 /// Save only the input under test. With the idle tick off, macOS can miss one save.
-/// Retry within [`TICK_TIMEOUT`]: under parallel load, an event can come more than
+/// Retry within [`LATE_EVENT_TIMEOUT`]: under parallel load, an event can come more than
 /// [`TIMEOUT`] after its save. An unwatched path cannot pass on any attempt.
 fn save_until_watched(input: &Path, contents: &str, output: &Path, expected: &str) -> bool {
     const ATTEMPTS: u32 = 4;
     (0..ATTEMPTS).any(|_| {
         write_atomic(input, contents);
-        wait_for_file_contains(output, expected, TICK_TIMEOUT / ATTEMPTS)
+        wait_for_file_contains(output, expected, LATE_EVENT_TIMEOUT / ATTEMPTS)
     })
 }
 
@@ -9711,6 +9722,7 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
     let paused = control.path().join("go.paused");
     let turn_log = control.path().join("turns");
     let output = root.join("src/a.md");
+    wait_for_prior_writes_to_reach_the_event_service();
     let (mut child, tap) = spawn_ready(
         mds_bin()
             .current_dir(root)
@@ -9748,13 +9760,21 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
         "the unchanged collection needed more than one reconcile: {settled:?}; {}",
         tap.text()
     );
+    // A late event for an earlier save can start a few more rebuilds, but they must stop.
+    // The quiet turn log also lets such events come before the edit below.
+    let quiet = quiet_turns(&turn_log, from);
+    assert!(
+        quiet.iter().filter(|line| *line == "file-settled").count() <= 5,
+        "the rebuilds did not stop after the walk fault: {quiet:?}; {}",
+        tap.text()
+    );
     assert_eq!(text_of(&output).as_deref(), Some(before.as_str()));
 
     // Change only the newly discovered directory. No idle tick can find this edit.
-    // Under parallel load, its event can come later than `TIMEOUT`.
+    // Under parallel load, its event can come late (`LATE_EVENT_TIMEOUT`).
     std::fs::remove_file(new.join("0.txt")).unwrap();
     assert!(
-        wait_for_file_contains(&output, "Recovered", TICK_TIMEOUT),
+        wait_for_file_contains(&output, "Recovered", LATE_EVENT_TIMEOUT),
         "{}",
         tap.text()
     );
@@ -10061,20 +10081,13 @@ fn watch_collection_keeps_a_retired_candidate() {
     std::fs::create_dir(writer.parent().unwrap()).unwrap();
     std::fs::write(&writer, "Writer output\n").unwrap();
     std::fs::write(&vars, BEFORE).unwrap();
-    let control = tempfile::tempdir().unwrap();
-    let turn_log = control.path().join("turns");
-    let (mut child, tap) = spawn_ready(
-        admission_watch_ticked(root)
-            .args(["--out-dir", "out", "--vars", "vars.json"])
-            .env("MDS_TEST_TURN_LOG", &turn_log),
-    );
+    // Under load, a late event for a fixture file can come after the vars edit below. A
+    // late event for the reader alone builds it with the new vars before the refusal.
+    wait_for_prior_writes_to_reach_the_event_service();
+    let (mut child, tap) =
+        spawn_ready(admission_watch_ticked(root).args(["--out-dir", "out", "--vars", "vars.json"]));
     assert_eq!(text_of(&reader).as_deref(), Some("Before\n"));
     assert_eq!(text_of(&old).as_deref(), Some("Writer output\n"));
-    // Under load, the events for the fixture files can come after the vars edit below.
-    // A late event for the reader alone builds it with the new vars before the refusal.
-    // Let three idle ticks run first, so that these events come before the edit.
-    #[cfg(debug_assertions)]
-    rebuilds_in_three_ticks(&turn_log, 0);
 
     // A vars edit selects both sources, as a late writer event can do. The
     // writer's target makes this batch stop before the reader writes.
@@ -10458,7 +10471,8 @@ fn turn_lines(log: &Path) -> Vec<String> {
 ///
 /// The `probe` lines prove that the log works and that the ticks ran. If a loop of
 /// reconcile turns stops the ticks, the wait fails at [`TICK_TIMEOUT`].
-#[cfg(debug_assertions)]
+#[cfg(all(unix, debug_assertions))]
+#[track_caller]
 fn rebuilds_in_three_ticks(log: &Path, from: usize) -> Vec<String> {
     let deadline = Instant::now() + TICK_TIMEOUT;
     loop {
@@ -10485,6 +10499,7 @@ fn rebuilds_in_three_ticks(log: &Path, from: usize) -> Vec<String> {
 /// A file session writes `file-settled` only after a rebuild with no reconcile or hold
 /// pending. If a loop of reconcile turns does not end, the wait fails at [`TICK_TIMEOUT`].
 #[cfg(debug_assertions)]
+#[track_caller]
 fn settled_turns(log: &Path, from: usize) -> Vec<String> {
     let deadline = Instant::now() + TICK_TIMEOUT;
     loop {
@@ -10499,6 +10514,68 @@ fn settled_turns(log: &Path, from: usize) -> Vec<String> {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Wait until the turn log gets no new line for one second. Return the lines after line
+/// `from`.
+///
+/// In file mode, a reconcile turn writes a line, and a rebuild with nothing pending writes
+/// `file-settled`. So a quiet log shows that the rebuilds have stopped. If the rebuilds
+/// do not stop, the wait fails at [`TICK_TIMEOUT`].
+#[cfg(debug_assertions)]
+#[track_caller]
+fn quiet_turns(log: &Path, from: usize) -> Vec<String> {
+    const QUIET: Duration = Duration::from_secs(1);
+    let deadline = Instant::now() + TICK_TIMEOUT;
+    let mut seen = turn_lines(log).len();
+    let mut since = Instant::now();
+    loop {
+        let lines = turn_lines(log);
+        if lines.len() != seen {
+            seen = lines.len();
+            since = Instant::now();
+        } else if since.elapsed() >= QUIET {
+            return lines.get(from..).unwrap_or_default().to_vec();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn log did not go quiet after line {from}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until the OS event service has handled all file writes that this test made before.
+///
+/// Under load, macOS can send the events of fixture writes after a later session has
+/// started its stream. A late fixture event can then start a rebuild after the test's own
+/// edit. This helper writes a fence file in a new directory and waits for its event on a
+/// separate watcher. The service handles writes in order, so the earlier fixture writes
+/// were handled first. A session that starts its stream after this point does not get
+/// their events. Call it after the last fixture write and before [`spawn_ready`].
+#[track_caller]
+fn wait_for_prior_writes_to_reach_the_event_service() {
+    use notify::Watcher;
+
+    let fence = tempfile::tempdir().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // The receiver is gone once the wait has ended; later events have no reader.
+        let _ = tx.send(event.is_ok());
+    })
+    .unwrap();
+    watcher
+        .watch(fence.path(), notify::RecursiveMode::NonRecursive)
+        .unwrap();
+    // A write can come before the stream starts and give no event, so write again until
+    // one event arrives: 200 writes 50 ms apart bound the wait at ten seconds.
+    for attempt in 0..200 {
+        std::fs::write(fence.path().join("fence"), attempt.to_string()).unwrap();
+        if rx.recv_timeout(Duration::from_millis(50)) == Ok(true) {
+            return;
+        }
+    }
+    panic!("no event for a fence write in ten seconds");
 }
 
 /// The first rebuild after an ancestor index fault appears reports the fault once.

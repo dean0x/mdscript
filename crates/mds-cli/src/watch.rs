@@ -6864,8 +6864,9 @@ mod batch_pause_trigger {
     /// Add `kind` as a line to the file that `MDS_TEST_TURN_LOG` names.
     ///
     /// An event can reach the session after a tick rebuilt for the same change. That
-    /// event starts one more rebuild. The lines let a test count only the other
-    /// rebuilds (#585).
+    /// event starts one more rebuild. The `tick` and `reconcile` lines let a test count
+    /// only the other rebuilds (#585). The `file-settled` line shows when a file rebuild
+    /// ends with nothing pending.
     pub(super) fn note_watch_turn(kind: &str) {
         use std::io::Write as _;
 
