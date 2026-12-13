@@ -9676,12 +9676,13 @@ fn assert_file_watch_output_entry_limit(startup: bool) {
 }
 
 /// Save only the input under test. With the idle tick off, macOS can miss one save.
-/// Retry within the same test deadline. An unwatched path cannot pass on any attempt.
+/// Retry within [`TICK_TIMEOUT`]: under parallel load, an event can come more than
+/// [`TIMEOUT`] after its save. An unwatched path cannot pass on any attempt.
 fn save_until_watched(input: &Path, contents: &str, output: &Path, expected: &str) -> bool {
     const ATTEMPTS: u32 = 4;
     (0..ATTEMPTS).any(|_| {
         write_atomic(input, contents);
-        wait_for_file_contains(output, expected, TIMEOUT / ATTEMPTS)
+        wait_for_file_contains(output, expected, TICK_TIMEOUT / ATTEMPTS)
     })
 }
 
@@ -9708,6 +9709,7 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
     let control = tempfile::tempdir().unwrap();
     let go = control.path().join("go");
     let paused = control.path().join("go.paused");
+    let turn_log = control.path().join("turns");
     let output = root.join("src/a.md");
     let (mut child, tap) = spawn_ready(
         mds_bin()
@@ -9715,10 +9717,11 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
             .args(ENTRY_AND_DIRECTORY[0])
             .args(["--poll-interval", "0", "--debounce", "100"])
             .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+            .env("MDS_TEST_TURN_LOG", &turn_log)
             .stdout(Stdio::null()),
     );
-    assert!(text_of(&output).is_some_and(|text| text.contains("First body")));
-    // A late event for this page does not start a new rebuild once the name is seen.
+    let before = text_of(&output).unwrap();
+    assert!(before.contains("First body"));
     assert!(
         save_until_watched(
             &pages.join("a/recovered.md"),
@@ -9731,28 +9734,27 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
     );
     let new = pages.join("a/new");
     std::fs::rename(staged, &new).unwrap();
-    std::fs::remove_file(&paused).unwrap();
+    let from = turn_lines(&turn_log).len();
     std::fs::write(&go, "").unwrap();
     wait_for_tap(&tap, "mds::resource_limit", TICK_TIMEOUT);
     assert!(common::diagnostic_contains(
         &tap.text(),
         "exceeds remaining page walk entry budget"
     ));
-    // The newly seen name can schedule one more compile, but not a third.
-    let settle_window = Duration::from_secs(1);
-    if wait_for_file_contains(&paused, "", settle_window) {
-        std::fs::remove_file(&paused).unwrap();
-        assert!(
-            !wait_for_file_contains(&paused, "", settle_window),
-            "the unchanged collection started a third compile: {}",
-            tap.text()
-        );
-    }
+    // A late fixture event can start another compile. Count only reconcile turns.
+    let settled = settled_turns(&turn_log, from);
+    assert!(
+        settled.iter().filter(|line| *line == "reconcile").count() <= 1,
+        "the unchanged collection needed more than one reconcile: {settled:?}; {}",
+        tap.text()
+    );
+    assert_eq!(text_of(&output).as_deref(), Some(before.as_str()));
 
     // Change only the newly discovered directory. No idle tick can find this edit.
+    // Under parallel load, its event can come later than `TIMEOUT`.
     std::fs::remove_file(new.join("0.txt")).unwrap();
     assert!(
-        wait_for_file_contains(&output, "Recovered", TIMEOUT),
+        wait_for_file_contains(&output, "Recovered", TICK_TIMEOUT),
         "{}",
         tap.text()
     );
@@ -10059,10 +10061,20 @@ fn watch_collection_keeps_a_retired_candidate() {
     std::fs::create_dir(writer.parent().unwrap()).unwrap();
     std::fs::write(&writer, "Writer output\n").unwrap();
     std::fs::write(&vars, BEFORE).unwrap();
-    let (mut child, tap) =
-        spawn_ready(admission_watch_ticked(root).args(["--out-dir", "out", "--vars", "vars.json"]));
+    let control = tempfile::tempdir().unwrap();
+    let turn_log = control.path().join("turns");
+    let (mut child, tap) = spawn_ready(
+        admission_watch_ticked(root)
+            .args(["--out-dir", "out", "--vars", "vars.json"])
+            .env("MDS_TEST_TURN_LOG", &turn_log),
+    );
     assert_eq!(text_of(&reader).as_deref(), Some("Before\n"));
     assert_eq!(text_of(&old).as_deref(), Some("Writer output\n"));
+    // Under load, the events for the fixture files can come after the vars edit below.
+    // A late event for the reader alone builds it with the new vars before the refusal.
+    // Let three idle ticks run first, so that these events come before the edit.
+    #[cfg(debug_assertions)]
+    rebuilds_in_three_ticks(&turn_log, 0);
 
     // A vars edit selects both sources, as a late writer event can do. The
     // writer's target makes this batch stop before the reader writes.
@@ -10432,8 +10444,8 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
 
 /// The lines of a `MDS_TEST_TURN_LOG` file. The session writes `probe` for each idle tick,
 /// `tick` for each rebuild that a tick starts, and `reconcile` for each reconcile turn
-/// that rebuilds. An event rebuild writes no line.
-#[cfg(all(unix, debug_assertions))]
+/// that rebuilds. A file rebuild can end with a `file-settled` line.
+#[cfg(debug_assertions)]
 fn turn_lines(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log).map_or_else(
         |_| Vec::new(),
@@ -10446,7 +10458,7 @@ fn turn_lines(log: &Path) -> Vec<String> {
 ///
 /// The `probe` lines prove that the log works and that the ticks ran. If a loop of
 /// reconcile turns stops the ticks, the wait fails at [`TICK_TIMEOUT`].
-#[cfg(all(unix, debug_assertions))]
+#[cfg(debug_assertions)]
 fn rebuilds_in_three_ticks(log: &Path, from: usize) -> Vec<String> {
     let deadline = Instant::now() + TICK_TIMEOUT;
     loop {
@@ -10455,13 +10467,35 @@ fn rebuilds_in_three_ticks(log: &Path, from: usize) -> Vec<String> {
         if later.iter().filter(|line| *line == "probe").count() >= 3 {
             return later
                 .iter()
-                .filter(|line| *line != "probe")
+                .filter(|line| matches!(line.as_str(), "tick" | "reconcile"))
                 .cloned()
                 .collect();
         }
         assert!(
             Instant::now() < deadline,
             "three idle ticks did not run after line {from}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait for a `file-settled` line after the first `from` lines of the turn log. Return
+/// the lines after line `from`, up to and with that line.
+///
+/// A file session writes `file-settled` only after a rebuild with no reconcile or hold
+/// pending. If a loop of reconcile turns does not end, the wait fails at [`TICK_TIMEOUT`].
+#[cfg(debug_assertions)]
+fn settled_turns(log: &Path, from: usize) -> Vec<String> {
+    let deadline = Instant::now() + TICK_TIMEOUT;
+    loop {
+        let lines = turn_lines(log);
+        let later = lines.get(from..).unwrap_or_default();
+        if let Some(end) = later.iter().position(|line| line == "file-settled") {
+            return later[..=end].to_vec();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no rebuild settled after line {from}: {lines:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

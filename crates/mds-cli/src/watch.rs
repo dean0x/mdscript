@@ -2937,6 +2937,10 @@ fn rebuild_file(
         state.reconcile_pages = state.page_watch.reconcile();
     }
     end_rebuild_clear(&state.hold);
+    #[cfg(debug_assertions)]
+    if flow.is_continue() && !state.reconcile_pages && state.hold.deadline().is_none() {
+        note_watch_turn("file-settled");
+    }
     flow
 }
 
@@ -6780,8 +6784,9 @@ fn refresh_dependency(
 /// (`tests/cli_watch_truncate.rs`, #380).
 /// `MDS_TEST_TURN_LOG`: the file that gets one line for each idle tick (`probe`), for each
 /// rebuild that a tick starts (`tick`), and for each reconcile turn that rebuilds
-/// (`reconcile`). An event rebuild gets no line. A test uses the lines to find the
-/// rebuilds that are not from events (`tests/cli_watch.rs`, #585).
+/// (`reconcile`). An event rebuild gets none of these lines. A test uses them to find the
+/// rebuilds that are not from events (`tests/cli_watch.rs`, #585). A file rebuild with no
+/// hold or reconcile pending also writes `file-settled`, after it updates its watches.
 /// A release build has none of these pauses and no such lines.
 #[cfg(debug_assertions)]
 mod batch_pause_trigger {
@@ -6853,8 +6858,7 @@ mod batch_pause_trigger {
         pause_on(LATE_LOOK_VARIABLE);
     }
 
-    /// The variable naming the file that gets one line for each idle tick, for each
-    /// rebuild that a tick starts, and for each reconcile turn that rebuilds.
+    /// The variable for the file that records watch loop turns and file rebuilds that settle.
     const TURN_LOG_VARIABLE: &str = "MDS_TEST_TURN_LOG";
 
     /// Add `kind` as a line to the file that `MDS_TEST_TURN_LOG` names.
