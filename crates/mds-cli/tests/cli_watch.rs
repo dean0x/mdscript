@@ -228,6 +228,17 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// `--poll-interval` a test might reasonably choose.
 const TICK_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Upper bound for a wait that only an OS event can satisfy, where macOS can send the
+/// event late.
+///
+/// Under the parallel stress of the collection tests, macOS FSEvents sent an event
+/// 2,445 ms after its write, which is more than [`TIMEOUT`] (#585). This bound is a
+/// failure bound too: an event that never comes still fails the wait. The waits that use
+/// it have no idle tick, so a lost watch still fails:
+/// - [`save_until_watched`] (4 attempts in this bound)
+/// - the event-only recovery in `watch_collection_recovers_from_a_file_mode_walk_entry_fault`
+const LATE_EVENT_TIMEOUT: Duration = TICK_TIMEOUT;
+
 /// Upper bound for the deliberately unsynchronized startup-window tests.
 ///
 /// Those tests race the watcher's own startup, so their wait spans whatever remains of
@@ -9676,12 +9687,13 @@ fn assert_file_watch_output_entry_limit(startup: bool) {
 }
 
 /// Save only the input under test. With the idle tick off, macOS can miss one save.
-/// Retry within the same test deadline. An unwatched path cannot pass on any attempt.
+/// Retry within [`LATE_EVENT_TIMEOUT`]: under parallel load, an event can come more than
+/// [`TIMEOUT`] after its save. An unwatched path cannot pass on any attempt.
 fn save_until_watched(input: &Path, contents: &str, output: &Path, expected: &str) -> bool {
     const ATTEMPTS: u32 = 4;
     (0..ATTEMPTS).any(|_| {
         write_atomic(input, contents);
-        wait_for_file_contains(output, expected, TIMEOUT / ATTEMPTS)
+        wait_for_file_contains(output, expected, LATE_EVENT_TIMEOUT / ATTEMPTS)
     })
 }
 
@@ -9708,17 +9720,20 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
     let control = tempfile::tempdir().unwrap();
     let go = control.path().join("go");
     let paused = control.path().join("go.paused");
+    let turn_log = control.path().join("turns");
     let output = root.join("src/a.md");
+    wait_for_prior_writes_to_reach_the_event_service();
     let (mut child, tap) = spawn_ready(
         mds_bin()
             .current_dir(root)
             .args(ENTRY_AND_DIRECTORY[0])
             .args(["--poll-interval", "0", "--debounce", "100"])
             .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+            .env("MDS_TEST_TURN_LOG", &turn_log)
             .stdout(Stdio::null()),
     );
-    assert!(text_of(&output).is_some_and(|text| text.contains("First body")));
-    // A late event for this page does not start a new rebuild once the name is seen.
+    let before = text_of(&output).unwrap();
+    assert!(before.contains("First body"));
     assert!(
         save_until_watched(
             &pages.join("a/recovered.md"),
@@ -9731,28 +9746,35 @@ fn watch_collection_recovers_from_a_file_mode_walk_entry_fault() {
     );
     let new = pages.join("a/new");
     std::fs::rename(staged, &new).unwrap();
-    std::fs::remove_file(&paused).unwrap();
+    let from = turn_lines(&turn_log).len();
     std::fs::write(&go, "").unwrap();
     wait_for_tap(&tap, "mds::resource_limit", TICK_TIMEOUT);
     assert!(common::diagnostic_contains(
         &tap.text(),
         "exceeds remaining page walk entry budget"
     ));
-    // The newly seen name can schedule one more compile, but not a third.
-    let settle_window = Duration::from_secs(1);
-    if wait_for_file_contains(&paused, "", settle_window) {
-        std::fs::remove_file(&paused).unwrap();
-        assert!(
-            !wait_for_file_contains(&paused, "", settle_window),
-            "the unchanged collection started a third compile: {}",
-            tap.text()
-        );
-    }
+    // A late fixture event can start another compile. Count only reconcile turns.
+    let settled = settled_turns(&turn_log, from);
+    assert!(
+        settled.iter().filter(|line| *line == "reconcile").count() <= 1,
+        "the unchanged collection needed more than one reconcile: {settled:?}; {}",
+        tap.text()
+    );
+    // A late event for an earlier save can start a few more rebuilds, but they must stop.
+    // The quiet turn log also lets such events come before the edit below.
+    let quiet = quiet_turns(&turn_log, from);
+    assert!(
+        quiet.iter().filter(|line| *line == "file-settled").count() <= 5,
+        "the rebuilds did not stop after the walk fault: {quiet:?}; {}",
+        tap.text()
+    );
+    assert_eq!(text_of(&output).as_deref(), Some(before.as_str()));
 
     // Change only the newly discovered directory. No idle tick can find this edit.
+    // Under parallel load, its event can come late (`LATE_EVENT_TIMEOUT`).
     std::fs::remove_file(new.join("0.txt")).unwrap();
     assert!(
-        wait_for_file_contains(&output, "Recovered", TIMEOUT),
+        wait_for_file_contains(&output, "Recovered", LATE_EVENT_TIMEOUT),
         "{}",
         tap.text()
     );
@@ -9978,12 +10000,14 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
         let control = tempfile::tempdir().unwrap();
         let go = control.path().join("go");
         let paused = control.path().join("go.paused");
+        let turn_log = control.path().join("turns");
         let (mut child, tap) = spawn_ready(
             mds_bin()
                 .current_dir(root)
                 .args(args)
                 .args(["--debounce", "100", "--poll-interval", "100"])
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+                .env("MDS_TEST_TURN_LOG", &turn_log)
                 .stdout(Stdio::null()),
         );
         let output = root.join("src/a.md");
@@ -10002,18 +10026,20 @@ fn watch_collection_settles_a_listing_fault_first_seen_by_a_rebuild() {
             "rebuild before the listing fault",
         );
         std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o100)).unwrap();
-        std::fs::remove_file(&paused).unwrap();
+        // The access change is an event too, and it can start a rebuild after this one.
+        // Only the ticks that find the unchanged fault must start none (#585).
+        let before_fault = turn_lines(&turn_log).len();
         std::fs::write(&go, "").unwrap();
         let reported = poll_tap_until(&tap, TICK_TIMEOUT, |text| {
             common::diagnostic_contains(text, "cannot read ../bundle/pages: Permission denied")
         });
-        let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        let rebuilds = rebuilds_in_three_ticks(&turn_log, before_fault);
         let unchanged = text_of(&output).as_deref() == Some(before.as_str());
         std::fs::set_permissions(&pages, perms).unwrap();
         assert!(reported.is_ok(), "{args:?}: {}", tap.text());
         assert!(
-            !rebuilt_again,
-            "{args:?}: a second rebuild ran; {}",
+            rebuilds.is_empty(),
+            "{args:?}: {rebuilds:?} for the unchanged fault; {}",
             tap.text()
         );
         assert!(unchanged, "{args:?}: output changed during the fault");
@@ -10055,6 +10081,9 @@ fn watch_collection_keeps_a_retired_candidate() {
     std::fs::create_dir(writer.parent().unwrap()).unwrap();
     std::fs::write(&writer, "Writer output\n").unwrap();
     std::fs::write(&vars, BEFORE).unwrap();
+    // Under load, a late event for a fixture file can come after the vars edit below. A
+    // late event for the reader alone builds it with the new vars before the refusal.
+    wait_for_prior_writes_to_reach_the_event_service();
     let (mut child, tap) =
         spawn_ready(admission_watch_ticked(root).args(["--out-dir", "out", "--vars", "vars.json"]));
     assert_eq!(text_of(&reader).as_deref(), Some("Before\n"));
@@ -10426,6 +10455,136 @@ fn watch_reports_a_persistent_page_lookup_fault_once() {
     }
 }
 
+/// The lines of a `MDS_TEST_TURN_LOG` file. The session writes `probe` for each idle tick,
+/// `tick` for each rebuild that a tick starts, and `reconcile` for each reconcile turn
+/// that rebuilds. A file rebuild can end with a `file-settled` line.
+#[cfg(debug_assertions)]
+fn turn_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log).map_or_else(
+        |_| Vec::new(),
+        |text| text.lines().map(str::to_owned).collect(),
+    )
+}
+
+/// Wait for three idle ticks after the first `from` lines of the turn log. Return the
+/// rebuild lines (`tick` and `reconcile`) after line `from`.
+///
+/// The `probe` lines prove that the log works and that the ticks ran. If a loop of
+/// reconcile turns stops the ticks, the wait fails at [`TICK_TIMEOUT`].
+#[cfg(all(unix, debug_assertions))]
+#[track_caller]
+fn rebuilds_in_three_ticks(log: &Path, from: usize) -> Vec<String> {
+    let deadline = Instant::now() + TICK_TIMEOUT;
+    loop {
+        let lines = turn_lines(log);
+        let later = lines.get(from..).unwrap_or_default();
+        if later.iter().filter(|line| *line == "probe").count() >= 3 {
+            return later
+                .iter()
+                .filter(|line| matches!(line.as_str(), "tick" | "reconcile"))
+                .cloned()
+                .collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "three idle ticks did not run after line {from}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait for a `file-settled` line after the first `from` lines of the turn log. Return
+/// the lines after line `from`, up to and with that line.
+///
+/// A file session writes `file-settled` only after a rebuild with no reconcile or hold
+/// pending. If a loop of reconcile turns does not end, the wait fails at [`TICK_TIMEOUT`].
+#[cfg(debug_assertions)]
+#[track_caller]
+fn settled_turns(log: &Path, from: usize) -> Vec<String> {
+    let deadline = Instant::now() + TICK_TIMEOUT;
+    loop {
+        let lines = turn_lines(log);
+        let later = lines.get(from..).unwrap_or_default();
+        if let Some(end) = later.iter().position(|line| line == "file-settled") {
+            return later[..=end].to_vec();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no rebuild settled after line {from}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until the turn log gets no new line for one second. Return the lines after line
+/// `from`.
+///
+/// In file mode, a reconcile turn writes a line, and a rebuild with nothing pending writes
+/// `file-settled`. So a quiet log shows that the rebuilds have stopped. If the rebuilds
+/// do not stop, the wait fails at [`TICK_TIMEOUT`].
+#[cfg(debug_assertions)]
+#[track_caller]
+fn quiet_turns(log: &Path, from: usize) -> Vec<String> {
+    const QUIET: Duration = Duration::from_secs(1);
+    let deadline = Instant::now() + TICK_TIMEOUT;
+    let mut seen = turn_lines(log).len();
+    let mut since = Instant::now();
+    loop {
+        let lines = turn_lines(log);
+        if lines.len() != seen {
+            seen = lines.len();
+            since = Instant::now();
+        } else if since.elapsed() >= QUIET {
+            return lines.get(from..).unwrap_or_default().to_vec();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn log did not go quiet after line {from}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until the OS event service has handled all file writes that this test made before.
+///
+/// Under load, macOS can send the events of fixture writes after a later session has
+/// started its stream. A late fixture event can then start a rebuild after the test's own
+/// edit. This helper writes a fence file in a new directory and waits for its event on a
+/// separate watcher. The service handles writes in order, so the earlier fixture writes
+/// were handled first. A session that starts its stream after this point does not get
+/// their events. Call it after the last fixture write and before [`spawn_ready`].
+#[track_caller]
+fn wait_for_prior_writes_to_reach_the_event_service() {
+    use notify::Watcher;
+
+    let fence = tempfile::tempdir().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // The receiver is gone once the wait has ended; later events have no reader.
+        let _ = tx.send(event.is_ok());
+    })
+    .unwrap();
+    watcher
+        .watch(fence.path(), notify::RecursiveMode::NonRecursive)
+        .unwrap();
+    // A write can come before the stream starts and give no event, so write again until
+    // one event arrives: 200 writes 50 ms apart bound the wait at ten seconds.
+    for attempt in 0..200 {
+        std::fs::write(fence.path().join("fence"), attempt.to_string()).unwrap();
+        if rx.recv_timeout(Duration::from_millis(50)) == Ok(true) {
+            return;
+        }
+    }
+    panic!("no event for a fence write in ten seconds");
+}
+
+/// The first rebuild after an ancestor index fault appears reports the fault once.
+/// The ticks after it find the same fault and start no rebuild (#585).
+/// The notify event for the index can reach the session after a tick rebuilt.
+/// That event starts one more rebuild, which reports nothing.
+/// So the test counts only the rebuilds in the turn log ([`turn_lines`]).
+/// It reads the log while the first rebuild holds the session in its pause.
+/// No tick can run in the pause.
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
@@ -10438,8 +10597,10 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
     for args in ENTRY_AND_DIRECTORY {
         let base = page_watch_fixture(PAGE_IMPORT);
         let root = base.path();
-        let go = root.join("go");
-        let paused = root.join("go.paused");
+        let control = tempfile::tempdir().unwrap();
+        let go = control.path().join("go");
+        let paused = control.path().join("go.paused");
+        let turn_log = control.path().join("turns");
         let index = root.join("bundle/index.md");
         let staged = root.join("unreadable");
         std::fs::write(&staged, "---\ntitle: Bundle\n---\n").unwrap();
@@ -10450,6 +10611,7 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
                 .args(args)
                 .args(["--debounce", "100", "--poll-interval", "100"])
                 .env("MDS_TEST_PAUSE_AFTER_LOOK", &go)
+                .env("MDS_TEST_TURN_LOG", &turn_log)
                 .stdout(Stdio::null()),
         );
         assert!(text_of(&root.join("src/a.md"))
@@ -10468,11 +10630,11 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
             &tap,
             "first rebuild on the index fault",
         );
-        // A second rebuild writes a fresh marker, even if it does not report the fault.
-        std::fs::remove_file(&paused).unwrap();
+        // A tick that started this rebuild has written its line already.
+        let before = turn_lines(&turn_log).len();
         std::fs::write(&go, "").unwrap();
         wait_for_tap(&tap, "cannot probe", TIMEOUT);
-        let rebuilt_again = wait_for_file_contains(&paused, "", Duration::from_millis(350));
+        let rebuilds = rebuilds_in_three_ticks(&turn_log, before);
         let stderr = tap.finish_text(&mut child);
         assert_eq!(
             count_occurrences(&stderr, "mds::io"),
@@ -10485,8 +10647,8 @@ fn an_unchanged_ancestor_index_fault_does_not_rebuild_or_report_again() {
             "{args:?}: {stderr}"
         );
         assert!(
-            !rebuilt_again && !paused.exists(),
-            "{args:?}: a second rebuild ran; {stderr}"
+            rebuilds.is_empty(),
+            "{args:?}: {rebuilds:?} for the unchanged fault; {stderr}"
         );
         assert!(text_of(&root.join("src/a.md"))
             .unwrap()
